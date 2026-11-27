@@ -359,6 +359,14 @@ export function initProgram() {
 
   $('pg-view-list')?.addEventListener('click', () => setViewMode('list'));
   $('pg-view-grid')?.addEventListener('click', () => setViewMode('grid'));
+  $('pg-walk-clear')?.addEventListener('click', () => {
+    for (const it of curEvent()?.items || []) {
+      delete it._startedAt;
+      delete it._walkSec;
+    }
+    syncWalkTimes();
+    toast('已清除走台用时统计');
+  });
   const zoom = $('pg-zoom');
   if (zoom) {
     zoom.value = String(cardZoom);
@@ -418,6 +426,7 @@ export function initProgram() {
       if (programVisible()) {
         syncItemRemain();
         syncCueCountdowns();
+        syncWalkTimes();
       }
       syncPlayGoBtn();
       syncAudioFloat();
@@ -984,6 +993,7 @@ function paintActiveState() {
 
 async function activate(item) {
   if (!item) return false;
+  walkStart(item);
   const seq = claimOutputSeq();
   activateSeq = seq;
   activeItemId = item.id;
@@ -1091,6 +1101,47 @@ function syncItemRemain() {
     if (el.dataset.sec === String(remainSec) && el.querySelector('.pg-r-num')) return;
     el.dataset.sec = String(remainSec);
     el.innerHTML = `<span class="pg-r-label">剩余</span><span class="pg-r-num">${m}</span><span class="pg-r-colon">:</span><span class="pg-r-num">${String(s).padStart(2, '0')}</span>`;
+  });
+}
+
+// ───────── 走台计时 ─────────
+let walkSaveTimer = 0;
+/** 走台计时：进 activate 时给上一条落账、本条起表。
+ *  `_walkSec/_startedAt` 下划线前缀 = 本地保留、导出节目单时自动剔除（cleanItem 规则）。
+ *  同一条重播（G 连按）只重起表不落账，避免把重播时间累进上一轮 */
+function walkStart(item) {
+  const ev = curEvent();
+  if (!ev) return;
+  const now = Date.now();
+  const prev = ev.items.find((i) => i.id === activeItemId && i.id !== item.id);
+  if (prev?._startedAt) {
+    prev._walkSec = Math.round(((now - prev._startedAt) / 1000) * 10) / 10;
+    prev._startedAt = null;
+  }
+  item._startedAt = now;
+  clearTimeout(walkSaveTimer);
+  walkSaveTimer = setTimeout(() => save({ soft: true }), 1200);
+  syncWalkTimes();
+}
+
+function walkSecText(sec) {
+  const s = Math.max(0, Math.round(sec));
+  return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${s}s`;
+}
+
+/** 行上的「⏱ 用时」：当前条实时走秒、已走完的显示落账值；值变化才写 DOM */
+function syncWalkTimes() {
+  const ev = curEvent();
+  if (!ev) return;
+  document.querySelectorAll('.pg-walk').forEach((el) => {
+    const row = el.closest('.pg-item');
+    const it = ev.items.find((i) => i.id === row?.dataset.id);
+    const running = it?._startedAt ? (Date.now() - it._startedAt) / 1000 : null;
+    const sec = running != null ? running : (Number(it?._walkSec) || 0);
+    const show = running != null || sec > 0;
+    const text = show ? `⏱ ${walkSecText(sec)}` : '';
+    if (el.textContent !== text) el.textContent = text;
+    el.classList.toggle('hidden', !show);
   });
 }
 
@@ -1362,6 +1413,7 @@ function itemRowHtml(it, i, state, isGrid) {
           <span class="pg-name">${esc(shortName)}</span>
           ${remainSlot}
           ${cueSlot}
+          <span class="pg-walk hidden" title="走台用时"></span>
         </div>
         <span class="${noteCls}" title="${esc(noteShow)}">${esc(noteShow)}</span>
       </div>
@@ -1378,6 +1430,7 @@ function itemRowHtml(it, i, state, isGrid) {
     </div>
     ${cueSlot}
     ${remainSlot}
+    <span class="pg-walk hidden" title="走台用时"></span>
     <span class="pg-page mono">${esc(pageBadge)}</span>
     <div class="pg-toolbar inline">
       <button type="button" data-op="play" title="播放">▶</button>

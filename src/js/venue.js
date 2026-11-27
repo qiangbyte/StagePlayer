@@ -1,0 +1,104 @@
+// 场地方案：把「输出显示器 / 画面适配 / 输出宽高比 / 置顶 / 声卡 / 音频浮窗停靠」
+// 打包成命名方案，换场地一键切换。全部落回各设置自己的存储键，应用走既有机制。
+
+import { invoke, lsGet, lsSet, toast } from './util.js';
+import { pushFitMode, setOutputAspect } from './output-main.js';
+
+const LS_PRESETS = 'sp.venue.presets';
+const LS_ACTIVE = 'sp.venue.active';
+
+const $ = (id) => document.getElementById(id);
+const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+
+function loadPresets() {
+  const v = lsGet(LS_PRESETS, []);
+  return Array.isArray(v) ? v : [];
+}
+
+function savePresets(list) {
+  lsSet(LS_PRESETS, list);
+}
+
+/** 从当前各设置键抓一份快照 */
+function snapshotCurrent(name) {
+  return {
+    name: String(name || '').trim() || `场地 ${loadPresets().length + 1}`,
+    monitor: lsGet('sp.output.monitor', null),
+    fit: lsGet('sp.output.fit', 'contain'),
+    aspect: Number(lsGet('sp.output.aspect', 0)) || 0,
+    topmost: !!lsGet('sp.output.topmost', false),
+    deviceName: lsGet('sp.audio.deviceName', null),
+    dockMonitor: !!lsGet('sp.audio.dock.monitor', false),
+  };
+}
+
+/** 应用方案：写回各键并走既有生效路径（适配推送 / 声卡切换事件 / 置顶命令）。
+ *  输出窗口不自动开——投屏仍用「投屏到所选显示器并全屏」按钮 */
+async function applyPreset(p) {
+  if (!p) return;
+  if (p.monitor != null) lsSet('sp.output.monitor', p.monitor);
+  lsSet('sp.output.fit', p.fit || 'contain');
+  lsSet('sp.output.topmost', !!p.topmost);
+  lsSet('sp.audio.deviceName', p.deviceName || null);
+  lsSet('sp.audio.device', null);
+  lsSet('sp.audio.dock.monitor', !!p.dockMonitor);
+  pushFitMode(p.fit || 'contain');
+  setOutputAspect(Number(p.aspect) || 0);
+  try { await invoke('set_output_always_on_top', { onTop: !!p.topmost }); } catch { /* ignore */ }
+  document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
+  lsSet(LS_ACTIVE, p.name);
+  // 同步设置面板上的控件（声卡/显示器下拉在下次打开设置时刷新）
+  const fit = $('sel-fit');
+  if (fit) fit.value = p.fit || 'contain';
+  const chk = $('chk-topmost');
+  if (chk) chk.checked = !!p.topmost;
+  toast(`已应用场地方案「${p.name}」`);
+}
+
+function repaint() {
+  const sel = $('sel-venue');
+  if (!sel) return;
+  const list = loadPresets();
+  const active = lsGet(LS_ACTIVE, '');
+  sel.innerHTML = list.length
+    ? list.map((p) => `<option value="${escAttr(p.name)}">${escAttr(p.name)}${p.name === active ? '（当前）' : ''}</option>`).join('')
+    : '<option value="">还没有保存的方案</option>';
+}
+
+export function initVenue() {
+  const sel = $('sel-venue');
+  if (!sel) return;
+  repaint();
+
+  $('btn-venue-save')?.addEventListener('click', () => {
+    const list = loadPresets();
+    const name = $('venue-name')?.value || sel.value;
+    const snap = snapshotCurrent(name);
+    const i = list.findIndex((p) => p.name === snap.name);
+    if (i >= 0) list[i] = snap;
+    else list.push(snap);
+    savePresets(list);
+    lsSet(LS_ACTIVE, snap.name);
+    if ($('venue-name')) $('venue-name').value = '';
+    repaint();
+    toast(`场地方案「${snap.name}」已保存`);
+  });
+
+  $('btn-venue-apply')?.addEventListener('click', () => {
+    const p = loadPresets().find((x) => x.name === sel.value);
+    if (!p) return toast('请先选择一个方案');
+    applyPreset(p);
+  });
+
+  $('btn-venue-del')?.addEventListener('click', () => {
+    const name = sel.value;
+    const list = loadPresets();
+    const i = list.findIndex((p) => p.name === name);
+    if (i < 0) return toast('请先选择要删除的方案');
+    list.splice(i, 1);
+    savePresets(list);
+    if (lsGet(LS_ACTIVE, '') === name) lsSet(LS_ACTIVE, '');
+    repaint();
+    toast(`方案「${name}」已删除`);
+  });
+}

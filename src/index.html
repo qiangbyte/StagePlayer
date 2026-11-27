@@ -116,6 +116,36 @@
               <button id="btn-refresh-devices" class="mini-btn">刷新</button>
             </div>
             <div class="pop-tip">切换声卡后立即生效，正在播放的音频会无缝续播</div>
+            <div class="pop-divider"></div>
+            <div class="pop-title">场地方案</div>
+            <div class="pop-row">
+              <select id="sel-venue" style="flex:1"></select>
+            </div>
+            <div class="pop-row">
+              <input id="venue-name" placeholder="方案名（如：主堂 / 副堂）" style="flex:1" />
+              <button id="btn-venue-save" class="mini-btn" title="把当前的显示器 / 画面适配 / 置顶 / 声卡存为方案">存当前</button>
+            </div>
+            <div class="pop-row">
+              <button id="btn-venue-apply" class="mini-btn" style="flex:1">应用选中方案</button>
+              <button id="btn-venue-del" class="mini-btn danger">删除</button>
+            </div>
+            <div class="pop-tip">一键换场地：显示器、画面适配、置顶、声卡批量切换；投屏本身仍用上面的投屏按钮</div>
+            <div class="pop-divider"></div>
+            <div class="pop-title">远程控制（手机）</div>
+            <div id="remote-box">
+              <button id="btn-remote-toggle" class="btn primary full">启动远程控制</button>
+              <div id="remote-info" class="hidden" style="margin-top:10px">
+                <div class="pop-row" style="align-items:flex-start">
+                  <div id="remote-qr" style="flex-shrink:0;width:96px;height:96px"></div>
+                  <div style="flex:1;min-width:0">
+                    <div style="font-size:12px;color:var(--c-9a9aa6);margin-bottom:4px">手机浏览器打开（同一局域网）：</div>
+                    <div id="remote-addr" class="mono" style="font-size:13px;word-break:break-all;color:var(--c-ffffff)"></div>
+                    <div style="font-size:12px;color:var(--c-9a9aa6);margin-top:6px">配对码：<b id="remote-code" class="mono" style="font-size:16px;color:var(--c-ffffff)"></b> <span id="remote-client" class="hidden" style="color:#3dd55f">· 手机已连接</span></div>
+                  </div>
+                </div>
+              </div>
+              <div class="pop-tip">首次启动会弹 Windows 防火墙授权，点「允许访问」；控制页可翻页、走台、翻歌词、黑屏</div>
+            </div>
           </div>
         </div>
       </div>
@@ -625,6 +655,7 @@
             <span class="toolbar-sep"></span>
             <button type="button" class="mini-btn" id="pg-view-list" title="列表模式">列表</button>
             <button type="button" class="mini-btn" id="pg-view-grid" title="缩略图模式">缩略图</button>
+            <button type="button" class="mini-btn" id="pg-walk-clear" title="清除走台用时统计（走台时自动记录每条实际停留时长）">⏱清零</button>
             <span class="grow"></span>
             <button class="mini-btn" id="pg-new" title="新建一场演出">＋新演出</button>
             <button class="mini-btn" id="pg-rename">重命名</button>
@@ -792,6 +823,7 @@
                   <span class="talk-status" id="talk-status">未开始</span>
                 </div>
                 <button type="button" class="mini-btn accent" id="talk-rec" title="开始/停止实时识别">开始识别</button>
+                <button type="button" class="mini-btn" id="btn-captions" title="把识别文字实时推到输出屏（大字号字幕，无障碍/后排可读）">字幕上大屏</button>
                 <button type="button" class="mini-btn" id="talk-polish" title="对已落句文本加标点并替换热词（录音中也可点，不会停录）">润色文本</button>
                 <button type="button" class="mini-btn primary" id="talk-save" title="保存当前记录">保存</button>
                 <button type="button" class="mini-btn" id="talk-export" title="导出为文本">导出</button>
@@ -841,8 +873,10 @@
               </div>
               <div class="tr-secondary-actions" aria-label="文字操作">
                 <button type="button" class="mini-btn" id="tr-copy" title="复制转写文字">复制</button>
+                <button type="button" class="mini-btn" id="tr-play-here" title="从光标所在行的时间点播原音（Ctrl+P），到下一段时间点自动停；播放中再点一次暂停">▶ 播此段</button>
                 <button type="button" class="mini-btn" id="tr-export" title="导出转写文字为 txt">导出 TXT</button>
                 <button type="button" class="mini-btn" id="tr-export-md" title="导出带标题和音频信息的 Markdown 文稿">导出 MD</button>
+                <button type="button" class="mini-btn" id="tr-export-srt" title="把带 [时间戳] 的转写导出为 SRT 字幕（剪视频 / 投影字幕用）">导出 SRT</button>
                 <button type="button" class="mini-btn danger" id="tr-del" title="删除当前记录">删除记录</button>
               </div>
             </div>

@@ -1705,6 +1705,42 @@ function stripStamps(text) {
   return String(text || '').replace(/^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/gm, '').trim();
 }
 
+function srtTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')},000`;
+}
+
+/** 带 [mm:ss] 标记的正文 → SRT 字幕。段终点 = 下一时间点，末段用音频时长（缺省 +30s）。
+ *  无时间戳的行并入上一段；没有任何时间戳时返回空串（调用方提示） */
+function buildSrt(text, durationSec) {
+  const segs = [];
+  let cur = null;
+  for (const line of String(text || '').split('\n')) {
+    const s = parseStamp(line);
+    const body = stripStamps(line);
+    if (s !== null) {
+      if (cur) segs.push(cur);
+      cur = { start: s, text: body };
+    } else if (cur && body) {
+      cur.text = cur.text ? `${cur.text}\n${body}` : body;
+    }
+  }
+  if (cur) segs.push(cur);
+  const out = [];
+  let n = 0;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const body = seg.text.trim();
+    if (!body) continue;
+    const end = i + 1 < segs.length
+      ? Math.max(segs[i + 1].start, seg.start + 1)
+      : (Number(durationSec) > seg.start ? Math.floor(Number(durationSec)) : seg.start + 30);
+    n++;
+    out.push(`${n}\n${srtTime(seg.start)} --> ${srtTime(end)}\n${body}\n`);
+  }
+  return out.join('\n');
+}
+
 async function ensureKey(vendor) {
   await loadKeyState();
   const st = aiState?.[vendor];
@@ -2768,6 +2804,33 @@ function listenProofIssue(issue) {
   renderProofread();
 }
 
+/** 从光标所在行的时间点播原音（与校对试听共用音频单例）；播放中再调一次即暂停 */
+function playFromCaret() {
+  const ta = $('tr-text');
+  if (!ta) return;
+  if (proofPlay?.id === '__caret' && proofAudio && !proofAudio.paused) {
+    proofAudio.pause();
+    return;
+  }
+  const path = cur()?.path || cleanPath($('tr-path').value);
+  if (!path) return toast('这条记录没有关联的音频文件');
+  const seg = proofSegmentOf(ta.value, ta.selectionStart ?? 0);
+  if (!seg) return toast('光标前面没有时间标记，无法定位音频位置');
+  const a = ensureProofAudio();
+  const src = convertFileSrc(path);
+  if (a.dataset.src !== src) { a.src = src; a.dataset.src = src; }
+  a.playbackRate = proofRate;
+  proofPlay = { id: '__caret', start: seg.start, end: seg.end, label: seg.label, ended: false };
+  const begin = Math.max(0, seg.start - 0.3);
+  const go = () => {
+    a.currentTime = begin;
+    a.play().catch((err) => { toast('播放失败：' + (err?.message || err)); stopProofAudio(); });
+  };
+  if (a.readyState >= 1) go();
+  else a.addEventListener('loadedmetadata', go, { once: true });
+  toast(`从 ${seg.label} 开始播放，到下一段时间点自动停`, 3500);
+}
+
 function initProofPlayer() {
   $('tr-pp-toggle').addEventListener('click', () => {
     if (!proofPlay || !proofAudio) return;
@@ -2912,6 +2975,8 @@ export function initTranscribe() {
   // 启动链路不再背这口锅
   document.addEventListener('sp:module-change', (e) => {
     if (e.detail === 'transcribe') ensureRecords();
+    // 离开转写页时停掉校对/跳播音频，别在别的页面继续出声
+    else if (proofAudio && !proofAudio.paused) stopProofAudio();
   });
 
   $('tr-pick').addEventListener('click', () => pickAudio());
@@ -2941,6 +3006,13 @@ export function initTranscribe() {
     const md = `# ${title}\n\n- 音频：${audio}\n- 转写时间：${new Date().toLocaleString('zh-CN')}\n\n## 转写正文\n\n${body}`;
     exportTo(md, `${safeName(title)}_转写.md`, 'md');
   });
+  $('tr-export-srt')?.addEventListener('click', () => {
+    const r = cur();
+    const srt = buildSrt($('tr-text').value, r?.durationSec || 0);
+    if (!srt.trim()) return toast('正文里没有 [时:分:秒] 时间标记，无法生成 SRT（需先用带时间戳的音频转写）', 6000);
+    exportTo(srt, `${safeName(r?.title || '转写')}_字幕.srt`, 'srt');
+  });
+  $('tr-play-here')?.addEventListener('click', playFromCaret);
   $('tr-del').addEventListener('click', () => deleteCurrent());
   $('tr-new').addEventListener('click', () => {
     if (running || summarizing) return toast('正在处理中，请先等待或取消');
@@ -2964,6 +3036,13 @@ export function initTranscribe() {
   });
 
   $('tr-text').addEventListener('input', reconcileProofreadAfterEdit);
+  $('tr-text').addEventListener('keydown', (e) => {
+    // Ctrl+P：从光标所在行的时间点播原音（textarea 输入态全局快捷键会让路，这里自己接）
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
+      e.preventDefault();
+      playFromCaret();
+    }
+  });
   $('tr-text').addEventListener('scroll', () => { $('tr-text-highlight').scrollTop = $('tr-text').scrollTop; });
   // 用户自己滚动 / 点击文本时，不再强行跟随检查进度
   for (const ev of ['wheel', 'mousedown', 'touchstart', 'keydown']) {

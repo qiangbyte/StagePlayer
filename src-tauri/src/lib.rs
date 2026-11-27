@@ -9,6 +9,7 @@ mod lyric_follow;
 mod ebook;
 mod ocr;
 mod output;
+mod remote;
 mod pect;
 mod pptx;
 mod spl;
@@ -84,6 +85,7 @@ pub fn run() {
         .manage(lyric_follow::LyricFollowHandle::new())
         .manage(transcribe::TranscribeState::default())
         .manage(llm::SummaryState::default())
+        .manage(remote::RemoteState::new())
         .setup(|app| {
             app.manage(audio::AudioHandle::new(app.handle().clone()));
             app.manage(spl::SplHandle::new(app.handle().clone()));
@@ -181,6 +183,9 @@ pub fn run() {
             dictation_polish::dictation_polish_text,
             transcribe::transcribe_file,
             transcribe::transcribe_cancel,
+            remote::remote_start,
+            remote::remote_stop,
+            remote::remote_status,
             ocr::ocr_status,
             ocr::ocr_image,
             ebook::extract_doc_text,

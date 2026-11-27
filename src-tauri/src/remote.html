@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>StagePlayer 遥控</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    background: #131318; color: #e8e8ee; font-family: system-ui, "Microsoft YaHei", sans-serif;
+    min-height: 100vh; padding: 14px 14px 40px; user-select: none;
+  }
+  .gate { max-width: 360px; margin: 12vh auto 0; text-align: center; }
+  .gate h1 { font-size: 20px; margin-bottom: 6px; }
+  .gate p { font-size: 13px; color: #9a9aa6; margin-bottom: 18px; line-height: 1.6; }
+  #code {
+    width: 100%; font-size: 30px; text-align: center; letter-spacing: 8px;
+    padding: 12px; border-radius: 12px; border: 1px solid #34343c;
+    background: #1b1b22; color: #fff; outline: none; margin-bottom: 14px;
+  }
+  #code:focus { border-color: #3a6fe8; }
+  .primary {
+    width: 100%; padding: 14px; font-size: 17px; border-radius: 12px; border: 0;
+    background: #3a6fe8; color: #fff; font-weight: 600;
+  }
+  #err { color: #ff8a8a; font-size: 13px; min-height: 18px; margin-top: 10px; }
+
+  .top { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #e05555; flex-shrink: 0; }
+  .dot.on { background: #3dd55f; }
+  .top .name { font-size: 15px; font-weight: 600; }
+  .top .state { margin-left: auto; font-size: 12px; color: #9a9aa6; }
+
+  .sec { margin-bottom: 14px; }
+  .sec > .label { font-size: 12px; color: #8a8a96; margin: 0 2px 6px; }
+  .grid { display: grid; gap: 8px; }
+  .g2 { grid-template-columns: 1fr 1fr; }
+  .g3 { grid-template-columns: 1fr 1fr 1fr; }
+  .g5 { grid-template-columns: repeat(5, 1fr); }
+  button.key {
+    padding: 16px 6px; font-size: 16px; border-radius: 12px;
+    border: 1px solid #2e2e38; background: #1d1d25; color: #e8e8ee; font-weight: 600;
+  }
+  button.key small { display: block; font-size: 10px; color: #8a8a96; font-weight: 400; margin-top: 3px; }
+  button.key:active { background: #2e3a52; border-color: #3a6fe8; }
+  button.key.wide { padding: 18px 6px; }
+  button.key.danger { border-color: #5a2e33; background: #2a1d20; color: #ffb0b0; }
+  button.key.is-on { background: #3a2530; border-color: #8a4058; color: #ffd0e0; }
+  #toast {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    background: #33333d; padding: 8px 14px; border-radius: 8px; font-size: 13px;
+    opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="gate" id="gate">
+    <h1>StagePlayer 遥控</h1>
+    <p>输入主控「设置 → 远程控制」里显示的 6 位配对码<br/>手机与演出电脑需在同一局域网</p>
+    <input id="code" inputmode="numeric" maxlength="6" placeholder="······" autocomplete="off" />
+    <button class="primary" id="btn-go">连 接</button>
+    <div id="err"></div>
+  </div>
+
+  <div id="main" style="display:none">
+    <div class="top">
+      <span class="dot" id="dot"></span>
+      <span class="name">演出遥控</span>
+      <span class="state" id="stateTxt">未连接</span>
+    </div>
+
+    <div class="sec">
+      <div class="label">节目单走台</div>
+      <div class="grid g3">
+        <button class="key wide" data-act="prev">⏮<small>上一条</small></button>
+        <button class="key wide" data-act="play" id="btn-play">▶<small>播放 / 暂停</small></button>
+        <button class="key wide" data-act="next">⏭<small>下一条</small></button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="label">输出翻页（PPT / PDF）</div>
+      <div class="grid g2">
+        <button class="key wide" data-key="ArrowLeft">◀<small>上一页</small></button>
+        <button class="key wide" data-key="ArrowRight">▶<small>下一页</small></button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="label">歌词 / 走台（↑↓ 也用于音量）</div>
+      <div class="grid g2">
+        <button class="key" data-key="ArrowUp">↑<small>上一行 / 音量+</small></button>
+        <button class="key" data-key="ArrowDown">↓<small>下一行 / 音量−</small></button>
+        <button class="key" data-key=" ">空格<small>播放 / 暂停</small></button>
+        <button class="key" data-key="Home">⌂<small>歌词回开头</small></button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="label">歌词段落</div>
+      <div class="grid g5">
+        <button class="key" data-key="c">C<small>副歌</small></button>
+        <button class="key" data-key="v">V<small>主歌</small></button>
+        <button class="key" data-key="q">Q<small>桥段</small></button>
+        <button class="key" data-key="p">P<small>预副歌</small></button>
+        <button class="key" data-key="e">E<small>尾声</small></button>
+      </div>
+      <div class="grid g5" style="margin-top:8px">
+        <button class="key" data-key="1">1</button>
+        <button class="key" data-key="2">2</button>
+        <button class="key" data-key="3">3</button>
+        <button class="key" data-key="4">4</button>
+        <button class="key" data-key="5">5</button>
+        <button class="key" data-key="6">6</button>
+        <button class="key" data-key="7">7</button>
+        <button class="key" data-key="8">8</button>
+        <button class="key" data-key="9">9</button>
+        <button class="key" data-key="0">⌂</button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="label">画面</div>
+      <div class="grid g2">
+        <button class="key danger" data-act="toggleBlack" id="btn-black">黑屏<small>开 / 关</small></button>
+        <button class="key danger" data-act="clearOutput">清屏<small>回到空白</small></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+<script>
+(function () {
+  var ws = null;
+  var code = sessionStorage.getItem('spRemoteCode') || '';
+  var connected = false;
+
+  var $ = function (id) { return document.getElementById(id); };
+  function toast(t) {
+    var el = $('toast');
+    el.textContent = t;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(function () { el.classList.remove('show'); }, 1800);
+  }
+
+  function send(msg) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+  }
+
+  function connect() {
+    try {
+      ws = new WebSocket('ws://' + location.host + '/ws?code=' + encodeURIComponent(code));
+    } catch (e) { return; }
+    ws.onopen = function () {
+      connected = true;
+      $('gate').style.display = 'none';
+      $('main').style.display = '';
+      $('dot').classList.add('on');
+      $('stateTxt').textContent = '已连接';
+    };
+    ws.onclose = function () {
+      connected = false;
+      $('dot').classList.remove('on');
+      $('stateTxt').textContent = '重连中…';
+      setTimeout(connect, 1500);
+    };
+    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+    ws.onmessage = function (ev) {
+      var m;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      // 主控回推的状态（remote.rs 转发 sp-remote-state）
+      if (m.black !== undefined) {
+        $('btn-black').classList.toggle('is-on', !!m.black);
+        $('stateTxt').textContent = (m.module || '') + (m.outKind ? ' · ' + m.outKind : '');
+      }
+    };
+    setInterval(function () { send({ type: 'ping' }); }, 5000);
+  }
+
+  document.querySelectorAll('button[data-key]').forEach(function (b) {
+    b.addEventListener('click', function () { send({ type: 'key', key: b.dataset.key }); });
+  });
+  document.querySelectorAll('button[data-act]').forEach(function (b) {
+    b.addEventListener('click', function () { send({ type: 'action', name: b.dataset.act }); });
+  });
+
+  $('btn-go').addEventListener('click', function () {
+    code = ($('code').value || '').replace(/\D/g, '');
+    if (code.length !== 6) { $('err').textContent = '请输入 6 位配对码'; return; }
+    sessionStorage.setItem('spRemoteCode', code);
+    $('err').textContent = '';
+    connect();
+  });
+
+  if (code) {
+    $('code').value = code;
+    connect();
+  }
+})();
+</script>
+</body>
+</html>

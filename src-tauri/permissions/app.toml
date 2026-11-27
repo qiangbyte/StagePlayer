@@ -69,5 +69,8 @@ commands.allow = [
   "ai_local_probe",
   "ai_summarize",
   "ai_refine",
-  "ai_cancel"
+  "ai_cancel",
+  "remote_start",
+  "remote_stop",
+  "remote_status"
 ]

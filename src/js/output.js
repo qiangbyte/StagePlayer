@@ -4,7 +4,7 @@ import {
   OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode,
   reportVideoTime,
 } from './output-core.js';
-import { listen, emit, invoke, lsGet } from './util.js';
+import { listen, emit, invoke, lsGet, esc } from './util.js';
 
 const stage = () => document.getElementById('output-stage');
 
@@ -61,6 +61,19 @@ window.addEventListener('DOMContentLoaded', async () => {
   await reg(VIDEO_CTRL_EVENT, (e) => {
     if (frozen) return;
     controlVideo(e.payload.action, e.payload.value);
+  });
+  // 实时字幕覆盖层（主控 captions 模块推送；冻结时主控侧不发）
+  await reg('output:captions', (e) => {
+    const p = e.payload || {};
+    const box = document.getElementById('output-captions');
+    if (!box) return;
+    box.classList.toggle('hidden', !p.on);
+    if (!p.on) return;
+    const wrap = box.querySelector('.out-caption-lines');
+    const parts = (p.lines || []).map((t) => `<div class="out-caption-line">${esc(String(t))}</div>`);
+    if (p.partial) parts.push(`<div class="out-caption-line is-partial">${esc(String(p.partial))}</div>`);
+    wrap.innerHTML = parts.join('');
+    wrap.scrollTop = wrap.scrollHeight;
   });
 
   // 回报所在屏幕的尺寸，主控预览按同样比例显示

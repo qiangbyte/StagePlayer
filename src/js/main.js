@@ -20,6 +20,9 @@ import {
 import { invoke, listen, lsGet, lsSet, toast } from './util.js';
 import { undoLast } from './undo.js';
 import { flushStore } from './store-sync.js';
+import { initVenue } from './venue.js';
+import { initCaptions } from './captions.js';
+import { initRemote } from './remote-main.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -192,6 +195,8 @@ function initSettings() {
     lsSet('sp.output.topmost', chkTop.checked);
     try { await invoke('set_output_always_on_top', { onTop: chkTop.checked }); } catch { /* ignore */ }
   });
+
+  initVenue();
 }
 
 /** 解析投屏目标：设置里选中的 → 上次使用 → 第一块扩展屏 → 主屏 */
@@ -601,6 +606,8 @@ function boot() {
   safeInit('歌词', initLyricsShow);
   safeInit('讲话记录', initTalkNotes);
   safeInit('转写', initTranscribe);
+  safeInit('实时字幕', initCaptions);
+  safeInit('远程控制', initRemote);
   // 默认进入节目单：按一场演出的时间顺序走台
   safeInit('切换模块', () => switchModule('program'));
   window.__spMainReady = true;

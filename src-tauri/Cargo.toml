@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "stage-player"
-version = "0.1.16"
+version = "0.1.17"
 description = "演出播放器：音频 / 视频 / PPT / PDF 一体化演出播放"
 authors = ["you"]
 edition = "2021"
@@ -56,6 +56,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 pinyin = "0.10"
 parking_lot = "0.12"
+# 手机远程控制：局域网 HTTP + WebSocket 服务（tokio/hyper 已被 reqwest 拉进依赖树，增量成本小）
+axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+fast_qr = { version = "0.13", features = ["svg"] }
 
 # AI 人声分离（HTDemucs ONNX）→ 本地缓存伴奏
 # Windows 上优先启用 DirectML（GPU），显著快于纯 CPU

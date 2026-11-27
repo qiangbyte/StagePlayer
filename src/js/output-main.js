@@ -17,6 +17,14 @@ function applyOutputAspect(ar) {
   document.documentElement.style.setProperty('--out-ar', String(ar));
 }
 applyOutputAspect(+lsGet(LS_OUT_AR, 0));
+
+/** 场地方案用：写入并应用输出宽高比（输出窗口连上后会以实测值刷新） */
+export function setOutputAspect(ar) {
+  if (!(ar > 0.3 && ar < 6)) return;
+  lsSet(LS_OUT_AR, ar);
+  applyOutputAspect(ar);
+  renderCurrent();
+}
 listen('output:size', (e) => {
   const { w, h } = e.payload || {};
   if (!(w > 0 && h > 0)) return;

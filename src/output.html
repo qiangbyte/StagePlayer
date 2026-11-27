@@ -8,6 +8,8 @@
 <body class="output-body">
   <div id="output-stage"></div>
   <div id="output-freeze-badge">❄ 已冻结</div>
+  <!-- 实时字幕覆盖层（讲话记录 → 大屏）：不进 output-stage，不影响主控推送的内容 -->
+  <div id="output-captions" class="hidden"><div class="out-caption-lines"></div></div>
   <!-- 右上角热区：鼠标移到这里才出现，观众平时看不到 -->
   <div id="output-hot"></div>
   <div id="output-ctrls">

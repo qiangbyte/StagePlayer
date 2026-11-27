@@ -1933,6 +1933,33 @@ button { font-family: inherit; cursor: pointer; }
   padding: 2px 8px; border-radius: 6px; background: var(--c-0e1a12); border: 1px solid var(--c-1e3a28);
 }
 .pg-remain.hidden { display: none; }
+.pg-walk {
+  flex-shrink: 0; display: inline-flex; align-items: baseline;
+  font-family: "Consolas", "Cascadia Mono", "Courier New", monospace;
+  font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 600;
+  color: var(--c-9a9aa6); padding: 1px 6px; border-radius: 5px;
+  background: var(--c-18181e); border: 1px solid var(--c-2a2a34);
+}
+.pg-walk.hidden { display: none; }
+
+/* ───────── 实时字幕覆盖层（输出窗口） ───────── */
+#output-captions {
+  position: fixed; inset: 0; z-index: 40;
+  display: flex; align-items: flex-end;
+  padding: 3vh 4vw 4vh;
+  pointer-events: none;
+}
+#output-captions.hidden { display: none; }
+.out-caption-lines {
+  width: 100%; max-height: 62vh; overflow: hidden;
+  display: flex; flex-direction: column; justify-content: flex-end; gap: .3em;
+}
+.out-caption-line {
+  text-align: center; color: #fff;
+  font-size: clamp(28px, 4.2vw, 52px); line-height: 1.5; font-weight: 700;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, .88), 0 0 34px rgba(0, 0, 0, .55);
+}
+.out-caption-line.is-partial { opacity: .7; font-weight: 600; }
 .pg-remain .pg-r-label {
   font-size: 10px; font-weight: 600; color: var(--c-6a9a72); margin-right: 4px;
   font-family: inherit; letter-spacing: 0;
