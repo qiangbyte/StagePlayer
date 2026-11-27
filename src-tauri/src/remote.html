@@ -26,11 +26,20 @@
   }
   #err { color: #ff8a8a; font-size: 13px; min-height: 18px; margin-top: 10px; }
 
-  .top { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+  .top { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
   .dot { width: 10px; height: 10px; border-radius: 50%; background: #e05555; flex-shrink: 0; }
   .dot.on { background: #3dd55f; }
   .top .name { font-size: 15px; font-weight: 600; }
   .top .state { margin-left: auto; font-size: 12px; color: #9a9aa6; }
+
+  .now {
+    background: #1b1b24; border: 1px solid #2e2e38; border-radius: 12px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .now.is-black { border-color: #5a2e33; background: #2a1d20; }
+  .now-top { display: flex; justify-content: space-between; font-size: 11px; color: #8a8a96; margin-bottom: 5px; }
+  .now-name { font-size: 16px; font-weight: 700; line-height: 1.4; word-break: break-all; }
+  .now-detail { font-size: 13px; color: #b8b8c4; margin-top: 4px; line-height: 1.5; max-height: 3em; overflow: hidden; }
 
   .sec { margin-bottom: 14px; }
   .sec > .label { font-size: 12px; color: #8a8a96; margin: 0 2px 6px; }
@@ -41,9 +50,15 @@
   button.key {
     padding: 16px 6px; font-size: 16px; border-radius: 12px;
     border: 1px solid #2e2e38; background: #1d1d25; color: #e8e8ee; font-weight: 600;
+    transition: transform .07s ease, background .07s ease, border-color .07s ease;
   }
   button.key small { display: block; font-size: 10px; color: #8a8a96; font-weight: 400; margin-top: 3px; }
   button.key:active { background: #2e3a52; border-color: #3a6fe8; }
+  /* 移动端 :active 常不触发：按下时由 JS 加 .pressing，做缩放按压反馈 */
+  button.key.pressing {
+    transform: scale(.93);
+    background: #2e3a52; border-color: #3a6fe8;
+  }
   button.key.wide { padding: 18px 6px; }
   button.key.danger { border-color: #5a2e33; background: #2a1d20; color: #ffb0b0; }
   button.key.is-on { background: #3a2530; border-color: #8a4058; color: #ffd0e0; }
@@ -71,30 +86,33 @@
       <span class="state" id="stateTxt">未连接</span>
     </div>
 
+    <div class="now" id="nowCard">
+      <div class="now-top">
+        <span id="nowStep"></span>
+        <span id="nowShow"></span>
+      </div>
+      <div class="now-name" id="nowName">— 未在播放 —</div>
+      <div class="now-detail" id="nowDetail"></div>
+    </div>
+
     <div class="sec">
-      <div class="label">节目单走台</div>
+      <div class="label">节目单走台 · 输出翻页</div>
       <div class="grid g3">
         <button class="key wide" data-act="prev">⏮<small>上一条</small></button>
         <button class="key wide" data-act="play" id="btn-play">▶<small>播放 / 暂停</small></button>
         <button class="key wide" data-act="next">⏭<small>下一条</small></button>
-      </div>
-    </div>
-
-    <div class="sec">
-      <div class="label">输出翻页（PPT / PDF）</div>
-      <div class="grid g2">
         <button class="key wide" data-key="ArrowLeft">◀<small>上一页</small></button>
+        <button class="key wide" data-key=" ">空格<small>播放 / 暂停</small></button>
         <button class="key wide" data-key="ArrowRight">▶<small>下一页</small></button>
       </div>
     </div>
 
     <div class="sec">
-      <div class="label">歌词 / 走台（↑↓ 也用于音量）</div>
-      <div class="grid g2">
+      <div class="label">歌词行（↑↓ 也用于音量）</div>
+      <div class="grid g3">
         <button class="key" data-key="ArrowUp">↑<small>上一行 / 音量+</small></button>
         <button class="key" data-key="ArrowDown">↓<small>下一行 / 音量−</small></button>
-        <button class="key" data-key=" ">空格<small>播放 / 暂停</small></button>
-        <button class="key" data-key="Home">⌂<small>歌词回开头</small></button>
+        <button class="key" data-key="Home">⌂<small>回开头</small></button>
       </div>
     </div>
 
@@ -175,6 +193,13 @@
       if (m.black !== undefined) {
         $('btn-black').classList.toggle('is-on', !!m.black);
         $('stateTxt').textContent = (m.module || '') + (m.outKind ? ' · ' + m.outKind : '');
+        var n = m.now || {};
+        $('nowCard').classList.toggle('is-black', !!m.black);
+        $('nowStep').textContent = n.step ? '走台 ' + n.step : '';
+        $('nowShow').textContent = n.show || '';
+        $('nowName').textContent = m.black ? '❄ 黑屏中'
+          : (n.name || (n.title || (n.kind === 'clear' ? '已清屏' : '— 未在播放 —')));
+        $('nowDetail').textContent = n.detail || '';
       }
     };
     setInterval(function () { send({ type: 'ping' }); }, 5000);
@@ -185,6 +210,17 @@
   });
   document.querySelectorAll('button[data-act]').forEach(function (b) {
     b.addEventListener('click', function () { send({ type: 'action', name: b.dataset.act }); });
+  });
+
+  // 按压动画：pointerdown 加类、抬起/移出/取消即撤（不依赖 click，响应更即时）
+  document.addEventListener('pointerdown', function (e) {
+    var b = e.target.closest('button.key');
+    if (!b) return;
+    b.classList.add('pressing');
+    var up = function () { b.classList.remove('pressing'); };
+    b.addEventListener('pointerup', up, { once: true });
+    b.addEventListener('pointercancel', up, { once: true });
+    b.addEventListener('pointerleave', up, { once: true });
   });
 
   $('btn-go').addEventListener('click', function () {
