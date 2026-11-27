@@ -113,10 +113,15 @@ function renderDocs() {
   }
 }
 
+/** 网格重建代数：切文档 / 重渲染时作废还在跑的分帧补渲染 */
+let gridToken = 0;
+
 function renderGrid() {
   const grid = $('ppt-grid');
   const info = $('ppt-info');
   if (!grid) return;
+  gridToken++;
+  const myToken = gridToken;
   grid.innerHTML = '';
   if (currentDoc < 0) {
     grid.innerHTML = '<div class="empty-tip big">导入 .pptx 文件开始播放</div>';
@@ -130,26 +135,36 @@ function renderGrid() {
     return;
   }
   const r = ratio();
-  doc.slides.forEach((slide, i) => {
+  const slides = doc.slides;
+  // 先出全部空格子（带页码），100 页文稿点开瞬间不再卡 100-500ms
+  const cells = slides.map((_, i) => {
     const cell = document.createElement('div');
     cell.className = 'thumb-cell' + (i === currentSlide ? ' active' : '');
     cell.dataset.i = i;
-
     const num = document.createElement('div');
     num.className = 'thumb-num';
     num.textContent = i + 1;
-
-    const canvas = makeSlideCanvas(r);
-    renderSlide(canvas, slide);
-    cell.appendChild(canvas);
     cell.appendChild(num);
     grid.appendChild(cell);
+    return cell;
   });
   if (info) {
     info.textContent = currentSlide >= 0
-      ? `${currentSlide + 1} / ${doc.slides.length}`
-      : `共 ${doc.slides.length} 页`;
+      ? `${currentSlide + 1} / ${slides.length}`
+      : `共 ${slides.length} 页`;
   }
+  // 分帧补渲染：每帧 2 页；切走文稿即止（照抄 pdf.js renderThumbsLazy 的思路）
+  let i = 0;
+  const fill = () => {
+    if (myToken !== gridToken) return;
+    for (let k = 0; k < 2 && i < slides.length; k++, i++) {
+      const canvas = makeSlideCanvas(r);
+      renderSlide(canvas, slides[i]);
+      cells[i].insertBefore(canvas, cells[i].firstChild);
+    }
+    if (i < slides.length) requestAnimationFrame(fill);
+  };
+  requestAnimationFrame(fill);
 }
 
 async function ensureDocLoaded(i) {

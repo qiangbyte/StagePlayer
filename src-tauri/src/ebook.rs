@@ -109,38 +109,47 @@ fn normalize_doc_text(s: &str) -> String {
 }
 
 fn strip_html(html: &str) -> String {
+  // 模式表预置成常量：原来 starts_with_ci 每次调用都把 pattern 重新 collect 成
+  // Vec，而它在每个字符位置要被调 2–3 次，10MB 正文 = 数千万次临时分配
+  const SCRIPT_OPEN: &[char] = &['<', 's', 'c', 'r', 'i', 'p', 't'];
+  const STYLE_OPEN: &[char] = &['<', 's', 't', 'y', 'l', 'e'];
+  const SCRIPT_CLOSE: &[char] = &['<', '/', 's', 'c', 'r', 'i', 'p', 't', '>'];
+  const STYLE_CLOSE: &[char] = &['<', '/', 's', 't', 'y', 'l', 'e', '>'];
+  const NBSP: &[char] = &['&', 'n', 'b', 's', 'p', ';'];
+  const AMP: &[char] = &['&', 'a', 'm', 'p', ';'];
+  const LT: &[char] = &['&', 'l', 't', ';'];
+  const GT: &[char] = &['&', 'g', 't', ';'];
+  const QUOT: &[char] = &['&', 'q', 'u', 'o', 't', ';'];
   let mut out = String::with_capacity(html.len());
   let mut in_tag = false;
   let mut in_script = false;
   let mut tag = String::new();
   let chars: Vec<char> = html.chars().collect();
+  let starts_with_ci = |at: usize, pat: &[char]| -> bool {
+    if at + pat.len() > chars.len() {
+      return false;
+    }
+    chars[at..at + pat.len()]
+      .iter()
+      .zip(pat.iter())
+      .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+  };
+
   let mut i = 0usize;
   while i < chars.len() {
-    // 用字符切片判断标签开头（ASCII 标签名）
-    let starts_with_ci = |at: usize, pat: &str| -> bool {
-      let p: Vec<char> = pat.chars().collect();
-      if at + p.len() > chars.len() {
-        return false;
-      }
-      chars[at..at + p.len()]
-        .iter()
-        .zip(p.iter())
-        .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-    };
-
-    if !in_tag && starts_with_ci(i, "<script") {
+    if !in_tag && starts_with_ci(i, SCRIPT_OPEN) {
       in_script = true;
     }
-    if !in_tag && starts_with_ci(i, "<style") {
+    if !in_tag && starts_with_ci(i, STYLE_OPEN) {
       in_script = true;
     }
     if in_script {
-      if starts_with_ci(i, "</script>") {
+      if starts_with_ci(i, SCRIPT_CLOSE) {
         in_script = false;
         i += 9;
         continue;
       }
-      if starts_with_ci(i, "</style>") {
+      if starts_with_ci(i, STYLE_CLOSE) {
         in_script = false;
         i += 8;
         continue;
@@ -188,27 +197,27 @@ fn strip_html(html: &str) -> String {
       continue;
     }
     if c == '&' {
-      if starts_with_ci(i, "&nbsp;") {
+      if starts_with_ci(i, NBSP) {
         out.push(' ');
         i += 6;
         continue;
       }
-      if starts_with_ci(i, "&amp;") {
+      if starts_with_ci(i, AMP) {
         out.push('&');
         i += 5;
         continue;
       }
-      if starts_with_ci(i, "&lt;") {
+      if starts_with_ci(i, LT) {
         out.push('<');
         i += 4;
         continue;
       }
-      if starts_with_ci(i, "&gt;") {
+      if starts_with_ci(i, GT) {
         out.push('>');
         i += 4;
         continue;
       }
-      if starts_with_ci(i, "&quot;") {
+      if starts_with_ci(i, QUOT) {
         out.push('"');
         i += 6;
         continue;
@@ -224,19 +233,26 @@ fn zip_normalize(name: &str) -> String {
   name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn zip_read_string(zip: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<String> {
-  let want = zip_normalize(name);
-  let want_lower = want.to_ascii_lowercase();
-  let mut idx = None;
+/// 名称（归一化+小写）→ 条目序号：书内每章都按名查条目，
+/// 线性扫全表 × 章节数是 O(n²)，建一次索引后 O(1)
+fn zip_name_index(zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> std::collections::HashMap<String, usize> {
+  let mut m = std::collections::HashMap::with_capacity(zip.len());
   for i in 0..zip.len() {
-    let Ok(e) = zip.by_index(i) else { continue };
-    let n = zip_normalize(e.name());
-    if n == want || n.to_ascii_lowercase() == want_lower {
-      idx = Some(i);
-      break;
+    if let Ok(e) = zip.by_index(i) {
+      let n = zip_normalize(e.name()).to_ascii_lowercase();
+      m.insert(n, i);
     }
   }
-  let mut entry = zip.by_index(idx?).ok()?;
+  m
+}
+
+fn zip_read_string(
+  zip: &mut ZipArchive<Cursor<Vec<u8>>>,
+  names: &std::collections::HashMap<String, usize>,
+  name: &str,
+) -> Option<String> {
+  let i = *names.get(&zip_normalize(name).to_ascii_lowercase())?;
+  let mut entry = zip.by_index(i).ok()?;
   let mut buf = Vec::new();
   entry.read_to_end(&mut buf).ok()?;
   Some(String::from_utf8_lossy(&buf).into_owned())
@@ -245,8 +261,9 @@ fn zip_read_string(zip: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<
 fn extract_epub(path: &Path, fallback_title: &str) -> Result<DocTextResult, String> {
   let bytes = std::fs::read(path).map_err(|e| format!("读取 EPUB 失败：{e}"))?;
   let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| "不是有效的 EPUB（ZIP）文件".to_string())?;
+  let names = zip_name_index(&mut zip);
 
-  let container = zip_read_string(&mut zip, "META-INF/container.xml")
+  let container = zip_read_string(&mut zip, &names, "META-INF/container.xml")
     .ok_or_else(|| "EPUB 缺少 META-INF/container.xml".to_string())?;
   let rootfile = {
     let doc = roxmltree::Document::parse(&container).map_err(|e| format!("解析 container.xml 失败：{e}"))?;
@@ -258,7 +275,8 @@ fn extract_epub(path: &Path, fallback_title: &str) -> Result<DocTextResult, Stri
       .ok_or_else(|| "EPUB 找不到 content.opf 路径".to_string())?
   };
 
-  let opf = zip_read_string(&mut zip, &rootfile).ok_or_else(|| format!("读不到 {rootfile}"))?;
+  let opf = zip_read_string(&mut zip, &names, &rootfile)
+    .ok_or_else(|| format!("读不到 {rootfile}"))?;
   let opf_dir = Path::new(&rootfile)
     .parent()
     .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -318,7 +336,7 @@ fn extract_epub(path: &Path, fallback_title: &str) -> Result<DocTextResult, Stri
   let mut parts = Vec::new();
   for (href, full) in spine_hrefs {
     let path_in_zip = join(&href, full);
-    let html = match zip_read_string(&mut zip, &path_in_zip) {
+    let html = match zip_read_string(&mut zip, &names, &path_in_zip) {
       Some(s) => s,
       None => continue,
     };

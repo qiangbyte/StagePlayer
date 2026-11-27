@@ -4,7 +4,7 @@
 // localStorage 仍是运行时缓存；写入先 .tmp 再 rename；旧文件定期轮转进 backups/
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 const STORE_FILE: &str = "store.json";
@@ -39,13 +39,16 @@ fn dir_writable(dir: &Path) -> bool {
 }
 
 fn portable_dir() -> Option<PathBuf> {
-    let base = exe_dir()?;
-    let dir = base.join(PORTABLE_DIR);
-    if dir_writable(&dir) {
-        Some(dir)
-    } else {
-        None
-    }
+    // 每次读写都写探针文件是纯 IO 浪费；目录可写性一个进程内基本不变，缓存即可
+    // （用户中途改了目录权限，重启应用生效）
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let base = exe_dir()?;
+            let dir = base.join(PORTABLE_DIR);
+            dir_writable(&dir).then_some(dir)
+        })
+        .clone()
 }
 
 /// 从 AppData 迁到安装目录 data/（只在目标还没有有效 store 时）
@@ -102,8 +105,13 @@ fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
 }
 
 fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    // 迁移会整份读旧 store.json 并校验，每进程只做一次
+    static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if let Some(dir) = portable_dir() {
-        migrate_from_appdata(app, &dir);
+        if MIGRATED.get().is_none() {
+            migrate_from_appdata(app, &dir);
+            let _ = MIGRATED.set(());
+        }
         return Ok(dir);
     }
     appdata_dir(app)
@@ -137,13 +145,44 @@ fn write_backup(dir: &Path, tag: &str, contents: &[u8]) -> Result<(), String> {
     for (_, old) in list_backups(&bdir).into_iter().skip(BACKUP_KEEP) {
         let _ = std::fs::remove_file(old);
     }
+    // 新备份已落盘：刷新缓存，避免 10 分钟 due 误判成「刚备份过」或反过来
+    with_backup_cache(|cache| *cache = Some((Instant::now(), Some(SystemTime::now()))));
     Ok(())
 }
 
+/// 备份缓存共享槽：mtime 查询与写入后刷新共用
+fn with_backup_cache<R>(
+    f: impl FnOnce(&mut Option<(Instant, Option<SystemTime>)>) -> R,
+) -> R {
+    static CACHE: std::sync::Mutex<Option<(Instant, Option<SystemTime>)>> =
+        std::sync::Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+/// 最近一次备份的修改时间（60 秒内复用缓存，省掉每次保存的 read_dir + 逐个 stat）
+fn latest_backup_mtime(dir: &Path) -> Option<SystemTime> {
+    with_backup_cache(|cache| {
+        if let Some((at, mt)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(60) {
+                return *mt;
+            }
+        }
+        let mt = list_backups(dir).first().map(|(t, _)| *t);
+        *cache = Some((Instant::now(), mt));
+        mt
+    })
+}
+
+/// 轻量校验：整份文档可解析且顶层有 data 对象。不建 Value DOM——
+/// 几十 MB 存档每次保存都全量建树要数百 ms，流式校验快 5–10 倍
 fn is_valid(s: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(s)
-        .map(|v| v.get("data").is_some_and(|d| d.is_object()))
-        .unwrap_or(false)
+    #[derive(serde::Deserialize)]
+    struct Check<'a> {
+        #[serde(borrow)]
+        data: std::collections::HashMap<&'a str, serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<Check>(s).is_ok()
 }
 
 fn try_load_from(dir: &Path) -> Option<String> {
@@ -199,9 +238,8 @@ pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool
         let dir = data_dir(&app)?;
         let path = dir.join(STORE_FILE);
         if let Ok(old) = std::fs::read(&path) {
-            let due = list_backups(&dir.join(BACKUP_DIR))
-                .first()
-                .and_then(|(t, _)| t.elapsed().ok())
+            let due = latest_backup_mtime(&dir.join(BACKUP_DIR))
+                .and_then(|t| t.elapsed().ok())
                 .is_none_or(|age| age >= BACKUP_EVERY);
             if backup.unwrap_or(false) || due {
                 write_backup(&dir, if backup.unwrap_or(false) { "pre" } else { "auto" }, &old)?;

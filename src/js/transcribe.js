@@ -7,7 +7,9 @@ import { renderMarkdown } from './markdown.js';
 import { extractPdfText, cancelPdfExtract } from './pdf-text.js';
 import { BUILTIN_PRESETS as PRESETS, BUILTIN_LABELS } from './prompt-templates.js';
 
-const KEY = 'sp.transcribe.records';
+const KEY = 'sp.transcribe.records';      // 旧版整包数组：只用于一次性迁移
+const KEY_INDEX = 'sp.transcribe.index';  // 新版：小索引（不含正文/总结/校对状态）
+const recKey = (id) => `sp.transcribe.rec.${id}`; // 新版：每条记录独立键
 const LS_LANG = 'sp.transcribe.lang';
 const LS_PRESET = 'sp.transcribe.preset';
 const LS_PROMPT = 'sp.transcribe.prompt';
@@ -186,30 +188,72 @@ function cleanProof(p, text) {
   return { issues, drafts, note: String(p.note || ''), complete: p.complete !== false, resumeAt, at: Number(p.at) || 0 };
 }
 
+function normalizeRecord(r, i = 0) {
+  return {
+    id: String(r.id || `tr-${i}`),
+    title: String(r.title || ''),
+    path: String(r.path || ''),
+    language: String(r.language || 'auto'),
+    text: String(r.text || ''),
+    proof: cleanProof(r.proof, String(r.text || '')),
+    ...loadSums(r),
+    durationSec: Number(r.durationSec) || 0,
+    createdAt: Number(r.createdAt) || Date.now(),
+    updatedAt: Number(r.updatedAt) || Date.now(),
+  };
+}
+
+/** 索引只存小字段：正文/总结/校对都在独立键里，落盘时不用 stringify 全库 */
+function indexOf(r) {
+  return {
+    id: r.id,
+    title: r.title,
+    path: r.path,
+    language: r.language,
+    durationSec: r.durationSec,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
 function loadRecords() {
-  const raw = lsGet(KEY, []);
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((r) => r && typeof r === 'object')
-    .map((r, i) => ({
-      id: String(r.id || `tr-${i}`),
-      title: String(r.title || ''),
-      path: String(r.path || ''),
-      language: String(r.language || 'auto'),
-      text: String(r.text || ''),
-      proof: cleanProof(r.proof, String(r.text || '')),
-      ...loadSums(r),
-      durationSec: Number(r.durationSec) || 0,
-      createdAt: Number(r.createdAt) || Date.now(),
-      updatedAt: Number(r.updatedAt) || Date.now(),
-    }))
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  // 旧格式迁移：整包数组 → 索引 + 每条独立键。先写全记录键和索引，最后删旧键；
+  // 中途失败下次启动会重跑（幂等）。迁移本身写了不少键，随后 store.json 会一并落盘
+  const legacy = lsGet(KEY, null);
+  if (Array.isArray(legacy)) {
+    const migrated = legacy
+      .filter((r) => r && typeof r === 'object')
+      .map((r, i) => normalizeRecord(r, i))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const r of migrated) lsSet(recKey(r.id), r);
+    lsSet(KEY_INDEX, migrated.map(indexOf));
+    localStorage.removeItem(KEY);
+    return migrated;
+  }
+  const index = lsGet(KEY_INDEX, []);
+  if (!Array.isArray(index)) return [];
+  const out = [];
+  for (const meta of index) {
+    if (!meta?.id) continue;
+    const r = lsGet(recKey(meta.id), null);
+    if (r && typeof r === 'object') out.push(normalizeRecord(r));
+  }
+  return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
 let persistWarned = false;
 function persist() {
+  // 懒加载守卫：记录还没从存储读进内存时（启动后没进过转写页）绝不能落盘，
+  // 否则空索引会把整库覆盖掉
+  if (!recordsLoaded) return;
+  // 分键存储：只 stringify 当前记录 + 小索引（旧整包写法在大文稿上每键几十到几百 ms）。
+  // 各调用点都在操作当前记录（selectRecord 切走前、批处理每条成为当前后写入）
+  const idx = records.map(indexOf);
+  let ok = lsSet(KEY_INDEX, idx);
+  const r = cur();
+  if (ok && r) ok = lsSet(recKey(r.id), r);
   // 写入失败（配额满 / 存储被禁用）时记录只在内存里，退出就没了，必须让用户知道
-  if (!lsSet(KEY, records)) {
+  if (!ok) {
     if (!persistWarned) {
       persistWarned = true;
       toast('转写记录写不进本地存储（配额可能已满）：退出程序后这次的记录会丢失，请导出保存', 9000);
@@ -221,12 +265,25 @@ function persist() {
 
 function schedulePersist() {
   clearTimeout(saveTimer);
+  // 校对进行中每查完一块都会触发：降到 3s 一档（正文 stringify 不便宜）；
+  // 关窗 / 切后台有 flush 兜底，不丢数据
   saveTimer = setTimeout(() => {
     const r = cur();
     if (r) readEditorInto(r);
     persist();
     paintList();
-  }, 600);
+  }, isProofing() ? 3000 : 600);
+}
+
+let recordsLoaded = false;
+/** 首次进入转写页才从存储解析记录（含旧格式迁移）：启动链路不背这口大数据 */
+function ensureRecords() {
+  if (recordsLoaded) return;
+  recordsLoaded = true;
+  records = loadRecords();
+  curId = records[0]?.id || null;
+  paintList();
+  paintEditor();
 }
 
 function cur() {
@@ -1067,6 +1124,7 @@ function deleteCurrent() {
   if (!window.confirm(`删除「${r.title || '这条记录'}」？（不会删除原音频文件）`)) return;
   records = records.filter((x) => x.id !== r.id);
   curId = records[0]?.id || null;
+  localStorage.removeItem(recKey(r.id)); // 分键存储：索引已不含它，别留下孤儿键占配额
   persist();
   paintList();
   paintEditor();
@@ -2294,8 +2352,16 @@ function reconcileProofreadAfterEdit() {
     shiftProofState(prefix, oldEnd, delta);
   }
   proofTextSnapshot = next;
-  if (proofIssues.length || proofScan) renderProofread();
+  // 镜像层是整篇 innerHTML 重建（几 MB 文稿每键几十到几百 ms）：输入时防抖 150ms，
+  // 期间镜像文字透明、只有标记底色短暂错位，比每键冻结划算得多
+  if (proofIssues.length || proofScan) scheduleProofRender();
   schedulePersist();
+}
+
+let proofRenderTimer = 0;
+function scheduleProofRender() {
+  clearTimeout(proofRenderTimer);
+  proofRenderTimer = setTimeout(renderProofread, 150);
 }
 
 /** 校对 / 改进提示词等“一次性 AI 调用”：只收文本，不动总结框。onDelta(n) 在模型开始出字时回调 */
@@ -2842,10 +2908,11 @@ export function initTranscribe() {
     || [...($('tr-preset')?.options || [])].some((o) => o.value === preset);
   applyPreset(okPreset ? preset : 'deep');
 
-  records = loadRecords();
-  curId = records[0]?.id || null;
-  paintList();
-  paintEditor();
+  // 转写是全应用最大的 localStorage 数据（几十 MB 级）：懒加载，首次进本页才解析，
+  // 启动链路不再背这口锅
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail === 'transcribe') ensureRecords();
+  });
 
   $('tr-pick').addEventListener('click', () => pickAudio());
   $('tr-pick-pdf')?.addEventListener('click', () => pickPdf());
@@ -2885,7 +2952,12 @@ export function initTranscribe() {
     newRecord('');
     $('tr-path').focus();
   });
-  $('tr-search').addEventListener('input', () => paintList());
+  let searchTimer = 0;
+  $('tr-search').addEventListener('input', () => {
+    // 搜索要 lowercase 全部记录正文（单条可达几 MB），停顿 200ms 后再查
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(paintList, 200);
+  });
   $('tr-list').addEventListener('click', (e) => {
     const item = e.target.closest('.talk-item');
     if (item?.dataset.id) selectRecord(item.dataset.id);

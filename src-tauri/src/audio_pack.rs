@@ -152,8 +152,20 @@ fn lyrics_candidates(audio: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// 已压缩的音频格式再 Deflate 收益 <2%，纯烧 CPU（单线程 20–40MB/s）：
+/// 这些扩展名直接 Stored，导出速度接近磁盘拷贝
+fn already_compressed(name: &str) -> bool {
+  let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+  matches!(ext.as_str(), "mp3" | "aac" | "m4a" | "ogg" | "opus" | "wma" | "flac" | "jpg" | "jpeg" | "png")
+}
+
 fn zip_write_file(zip: &mut ZipWriter<File>, name: &str, path: &Path) -> Result<(), String> {
-  let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+  let method = if already_compressed(name) {
+    CompressionMethod::Stored
+  } else {
+    CompressionMethod::Deflated
+  };
+  let opts = SimpleFileOptions::default().compression_method(method);
   zip
     .start_file(name, opts)
     .map_err(|e| format!("zip 写入 {name}: {e}"))?;

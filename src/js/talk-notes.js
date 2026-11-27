@@ -1,6 +1,7 @@
 // 讲话记录：日期 / 主题 / 姓名 + 实时 ASR 听写，结束后保存
 
 import { esc, lsGet, lsSet, toast, invoke, listen } from './util.js';
+import { listMicInputs } from './spl.js';
 
 const KEY = 'sp.talk.notes';
 const LS_MIC = 'sp.talk.micDevice';
@@ -252,7 +253,7 @@ async function refreshDevices() {
   const sel = $('talk-mic-dev');
   if (!sel) return;
   try {
-    const list = await invoke('spl_list_inputs');
+    const list = await listMicInputs();
     const saved = lsGet(LS_MIC, null);
     const cur = sel.value;
     sel.innerHTML = '<option value="" data-ch="1">系统默认输入</option>' + (list || []).map((d) => {
@@ -609,12 +610,16 @@ export function initTalkNotes() {
     if (recording) await stopRec({ save: true });
     else await startRec();
   });
-  // 进入模块时静默检查/预下载精修模型
-  invoke('dictation_refine_status')
-    .then((st) => {
-      if (st && !st.senseVoiceReady) ensureRefineModelBg();
-    })
-    .catch(() => {});
+  // 进入模块时才静默检查/预下载精修模型（约 230MB）：启动就跑会白占开机网络与磁盘，
+  // 不用讲话记录的用户永远不需要它
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail !== 'talk') return;
+    invoke('dictation_refine_status')
+      .then((st) => {
+        if (st && !st.senseVoiceReady) ensureRefineModelBg();
+      })
+      .catch(() => {});
+  }, { once: true });
 
   for (const id of ['talk-date', 'talk-topic', 'talk-speaker']) {
     $(id)?.addEventListener('input', () => {

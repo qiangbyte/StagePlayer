@@ -1246,6 +1246,9 @@
         swStart.dataset.fallbackBound = '1';
         var running = false, base = 0, t0 = 0, timer = null;
         swStart.addEventListener('click', function (ev) {
+          // 主模块就绪后由 timers.js 接管（两个监听在同元素上都会触发）：
+          // 这里只负责启动等待期的兜底，就绪后直接让位，避免双计时器
+          if (window.__spMainReady) return;
           ev.preventDefault();
           ev.stopPropagation();
           if (running) {
@@ -1266,6 +1269,7 @@
         }, true);
         if (swReset) {
           swReset.addEventListener('click', function (ev) {
+            if (window.__spMainReady) return;
             ev.preventDefault();
             ev.stopPropagation();
             clearInterval(timer);

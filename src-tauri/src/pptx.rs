@@ -670,12 +670,16 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
         .unwrap_or_default();
 
     let mut slides = Vec::new();
+    // 版式 / 母版的背景解析结果按路径缓存：100 页同版式的 deck 只解析一次，
+    // 而不是每页重复读 zip + 建 XML DOM
+    let mut layout_bg_cache: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut master_bg_cache: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     for (idx, target) in slide_targets.iter().enumerate() {
         let xml_bytes = match read_zip_entry(&mut archive, target) {
             Some(b) => b,
             None => continue,
         };
-        let xml = String::from_utf8_lossy(&xml_bytes).to_string();
+        let xml = String::from_utf8_lossy(&xml_bytes);
 
         // 该 slide 的 rels
         let rel_path = format!(
@@ -693,49 +697,66 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
             t.contains("slidelayout")
         }) {
             let layout_path = join_ppt_path(target, layout_rel);
-            if let Some(layout_xml) = read_zip_entry(&mut archive, &layout_path) {
-                let layout_rels_path = format!(
-                    "{}/_rels/{}.rels",
-                    layout_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("ppt/slideLayouts"),
-                    layout_path.rsplit('/').next().unwrap_or("")
-                );
-                let layout_rels = read_zip_entry(&mut archive, &layout_rels_path)
-                    .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
-                    .unwrap_or_default();
-                fallback_bg = background_from_xml(
-                    &String::from_utf8_lossy(&layout_xml),
-                    cx,
-                    cy,
-                    &layout_rels,
-                    &media,
-                    &theme,
-                );
-                if fallback_bg.0.is_none() && fallback_bg.1.is_none() {
-                    if let Some(master_rel) = layout_rels.values().find(|t| {
-                        t.to_ascii_lowercase().contains("slidemaster")
-                    }) {
-                        let master_path = join_ppt_path(&layout_path, master_rel);
-                        if let Some(master_xml) = read_zip_entry(&mut archive, &master_path) {
-                            let master_rels_path = format!(
-                                "{}/_rels/{}.rels",
-                                master_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("ppt/slideMasters"),
-                                master_path.rsplit('/').next().unwrap_or("")
-                            );
-                            let master_rels = read_zip_entry(&mut archive, &master_rels_path)
-                                .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
-                                .unwrap_or_default();
-                            fallback_bg = background_from_xml(
-                                &String::from_utf8_lossy(&master_xml),
-                                cx,
-                                cy,
-                                &master_rels,
-                                &media,
-                                &theme,
-                            );
+            fallback_bg = match layout_bg_cache.get(&layout_path) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let computed = (|| {
+                        let Some(layout_xml) = read_zip_entry(&mut archive, &layout_path) else {
+                            return (None, None);
+                        };
+                        let layout_rels_path = format!(
+                            "{}/_rels/{}.rels",
+                            layout_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("ppt/slideLayouts"),
+                            layout_path.rsplit('/').next().unwrap_or("")
+                        );
+                        let layout_rels = read_zip_entry(&mut archive, &layout_rels_path)
+                            .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
+                            .unwrap_or_default();
+                        let bg = background_from_xml(
+                            &String::from_utf8_lossy(&layout_xml),
+                            cx,
+                            cy,
+                            &layout_rels,
+                            &media,
+                            &theme,
+                        );
+                        if bg.0.is_none() && bg.1.is_none() {
+                            if let Some(master_rel) = layout_rels.values().find(|t| {
+                                t.to_ascii_lowercase().contains("slidemaster")
+                            }) {
+                                let master_path = join_ppt_path(&layout_path, master_rel);
+                                let mb = match master_bg_cache.get(&master_path) {
+                                    Some(cached) => return cached.clone(),
+                                    None => read_zip_entry(&mut archive, &master_path),
+                                };
+                                if let Some(master_xml) = mb {
+                                    let master_rels_path = format!(
+                                        "{}/_rels/{}.rels",
+                                        master_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("ppt/slideMasters"),
+                                        master_path.rsplit('/').next().unwrap_or("")
+                                    );
+                                    let master_rels = read_zip_entry(&mut archive, &master_rels_path)
+                                        .map(|b| parse_rels(&String::from_utf8_lossy(&b)))
+                                        .unwrap_or_default();
+                                    let mbg = background_from_xml(
+                                        &String::from_utf8_lossy(&master_xml),
+                                        cx,
+                                        cy,
+                                        &master_rels,
+                                        &media,
+                                        &theme,
+                                    );
+                                    master_bg_cache.insert(master_path, mbg.clone());
+                                    return mbg;
+                                }
+                            }
                         }
-                    }
+                        bg
+                    })();
+                    layout_bg_cache.insert(layout_path.clone(), computed.clone());
+                    computed
                 }
-            }
+            };
         }
 
         let mut s = parse_slide_xml(&xml, cx, cy, &rels, &media, &theme, fallback_bg);

@@ -1007,13 +1007,34 @@ fn run_summary(
   let client = http_client(900)?;
   let label = v.label();
   let total_chars = char_len(text);
-  let mut on_delta = |s: &str| emit(app, "delta", "", Some(s), None);
+  // 增量聚合：每个 delta 一次 IPC 事件（8k token ≈ 上千次跨进程）在低端机给 UI 增压。
+  // 攒 300 字或 40ms 发一次，打字机观感不变，事件量降 ~90%；
+  // `on_delta("")` 同时作为收尾冲洗入口
+  let mut delta_buf = String::new();
+  let mut delta_at = std::time::Instant::now();
+  let mut on_delta = |s: &str| {
+    if !s.is_empty() {
+      delta_buf.push_str(s);
+    }
+    if !delta_buf.is_empty()
+      && (s.is_empty()
+        || delta_buf.chars().count() >= 300
+        || delta_at.elapsed() >= std::time::Duration::from_millis(40))
+    {
+      let chunk = std::mem::take(&mut delta_buf);
+      emit(app, "delta", "", Some(&chunk), None);
+      delta_at = std::time::Instant::now();
+    }
+  };
 
   if total_chars <= SINGLE_MAX_CHARS {
     emit(app, "progress", &format!("{label} 正在总结…"), None, Some(10.0));
     let user = format!("{prompt}\n\n【转写文稿】\n{text}");
     let (full, truncated) = chat_stream(&client, v, key, model, &user, cancel, &mut on_delta)?;
-    return Ok(finish_text(full, truncated, &mut on_delta));
+    on_delta("");
+    let final_text = finish_text(full, truncated, &mut on_delta);
+    on_delta("");
+    return Ok(final_text);
   }
 
   // 超长：章节优先分段 → 带「前文脉络」提炼 →（必要时组内合并）→ 全书合成
@@ -1123,7 +1144,10 @@ fn run_summary(
   let body = synth_notes.join("\n\n");
   let user = final_synth_prompt(prompt, n, &body);
   let (full, truncated) = chat_stream(&client, v, key, model, &user, cancel, &mut on_delta)?;
-  Ok(finish_text(full, truncated, &mut on_delta))
+  on_delta("");
+  let final_text = finish_text(full, truncated, &mut on_delta);
+  on_delta("");
+  Ok(final_text)
 }
 
 fn finish_text(mut full: String, truncated: bool, on_delta: &mut dyn FnMut(&str)) -> String {

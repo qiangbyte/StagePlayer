@@ -1773,15 +1773,15 @@ pub(crate) fn write_frame(stdin: &mut impl Write, tag: &[u8; 4], payload: &[u8])
 }
 
 pub(crate) fn write_audio_frame(stdin: &mut impl Write, samples: &[f32]) -> Result<(), String> {
-  stdin.write_all(b"AUD\0").map_err(|e| e.to_string())?;
-  stdin
-    .write_all(&(samples.len() as u32).to_le_bytes())
-    .map_err(|e| e.to_string())?;
+  // 整帧序列化后一次写入：stdin（ChildStdin）无缓冲，逐样本 write_all 每样本一次
+  // 系统调用——转写 1 小时录音 ≈ 1.4 亿次 write，纯开销就有几分钟
+  let mut buf = Vec::with_capacity(8 + samples.len() * 4);
+  buf.extend_from_slice(b"AUD\0");
+  buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
   for &s in samples {
-    stdin
-      .write_all(&s.to_le_bytes())
-      .map_err(|e| e.to_string())?;
+    buf.extend_from_slice(&s.to_le_bytes());
   }
+  stdin.write_all(&buf).map_err(|e| e.to_string())?;
   stdin.flush().map_err(|e| e.to_string())
 }
 
@@ -2605,7 +2605,9 @@ pub async fn dictation_start(
       let mut last_partial = String::new();
       let mut finals: Vec<String> = Vec::new();
       let mut pcm_buf: Vec<f32> = Vec::new();
-      const MAX_PCM: usize = 16_000 * 60 * 90; // 最长缓存约 90 分钟
+      // 只缓存 SenseVoice 精修真正会用到的量（SV_MAX_SECS=4 分钟，留 1 分钟余量）。
+      // 旧值 90 分钟会让 60 分钟讲道白挂 ~230MB 内存
+      const MAX_PCM: usize = 16_000 * 60 * 5;
       let hot_pairs = APP
         .get()
         .map(crate::dictation_polish::load_hotwords)

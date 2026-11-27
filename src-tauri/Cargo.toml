@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "stage-player"
-version = "0.1.15"
+version = "0.1.16"
 description = "演出播放器：音频 / 视频 / PPT / PDF 一体化演出播放"
 authors = ["you"]
 edition = "2021"
@@ -30,13 +30,15 @@ base64 = "0.22"
 # 文稿导入：TXT 编码 / MOBI 解析（EPUB 用 zip+roxmltree 自研）
 encoding_rs = "0.8"
 mobi = "0.8"
-# symphonia-* 覆盖默认 claxon/minimp3，FLAC/MP3 才能真正秒跳（否则只能重开文件逐采样跳）
+# symphonia-* 覆盖默认 claxon/minimp3/lewton，让 FLAC/MP3/OGG 都能原生秒跳
+#（否则 OGG 跳转只能重开文件逐采样解码，长曲可达分钟级）
 rodio = { version = "0.20", features = [
   "symphonia-flac",
   "symphonia-mp3",
   "symphonia-wav",
   "symphonia-aac",
   "symphonia-isomp4",
+  "symphonia-vorbis",
 ] }
 cpal = "0.15"
 # 转写模块直接用 symphonia 解码：rodio 的 ReadSeekSource 没有 byte_len，

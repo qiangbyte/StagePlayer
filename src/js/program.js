@@ -409,6 +409,11 @@ export function initProgram() {
 
   setInterval(() => {
     try {
+      // 功能性定时（大厅到点自动开演 / 定时开播）藏在后台也得跑；
+      // 纯显示同步在窗口最小化 / 遮挡时跳过，别空烧主线程
+      tickLobbyAutoStart();
+      tickCueAutoPlay();
+      if (document.hidden) return;
       syncAudioBar();
       if (programVisible()) {
         syncItemRemain();
@@ -417,8 +422,6 @@ export function initProgram() {
       syncPlayGoBtn();
       syncAudioFloat();
       syncLobbyRemain();
-      tickLobbyAutoStart();
-      tickCueAutoPlay();
     } catch (err) {
       console.warn('[program] tick', err);
     }
@@ -1449,5 +1452,23 @@ function renderItems(opts = {}) {
   syncItemRemain();
   syncCueCountdowns();
   syncPlayGoBtn();
-  if (isGrid && viewMode === 'grid') fillItemThumbs();
+  if (isGrid && viewMode === 'grid') queueThumbs();
+}
+
+/** 缩略图流水线是启动后最重的活（PPT/PDF 解析 + 渲染）：推迟到浏览器空闲，
+ * 先把界面交还给用户；连续重渲染时挂起的排程作废 */
+let thumbsIdleId = 0;
+function queueThumbs() {
+  if (thumbsIdleId) {
+    if (typeof requestIdleCallback === 'function') cancelIdleCallback(thumbsIdleId);
+    else clearTimeout(thumbsIdleId);
+    thumbsIdleId = 0;
+  }
+  const run = () => {
+    thumbsIdleId = 0;
+    if (viewMode === 'grid') fillItemThumbs();
+  };
+  thumbsIdleId = typeof requestIdleCallback === 'function'
+    ? requestIdleCallback(run, { timeout: 2000 })
+    : setTimeout(run, 300);
 }

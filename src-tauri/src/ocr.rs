@@ -94,76 +94,76 @@ fn win_probe() -> Result<String, String> {
 
 #[cfg(windows)]
 fn make_engine() -> Result<windows::Media::Ocr::OcrEngine, String> {
+  use std::sync::OnceLock;
   use windows::core::HSTRING;
   use windows::Globalization::Language;
   use windows::Media::Ocr::OcrEngine;
 
-  if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
-    return Ok(engine);
+  // 引擎创建要加载系统语言模型（单次 50–400ms）：扫描版 PDF 逐页识别时复用，
+  // 100 页省 5–40 秒。只缓存成功结果，失败下次重试（语言包可能刚装好）
+  static ENGINE: OnceLock<OcrEngine> = OnceLock::new();
+  if let Some(e) = ENGINE.get() {
+    return Ok(e.clone());
   }
-  for tag in ["zh-Hans", "zh-CN", "zh-Hant", "en-US"] {
-    if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag)) {
-      if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-        return Ok(engine);
+  let engine = (|| {
+    if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
+      return Ok(engine);
+    }
+    for tag in ["zh-Hans", "zh-CN", "zh-Hant", "en-US"] {
+      if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag)) {
+        if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+          return Ok(engine);
+        }
       }
     }
-  }
-  Err("无法创建 OCR 引擎。请安装中文语言包并启用「光学字符识别」".into())
+    Err("无法创建 OCR 引擎。请安装中文语言包并启用「光学字符识别」".to_string())
+  })()?;
+  let _ = ENGINE.set(engine.clone());
+  Ok(engine)
 }
 
 #[cfg(windows)]
 fn win_ocr_bytes(bytes: &[u8]) -> Result<String, String> {
-  use std::fs;
-  use std::path::PathBuf;
-  use windows::core::HSTRING;
   use windows::Graphics::Imaging::BitmapDecoder;
-  use windows::Storage::{FileAccessMode, StorageFile};
+  use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
-  let dir = std::env::temp_dir().join("stage-player-ocr");
-  fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-  let name = format!("p{}-{}.png", std::process::id(), std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.as_millis())
-    .unwrap_or(0));
-  let path = dir.join(&name);
-  fs::write(&path, bytes).map_err(|e| format!("写入临时图失败：{e}"))?;
-  let result = (|| {
-    let path_str = path
-      .canonicalize()
-      .unwrap_or_else(|_| PathBuf::from(&path))
-      .to_string_lossy()
-      .trim_start_matches(r"\\?\")
-      .to_string();
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path_str))
-      .map_err(|e| format!("打开临时图：{e}"))?
-      .join()
-      .map_err(|e| format!("打开临时图失败：{e}"))?;
-    let stream = file
-      .OpenAsync(FileAccessMode::Read)
-      .map_err(|e| format!("OpenAsync：{e}"))?
-      .join()
-      .map_err(|e| format!("打开流失败：{e}"))?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)
-      .map_err(|e| format!("创建解码器：{e}"))?
-      .join()
-      .map_err(|e| format!("解码失败：{e}"))?;
-    let bitmap = decoder
-      .GetSoftwareBitmapAsync()
-      .map_err(|e| format!("GetSoftwareBitmap：{e}"))?
-      .join()
-      .map_err(|e| format!("读取位图失败：{e}"))?;
-    let engine = make_engine()?;
-    let ocr = engine
-      .RecognizeAsync(&bitmap)
-      .map_err(|e| format!("RecognizeAsync：{e}"))?
-      .join()
-      .map_err(|e| format!("识别失败：{e}"))?;
-    let text = ocr
-      .Text()
-      .map_err(|e| format!("读取结果失败：{e}"))?
-      .to_string();
-    Ok::<String, String>(text.trim().to_string())
-  })();
-  let _ = fs::remove_file(&path);
-  result
+  // 图片走内存流：省掉每页写盘 + 删临时文件
+  let stream = InMemoryRandomAccessStream::new()
+    .map_err(|e| format!("创建内存流失败：{e}"))?;
+  let writer = DataWriter::CreateDataWriter(&stream)
+    .map_err(|e| format!("创建写入器失败：{e}"))?;
+  writer.WriteBytes(bytes).map_err(|e| format!("写入图片：{e}"))?;
+  writer
+    .StoreAsync()
+    .map_err(|e| format!("StoreAsync：{e}"))?
+    .join()
+    .map_err(|e| format!("写入图片失败：{e}"))?;
+  writer
+    .FlushAsync()
+    .map_err(|e| format!("FlushAsync：{e}"))?
+    .join()
+    .map_err(|e| format!("FlushAsync 失败：{e}"))?;
+  let _ = writer.DetachStream();
+  drop(writer);
+  stream.Seek(0).map_err(|e| format!("Seek：{e}"))?;
+  let decoder = BitmapDecoder::CreateAsync(&stream)
+    .map_err(|e| format!("创建解码器：{e}"))?
+    .join()
+    .map_err(|e| format!("解码失败：{e}"))?;
+  let bitmap = decoder
+    .GetSoftwareBitmapAsync()
+    .map_err(|e| format!("GetSoftwareBitmap：{e}"))?
+    .join()
+    .map_err(|e| format!("读取位图失败：{e}"))?;
+  let engine = make_engine()?;
+  let ocr = engine
+    .RecognizeAsync(&bitmap)
+    .map_err(|e| format!("RecognizeAsync：{e}"))?
+    .join()
+    .map_err(|e| format!("识别失败：{e}"))?;
+  let text = ocr
+    .Text()
+    .map_err(|e| format!("读取结果失败：{e}"))?
+    .to_string();
+  Ok(text.trim().to_string())
 }

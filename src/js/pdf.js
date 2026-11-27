@@ -60,7 +60,8 @@ function pageCacheKey(path, pageIndex) {
 
 function rememberPage(path, pageIndex, dataUrl) {
   pageCache.set(pageCacheKey(path, pageIndex), dataUrl);
-  while (pageCache.size > 24) {
+  // dataURL 是不可流式释放的大字符串（每页 150-500KB）：12 页 ≈ 5MB 封顶
+  while (pageCache.size > 12) {
     pageCache.delete(pageCache.keys().next().value);
   }
 }

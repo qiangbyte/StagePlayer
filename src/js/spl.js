@@ -266,12 +266,24 @@ async function pushParams() {
   if (lastTick) paintCurve(lastTick);
 }
 
+let micListCache = null; // { at, list }
+/** 输入设备列表（cpal 枚举过 COM，10-100ms）：启动时声压计 / 讲话记录各查一次，共享缓存 */
+export function listMicInputs() {
+  if (micListCache && Date.now() - micListCache.at < 5000) {
+    return Promise.resolve(micListCache.list);
+  }
+  return invoke('spl_list_inputs').then((list) => {
+    micListCache = { at: Date.now(), list };
+    return list;
+  });
+}
+
 async function refreshDevices() {
   const sel = $('spl-device');
   const chSel = $('spl-channel');
   const cfg = loadCfg();
   try {
-    const list = await invoke('spl_list_inputs');
+    const list = await listMicInputs();
     if (!list?.length) {
       sel.innerHTML = '<option value="">未找到输入设备</option>';
       toast('未找到麦克风/声卡输入');

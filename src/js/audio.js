@@ -16,7 +16,7 @@ import { pushToOutput, clearOutput, getCurrentOutput, currentOutputSeq } from '.
 import { loadLyricsFor, activeLyricIndex } from './lyrics.js';
 import {
   renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
-  assignPath, listFolders, getSelectedFolder, getLib, folderOfPath, FOLDER_ALL, FOLDER_UNCAT,
+  assignPath, listFolders, getSelectedFolder, getLib, folderOfPath, saveLib, FOLDER_ALL, FOLDER_UNCAT,
   getDisplayName, setDisplayName, promptRenameMedia, bindViewZoom, getViewSize, setViewSize,
   getMediaNote, setMediaNote,
 } from './media-library.js';
@@ -205,7 +205,23 @@ function libraryItemByPath(path) {
   return libraryRaw().find((i) => i.path === path) || null;
 }
 
+/** renderList 构建期间的 path→设置缓存：每卡要查 5-6 项单曲设置，
+ *  不缓存时 500 首曲库一次渲染要做数百万次线性比较；渲染完即弃 */
+let itemCache = null;
+
 function findItem(path) {
+  if (itemCache) {
+    let hit = itemCache.get(path);
+    if (hit === undefined) {
+      hit = findItemUncached(path);
+      itemCache.set(path, hit);
+    }
+    return hit;
+  }
+  return findItemUncached(path);
+}
+
+function findItemUncached(path) {
   const owner = itemOwner(path);
   const primary = (owner === 'program' ? programAudioItems() : libraryRaw()).find((i) => i.path === path);
   if (owner !== 'program') return primary || null;
@@ -412,7 +428,7 @@ async function importAudioPack() {
         items.length = 0;
         for (const it of snap) items.push(it);
       });
-      lsSet('sp.lib.audio', snapLib);
+      saveLib('audio', snapLib);
       renderList();
     });
 
@@ -490,7 +506,7 @@ function applyAudioPackSettings(settings, items, opts = {}) {
       const fid = it.folderId;
       if (fid && folders.some((f) => f.id === fid)) assign[it.path] = fid;
     }
-    lsSet('sp.lib.audio', {
+    saveLib('audio', {
       folders,
       assign,
       selected: replace ? (libIn.selected || FOLDER_ALL) : (cur.selected || FOLDER_ALL),
@@ -1690,6 +1706,8 @@ function renderList() {
     list.innerHTML = `<div class="empty-tip">此目录暂无歌曲<br/><span style="font-size:12px;opacity:.75">导入音频，或切换左侧目录</span></div>`;
     return;
   }
+  itemCache = new Map();
+  try {
   list.innerHTML = items.map((it) => {
     const on = it.path === currentPath;
     const sel = it.path === selectedSongPath || on;
@@ -1726,6 +1744,9 @@ function renderList() {
       </div>
     </div>`;
   }).join('');
+  } finally {
+    itemCache = null;
+  }
   paintMissing();
   scheduleDurProbe(items.map((it) => it.path));
   checkMissing(items.map((it) => it.path));
@@ -1843,7 +1864,11 @@ export function initAudio() {
     });
   }
 
-  document.addEventListener('sp:program-changed', renderList);
+  document.addEventListener('sp:program-changed', (e) => {
+    // soft 变更（备注 / 定时等小改动）只刷新当前歌曲高亮：整表重建 500 卡要几百 ms
+    if (e?.detail?.soft) paintSongActive();
+    else renderList();
+  });
 
   let searchTimer = 0;
   $('audio-search')?.addEventListener('input', (e) => {
@@ -1941,18 +1966,21 @@ export function initAudio() {
   // 暂停后画面约 1 秒即收敛为静止：之后状态不变就不再每帧重算重绘
   let idleKey = '';
   let idleFrames = 0;
+  let animFrameNo = 0;
   function animLoop() {
+    animFrameNo++;
     const panel = document.getElementById('panel-audio');
     if (panel && panel.classList.contains('active')) {
       const mon = $('audio-monitor');
       if (!mon?.classList.contains('is-collapsed')) {
+        // 每两帧算一次（≈30fps）：28 路 Goertzel×1024 是纯主线程开销，60fps 无视觉收益
         const box = $('audio-spec')?.parentElement;
         const key = playing ? '' : `${pos}|${engineVol}|${!!mono}|${box?.clientWidth}x${box?.clientHeight}`;
         if (playing || key !== idleKey) {
           idleKey = key;
           idleFrames = 0;
         }
-        if (idleFrames < 90) {
+        if (idleFrames < 90 && animFrameNo % 2 === 0) {
           idleFrames++;
           analyze();
           drawSpectrum();
@@ -1968,6 +1996,8 @@ export function initAudio() {
   let pollTick = 0;
   setInterval(async () => {
     pollTick++;
+    // 没加载任何歌且音频页不可见时这拍没有可更新的内容（节目单浮条也只跟音频活动走）
+    if (!currentPath && currentModule() !== 'audio') return;
     // 暂停时进度不走：每 500ms 同步一次即可，减少 IPC
     if (currentPath && (playing || pollTick % 5 === 0)) {
       try {
@@ -2442,12 +2472,18 @@ function initSystemVolume() {
   refresh();
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
-    // Windows 音量键（Fn+音量）在系统层改变默认设备音量；持续读取，
-    // 保证切到其他页面期间改过音量，回到音乐页时软件滑条也已同步。
+    // 只在音频页可见时轮询：每次 refresh 都是一次 COM 建拆（CoCreateInstance + Activate），
+    // 2.5 次/秒任何页都跑是纯浪费。硬件音量键的改动由回到音频页的下一拍补齐
+    if (currentModule() !== 'audio') return;
     refresh();
   }, 400);
-  // 切回音乐页时立刻刷新，不等下一拍
-  document.addEventListener('visibilitychange', refresh);
+  // 切回音乐页时立刻刷新，不等下一拍（顺带覆盖 visibilitychange 的场景）
+  document.addEventListener('visibilitychange', () => {
+    if (currentModule() === 'audio') refresh();
+  });
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail === 'audio') refresh();
+  });
 }
 
 /** 节目单/外部调用；opts.stay=true 时不切换 Tab，并优先出声 */

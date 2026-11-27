@@ -400,17 +400,13 @@ fn open_source(path: &str, target_sec: f64) -> Result<(Decoded, f64), String> {
     }
 
     let mut decoded = decoder.convert_samples::<f32>();
-    // 兜底逐采样跳：必须在消人声闸门之前，否则仅伴奏会把每个丢弃采样都算一遍
+    // 兜底逐采样跳：必须在消人声闸门之前，否则仅伴奏会把每个丢弃采样都算一遍。
+    // OGG 走 symphonia 后基本不再触发；剩余场景用 take 批量丢弃
     if need_skip {
         let sr = decoded.sample_rate().max(1) as f64;
         let ch = decoded.channels().max(1) as f64;
-        let mut left = (target * sr * ch).round() as usize;
-        while left > 0 {
-            if decoded.next().is_none() {
-                break;
-            }
-            left -= 1;
-        }
+        let left = (target * sr * ch).round() as usize;
+        let _ = (&mut decoded).take(left).count();
         offset = target;
     }
     Ok((decoded, offset))

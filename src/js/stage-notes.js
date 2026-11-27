@@ -20,9 +20,20 @@ function loadNotes() {
   }));
 }
 
+let saveTimer = 0;
 function save() {
-  lsSet(KEY, notes);
+  // 输入防抖 400ms：每键落盘会连带 800ms 后的全库快照，长演出期间无谓写盘。
+  // 数据只有几 KB，最坏丢最后一次停顿前的几个字（关窗时有 pagehide 兜底）
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => lsSet(KEY, notes), 400);
 }
+window.addEventListener('pagehide', () => {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    lsSet(KEY, notes);
+  }
+});
 
 function render() {
   const list = $('stage-note-list');

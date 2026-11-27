@@ -30,10 +30,10 @@ export function setDisplayName(path, name) {
   return lsSet(LABELS_KEY, labels);
 }
 
-/** 媒体备注（音频/视频开播提示等） */
+/** 媒体备注（音频/视频开播提示等）。用缓存读：renderList 每卡都会查一次 */
 export function getMediaNote(path) {
   if (!path) return '';
-  const notes = lsGet(NOTES_KEY, {}) || {};
+  const notes = lsGetCached(NOTES_KEY, {}) || {};
   const n = notes[path];
   return n != null ? String(n) : '';
 }
@@ -119,12 +119,20 @@ function keyOf(kind) {
   return `sp.lib.${kind}`;
 }
 
+/** sp.lib.<kind> 进程内缓存：renderDirList / countInFolder 一帧内会触发十几次
+ *  load，原来每次都全量 JSON.parse；写路径经 save/saveLib 刷新，外部直写须走 saveLib */
+const libCache = new Map(); // kind → lsGet 解析结果
+
 function load(kind) {
-  const raw = lsGet(keyOf(kind), null);
+  let raw = libCache.get(kind);
+  if (raw === undefined) {
+    raw = lsGet(keyOf(kind), null);
+    libCache.set(kind, raw);
+  }
   if (raw && Array.isArray(raw.folders)) {
     return {
-      folders: raw.folders,
-      assign: raw.assign && typeof raw.assign === 'object' ? raw.assign : {},
+      folders: raw.folders.map((f) => ({ ...f })),
+      assign: { ...(raw.assign && typeof raw.assign === 'object' ? raw.assign : {}) },
       selected: raw.selected || ALL,
     };
   }
@@ -132,11 +140,18 @@ function load(kind) {
 }
 
 function save(kind, state) {
-  return lsSet(keyOf(kind), {
+  return saveLib(kind, {
     folders: state.folders,
     assign: state.assign,
     selected: state.selected,
   });
+}
+
+/** 整体写入目录结构（曲库打包导入等直接写场景），并同步刷新进程内缓存 */
+export function saveLib(kind, payload) {
+  const ok = lsSet(keyOf(kind), payload);
+  if (ok) libCache.set(kind, payload);
+  return ok;
 }
 
 /** @returns {{ folders, assign, selected }} */
