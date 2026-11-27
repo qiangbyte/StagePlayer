@@ -38,6 +38,8 @@ function pickSavePath(defName) {
 }
 
 // ---------- 主流程 ----------
+let exporting = false;
+
 async function doExport() {
   const snap = getAudioSnapshot();
   if (!snap.path) {
@@ -60,19 +62,36 @@ async function doExport() {
     }
   } catch { /* stem 引擎不可用时走快速算法 */ }
 
-  // 2) 快速中置消除（Rust 流式处理）
-  setProg('⏳ 正在消除人声... 0%');
-  await invoke('vocal_cancel_export', {
-    path: snap.path,
-    savePath,
-    duration: snap.duration || 0,
-  });
-  clearProg(300);
-  toast(`✅ 伴奏已导出：${savePath}`, 8000);
+  // 2) 快速中置消除（Rust 流式处理，长曲可取消）
+  exporting = true;
+  setProg('⏳ 正在消除人声... 0%（再点一次「伴奏导出」可取消）');
+  try {
+    await invoke('vocal_cancel_export', {
+      path: snap.path,
+      savePath,
+      duration: snap.duration || 0,
+    });
+    clearProg(300);
+    toast(`✅ 伴奏已导出：${savePath}`, 8000);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (msg === '已取消') {
+      clearProg();
+      toast('已取消导出');
+    } else {
+      throw err;
+    }
+  } finally {
+    exporting = false;
+  }
 }
 
 export function initKaraoke() {
   $('audio-karaoke')?.addEventListener('click', () => {
+    if (exporting) {
+      invoke('karaoke_cancel').catch(() => {});
+      return;
+    }
     doExport().catch((err) => {
       clearProg();
       toast('导出失败：' + (err?.message || err), 6000);

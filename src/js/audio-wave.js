@@ -4,7 +4,8 @@ import { convertFileSrc, invoke } from './util.js';
 
 let audioCtx = null;
 
-/** Rust 侧解码：返回 peaks + 低采样率单声道（二进制，见 src-tauri/src/wave.rs） */
+/** Rust 侧解码：返回 peaks + band 表（二进制，见 src-tauri/src/wave.rs）。
+ *  band 表：每 1024 mono 样本窗（≈93ms）一行 30 字节 = rmsDb(i8) + peakDb(i8) + 28 段 band(u8, vol=1 基准) */
 export async function decodeWaveNative(path) {
   const buf = await invoke('audio_wave', { path });
   const dv = new DataView(buf);
@@ -12,18 +13,20 @@ export async function decodeWaveNative(path) {
   const sampleRate = dv.getUint32(8, true);
   const monoSr = dv.getUint32(12, true);
   const nPeaks = dv.getUint32(16, true);
-  const nMono = dv.getUint32(20, true);
+  const nWindows = dv.getUint32(20, true);
   return {
     duration,
     sampleRate,
     monoSr,
-    // 拷贝出来：peaks 进长期缓存，不能拖着整块 mono 缓冲区
+    nWindows,
+    // 拷贝出来：peaks/bands 进长期缓存，不能拖着整块缓冲区
     peaks: new Float32Array(buf, 24, nPeaks).slice(),
-    mono: new Float32Array(buf, 24 + nPeaks * 4, nMono),
+    bands: new Uint8Array(buf, 24 + nPeaks * 4, nWindows * 30).slice(),
   };
 }
 
-/** 回退：WebAudio 整首解码（内存占用大，仅原生不支持的格式使用） */
+/** 回退：WebAudio 整首解码（内存占用大，仅原生不支持的格式使用）。
+ *  保留 mono 原始数据：电平表用旧路径实时算频谱 */
 export async function decodeWaveWeb(path, isStale) {
   const resp = await fetch(convertFileSrc(path));
   if (isStale()) return null;

@@ -186,10 +186,10 @@ impl SplHandle {
     pub fn new(app: AppHandle) -> Self {
         let (tx, rx) = channel();
         let shared = Arc::new(SharedMeter::new());
-        let shared_emit = Arc::clone(&shared);
-        thread::spawn(move || emit_loop(app, shared_emit));
+        // emit_loop 懒启动：放在首次测量启动时拉起（emit_loop 每秒醒 15 次，
+        // 从进程启动就空转没必要）。engine_loop 阻塞收命令零开销，保留常驻
         let shared_eng = Arc::clone(&shared);
-        thread::spawn(move || engine_loop(rx, shared_eng));
+        thread::spawn(move || engine_loop(rx, shared_eng, app.clone()));
         SplHandle {
             tx: Mutex::new(tx),
             shared,
@@ -238,6 +238,15 @@ fn emit_loop(app: AppHandle, shared: Arc<SharedMeter>) {
     }
 }
 
+/// 首次测量启动时拉起 emit_loop（Once 保证整个进程只起一次）
+fn ensure_emit_loop(app: &AppHandle, shared: &Arc<SharedMeter>, once: &std::sync::Once) {
+    once.call_once(|| {
+        let app = app.clone();
+        let shared = Arc::clone(shared);
+        thread::spawn(move || emit_loop(app, shared));
+    });
+}
+
 fn input_devices(host: &cpal::Host) -> Result<Vec<cpal::Device>, String> {
     Ok(host
         .devices()
@@ -250,8 +259,13 @@ fn input_devices(host: &cpal::Host) -> Result<Vec<cpal::Device>, String> {
         .collect())
 }
 
-fn engine_loop(rx: std::sync::mpsc::Receiver<SplCmd>, shared: Arc<SharedMeter>) {
+fn engine_loop(
+    rx: std::sync::mpsc::Receiver<SplCmd>,
+    shared: Arc<SharedMeter>,
+    app: AppHandle,
+) {
     let mut _stream: Option<cpal::Stream> = None;
+    let emit_once = std::sync::Once::new();
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -278,6 +292,7 @@ fn engine_loop(rx: std::sync::mpsc::Receiver<SplCmd>, shared: Arc<SharedMeter>) 
                 channel,
                 reply,
             } => {
+                ensure_emit_loop(&app, &shared, &emit_once);
                 shared.running.store(false, Ordering::Relaxed);
                 _stream = None;
 

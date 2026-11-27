@@ -64,31 +64,58 @@ function initBandColors() {
 }
 
 export function analyze() {
-  const { mono, monoSr, pos, playing, engineVol } = meterState();
-  if (!mono || !monoSr) {
-    if (!playing) {
-      vuRmsDb = -120;
-      vuPeakDb = -120;
-      vuLevel *= 0.85;
+  const st = meterState();
+  const { pos, playing, engineVol } = st;
+  const volDb = 20 * Math.log10(Math.max(1e-6, engineVol));
+  let rmsDb = -120;
+  let peakDb = -120;
+  const raw = bandRaw;
+
+  if (st.bands && st.nWindows && st.bandsSr) {
+    // band 表查表（Rust 预计算，vol=1 基准）：engineVol 以 dB 平移叠加。
+    // 表内每窗 = rmsDb(i8) + peakDb(i8) + 28 段 band(u8)，字节布局见 wave.rs
+    const idx = Math.min(st.nWindows - 1, Math.max(0, Math.floor((pos * st.bandsSr) / FFT_N)));
+    const off = idx * 30;
+    const bd = st.bands;
+    rmsDb = ((bd[off] << 24) >> 24) + volDb;
+    peakDb = ((bd[off + 1] << 24) >> 24) + volDb;
+    for (let b = 0; b < BANDS; b++) {
+      raw[b] = Math.max(0, Math.min(1, bd[off + 2 + b] / 255 + volDb / 52));
     }
-    return;
+  } else {
+    // mono 兜底（WebAudio 解码的格式）：实时算
+    const { mono, monoSr } = st;
+    if (!mono || !monoSr) {
+      if (!playing) {
+        vuRmsDb = -120;
+        vuPeakDb = -120;
+        vuLevel *= 0.85;
+      }
+      return;
+    }
+    const start = Math.floor(pos * monoSr);
+    const slice = fftSlice;
+    for (let i = 0; i < FFT_N; i++) slice[i] = mono[start + i] || 0;
+    let sum = 0;
+    let peak = 0;
+    for (let i = 0; i < FFT_N; i++) {
+      const s = slice[i];
+      sum += s * s;
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
+    const rms = Math.sqrt(sum / FFT_N);
+    rmsDb = 20 * Math.log10(rms * Math.max(1e-6, engineVol) + 1e-12);
+    peakDb = 20 * Math.log10(peak * Math.max(1e-6, engineVol) + 1e-12);
+    for (let b = 0; b < BANDS; b++) {
+      const f = 50 * Math.pow(16000 / 50, b / (BANDS - 1));
+      const mag = goertzel(slice, monoSr, f);
+      const db = 20 * Math.log10(mag * Math.max(1e-6, engineVol) + 1e-9);
+      raw[b] = Math.max(0, Math.min(1, (db + 58) / 52));
+    }
   }
-  const start = Math.floor(pos * monoSr);
-  const slice = fftSlice;
-  for (let i = 0; i < FFT_N; i++) slice[i] = mono[start + i] || 0;
-  let sum = 0;
-  let peak = 0;
-  for (let i = 0; i < FFT_N; i++) {
-    const s = slice[i];
-    sum += s * s;
-    const a = Math.abs(s);
-    if (a > peak) peak = a;
-  }
-  const rms = Math.sqrt(sum / FFT_N);
-  // 文件样本 dBFS + 软件推子 ≈ 输出电平估计（控台参考）
-  const volLin = Math.max(1e-6, engineVol);
-  const rmsDb = 20 * Math.log10(rms * volLin + 1e-12);
-  const peakDb = 20 * Math.log10(peak * volLin + 1e-12);
+
+  // 共享尾：VU 状态机 + 平滑/峰值保持（跟渲染帧率耦合，必须留在前端）
   vuRmsDb = rmsDb;
   vuPeakDb = peakDb;
   if (peakDb >= vuPeakHoldDb - 0.1) {
@@ -103,13 +130,6 @@ export function analyze() {
   const level = Math.max(0, (seg + 1) / M32_METER_DB.length);
   vuLevel = playing ? Math.max(level, vuLevel * 0.82) : vuLevel * 0.88;
 
-  const raw = bandRaw;
-  for (let b = 0; b < BANDS; b++) {
-    const f = 50 * Math.pow(16000 / 50, b / (BANDS - 1));
-    const mag = goertzel(slice, monoSr, f);
-    const db = 20 * Math.log10(mag * volLin + 1e-9);
-    raw[b] = Math.max(0, Math.min(1, (db + 58) / 52));
-  }
   for (let b = 0; b < BANDS; b++) {
     const t = playing ? raw[b] : raw[b] * 0.55;
     specData[b] = t > specData[b] ? t : specData[b] * 0.82 + t * 0.18;

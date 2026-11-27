@@ -46,7 +46,7 @@ let loopMode = ['all', 'one', 'none'].includes(lsGet(LS_LOOP, 'all')) ? lsGet(LS
 /** 文件已不在磁盘上的歌（卡片标红；自动续播时跳过） */
 const missingPaths = new Set();
 /** 当前曲的频谱用单声道数据：长期缓存不存它，单独留一份，重播 / 单曲循环时电平表不至于不动 */
-let monoSlot = null;
+let specSlot = null; // WebAudio 兜底格式的频谱 mono（当前曲专用）
 
 /** 引擎当前音量（渐起渐弱过程中与滑条目标可能不同） */
 let engineVol = 0.9;
@@ -72,6 +72,9 @@ let durProbeToken = 0;
 
 let mono = null;
 let monoSr = 0;
+let bands = null;      // band 表（Rust 预计算，当前曲）
+let bandsSr = 0;
+let bandsN = 0;
 
 const $ = (id) => document.getElementById(id);
 const convertSrc = (p) => window.__TAURI__.core.convertFileSrc(p);
@@ -1309,23 +1312,29 @@ function applyWaveCache(path) {
     sampleRate = 0;
     mono = null;
     monoSr = 0;
+    bands = null;
+    bandsSr = 0;
+    bandsN = 0;
     return false;
   }
   peaks = hit.peaks;
   waveDur = hit.waveDur;
   sampleRate = hit.sampleRate;
-  // 长期缓存不含 mono；频谱数据单独留给当前曲（重播 / 单曲循环仍有电平表）
-  const slot = monoSlot?.path === path ? monoSlot : null;
-  mono = slot?.mono || null;
-  monoSr = slot?.monoSr || 0;
+  // band 表进长期缓存（每窗 30 字节）；WebAudio 兜底格式的 mono 只留给当前曲
+  bands = hit.bands || null;
+  bandsSr = hit.bandsSr || 0;
+  bandsN = hit.bandsN || 0;
+  const slot = specSlot?.path === path ? specSlot : null;
+  mono = hit.bands ? null : (slot?.mono || null);
+  monoSr = hit.bands ? 0 : (slot?.monoSr || 0);
   updateTech();
   draw();
   return true;
 }
 
-/** 波形已缓存且频谱数据也在手 → 不必再解码 */
+/** 波形已缓存且频谱数据也在手（band 表或兜底 mono）→ 不必再解码 */
 function waveReady(path) {
-  return waveCache.has(path) && monoSlot?.path === path;
+  return waveCache.has(path) && (waveCache.get(path).bands || specSlot?.path === path);
 }
 
 function scheduleBuildWave(path) {
@@ -1461,16 +1470,16 @@ async function buildWave(path, token = waveBuildToken) {
     const arr = w.peaks;
     const dur = w.duration;
     const sr = w.sampleRate;
-    // 频谱 mono 只留给「当前曲」，不进长期缓存（防 WebView OOM）
     const isCur = token === waveBuildToken && currentPath === path;
-    const md = isCur ? w.mono : null;
-    const mdSr = isCur ? w.monoSr : 0;
-    if (isCur && md) monoSlot = { path, mono: md, monoSr: mdSr };
-    // 缓存只存 peaks + 时长（约 4KB/首），不存整轨 PCM
+    // band 表小（3 小时 ≈3.5MB），进长期缓存；WebAudio 兜底的 mono 只留给当前曲
+    if (isCur && w.mono) specSlot = { path, mono: w.mono, monoSr: w.monoSr };
     const pack = {
       peaks: arr,
       waveDur: dur,
       sampleRate: sr,
+      bands: w.bands || null,
+      bandsSr: w.bands ? w.monoSr : 0,
+      bandsN: w.bands ? w.nWindows : 0,
     };
     waveCache.set(path, pack);
     if (pack.waveDur > 0) {
@@ -1484,8 +1493,11 @@ async function buildWave(path, token = waveBuildToken) {
       peaks = pack.peaks;
       waveDur = pack.waveDur;
       sampleRate = pack.sampleRate;
-      mono = md;
-      monoSr = mdSr;
+      bands = pack.bands;
+      bandsSr = pack.bandsSr;
+      bandsN = pack.bandsN;
+      mono = pack.bands || !w.mono ? null : w.mono;
+      monoSr = mono ? w.monoSr : 0;
       updateTech();
       draw();
       document.dispatchEvent(new CustomEvent('sp:audio-state', {
@@ -1496,6 +1508,7 @@ async function buildWave(path, token = waveBuildToken) {
     if (token === waveBuildToken && currentPath === path && !waveCache.has(path)) {
       peaks = null;
       mono = null;
+      bands = null;
       updateTech();
       draw();
     }
@@ -1512,13 +1525,26 @@ function updateTech() {
   }
 }
 
+// 波形双层：A 层（#audio-wave）画背景/网格/peaks/刻度，只在换歌与尺寸变化时重绘；
+// B 层（#audio-wave-overlay）只画进度遮罩/红线/悬停线——100ms tick 与 mousemove 每次约 4 个绘制操作
+let waveBaseKey = '';
+let wavePlayedCv = null; // 离屏：整条绿色 peaks（B 层用 drawImage 裁到已播宽度，O(1) 进度着色）
+
 function draw() {
+  drawWaveBase();
+  drawWaveOverlay();
+}
+
+function drawWaveBase() {
   const cv = $('audio-wave');
   if (!cv || !cv.parentElement) return;
   const dpr = window.devicePixelRatio || 1;
   const W = cv.parentElement.clientWidth;
   const H = cv.parentElement.clientHeight;
   if (W < 10 || H < 10) return;
+  const key = `${currentPath || ''}|${peaks ? peaks.length : 0}|${W}x${H}|${dpr}`;
+  if (key === waveBaseKey) return;
+  waveBaseKey = key;
   if (cv.width !== Math.floor(W * dpr) || cv.height !== Math.floor(H * dpr)) {
     cv.width = Math.floor(W * dpr);
     cv.height = Math.floor(H * dpr);
@@ -1545,10 +1571,18 @@ function draw() {
 
   if (peaks && peaks.length) {
     const n = peaks.length;
+    // 未播色画在 A 层；已播的绿色版画到离屏画布，B 层按进度 drawImage 裁剪
+    wavePlayedCv = document.createElement('canvas');
+    wavePlayedCv.width = Math.floor(W * dpr);
+    wavePlayedCv.height = Math.floor(H * dpr);
+    const pg = wavePlayedCv.getContext('2d');
+    pg.setTransform(dpr, 0, 0, dpr, 0, 0);
     for (let x = 0; x < W; x++) {
       const v = peaks[Math.floor((x / W) * n)] * (waveH / 2 - 4);
-      g.fillStyle = x <= px ? '#3dd55f' : '#82888f';
+      g.fillStyle = '#82888f';
       g.fillRect(x, mid - v, 1, Math.max(1, v * 2));
+      pg.fillStyle = '#3dd55f';
+      pg.fillRect(x, mid - v, 1, Math.max(1, v * 2));
     }
   } else {
     g.fillStyle = '#445';
@@ -1558,11 +1592,6 @@ function draw() {
   }
 
   if (dur) {
-    g.fillStyle = '#ff4040';
-    g.fillRect(px - 1, 0, 2, waveH);
-    g.fillStyle = 'rgba(255,64,64,.18)';
-    g.fillRect(0, 0, px, waveH);
-
     const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
     const stepV = steps.find((s) => W / (dur / s) >= 48) || 900;
     g.fillStyle = '#556';
@@ -1574,19 +1603,51 @@ function draw() {
       const m = Math.floor(t / 60), s = Math.floor(t % 60);
       g.fillText(`${m}:${String(s).padStart(2, '0')}`, x + 3, H - 6);
     }
+  }
+}
 
-    // 悬停预览：竖线 + 目标秒数
-    if (waveHover && Number.isFinite(waveHover.t)) {
-      const hx = Math.max(0, Math.min(W, waveHover.xCss));
-      g.strokeStyle = 'rgba(120, 190, 255, 0.95)';
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.moveTo(hx + 0.5, 0);
-      g.lineTo(hx + 0.5, waveH);
-      g.stroke();
-      g.fillStyle = 'rgba(120, 190, 255, 0.22)';
-      g.fillRect(hx - 1, 0, 3, waveH);
-    }
+function drawWaveOverlay() {
+  const cv = $('audio-wave-overlay');
+  if (!cv || !cv.parentElement) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.parentElement.clientWidth;
+  const H = cv.parentElement.clientHeight;
+  if (W < 10 || H < 10) return;
+  if (cv.width !== Math.floor(W * dpr) || cv.height !== Math.floor(H * dpr)) {
+    cv.width = Math.floor(W * dpr);
+    cv.height = Math.floor(H * dpr);
+  }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+
+  const meta = $('audio-meta');
+  const dur = waveDur || (meta?.duration || 0);
+  if (!dur) return;
+  const rulerH = 20;
+  const waveH = H - rulerH;
+  const px = Math.min(W, (pos / dur) * W);
+
+  // 已播区域：先盖红色遮罩，再从离屏绿色 peaks 裁出已播宽度（单次 drawImage）
+  g.fillStyle = 'rgba(255,64,64,.18)';
+  g.fillRect(0, 0, px, waveH);
+  if (wavePlayedCv && wavePlayedCv.width) {
+    g.drawImage(wavePlayedCv, 0, 0, Math.max(1, px * dpr), waveH * dpr, 0, 0, Math.max(1, px), waveH);
+  }
+  g.fillStyle = '#ff4040';
+  g.fillRect(px - 1, 0, 2, waveH);
+
+  // 悬停预览：竖线 + 目标秒数
+  if (waveHover && Number.isFinite(waveHover.t)) {
+    const hx = Math.max(0, Math.min(W, waveHover.xCss));
+    g.strokeStyle = 'rgba(120, 190, 255, 0.95)';
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(hx + 0.5, 0);
+    g.lineTo(hx + 0.5, waveH);
+    g.stroke();
+    g.fillStyle = 'rgba(120, 190, 255, 0.22)';
+    g.fillRect(hx - 1, 0, 3, waveH);
   }
 
   const tip = $('audio-wave-tip');
@@ -1759,7 +1820,7 @@ function currentModule() {
 export function initAudio() {
   migrateLibrary();
   bindMetersHost({
-    meterState: () => ({ mono, monoSr, pos, playing, engineVol }),
+    meterState: () => ({ bands, bandsSr, nWindows: bandsN, mono, monoSr, pos, playing, engineVol }),
     syncMeterReadout,
   });
   const meta = $('audio-meta');

@@ -256,6 +256,15 @@ export function renderOutput(stage, payload, opts = {}) {
     return;
   }
 
+  // 视频原地更新：同 path 重推（解冻 / 重同步 / 重复激活同一条）只对账状态，
+  // 不重建解码器——重建会有黑帧且从 startAt 重新缓冲
+  if (kind === 'video' && prev === 'video' && updateVideoInPlace(stage, payload)) {
+    stage.classList.add('out-stage');
+    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+    setKind(stage, 'video');
+    return;
+  }
+
   // 全量重建
   stopActiveVideo();
   // 歌词背景视频：先释放解码器再移除
@@ -387,6 +396,7 @@ export function renderOutput(stage, payload, opts = {}) {
     const v = document.createElement('video');
     v.className = 'out-fit';
     v.src = convertFileSrc(payload.path);
+    v.dataset.path = payload.path; // 同 path 重推走原地更新
     v.autoplay = payload.autoplay !== false;
     v.muted = !!opts.muted;
     v.playsInline = true;
@@ -467,9 +477,30 @@ export function paintVideoTime(stage, rep) {
 }
 
 /** 输出窗口：把当前视频的实际进度回报给主控（timeupdate 约 4 次/秒） */
+export /** 同 path 视频原地对账：成功返回 true（失败/异况落回全量重建） */
+function updateVideoInPlace(stage, payload) {
+  const v = stage.querySelector('video.out-fit');
+  if (!v || v.dataset.path !== payload.path || v.error) return false;
+  if (typeof payload.volume === 'number') v.volume = payload.volume;
+  // 播放状态对账
+  const wantPlay = payload.autoplay !== false;
+  if (wantPlay && v.paused && !v.ended) v.play().catch(() => {});
+  if (!wantPlay && !v.paused) v.pause();
+  // startAt 与当前进度偏差超过阈值才 seek：解冻 / 重推时它通常是迟到的回报进度，
+  // 强制 seek 会造成回跳；阈值与主控防抖 DRIFT_MAX 同量级
+  const startAt = Number(payload.startAt) || 0;
+  if (startAt > 0 && Math.abs(v.currentTime - startAt) > 0.45) {
+    try { v.currentTime = startAt; } catch { /* ignore */ }
+  }
+  return true;
+}
+
 export function reportVideoTime(stage, path, send) {
   const v = stage?.querySelector('video');
   if (!v) return;
+  // 原地更新会复用同一个元素：不重复挂监听
+  if (v.dataset.rtBound === path) return;
+  v.dataset.rtBound = path;
   const report = () => send({
     path,
     t: v.currentTime || 0,

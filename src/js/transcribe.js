@@ -31,8 +31,14 @@ function isDocLikePath(path) {
   return isPdfPath(path) || isDocPath(path);
 }
 
-let records = []; // 在 initTranscribe 里加载（loadRecords 依赖后面定义的常量）
+let records = []; // 瘦身记录（不含正文）：正文在 data\transcribe\<id>.txt + textCache
 let curId = null;
+/** 正文内存缓存：id → text。当前记录常驻，切换按需从文件读 */
+const textCache = new Map();
+/** 编辑器正文是否已就位（异步读取期间为 false，防止空编辑框把缓存冲掉） */
+let editorTextLoaded = true;
+/** 全文搜索命中（后端扫描 txt 文件返回的 id 集合）；null = 没有搜索词 */
+let searchHits = null;
 let running = false;
 let summarizing = false;
 let queuedPaths = [];
@@ -188,14 +194,21 @@ function cleanProof(p, text) {
   return { issues, drafts, note: String(p.note || ''), complete: p.complete !== false, resumeAt, at: Number(p.at) || 0 };
 }
 
+/** 列表预览摘要（与旧 paintList 的展示逻辑一致） */
+function previewOf(text) {
+  return String(text || '').replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 42);
+}
+
 function normalizeRecord(r, i = 0) {
+  // 正文不进记录对象：旧格式里的 text 由迁移流程转入 textCache/文件
   return {
     id: String(r.id || `tr-${i}`),
     title: String(r.title || ''),
     path: String(r.path || ''),
     language: String(r.language || 'auto'),
-    text: String(r.text || ''),
-    proof: cleanProof(r.proof, String(r.text || '')),
+    textLen: Number(r.textLen ?? String(r.text || '').length) || 0,
+    preview: String(r.preview || previewOf(r.text)),
+    proof: r.proof ?? null, // 未清洗：正文读进编辑器后才做偏移校验
     ...loadSums(r),
     durationSec: Number(r.durationSec) || 0,
     createdAt: Number(r.createdAt) || Date.now(),
@@ -203,13 +216,23 @@ function normalizeRecord(r, i = 0) {
   };
 }
 
-/** 索引只存小字段：正文/总结/校对都在独立键里，落盘时不用 stringify 全库 */
+/** 写正文到记录（内存缓存 + textLen/preview 元数据）；落盘由 persist 统一处理 */
+function recordSetText(rec, text) {
+  if (!rec) return;
+  textCache.set(rec.id, String(text ?? ''));
+  rec.textLen = String(text ?? '').length;
+  rec.preview = previewOf(text);
+}
+
+/** 索引只存小字段（含 textLen/preview）；正文在文件里 */
 function indexOf(r) {
   return {
     id: r.id,
     title: r.title,
     path: r.path,
     language: r.language,
+    textLen: r.textLen || 0,
+    preview: r.preview || '',
     durationSec: r.durationSec,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
@@ -217,13 +240,17 @@ function indexOf(r) {
 }
 
 function loadRecords() {
-  // 旧格式迁移：整包数组 → 索引 + 每条独立键。先写全记录键和索引，最后删旧键；
-  // 中途失败下次启动会重跑（幂等）。迁移本身写了不少键，随后 store.json 会一并落盘
+  // 旧格式迁移：整包数组 → 索引 + 每条独立键。正文先进 textCache，
+  // 随后 ensureRecords 的 migrateTextsToFiles 写入文件（幂等，失败重跑）
   const legacy = lsGet(KEY, null);
   if (Array.isArray(legacy)) {
     const migrated = legacy
       .filter((r) => r && typeof r === 'object')
-      .map((r, i) => normalizeRecord(r, i))
+      .map((r, i) => {
+        const norm = normalizeRecord(r, i);
+        if (typeof r.text === 'string') textCache.set(norm.id, r.text);
+        return norm;
+      })
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     for (const r of migrated) lsSet(recKey(r.id), r);
     lsSet(KEY_INDEX, migrated.map(indexOf));
@@ -236,27 +263,65 @@ function loadRecords() {
   for (const meta of index) {
     if (!meta?.id) continue;
     const r = lsGet(recKey(meta.id), null);
-    if (r && typeof r === 'object') out.push(normalizeRecord(r));
+    if (!r || typeof r !== 'object') continue;
+    // 记录键里还挂着正文的旧格式：进缓存待迁移，内存里保持瘦身
+    if (typeof r.text === 'string') textCache.set(String(r.id), r.text);
+    out.push(normalizeRecord(r));
   }
   return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
+/** 把 textCache / 记录键里残留的正文写入 data\transcribe\<id>.txt 并瘦身记录键。
+ *  幂等：写文件失败（磁盘满等）下次启动重跑；成功才改键 */
+async function migrateTextsToFiles() {
+  let indexDirty = false;
+  for (const r of records) {
+    const cached = textCache.get(r.id);
+    const raw = lsGet(recKey(r.id), null);
+    const legacyInKey = raw && typeof raw.text === 'string';
+    if (cached == null && !legacyInKey) continue;
+    const text = cached != null ? cached : raw.text;
+    try {
+      await invoke('transcribe_write_text', { id: r.id, text: text || '' });
+    } catch (err) {
+      console.warn('[transcribe] 正文写文件失败，下次重试', err);
+      continue;
+    }
+    r.textLen = (text || '').length;
+    r.preview = previewOf(text);
+    if (legacyInKey) {
+      const slim = { ...raw, textLen: r.textLen, preview: r.preview };
+      delete slim.text;
+      lsSet(recKey(r.id), slim);
+    } else {
+      lsSet(recKey(r.id), r);
+    }
+    indexDirty = true;
+  }
+  if (indexDirty) lsSet(KEY_INDEX, records.map(indexOf));
+}
+
 let persistWarned = false;
-function persist() {
+async function persist() {
   // 懒加载守卫：记录还没从存储读进内存时（启动后没进过转写页）绝不能落盘，
   // 否则空索引会把整库覆盖掉
   if (!recordsLoaded) return;
-  // 分键存储：只 stringify 当前记录 + 小索引（旧整包写法在大文稿上每键几十到几百 ms）。
-  // 各调用点都在操作当前记录（selectRecord 切走前、批处理每条成为当前后写入）
+  // 三段写：索引 + 瘦身记录键 + 正文文件。各调用点都在操作当前记录
   const idx = records.map(indexOf);
   let ok = lsSet(KEY_INDEX, idx);
   const r = cur();
   if (ok && r) ok = lsSet(recKey(r.id), r);
-  // 写入失败（配额满 / 存储被禁用）时记录只在内存里，退出就没了，必须让用户知道
+  if (ok && r) {
+    const text = textCache.get(r.id);
+    if (text != null) {
+      ok = await invoke('transcribe_write_text', { id: r.id, text }).then(() => true).catch(() => false);
+    }
+  }
+  // 写入失败（磁盘满 / 存储被禁用）时记录只在内存里，退出就没了，必须让用户知道
   if (!ok) {
     if (!persistWarned) {
       persistWarned = true;
-      toast('转写记录写不进本地存储（配额可能已满）：退出程序后这次的记录会丢失，请导出保存', 9000);
+      toast('转写记录写不进磁盘（空间可能已满）：退出程序后这次的记录会丢失，请导出保存', 9000);
     }
   } else {
     persistWarned = false;
@@ -276,14 +341,15 @@ function schedulePersist() {
 }
 
 let recordsLoaded = false;
-/** 首次进入转写页才从存储解析记录（含旧格式迁移）：启动链路不背这口大数据 */
-function ensureRecords() {
+/** 首次进入转写页才从存储解析记录（含旧格式迁移 + 正文落盘）：启动链路不背这口大数据 */
+async function ensureRecords() {
   if (recordsLoaded) return;
   recordsLoaded = true;
   records = loadRecords();
   curId = records[0]?.id || null;
+  await migrateTextsToFiles(); // 正文转文件（幂等，通常零条要迁）
+  await paintEditor();
   paintList();
-  paintEditor();
 }
 
 function cur() {
@@ -396,7 +462,10 @@ function paintList() {
   const q = ($('tr-search')?.value || '').trim().toLowerCase();
   const list = records.filter((r) => {
     if (!q) return true;
-    return `${r.title} ${r.path} ${r.text} ${r.sums.map((s) => s.text).join(' ')}`.toLowerCase().includes(q);
+    // 标题/路径/预览即时命中；全文命中来自后端扫描（searchHits 异步补齐）
+    if (`${r.title} ${r.path} ${r.preview}`.toLowerCase().includes(q)) return true;
+    if (r.sums.some((s) => s.text.toLowerCase().includes(q))) return true;
+    return searchHits?.has(r.id) || false;
   });
   if (!list.length) {
     box.innerHTML = '<div class="empty-tip">还没有转写记录<br/><span style="font-size:12px;opacity:.75">选一个录音文件，点「开始转写」</span></div>';
@@ -407,14 +476,30 @@ function paintList() {
       const sub = [dateStr(r.updatedAt), r.durationSec ? fmtDur(r.durationSec) : '', hasSummary(r) ? (r.sums.length > 1 ? `${r.sums.length} 份总结` : '已总结') : '']
         .filter(Boolean)
         .join(' · ');
-      const preview = (r.text || '').replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 42);
       return `<div class="file-item talk-item ${r.id === curId ? 'active' : ''}" data-id="${esc(r.id)}">
         <div class="talk-item-title">${esc(r.title || '（未命名）')}</div>
         <div class="talk-item-sub">${esc(sub)}</div>
-        ${preview ? `<div class="talk-item-preview">${esc(preview)}</div>` : ''}
+        ${r.preview ? `<div class="talk-item-preview">${esc(r.preview)}</div>` : ''}
       </div>`;
     })
     .join('');
+}
+
+/** 全文搜索：正文在文件里，交后端扫描（200ms 防抖后调用） */
+async function runSearch() {
+  const q = ($('tr-search')?.value || '').trim();
+  if (!q) {
+    searchHits = null;
+  } else {
+    try {
+      const hits = await invoke('transcribe_search_text', { ids: records.map((r) => r.id), query: q });
+      // 搜索期间记录可能被删：只保留仍存在的 id
+      searchHits = new Set(hits.filter((id) => records.some((r) => r.id === id)));
+    } catch {
+      searchHits = null;
+    }
+  }
+  paintList();
 }
 
 // ───────────────────────── 总结的格式化显示 + 放大查看 ─────────────────────────
@@ -1022,21 +1107,56 @@ function closeViewer() {
 function paintEditor() {
   const r = cur();
   $('tr-path').value = r?.path || '';
-  $('tr-text').value = r?.text || '';
+  // 正文按需异步读文件：读取期间编辑框先清空（editorTextLoaded 守卫住缓存不被冲掉）
+  $('tr-text').value = '';
+  editorTextLoaded = false;
+  proofIssues = [];
+  proofDrafts.clear();
+  proofScan = null;
+  proofChunks = [];
+  proofTextSnapshot = '';
   stopProofAudio();
-  loadProofFrom(r);
   setSummary(curSum(r)?.text || '');
   paintTabs();
   if (r?.language) $('tr-lang').value = r.language;
   setProgress(0, '');
   paintButtons();
-  if (textMode === 'read') renderReadView();
-  else if (($('tr-find')?.value || '').trim()) applyFindHighlight('panel');
+  loadEditorText(r);
+}
+
+/** 异步读正文进编辑器，就位后再装载校对状态（偏移校验依赖全文） */
+async function loadEditorText(r) {
+  try {
+    const text = r ? await loadText(r.id) : '';
+    if ((cur()?.id || null) !== (r?.id || null)) return; // 期间已切走
+    $('tr-text').value = text;
+    editorTextLoaded = true;
+    loadProofFrom(r, text);
+    if (textMode === 'read') renderReadView();
+    else if (($('tr-find')?.value || '').trim()) applyFindHighlight('panel');
+  } catch (err) {
+    editorTextLoaded = true;
+    toast('正文读取失败：' + (err?.message || err), 6000);
+  }
+}
+
+/** 正文读取（带缓存）：当前记录常驻内存，其余按需 */
+async function loadText(id) {
+  if (textCache.has(id)) return textCache.get(id);
+  const text = await invoke('transcribe_read_text', { id });
+  textCache.set(id, text);
+  return text;
 }
 
 function readEditorInto(r) {
   if (!r) return;
-  r.text = $('tr-text').value;
+  // 正文还在异步加载中：别用空编辑框把缓存里的正文冲掉
+  if (!(r.id === curId && !editorTextLoaded)) {
+    const text = $('tr-text').value;
+    textCache.set(r.id, text);
+    r.textLen = text.length;
+    r.preview = previewOf(text);
+  }
   const s = curSum(r);
   if (s) s.text = $('tr-summary').value;
   else if ($('tr-summary').value.trim()) {
@@ -1048,7 +1168,7 @@ function readEditorInto(r) {
   const p = $('tr-path').value.trim();
   if (p) r.path = p;
   r.language = $('tr-lang').value || 'auto';
-  if (r.id === curId) r.proof = proofSnapshot(); // AI 校对的结果、进度、没填完的内容一并存本地
+  if (r.id === curId && editorTextLoaded) r.proof = proofSnapshot(); // AI 校对的结果、进度、没填完的内容一并存本地
   r.updatedAt = Date.now();
 }
 
@@ -1069,18 +1189,19 @@ function proofSnapshot() {
 }
 
 /** 切换 / 打开记录时，把它保存的校对状态读回来 */
-function loadProofFrom(r) {
-  const p = r?.proof;
+/** 校对状态装载：偏移校验依赖全文，正文读进编辑器后才调用 */
+function loadProofFrom(r, text) {
+  const p = cleanProof(r?.proof, String(text || ''));
   proofIssues = p ? p.issues.map((x) => ({ ...x })) : [];
   proofDrafts.clear();
   for (const [k, v] of Object.entries(p?.drafts || {})) proofDrafts.set(Number(k), v);
   proofComplete = p ? p.complete !== false : true;
   proofResume = p?.resumeAt || 0;
-  const len = Math.max(1, (r?.text || '').length);
+  const len = Math.max(1, String(text || '').length);
   proofNote = !p ? '' : proofComplete ? p.note : `上次校对没跑完（已检查约 ${Math.round((proofResume / len) * 100)}%），可点「AI 校对」选择从中断处继续`;
   proofScan = null;
   proofChunks = [];
-  proofTextSnapshot = $('tr-text')?.value || '';
+  proofTextSnapshot = String(text || '');
   renderProofread();
 }
 
@@ -1090,13 +1211,15 @@ function newRecord(path = '') {
     title: path ? baseName(path) : '新转写',
     path,
     language: $('tr-lang')?.value || 'auto',
-    text: '',
+    textLen: 0,
+    preview: '',
     sums: [],
     active: 0,
     durationSec: 0,
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
+  textCache.set(r.id, '');
   records.unshift(r);
   curId = r.id;
   persist();
@@ -1124,7 +1247,9 @@ function deleteCurrent() {
   if (!window.confirm(`删除「${r.title || '这条记录'}」？（不会删除原音频文件）`)) return;
   records = records.filter((x) => x.id !== r.id);
   curId = records[0]?.id || null;
-  localStorage.removeItem(recKey(r.id)); // 分键存储：索引已不含它，别留下孤儿键占配额
+  localStorage.removeItem(recKey(r.id)); // 索引已不含它，别留下孤儿键占配额
+  textCache.delete(r.id);
+  invoke('transcribe_delete_text', { id: r.id }).catch(() => {}); // 正文文件一并删（幂等）
   persist();
   paintList();
   paintEditor();
@@ -1184,7 +1309,7 @@ function assignPickedFiles(files, kindLabel) {
   queuedPaths = [];
   $('tr-path').value = files[0];
   const r = cur();
-  if (r && !r.text.trim()) {
+  if (r && !$('tr-text').value.trim()) {
     r.path = files[0];
     if (!r.title || r.title === '新转写') r.title = baseName(files[0]);
     persist();
@@ -1234,7 +1359,7 @@ async function startTranscribe() {
   $('tr-path').value = path;
 
   let r = cur();
-  if (!r || r.text.trim() || hasSummary(r)) {
+  if (!r || $('tr-text').value.trim() || hasSummary(r)) {
     if (r) {
       readEditorInto(r);
       persist();
@@ -1255,7 +1380,7 @@ async function transcribeOne(path, r, batchProgress = '') {
   lsSet(LS_LANG, r.language);
   $('tr-text').value = '';
   setSummary('');
-  r.text = '';
+  recordSetText(r, '');
   r.sums = [];
   r.active = 0;
   paintTabs();
@@ -1269,7 +1394,7 @@ async function transcribeOne(path, r, batchProgress = '') {
     const res = await invoke('transcribe_file', { path, language: r.language });
     const rec = records.find((x) => x.id === r.id);
     if (rec) {
-      rec.text = $('tr-text').value.trim();
+      recordSetText(rec, $('tr-text').value.trim());
       rec.durationSec = res?.durationSec || 0;
       rec.updatedAt = Date.now();
     }
@@ -1284,7 +1409,7 @@ async function transcribeOne(path, r, batchProgress = '') {
     const msg = String(err?.message || err);
     const rec = records.find((x) => x.id === r.id);
     if (rec) {
-      rec.text = $('tr-text').value.trim();
+      recordSetText(rec, $('tr-text').value.trim());
       persist();
     }
     if (msg !== '已取消') {
@@ -1305,7 +1430,7 @@ async function transcribeDocOne(path, r, batchProgress = '') {
   lsSet(LS_LANG, r.language);
   $('tr-text').value = '';
   setSummary('');
-  r.text = '';
+  recordSetText(r, '');
   r.sums = [];
   r.active = 0;
   paintTabs();
@@ -1325,7 +1450,7 @@ async function transcribeDocOne(path, r, batchProgress = '') {
     if (viewerOpen) refreshViewer('text');
     const rec = records.find((x) => x.id === r.id);
     if (rec) {
-      rec.text = text;
+      recordSetText(rec, text);
       if (title && (!rec.title || rec.title === '新转写' || rec.title === baseName(path))) {
         rec.title = title;
       }
@@ -1349,7 +1474,7 @@ async function transcribeDocOne(path, r, batchProgress = '') {
     const msg = String(err?.message || err);
     const rec = records.find((x) => x.id === r.id);
     if (rec) {
-      rec.text = $('tr-text').value.trim();
+      recordSetText(rec, $('tr-text').value.trim());
       persist();
     }
     if (!batchProgress) toast('文稿导入失败：' + msg, 8000);
@@ -1368,7 +1493,7 @@ async function transcribePdfOne(path, r, batchProgress = '') {
   lsSet(LS_LANG, r.language);
   $('tr-text').value = '';
   setSummary('');
-  r.text = '';
+  recordSetText(r, '');
   r.sums = [];
   r.active = 0;
   paintTabs();
@@ -1400,7 +1525,7 @@ async function transcribePdfOne(path, r, batchProgress = '') {
     });
     const rec = records.find((x) => x.id === r.id);
     if (rec) {
-      rec.text = $('tr-text').value.trim();
+      recordSetText(rec, $('tr-text').value.trim());
       rec.durationSec = res?.pages || 0;
       rec.updatedAt = Date.now();
     }
@@ -1419,7 +1544,7 @@ async function transcribePdfOne(path, r, batchProgress = '') {
     const msg = String(err?.message || err);
     const rec = records.find((x) => x.id === r.id);
     if (rec) {
-      rec.text = $('tr-text').value.trim();
+      recordSetText(rec, $('tr-text').value.trim());
       persist();
     }
     if (msg === '已取消' || err?.code === 'cancelled') {
@@ -3028,7 +3153,7 @@ export function initTranscribe() {
   $('tr-search').addEventListener('input', () => {
     // 搜索要 lowercase 全部记录正文（单条可达几 MB），停顿 200ms 后再查
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(paintList, 200);
+    searchTimer = setTimeout(runSearch, 200);
   });
   $('tr-list').addEventListener('click', (e) => {
     const item = e.target.closest('.talk-item');
@@ -3055,13 +3180,19 @@ export function initTranscribe() {
     const el = e.target.closest?.('.tr-manual');
     if (el) { proofDrafts.set(Number(el.dataset.id), el.value); schedulePersist(); }
   });
-  // 关闭程序前把还没落盘的改动（含校对状态）立刻存下
+  // 关闭程序前把还没落盘的改动（含校对状态）立刻存下。
+  // 正文文件走异步 IPC，卸载中未必发得出去：把正文塞回记录键兜底，
+  // 下次加载的迁移会把键里的 text 再转成文件（幂等）
   const flush = () => {
     if (!saveTimer) return;
     clearTimeout(saveTimer);
     saveTimer = 0;
     const r = cur();
-    if (r) readEditorInto(r);
+    if (r) {
+      readEditorInto(r);
+      const text = textCache.get(r.id);
+      if (text != null) lsSet(recKey(r.id), { ...r, text });
+    }
     persist();
   };
   window.addEventListener('beforeunload', flush);

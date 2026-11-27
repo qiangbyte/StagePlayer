@@ -72,5 +72,10 @@ commands.allow = [
   "ai_cancel",
   "remote_start",
   "remote_stop",
-  "remote_status"
+  "remote_status",
+  "transcribe_read_text",
+  "transcribe_write_text",
+  "transcribe_delete_text",
+  "transcribe_search_text",
+  "karaoke_cancel"
 ]

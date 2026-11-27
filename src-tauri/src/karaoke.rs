@@ -4,25 +4,54 @@
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rodio::Source;
 use std::io::BufReader;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::fileio::ApprovedSavePaths;
+
+/// 导出取消标志（Drop 自复位，防上一次取消污染下一次导出）
+pub struct KaraokeState(pub Arc<AtomicBool>);
 
 #[tauri::command]
 pub async fn vocal_cancel_export(
     app: AppHandle,
     approved: State<'_, ApprovedSavePaths>,
+    cancel: State<'_, KaraokeState>,
     path: String,
     save_path: String,
     duration: f64,
 ) -> Result<(), String> {
     approved.check(&save_path)?;
-    tauri::async_runtime::spawn_blocking(move || run_export(&app, &path, &save_path, duration))
-        .await
-        .map_err(|e| e.to_string())?
+    let flag = Arc::clone(&cancel.0);
+    flag.store(false, Ordering::SeqCst);
+    let save_cleanup = save_path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        run_export(&app, &path, &save_path, duration, &flag)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if result == Err("__cancelled__".to_string()) {
+        // 半截文件清掉，别留下打不开的 wav
+        let _ = std::fs::remove_file(&save_cleanup);
+        return Err("已取消".into());
+    }
+    result
 }
 
-fn run_export(app: &AppHandle, path: &str, save_path: &str, duration: f64) -> Result<(), String> {
+#[tauri::command]
+pub fn karaoke_cancel(cancel: State<'_, KaraokeState>) -> Result<(), String> {
+    cancel.0.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn run_export(
+    app: &AppHandle,
+    path: &str,
+    save_path: &str,
+    duration: f64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("无法打开音频: {e}"))?;
     let reader = BufReader::new(file);
     let decoder = rodio::Decoder::new(reader).map_err(|e| format!("无法解码该音频格式: {e}"))?;
@@ -48,8 +77,15 @@ fn run_export(app: &AppHandle, path: &str, save_path: &str, duration: f64) -> Re
     let mut frames: u64 = 0;
     let total_frames = if duration > 0.0 { (duration * sr as f64) as u64 } else { 0 };
     let mut last_pct: i64 = -1;
+    // 取消检查按采样次数节流（≈1 秒一次）；frames 仍统计完整帧对，供进度百分比
+    let mut samples_seen: u64 = 0;
+    let cancel_every = (sr as u64 * 2).max(1);
 
     for sample in decoder {
+        samples_seen += 1;
+        if samples_seen % cancel_every == 0 && cancel.load(Ordering::SeqCst) {
+            return Err("__cancelled__".to_string());
+        }
         let r = sample as f32 / 32768.0;
         let l = match pending_l.take() {
             Some(l) => l,
@@ -67,7 +103,6 @@ fn run_export(app: &AppHandle, path: &str, save_path: &str, duration: f64) -> Re
         writer.write_sample(q).map_err(|e| e.to_string())?;
         writer.write_sample(q).map_err(|e| e.to_string())?;
 
-        frames += 1;
         if total_frames > 0 && frames % (sr as u64) == 0 {
             let pct = ((frames as f64 / total_frames as f64) * 100.0) as i64;
             if pct != last_pct && pct <= 100 {

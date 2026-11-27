@@ -269,3 +269,82 @@ pub async fn store_backup(app: tauri::AppHandle, json: String, tag: String) -> R
 pub fn store_dir(app: tauri::AppHandle) -> Result<String, String> {
     Ok(data_dir(&app)?.to_string_lossy().into_owned())
 }
+
+// ───────── 转写正文文件：data\transcribe\<id>.txt ─────────
+// 正文几 MB 级，不进 localStorage / store.json（索引与记录键只存 textLen/preview），
+// 按需读写文件。id 仅放行字母数字（genId 产物域），拼路径前过滤防穿越；
+// 不收绝对路径、不走 ApprovedSavePaths——与白名单等价的另一套安全模型。
+
+fn transcribe_txt_path(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if safe.is_empty() || safe != id {
+        return Err("记录 id 不合法".into());
+    }
+    Ok(data_dir(app)?.join("transcribe").join(format!("{safe}.txt")))
+}
+
+#[tauri::command]
+pub async fn transcribe_read_text(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = transcribe_txt_path(&app, &id)?;
+        Ok(std::fs::read_to_string(path).unwrap_or_default()) // 缺文件 = 空正文
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn transcribe_write_text(app: tauri::AppHandle, id: String, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = transcribe_txt_path(&app, &id)?;
+        let dir = path.parent().ok_or("路径异常")?.to_path_buf();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建转写目录失败: {e}"))?;
+        let tmp = dir.join(format!("{id}.txt.tmp"));
+        atomic_write(&tmp, &path, text.as_bytes())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn transcribe_delete_text(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = transcribe_txt_path(&app, &id)?;
+        let _ = std::fs::remove_file(path); // 不存在也算成功
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 全文搜索：对给定记录 id 的正文文件顺序扫描（spawn_blocking，不卡 UI），返回命中 id。
+/// id 列表来自前端索引，杜绝任意路径
+#[tauri::command]
+pub async fn transcribe_search_text(
+    app: tauri::AppHandle,
+    ids: Vec<String>,
+    query: String,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let q = query.to_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = data_dir(&app)?.join("transcribe");
+        let mut hits = Vec::new();
+        for id in ids {
+            let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if safe != id || safe.is_empty() {
+                continue;
+            }
+            if let Ok(s) = std::fs::read_to_string(dir.join(format!("{safe}.txt"))) {
+                if s.to_lowercase().contains(&q) {
+                    hits.push(id);
+                }
+            }
+        }
+        Ok(hits)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

@@ -86,6 +86,7 @@ pub fn run() {
         .manage(transcribe::TranscribeState::default())
         .manage(llm::SummaryState::default())
         .manage(remote::RemoteState::new())
+        .manage(karaoke::KaraokeState(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))))
         .setup(|app| {
             app.manage(audio::AudioHandle::new(app.handle().clone()));
             app.manage(spl::SplHandle::new(app.handle().clone()));
@@ -138,7 +139,12 @@ pub fn run() {
             store::store_save,
             store::store_backup,
             store::store_dir,
+            store::transcribe_read_text,
+            store::transcribe_write_text,
+            store::transcribe_delete_text,
+            store::transcribe_search_text,
             karaoke::vocal_cancel_export,
+            karaoke::karaoke_cancel,
             pptx::parse_pptx,
             pptx::ensure_pptx,
             pect::import_pect,
