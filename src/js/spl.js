@@ -349,6 +349,11 @@ async function stopMeasure() {
     /* ignore */
   }
   running = false;
+  // 停止后注销 tick 监听：后端不再推就不再做无效的 IPC 分发；下次开始时重新注册
+  if (unlisten) {
+    try { unlisten(); } catch { /* ignore */ }
+    unlisten = null;
+  }
   $('spl-toggle').textContent = '开始测量';
   $('spl-toggle').classList.remove('danger');
   $('spl-status').textContent = '已停止';

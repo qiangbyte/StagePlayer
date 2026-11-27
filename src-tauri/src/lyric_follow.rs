@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -128,7 +128,60 @@ pub struct AsrModelStatus {
 
 struct FollowSession {
   stop: Arc<AtomicBool>,
-  tx: Sender<WorkerMsg>,
+  tx: mpsc::SyncSender<WorkerMsg>,
+}
+
+/// worker 线程任何形式的退出（panic / sidecar 死亡 / 正常停止）都置 stop：
+/// 采集线程随即退出并释放输入流，避免 sidecar 挂掉后麦克风一直被占用
+struct StopOnDrop(Arc<AtomicBool>);
+impl Drop for StopOnDrop {
+  fn drop(&mut self) {
+    self.0.store(true, Ordering::SeqCst);
+  }
+}
+
+/// Stop / Sync 控制消息不允许被排满的音频队列挤掉：满时稍等重试一小段。
+/// 重试仍失败也只影响本次控制（stop 标志已另行设置，worker 最终会退出）
+fn send_ctrl(tx: &mpsc::SyncSender<WorkerMsg>, msg: WorkerMsg) {
+  let mut pending = Some(msg);
+  for _ in 0..40 {
+    let m = match pending.take() {
+      Some(m) => m,
+      None => return,
+    };
+    match tx.try_send(m) {
+      Ok(()) => return,
+      // 队列满：拿回消息等下一轮；对端已全部关闭：放弃
+      Err(mpsc::TrySendError::Full(m)) => pending = Some(m),
+      Err(mpsc::TrySendError::Disconnected(m)) => drop(m),
+    }
+    thread::sleep(Duration::from_millis(25));
+  }
+}
+
+/// 非用户主动停止的会话中断：按「中断」上报，前端自动续接一次
+/// （与听写的 stop/unexpected 约定一致，见 talk-notes.js）
+fn emit_follow_interrupted() {
+  emit(FollowEvent {
+    kind: "error".into(),
+    message: "语音跟词会话中断，正在尝试续接".into(),
+    text: None,
+    index: None,
+    preview: None,
+    rms_db: None,
+    percent: None,
+    busy: true,
+  });
+  emit(FollowEvent {
+    kind: "stop".into(),
+    message: "unexpected".into(),
+    text: None,
+    index: None,
+    preview: None,
+    rms_db: None,
+    percent: None,
+    busy: true,
+  });
 }
 
 pub struct LyricFollowHandle {
@@ -1810,11 +1863,12 @@ pub async fn lyric_follow_start(
 
   if let Some(sess) = h.session.lock().take() {
     sess.stop.store(true, Ordering::SeqCst);
-    let _ = sess.tx.send(WorkerMsg::Stop);
+    send_ctrl(&sess.tx, WorkerMsg::Stop);
   }
 
   let stop = Arc::new(AtomicBool::new(false));
-  let (tx, rx) = mpsc::channel::<WorkerMsg>();
+  // 有界队列：sidecar 卡死时采集回调丢新帧而不是让内存无限堆积（实时音频丢帧优于无限积压）
+  let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1024);
   *h.session.lock() = Some(FollowSession {
     stop: Arc::clone(&stop),
     tx: tx.clone(),
@@ -1830,6 +1884,8 @@ pub async fn lyric_follow_start(
   thread::Builder::new()
     .name("lyric-asr".into())
     .spawn(move || {
+      // 任何形式的退出都置 stop：采集线程退出并释放输入流
+      let _stop_guard = StopOnDrop(Arc::clone(&stop_w));
       let mut cmd = Command::new(&sidecar_path);
       cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1855,6 +1911,9 @@ pub async fn lyric_follow_start(
             percent: None,
             busy: false,
           });
+          if !stop_w.load(Ordering::SeqCst) {
+            emit_follow_interrupted();
+          }
           return;
         }
       };
@@ -1872,6 +1931,9 @@ pub async fn lyric_follow_start(
             busy: false,
           });
           let _ = child.kill();
+          if !stop_w.load(Ordering::SeqCst) {
+            emit_follow_interrupted();
+          }
           return;
         }
       };
@@ -1889,6 +1951,9 @@ pub async fn lyric_follow_start(
             busy: false,
           });
           let _ = child.kill();
+          if !stop_w.load(Ordering::SeqCst) {
+            emit_follow_interrupted();
+          }
           return;
         }
       };
@@ -1943,6 +2008,9 @@ pub async fn lyric_follow_start(
           busy: false,
         });
         let _ = child.kill();
+        if !stop_w.load(Ordering::SeqCst) {
+          emit_follow_interrupted();
+        }
         return;
       }
 
@@ -2013,6 +2081,9 @@ pub async fn lyric_follow_start(
               });
               let _ = child_in.write_all(b"STOP");
               let _ = child.kill();
+              if !stop_w.load(Ordering::SeqCst) {
+                emit_follow_interrupted();
+              }
               return;
             }
           }
@@ -2029,6 +2100,9 @@ pub async fn lyric_follow_start(
               busy: false,
             });
             let _ = child.kill();
+            if !stop_w.load(Ordering::SeqCst) {
+              emit_follow_interrupted();
+            }
             return;
           }
         }
@@ -2046,6 +2120,9 @@ pub async fn lyric_follow_start(
         });
         let _ = child_in.write_all(b"STOP");
         let _ = child.kill();
+        if !stop_w.load(Ordering::SeqCst) {
+          emit_follow_interrupted();
+        }
         return;
       }
 
@@ -2060,6 +2137,7 @@ pub async fn lyric_follow_start(
         busy: true,
       });
 
+      let mut write_fail: u32 = 0;
       while !stop_w.load(Ordering::SeqCst) {
         while let Ok(v) = asr_rx.try_recv() {
           let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("");
@@ -2127,17 +2205,23 @@ pub async fn lyric_follow_start(
               });
             }
             if let Err(e) = write_audio_frame(&mut child_in, &vocal) {
-              emit(FollowEvent {
-                kind: "error".into(),
-                message: format!("向 ASR 写音频失败: {e}"),
-                text: None,
-                index: Some(engine.curr),
-                preview: engine.armed,
-                rms_db: None,
-                percent: None,
-                busy: false,
-              });
-              break;
+              write_fail = write_fail.saturating_add(1);
+              // 单次写失败（瞬时抖动）不拆会话：连续失败（sidecar 已死）才上报中断
+              if write_fail >= 80 {
+                emit(FollowEvent {
+                  kind: "error".into(),
+                  message: format!("向 ASR 写音频连续失败: {e}"),
+                  text: None,
+                  index: Some(engine.curr),
+                  preview: engine.armed,
+                  rms_db: None,
+                  percent: None,
+                  busy: false,
+                });
+                break;
+              }
+            } else {
+              write_fail = 0;
             }
           }
           Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2150,16 +2234,21 @@ pub async fn lyric_follow_start(
       drop(child_in);
       let _ = child.kill();
       let _ = child.wait();
-      emit(FollowEvent {
-        kind: "stop".into(),
-        message: "语音跟词已停止".into(),
-        text: None,
-        index: None,
-        preview: None,
-        rms_db: None,
-        percent: None,
-        busy: false,
-      });
+      // 用户停止 → 正常收尾；否则（sidecar 死亡等）按中断上报，前端会自动续接一次
+      if stop_w.load(Ordering::SeqCst) {
+        emit(FollowEvent {
+          kind: "stop".into(),
+          message: "语音跟词已停止".into(),
+          text: None,
+          index: None,
+          preview: None,
+          rms_db: None,
+          percent: None,
+          busy: false,
+        });
+      } else {
+        emit_follow_interrupted();
+      }
     })
     .map_err(|e| e.to_string())?;
 
@@ -2190,6 +2279,7 @@ pub async fn lyric_follow_start(
           percent: None,
           busy: false,
         });
+        stop_c.store(true, Ordering::SeqCst); // 让 worker 一并退出，别留下僵尸会话
         return;
       };
       let device_name = device
@@ -2206,6 +2296,7 @@ pub async fn lyric_follow_start(
           percent: None,
           busy: false,
         });
+        stop_c.store(true, Ordering::SeqCst);
         return;
       };
       let sample_format = config.sample_format();
@@ -2233,7 +2324,7 @@ pub async fn lyric_follow_start(
       });
 
       let err_fn = |e| eprintln!("lyric mic error: {e}");
-      let make = |tx: Sender<WorkerMsg>, stop: Arc<AtomicBool>| {
+      let make = |tx: mpsc::SyncSender<WorkerMsg>, stop: Arc<AtomicBool>| {
         move |data: &[f32]| {
           if stop.load(Ordering::SeqCst) {
             return;
@@ -2245,7 +2336,8 @@ pub async fn lyric_follow_start(
             let r16 = resample_linear(&rmono, sr, TARGET_SR);
             rms_db(&r16)
           });
-          let _ = tx.send(WorkerMsg::Audio {
+          // 满则丢帧：sidecar 卡死时保住内存，实时音频丢帧可接受
+          let _ = tx.try_send(WorkerMsg::Audio {
             vocal: resampled,
             ref_db,
           });
@@ -2297,6 +2389,7 @@ pub async fn lyric_follow_start(
             percent: None,
             busy: false,
           });
+          stop_c.store(true, Ordering::SeqCst);
           return;
         }
       };
@@ -2314,6 +2407,7 @@ pub async fn lyric_follow_start(
               percent: None,
               busy: false,
             });
+            stop_c.store(true, Ordering::SeqCst);
             return;
           }
           while !stop_c.load(Ordering::SeqCst) {
@@ -2332,6 +2426,7 @@ pub async fn lyric_follow_start(
             percent: None,
             busy: false,
           });
+          stop_c.store(true, Ordering::SeqCst);
         }
       }
     })
@@ -2344,7 +2439,7 @@ pub async fn lyric_follow_start(
 pub fn lyric_follow_stop(h: State<'_, LyricFollowHandle>) -> Result<(), String> {
   if let Some(sess) = h.session.lock().take() {
     sess.stop.store(true, Ordering::SeqCst);
-    let _ = sess.tx.send(WorkerMsg::Stop);
+    send_ctrl(&sess.tx, WorkerMsg::Stop);
   }
   Ok(())
 }
@@ -2352,7 +2447,7 @@ pub fn lyric_follow_stop(h: State<'_, LyricFollowHandle>) -> Result<(), String> 
 #[tauri::command]
 pub fn lyric_follow_sync(h: State<'_, LyricFollowHandle>, index: usize) -> Result<(), String> {
   if let Some(sess) = h.session.lock().as_ref() {
-    let _ = sess.tx.send(WorkerMsg::Sync(index));
+    send_ctrl(&sess.tx, WorkerMsg::Sync(index));
   }
   Ok(())
 }
@@ -2390,11 +2485,12 @@ pub async fn dictation_start(
 
   if let Some(sess) = h.session.lock().take() {
     sess.stop.store(true, Ordering::SeqCst);
-    let _ = sess.tx.send(WorkerMsg::Stop);
+    send_ctrl(&sess.tx, WorkerMsg::Stop);
   }
 
   let stop = Arc::new(AtomicBool::new(false));
-  let (tx, rx) = mpsc::channel::<WorkerMsg>();
+  // 有界队列：sidecar 卡死时采集回调丢新帧而不是让内存无限堆积
+  let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1024);
   *h.session.lock() = Some(FollowSession {
     stop: Arc::clone(&stop),
     tx: tx.clone(),
@@ -2406,6 +2502,8 @@ pub async fn dictation_start(
   thread::Builder::new()
     .name("dictation-asr".into())
     .spawn(move || {
+      // 任何形式的退出都置 stop：采集线程退出并释放输入流
+      let _stop_guard = StopOnDrop(Arc::clone(&stop_w));
       let mut cmd = Command::new(&sidecar_path);
       cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2870,6 +2968,7 @@ pub async fn dictation_start(
           percent: None,
           busy: false,
         });
+        stop_c.store(true, Ordering::SeqCst); // 让 worker 一并退出，别留下僵尸会话
         return;
       };
       let device_name = device.name().unwrap_or_else(|_| "默认输入".into());
@@ -2884,6 +2983,7 @@ pub async fn dictation_start(
           percent: None,
           busy: false,
         });
+        stop_c.store(true, Ordering::SeqCst);
         return;
       };
       let sample_format = config.sample_format();
@@ -2904,14 +3004,15 @@ pub async fn dictation_start(
       });
 
       let err_fn = |e| eprintln!("dictation mic error: {e}");
-      let make = |tx: Sender<WorkerMsg>, stop: Arc<AtomicBool>| {
+      let make = |tx: mpsc::SyncSender<WorkerMsg>, stop: Arc<AtomicBool>| {
         move |data: &[f32]| {
           if stop.load(Ordering::SeqCst) {
             return;
           }
           let mono = extract_mono(data, channels, ch_i);
           let resampled = resample_linear(&mono, sr, TARGET_SR);
-          let _ = tx.send(WorkerMsg::Audio {
+          // 满则丢帧：sidecar 卡死时保住内存，实时音频丢帧可接受
+          let _ = tx.try_send(WorkerMsg::Audio {
             vocal: resampled,
             ref_db: None,
           });
@@ -2963,6 +3064,7 @@ pub async fn dictation_start(
             percent: None,
             busy: false,
           });
+          stop_c.store(true, Ordering::SeqCst);
           return;
         }
       };
@@ -2980,6 +3082,7 @@ pub async fn dictation_start(
               percent: None,
               busy: false,
             });
+            stop_c.store(true, Ordering::SeqCst);
             return;
           }
           while !stop_c.load(Ordering::SeqCst) {
@@ -2998,6 +3101,7 @@ pub async fn dictation_start(
             percent: None,
             busy: false,
           });
+          stop_c.store(true, Ordering::SeqCst);
         }
       }
     })

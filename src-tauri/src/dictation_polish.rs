@@ -135,7 +135,14 @@ pub fn load_hotwords(app: &AppHandle) -> Vec<(String, String)> {
     .collect();
   if let Ok(path) = hotwords_path(app) {
     if path.is_file() {
-      if let Ok(raw) = fs::read_to_string(&path) {
+      // 记事本常把 JSON 存成 ANSI/GBK：UTF-8 失败时按 GBK 解码，别静默丢掉自定义热词
+      if let Some(raw) = fs::read(&path).ok().and_then(|bytes| {
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+          Some(s.to_string())
+        } else {
+          Some(encoding_rs::GBK.decode(&bytes).0.into_owned())
+        }
+      }) {
         // 支持 [["错","正"], ...] 或 [{"wrong":"","right":""}, ...]
         if let Ok(arr) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
           for (w, r) in arr {

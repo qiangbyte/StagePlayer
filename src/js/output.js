@@ -13,26 +13,52 @@ let ctrlTimer = null;
 let isFs = false;
 let closing = false;
 
-window.addEventListener('DOMContentLoaded', async () => {
-  renderOutput(stage(), { kind: 'clear' });
-  applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
+// 全局兜底：输出窗口没有告警 UI，渲染 / 脚本异常时大屏保持现状，
+// 只把原因通知主控弹 toast（限频，避免逐帧报错刷屏）
+let lastErrNotify = 0;
+function reportError(where, err) {
+  console.error(`[输出窗口] ${where}:`, err);
+  const now = Date.now();
+  if (now - lastErrNotify < 10000) return;
+  lastErrNotify = now;
+  const msg = String(err?.message || err || '未知错误');
+  emit('output:error', { where, message: msg }).catch(() => {});
+}
+window.addEventListener('error', (e) => reportError('脚本错误', e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => reportError('异步错误', e.reason));
 
-  await listen(OUTPUT_EVENT, (e) => {
+window.addEventListener('DOMContentLoaded', async () => {
+  try {
+    renderOutput(stage(), { kind: 'clear' });
+    applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
+  } catch (err) { reportError('初始化渲染', err); }
+
+  // 各事件独立注册：一个失败不影响其余，输出不至于彻底收不到推送
+  const reg = async (event, handler) => {
+    try { await listen(event, handler); } catch (err) { reportError(`注册事件 ${event}`, err); }
+  };
+  await reg(OUTPUT_EVENT, (e) => {
     if (frozen) return;
-    renderOutput(stage(), e.payload);
+    try {
+      renderOutput(stage(), e.payload);
+    } catch (err) {
+      // 渲染失败：大屏保持已显示的内容，不再做 fit / 视频回报，通知主控排查
+      reportError(`渲染 ${e.payload?.kind || '?'} 内容`, err);
+      return;
+    }
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
     if (e.payload?.kind === 'video') {
       reportVideoTime(stage(), e.payload.path, (rep) => emit(VIDEO_TIME_EVENT, rep).catch(() => {}));
     }
   });
-  await listen('output:config', (e) => {
+  await reg('output:config', (e) => {
     if (e.payload?.fitMode) applyFitMode(stage(), e.payload.fitMode);
   });
-  await listen('output:freeze', (e) => {
+  await reg('output:freeze', (e) => {
     frozen = !!e.payload?.frozen;
-    document.getElementById('output-freeze-badge').classList.toggle('show', frozen);
+    document.getElementById('output-freeze-badge')?.classList.toggle('show', frozen);
   });
-  await listen(VIDEO_CTRL_EVENT, (e) => {
+  await reg(VIDEO_CTRL_EVENT, (e) => {
     if (frozen) return;
     controlVideo(e.payload.action, e.payload.value);
   });

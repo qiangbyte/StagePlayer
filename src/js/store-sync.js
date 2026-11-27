@@ -92,8 +92,9 @@ export function flushStore() {
 
 /**
  * 启动时调用一次：
- * - 有未落盘的本地改动（上次异常退出）→ 本地为准，立即落盘
- * - 存档比本地新（换了安装方式 / WebView 数据被清）→ 用存档恢复本地；被覆盖的本地数据先备份
+ * - 有未落盘的本地改动（上次异常退出）→ 本地为准，立即落盘（旧存档先备份）
+ * - 存档比本地新（换了安装方式 / WebView 数据被清）→ 用存档恢复本地；恢复前先备份本机数据，
+ *   备份失败则中止覆盖、保留本机数据
  * - 本地有旧版数据、从未同步过 → 迁移到存档（存档原有内容先备份），不删除任何旧数据
  */
 export async function hydrateFromFile() {
@@ -122,23 +123,37 @@ export async function hydrateFromFile() {
 
   if (action === 'restore') {
     const local = snapshotData();
+    let backupOk = true;
     if (Object.keys(local).length) {
       const json = `{"version":${VERSION},"savedAt":${localAt || Date.now()},"data":${JSON.stringify(local)}}`;
-      await invoke('store_backup', { json, tag: 'local' }).catch(() => {});
-    }
-    for (const [k, v] of Object.entries(file.data)) {
-      if (isDataKey(k) && typeof v === 'string') {
-        try { localStorage.setItem(k, v); } catch (err) { console.warn('[store] 恢复失败', k, err); }
+      try {
+        await invoke('store_backup', { json, tag: 'local' });
+      } catch (err) {
+        // 备份失败就别覆盖：静默顶掉本机数据可能让较新的改动无提示丢失
+        backupOk = false;
+        console.warn('[store] 恢复前备份本机数据失败，中止覆盖', err);
+        toast('恢复存档前备份本机数据失败，已保留本机数据继续使用：' + err, 8000);
       }
     }
-    localStorage.setItem(SAVED_AT, String(fileAt));
-    lastSaved = JSON.stringify(snapshotData());
+    if (backupOk) {
+      for (const [k, v] of Object.entries(file.data)) {
+        if (isDataKey(k) && typeof v === 'string') {
+          try { localStorage.setItem(k, v); } catch (err) { console.warn('[store] 恢复失败', k, err); }
+        }
+      }
+      localStorage.setItem(SAVED_AT, String(fileAt));
+      lastSaved = JSON.stringify(snapshotData());
+    } else {
+      // 保留本机数据继续生效；落盘前强制把将被覆盖的存档再备份一份
+      action = 'local';
+    }
   } else if (action === 'none' && file?.data) {
     lastSaved = JSON.stringify(snapshotData());
   }
 
   setLsWriteHook(markDirty);
-  if (action === 'migrate' || action === 'local') await saveNow({ backup: action === 'migrate' });
+  // migrate / local 都会覆盖旧存档：一律先把旧存档备份（快速重启场景也不例外）
+  if (action === 'migrate' || action === 'local') await saveNow({ backup: true });
 
   // 关窗 / 切到后台时尽量落盘（主要依赖 800ms 防抖，这里兜底）
   const flush = () => { if (timer || localStorage.getItem(DIRTY)) saveNow(); };

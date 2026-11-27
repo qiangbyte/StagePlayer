@@ -53,25 +53,30 @@ fn file_label(path: &str) -> String {
     .to_string()
 }
 
-/// 加速策略：Windows 优先 DirectML(GPU)；拉满 CPU 线程；跳过常未安装的 CUDA 探测
+/// 加速策略：Windows 优先 DirectML(GPU)；拉满 CPU 线程；跳过常未安装的 CUDA 探测。
+/// 只执行一次：Windows 上多线程并发 set_var 可能破坏进程环境块（abort），
+/// 而 setup 主线程与分离的 blocking 线程都会调用这里
 fn configure_stem_accel() {
-  // 只在用户未手动指定时设置，避免覆盖调试环境
-  if std::env::var_os("STEMMER_EP_DISABLE").is_none() {
-    // CUDA 未装时探测很慢；禁用后默认顺序变为 DirectML → OneDNN → XNNPACK → CPU
-    #[cfg(target_os = "windows")]
-    std::env::set_var("STEMMER_EP_DISABLE", "cuda");
-  }
-  if std::env::var_os("STEMMER_ORT_INTRA_THREADS").is_none() {
-    if let Ok(n) = std::thread::available_parallelism() {
-      // 留 1 核给 UI/音频，其余给推理
-      let threads = n.get().saturating_sub(1).max(2);
-      std::env::set_var("STEMMER_ORT_INTRA_THREADS", threads.to_string());
+  static ACCEL_ONCE: std::sync::Once = std::sync::Once::new();
+  ACCEL_ONCE.call_once(|| {
+    // 只在用户未手动指定时设置，避免覆盖调试环境
+    if std::env::var_os("STEMMER_EP_DISABLE").is_none() {
+      // CUDA 未装时探测很慢；禁用后默认顺序变为 DirectML → OneDNN → XNNPACK → CPU
+      #[cfg(target_os = "windows")]
+      std::env::set_var("STEMMER_EP_DISABLE", "cuda");
     }
-  }
-  // 若上次 GPU 探测失败被缓存，允许再试
-  if std::env::var_os("STEMMER_EP_CACHE_BYPASS").is_none() {
-    std::env::set_var("STEMMER_EP_CACHE_BYPASS", "1");
-  }
+    if std::env::var_os("STEMMER_ORT_INTRA_THREADS").is_none() {
+      if let Ok(n) = std::thread::available_parallelism() {
+        // 留 1 核给 UI/音频，其余给推理
+        let threads = n.get().saturating_sub(1).max(2);
+        std::env::set_var("STEMMER_ORT_INTRA_THREADS", threads.to_string());
+      }
+    }
+    // 若上次 GPU 探测失败被缓存，允许再试
+    if std::env::var_os("STEMMER_EP_CACHE_BYPASS").is_none() {
+      std::env::set_var("STEMMER_EP_CACHE_BYPASS", "1");
+    }
+  });
 }
 
 /// 在 App setup 时调用一次：把分离进度桥到前端事件
@@ -750,7 +755,8 @@ fn mix_stems_to_wav(drums: &Path, bass: &Path, other: &Path, out: &Path) -> Resu
           .collect::<Result<_, _>>()
           .map_err(|e| e.to_string())?;
         let n = sd.len().min(sb.len()).min(so.len());
-        let max_a = (1i64 << (spec.bits_per_sample.min(31) - 1)) as f32;
+        // 位深按 1 起步：0 会在 debug 构建下溢 panic、release 下移位行为未定义
+        let max_a = (1i64 << (spec.bits_per_sample.min(31).max(1) - 1)) as f32;
         for i in 0..n {
           let v = (sd[i] as f32 + sb[i] as f32 + so[i] as f32) / max_a;
           let o = (v * 0.92 * max_a).clamp(-max_a, max_a - 1.0) as i32;

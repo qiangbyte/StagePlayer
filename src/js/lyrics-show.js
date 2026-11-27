@@ -53,6 +53,8 @@ let autoManualHoldUntil = 0;
 let autoAsrMode = false; // true = 正在用麦克风 ASR 跟词
 let autoAsrText = '';
 let autoFollowUnlisten = null;
+/** 会话中断自动续接的机会：每次用户开启跟词时重置，续接一次后不再自动重试 */
+let autoResumeTried = false;
 /** off | open | wait | live | hear */
 let autoMicState = 'off';
 let autoMicName = '';
@@ -463,6 +465,12 @@ async function startAsrFollow() {
       paintAutoUi();
     }
     if (p.kind === 'error') {
+      if (/尝试续接/.test(p.message || '')) {
+        // 会话中断，即将自动续接：只更新状态条，不急着退回时间轴
+        const timer = $('lshow-auto-timer');
+        if (timer) timer.textContent = '续接跟词…';
+        return;
+      }
       toast('语音跟词：' + (p.message || '失败') + '，已改用时间轴');
       autoAsrMode = false;
       autoMicState = 'off';
@@ -471,6 +479,21 @@ async function startAsrFollow() {
       autoRaf = requestAnimationFrame(autoTick);
     }
     if (p.kind === 'stop') {
+      // sidecar 意外死亡等会话中断：自动续接一次（与讲话记录听写的 unexpected 约定一致）
+      if (p.message === 'unexpected' && autoPlay && !autoResumeTried) {
+        autoResumeTried = true;
+        startAsrFollow()
+          .then(() => paintAutoUi())
+          .catch((err) => {
+            toast('语音跟词中断：' + (err?.message || err) + '，已改用时间轴');
+            autoAsrMode = false;
+            autoMicState = 'off';
+            autoRmsDb = null;
+            paintAutoUi();
+            autoRaf = requestAnimationFrame(autoTick);
+          });
+        return;
+      }
       autoAsrMode = false;
       autoMicState = 'off';
       paintAutoUi();
@@ -509,11 +532,14 @@ async function setAutoPlay(on, { toastOn = true } = {}) {
       return;
     }
     resetAutoClock();
+    autoResumeTried = false; // 用户重新开启：恢复一次自动续接的机会
     if (!isLive()) push();
     try {
       await startAsrFollow();
       if (toastOn) toast('已开启语音跟词：看下方电平，有跳动才算干声接入');
     } catch (err) {
+      // 注册过的跟词事件监听要拆掉，否则迟到的 jump/armed 事件还会驱动翻页
+      await stopAsrFollow();
       autoAsrMode = false;
       autoMicState = 'off';
       autoRaf = requestAnimationFrame(autoTick);

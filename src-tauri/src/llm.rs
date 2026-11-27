@@ -340,9 +340,11 @@ fn view_of(s: &Stored) -> AiSettingsView {
 }
 
 fn valid_model(m: &str) -> bool {
-  // 允许 Ollama 的 qwen2.5:3b，以及 LM Studio 的 qwen/qwen3.6-27b、variant@quant
+  // 允许 Ollama 的 qwen2.5:3b，以及 LM Studio 的 qwen/qwen3.6-27b、variant@quant；
+  // ".." 只出现在路径穿越里，模型 id 用不到（测试有覆盖）
   !m.is_empty()
     && m.len() <= 96
+    && !m.contains("..")
     && m
       .chars()
       .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))

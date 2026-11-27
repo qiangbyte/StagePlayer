@@ -51,7 +51,11 @@ pub async fn pick_save_path(
     builder.save_file(move |f| {
         let _ = tx.send(f);
     });
-    let picked = rx.recv().map_err(|e| e.to_string())?;
+    // 对话框可以合法开很久（用户慢慢浏览目录），给足 10 分钟；
+    // 回调因插件 / 窗口异常不触发时不至于永久占住 async worker
+    let picked = rx
+        .recv_timeout(std::time::Duration::from_secs(600))
+        .map_err(|_| "保存对话框超时关闭".to_string())?;
     let picked = picked.map(|f| f.to_string());
     if let Some(p) = &picked {
         approved.approve(PathBuf::from(p));
@@ -110,7 +114,12 @@ pub async fn read_show_file(path: String) -> Result<String, String> {
         if len > 50 * 1024 * 1024 {
             return Err("文件过大".into());
         }
-        std::fs::read_to_string(p).map_err(|e| format!("读取失败: {e}"))
+        let bytes = std::fs::read(p).map_err(|e| format!("读取失败: {e}"))?;
+        match std::str::from_utf8(&bytes) {
+            Ok(s) => Ok(s.to_string()),
+            // 记事本存成 ANSI/GBK 的节目单也能导入（与文稿导入同款回退）
+            Err(_) => Ok(encoding_rs::GBK.decode(&bytes).0.into_owned()),
+        }
     })
     .await
     .map_err(|e| e.to_string())?

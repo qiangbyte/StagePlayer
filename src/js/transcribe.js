@@ -206,8 +206,17 @@ function loadRecords() {
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
+let persistWarned = false;
 function persist() {
-  lsSet(KEY, records);
+  // 写入失败（配额满 / 存储被禁用）时记录只在内存里，退出就没了，必须让用户知道
+  if (!lsSet(KEY, records)) {
+    if (!persistWarned) {
+      persistWarned = true;
+      toast('转写记录写不进本地存储（配额可能已满）：退出程序后这次的记录会丢失，请导出保存', 9000);
+    }
+  } else {
+    persistWarned = false;
+  }
 }
 
 function schedulePersist() {
@@ -1714,6 +1723,9 @@ async function summarize(addVendor = '') {
     setSummary(full);
     ok = true;
     toast(addVendor ? `${label} 的总结已加入，可点「放大」并排对比` : '总结完成');
+    // 正常情况下后端随后会发 sp-summary done 事件收尾；万一事件没到
+    // （监听注册失败等），这里兜底结束进度条，别让它永远空转。fbEnd 幂等
+    setTimeout(() => { if (fb.active) fbEnd('done', '完成'); }, 3000);
   } catch (err) {
     const msg = String(err?.message || err);
     if (msg !== '已取消') toast('总结失败：' + msg, 9000);

@@ -551,7 +551,7 @@ pub async fn spl_list_inputs() -> Result<Vec<SplInputDevice>, String> {
 }
 
 #[tauri::command]
-pub fn spl_start(
+pub async fn spl_start(
     device_index: Option<usize>,
     channel: Option<u16>,
     h: State<'_, SplHandle>,
@@ -565,19 +565,29 @@ pub fn spl_start(
             reply: reply_tx,
         })
         .map_err(|_| "spl 引擎未运行".to_string())?;
+  // 打开输入流可能很慢（USB 声卡枚举 / 独占模式冲突）：到 blocking 线程里等，
+  // 不能在主线程 recv_timeout 卡住所有窗口事件和渲染
+  tauri::async_runtime::spawn_blocking(move || {
     reply_rx
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "启动超时".to_string())?
+      .recv_timeout(Duration::from_secs(5))
+      .map_err(|_| "启动超时".to_string())
+  })
+  .await
+  .map_err(|e| e.to_string())??
 }
 
 #[tauri::command]
-pub fn spl_stop(h: State<'_, SplHandle>) -> Result<(), String> {
+pub async fn spl_stop(h: State<'_, SplHandle>) -> Result<(), String> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     h.tx.lock()
         .map_err(|_| "spl lock".to_string())?
         .send(SplCmd::Stop { reply: reply_tx })
         .map_err(|_| "spl 引擎未运行".to_string())?;
-    let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -2,7 +2,7 @@ use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use serde::Serialize;
 use std::fs::File;
 use std::io::BufReader;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -295,25 +295,40 @@ enum AudioCmd {
 /// 音频控制句柄（管理到 Tauri 全局状态）
 pub struct AudioHandle {
     tx: Mutex<Sender<AudioCmd>>,
+    /// 用户音量（f32 bits）。音频线程 panic 重启后据此恢复音量，而不是重置回 100%
+    volume: Arc<AtomicU32>,
 }
 
 impl AudioHandle {
     pub fn new(app: AppHandle) -> Self {
         let (tx, rx) = channel();
+        let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let volume_thread = Arc::clone(&volume);
         std::thread::spawn(move || {
-            // 音频线程守护：解码/设备异常导致 panic 时重启循环，而不是让整个演出程序退出
+            // 音频线程守护：解码/设备异常导致 panic 时重启循环，而不是让整个演出程序退出。
+            // 连续 panic 按次退避（200ms → 最长 2s），避免“崩→重启→崩”固定节奏空转；
+            // 结束事件只发第一次，避免前端把每次重启都当成“放完了切下一首”
+            let mut panics: u32 = 0;
             loop {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loop(&rx, &app)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_loop(&rx, &app, &volume_thread)
+                }));
                 match r {
                     Ok(()) => break, // 通道关闭，正常退出
                     Err(_) => {
-                        let _ = app.emit("sp-audio-ended", EndedPayload { path: None });
-                        std::thread::sleep(Duration::from_millis(200));
+                        panics += 1;
+                        if panics == 1 {
+                            let _ = app.emit("sp-audio-ended", EndedPayload { path: None });
+                        }
+                        std::thread::sleep(Duration::from_millis(200 * u64::from(panics.min(10))));
                     }
                 }
             }
         });
-        AudioHandle { tx: Mutex::new(tx) }
+        AudioHandle {
+            tx: Mutex::new(tx),
+            volume,
+        }
     }
 
     /// 发送命令；锁中毒时仍取出 Sender（Sender 本身无可破坏的状态）
@@ -367,7 +382,13 @@ fn open_source(path: &str, target_sec: f64) -> Result<(Decoded, f64), String> {
     let mut decoder = Decoder::new(BufReader::new(file))
         .map_err(|_| format!("格式不支持或文件已损坏：{name}"))?;
 
-    let target = target_sec.max(0.0);
+    // 非有限值（inf/NaN）或离谱大的目标位置会让 Duration::from_secs_f64 panic，
+    // 直接把音频线程炸重启、演出中断；这里统一拦下
+    let target = if target_sec.is_finite() {
+        target_sec.max(0.0).min(86_400.0)
+    } else {
+        0.0
+    };
     let mut offset = 0.0;
     let mut need_skip = false;
     if target > 0.05 {
@@ -435,14 +456,15 @@ fn fade_out(sk: &Sink) {
 }
 
 /// 音频专用线程：持有 OutputStream（非 Send/Sync，必须驻留单线程）
-fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle) {
+fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store: &AtomicU32) {
     let mut stream: Option<OutputStream> = None;
     let mut handle: Option<OutputStreamHandle> = None;
     let mut bound_device: Option<DeviceReq> = None;
     let mut sink: Option<Sink> = None;
     let mut current_path: Option<String> = None;
     let mut vocal_flag: Option<Arc<AtomicBool>> = None;
-    let mut last_volume: f32 = 1.0;
+    // 重启时从共享状态恢复用户音量
+    let mut last_volume = f32::from_bits(vol_store.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     // 解码器预定位后，Sink 内部计时从 0 起，需加上此前缀偏移
     let mut position_offset: f64 = 0.0;
 
@@ -483,6 +505,7 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle) {
                     let (src, offset) = open_source(&path, at)?;
                     if let Some(v) = volume {
                         last_volume = v.clamp(0.0, 1.0);
+                        vol_store.store(last_volume.to_bits(), Ordering::Relaxed);
                     }
                     if let Some(old) = sink.take() {
                         fade_out(&old);
@@ -551,6 +574,7 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle) {
             }
             AudioCmd::Volume(v) => {
                 last_volume = v.clamp(0.0, 1.0);
+                vol_store.store(last_volume.to_bits(), Ordering::Relaxed);
                 // 暂停中保持 0，续播时再渐起到目标
                 if let Some(sk) = sink.as_ref() {
                     if !sk.is_paused() {
@@ -721,7 +745,12 @@ pub async fn audio_play(
         start_paused: paused.unwrap_or(false),
         reply: reply_tx,
     })?;
-    reply_rx.recv().map_err(|e| e.to_string())?
+    // recv 放到 blocking 线程：音频线程处理跳转（长曲逐采样定位可能到分钟级）时
+    // 只占用一个 blocking 线程，不把 tokio worker 一起堵住
+    tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
 }
 
 /// 运行时无缝切换消人声（不重开文件）
@@ -752,18 +781,29 @@ pub fn audio_set_volume(h: State<'_, AudioHandle>, v: f32) -> Result<(), String>
 
 #[tauri::command]
 pub async fn audio_seek(h: State<'_, AudioHandle>, t: f64) -> Result<(), String> {
+    if !t.is_finite() {
+        return Err("跳转位置无效".to_string());
+    }
+    let t = t.max(0.0).min(86_400.0); // 防 Duration::from_secs_f64 panic
     let (reply_tx, reply_rx) = channel();
     h.send(AudioCmd::Seek {
         t,
         reply: reply_tx,
     })?;
-    reply_rx.recv().map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
 }
 
-/// async：音频线程在做几十毫秒渐变 / 跳转时，查询不卡主线程
+/// async：音频线程在做几十毫秒渐变 / 跳转时，查询不卡主线程；
+/// recv 在 blocking 线程等待，不占 tokio worker
 #[tauri::command]
 pub async fn audio_state(h: State<'_, AudioHandle>) -> Result<AudioState, String> {
     let (reply_tx, reply_rx) = channel();
     h.send(AudioCmd::State { reply: reply_tx })?;
-    reply_rx.recv().map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }

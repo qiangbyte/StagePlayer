@@ -825,7 +825,8 @@ pub async fn ensure_pptx(app: AppHandle, path: String) -> Result<String, String>
 
 #[cfg(windows)]
 fn convert_ppt_with_powerpoint(src: &Path, dst: &Path) -> Result<(), String> {
-  use std::process::Command;
+  use std::process::{Command, Stdio};
+  use std::time::{Duration, Instant};
   // 路径写进临时 ps1，避免中文 / 空格在 -Command 里被拆坏
   let script_path = dst.with_extension("ps1");
   let src_s = src.to_string_lossy().replace('\'', "''");
@@ -855,7 +856,7 @@ if (-not (Test-Path -LiteralPath $dst)) {{ throw '转换后没有生成 pptx 文
 "#
   );
   fs::write(&script_path, script).map_err(|e| format!("写转换脚本失败：{e}"))?;
-  let out = Command::new("powershell")
+  let mut child = Command::new("powershell")
     .args([
       "-NoProfile",
       "-ExecutionPolicy",
@@ -863,8 +864,44 @@ if (-not (Test-Path -LiteralPath $dst)) {{ throw '转换后没有生成 pptx 文
       "-File",
       script_path.to_string_lossy().as_ref(),
     ])
-    .output()
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
     .map_err(|e| format!("无法启动 PowerShell：{e}"))?;
+  // 输出独立排空：子进程写满管道缓冲区会把自己卡死，等进程退出后再收集
+  let drain_out = spawn_pipe_drain(child.stdout.take());
+  let drain_err = spawn_pipe_drain(child.stderr.take());
+  // PowerPoint 弹修复 / 激活 / 崩溃对话框时会永不返回：限时杀掉，不能把导入永久挂住
+  const CONVERT_TIMEOUT: Duration = Duration::from_secs(120);
+  let deadline = Instant::now() + CONVERT_TIMEOUT;
+  let waited = loop {
+    match child.try_wait() {
+      Ok(Some(st)) => break Ok(Some(st)),
+      Ok(None) if Instant::now() >= deadline => {
+        let _ = child.kill();
+        let _ = child.wait();
+        break Ok(None);
+      }
+      Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+      Err(e) => break Err(e.to_string()),
+    }
+  };
+  let status = match waited {
+    Ok(Some(st)) => st,
+    Ok(None) => {
+      let _ = fs::remove_file(&script_path);
+      return Err("旧版 .ppt 转换超时（PowerPoint 可能弹出了对话框占住了转换，请处理后重试）".into());
+    }
+    Err(e) => {
+      let _ = fs::remove_file(&script_path);
+      return Err(format!("等待 PowerPoint 转换失败：{e}"));
+    }
+  };
+  let out = std::process::Output {
+    status,
+    stdout: drain_out.join().unwrap_or_default(),
+    stderr: drain_err.join().unwrap_or_default(),
+  };
   let _ = fs::remove_file(&script_path);
   if !out.status.success() {
     let err = String::from_utf8_lossy(&out.stderr);
@@ -886,6 +923,20 @@ if (-not (Test-Path -LiteralPath $dst)) {{ throw '转换后没有生成 pptx 文
     return Err("转换后没有生成 pptx 文件".into());
   }
   Ok(())
+}
+
+/// 排空子进程管道（避免写满缓冲区把子进程卡死）；进程退出（含 kill）后自然结束
+#[cfg(windows)]
+fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(
+  pipe: Option<R>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+  std::thread::spawn(move || {
+    let mut buf = Vec::new();
+    if let Some(mut p) = pipe {
+      let _ = p.read_to_end(&mut buf);
+    }
+    buf
+  })
 }
 
 #[cfg(test)]

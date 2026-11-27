@@ -1143,8 +1143,11 @@ function loadFile(path, autoplay = true, opts = {}) {
   const skipList = opts.skipList ?? stay;
   // stay（节目单叠播）默认不推音频卡，避免盖掉 PPT/经文画面
   const pushOutput = opts.pushOutput ?? (!stay && !!$('audio-auto-push')?.checked);
-  // 按下播放那一刻的输出世代：出声要等 IPC，期间按了黑屏/切走则标题卡不再推送
+  // 按下播放那一刻的输出世代：出声要等 IPC，期间按了黑屏/切走则标题卡不再推送。
+  // 用完立即清零：残留的旧世代会让之后手动点歌的推送全部被世代校验静默丢弃
+  // （症状：放了歌、大屏没有标题卡也没有歌词滚动）
   const outSeq = pendingOutputSeq ?? currentOutputSeq();
+  pendingOutputSeq = null;
   // 新歌打不开时用来回到原来那首（后端会让它继续放）
   const prev = { currentPath, playPath, playSource, currentName, selectedSongPath };
 
@@ -1423,7 +1426,7 @@ function syncLyricsOutput() {
   const dur = waveDur || +($('audio-meta')?.duration) || 0;
   const active = activeLyricIndex(cur.lines, pos, cur.timed !== false, dur);
   if (active === (cur.active | 0)) return;
-  pushToOutput({ ...cur, active }, pendingOutputSeq);
+  pushToOutput({ ...cur, active }, pendingOutputSeq ?? currentOutputSeq());
 }
 
 async function buildWave(path, token = waveBuildToken) {

@@ -173,6 +173,11 @@ function thumbTargetWidth() {
 
 async function selectDoc(i) {
   if (i < 0 || i >= docs.length) return;
+  // 换文档时释放上一份的缩略图 dataURL：每页几百 KB，十几本大 PDF 点开一圈
+  // 会累积到数百 MB。缩略图可由 renderThumbsLazy 按需重渲，切回来自动补上
+  docs.forEach((d, di) => {
+    if (di !== i && d?.thumbs) d.thumbs = null;
+  });
   currentDoc = i;
   currentPage = -1;
   renderDocs();
@@ -202,6 +207,7 @@ async function renderThumbsLazy(d) {
   const tw = thumbTargetWidth();
   for (let n = 1; n <= d.numPages; n++) {
     if (docs[currentDoc] !== d) return;
+    if (!d.thumbs) return; // 切文档时缩略图被释放：本轮作废，切回来再渲
     if (d.thumbs[n - 1]) continue;
     try {
       const page = await d.pdfDoc.getPage(n);

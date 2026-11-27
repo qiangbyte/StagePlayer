@@ -49,6 +49,20 @@ fn portable_dir() -> Option<PathBuf> {
 }
 
 /// 从 AppData 迁到安装目录 data/（只在目标还没有有效 store 时）
+/// 原子写入：先写同目录 .tmp 并 fsync，再 rename 覆盖目标。
+/// sync_all 把断电丢失窗口从「整个自动备份周期」缩到「最后一笔」；
+/// 同卷 rename 是目录项级替换，进程崩溃不会留下半截的目标文件
+fn atomic_write(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(tmp).map_err(|e| format!("写入失败: {e}"))?;
+        f.write_all(bytes).map_err(|e| format!("写入失败: {e}"))?;
+        f.sync_all().map_err(|e| format!("写入失败: {e}"))?;
+    }
+    std::fs::rename(tmp, target).map_err(|e| format!("写入失败: {e}"))?;
+    Ok(())
+}
+
 fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
     let dest_store = dest.join(STORE_FILE);
     if dest_store.is_file() {
@@ -68,9 +82,7 @@ fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
     if let Ok(bytes) = std::fs::read(&src_store) {
         if is_valid(&String::from_utf8_lossy(&bytes)) {
             let tmp = dest.join(format!("{STORE_FILE}.tmp"));
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &dest_store);
-            }
+            let _ = atomic_write(&tmp, &dest_store, &bytes);
         }
     }
     // 顺带把 backups 拷一份（不覆盖已有）
@@ -155,6 +167,8 @@ fn try_load_from(dir: &Path) -> Option<String> {
 pub async fn store_load(app: tauri::AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = data_dir(&app)?;
+        // 清掉上次崩溃残留的 tmp（无害，但别让它一直躺着）
+        let _ = std::fs::remove_file(dir.join(format!("{STORE_FILE}.tmp")));
         if let Some(s) = try_load_from(&dir) {
             return Ok(Some(s));
         }
@@ -164,9 +178,7 @@ pub async fn store_load(app: tauri::AppHandle) -> Result<Option<String>, String>
                 if let Some(s) = try_load_from(&ad) {
                     // 写回安装目录，下次直接用
                     let tmp = dir.join(format!("{STORE_FILE}.tmp"));
-                    if std::fs::write(&tmp, s.as_bytes()).is_ok() {
-                        let _ = std::fs::rename(&tmp, dir.join(STORE_FILE));
-                    }
+                    let _ = atomic_write(&tmp, &dir.join(STORE_FILE), s.as_bytes());
                     return Ok(Some(s));
                 }
             }
@@ -196,8 +208,7 @@ pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool
             }
         }
         let tmp = dir.join(format!("{STORE_FILE}.tmp"));
-        std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入失败: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("写入失败: {e}"))?;
+        atomic_write(&tmp, &path, json.as_bytes())?;
         Ok(())
     })
     .await

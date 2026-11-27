@@ -480,6 +480,9 @@ export function updateLyricShowInPlace(stage, p) {
   return true;
 }
 
+/** 当前歌词投屏的 ResizeObserver：全量重建时主动断开上一次的，否则泄漏（见下） */
+let activeLshowRO = null;
+
 export function renderLyricShowInto(stage, p, opts = {}) {
   const bg = p.bg || defaultLshowBg();
   const st = p.style || {};
@@ -507,14 +510,24 @@ export function renderLyricShowInto(stage, p, opts = {}) {
     paint(wrap, wrap._lshow, false);
     requestAnimationFrame(() => { delete track.dataset.instant; });
   });
-  // 窗口尺寸变化（拖到投影 / 全屏）后重新居中
+  // 窗口尺寸变化（拖到投影 / 全屏）后重新居中。
+  // 全量重建会把旧 wrap 移出 DOM：detached 节点尺寸不会再变，RO 的自清理回调
+  // 永远不触发，会强引用整棵旧歌词树（track/canvas）直至页面卸载——渲染前主动断开
+  if (activeLshowRO) {
+    try { activeLshowRO.disconnect(); } catch { /* ignore */ }
+  }
   const ro = new ResizeObserver(() => {
-    if (!wrap.isConnected) { ro.disconnect(); return; }
+    if (!wrap.isConnected) {
+      ro.disconnect();
+      if (activeLshowRO === ro) activeLshowRO = null;
+      return;
+    }
     paint(wrap, wrap._lshow);
     refitStanza(wrap);
     redrawStaticBg(wrap);
   });
   ro.observe(wrap);
+  activeLshowRO = ro;
   // 字体加载完字宽会变，整段排版重新量一次
   document.fonts?.ready.then(() => { if (wrap.isConnected) refitStanza(wrap); });
 }

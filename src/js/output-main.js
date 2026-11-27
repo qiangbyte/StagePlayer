@@ -39,6 +39,13 @@ listen(VIDEO_TIME_EVENT, (e) => {
   document.dispatchEvent(new CustomEvent('sp:output-video-time', { detail: lastVideoReport }));
 }).catch(() => {});
 
+// 输出窗口渲染 / 脚本异常的全局兜底（output.js 上报）：主控必须能感知大屏出了问题
+listen('output:error', (e) => {
+  const where = e.payload?.where || '';
+  const msg = e.payload?.message || '未知错误';
+  toast(`大屏异常（${where}）：${msg}，画面可能停留在出错前`, 7000);
+}).catch(() => {});
+
 /** 输出窗口正在放的视频进度（无回报 / 已换内容时为 null） */
 export function getOutputVideoReport() {
   if (!lastVideoReport || current.kind !== 'video' || lastVideoReport.path !== current.path) return null;
@@ -62,12 +69,21 @@ export function isOutputFrozen() {
   return frozen;
 }
 
+/** 解冻 / 重同步前把视频 payload 对到输出窗口的实际进度：
+ * 冻结期间大屏视频仍在播，直接重发原始 payload 会回跳到当初推送的时刻重播 */
+function liveVideoPayload() {
+  if (current.kind !== 'video') return current;
+  const rep = getOutputVideoReport();
+  if (!rep || !(rep.t > 0)) return current;
+  return { ...current, startAt: rep.t, autoplay: !(rep.paused || rep.ended) };
+}
+
 export function setOutputFrozen(v) {
   frozen = !!v;
   emit('output:freeze', { frozen });
   // 解冻时把主控当前画面重新推给输出窗口
   if (!frozen) {
-    emit(OUTPUT_EVENT, current);
+    emit(OUTPUT_EVENT, liveVideoPayload());
   }
 }
 
@@ -116,7 +132,7 @@ export function pushToOutput(payload, seq) {
 
 /** 强制把当前内容同步到输出窗口（打开窗口后调用） */
 export function resyncOutput() {
-  emit(OUTPUT_EVENT, current);
+  emit(OUTPUT_EVENT, liveVideoPayload());
   emit('output:config', { fitMode: fitMode() });
   emit('output:freeze', { frozen });
 }
