@@ -1,25 +1,73 @@
 // 手机远程控制的主控侧：接收 remote.rs 转发的演出动作（remote:cmd），
-// 并把状态（黑屏 / 当前模块 / 输出内容类型）回推给手机。按键类指令走
-// output:key 重放链（main.js），这里只管动作直调与状态回推。
+// 并把「正在放什么」状态回推给手机（黑屏 / 当前节目条 / 输出内容细节）。
+// 状态推送以事件驱动为主（output:set / 走台变更），500ms 轮询只兜底音频进度。
 
 import { emit, invoke, listen, toast } from './util.js';
 import { toggleBlack, clearOutput, getCurrentOutput } from './output-main.js';
-import { programStep, programGo, programActiveType } from './program.js';
+import { getAudioSnapshot } from './audio.js';
+import { programStep, programGo, programActiveType, programNowInfo } from './program.js';
 
 const $ = (id) => document.getElementById(id);
 let lastState = '';
 
-function pushState() {
+function fmtPos(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function buildState() {
   const cur = getCurrentOutput();
-  const state = JSON.stringify({
+  const snap = getAudioSnapshot();
+  const now = programNowInfo();
+
+  let kind = cur?.kind || '';
+  let title = '';
+  let detail = '';
+  if (kind === 'audio') {
+    title = cur?.title || snap.name || '';
+    if (cur?.mode === 'lyrics' && Array.isArray(cur.lines)) {
+      detail = String(cur.lines[cur.active] || '').trim();
+    }
+    if (snap.path) {
+      const dur = snap.duration > 0 ? ` / ${fmtPos(snap.duration)}` : '';
+      detail = `${detail ? detail + '　' : ''}${fmtPos(snap.pos)}${dur}${snap.playing ? '' : ' · 已暂停'}`;
+    }
+  } else if (kind === 'lyricshow') {
+    title = cur?.title || '';
+    detail = String(Array.isArray(cur?.lines) ? cur.lines[cur.active] || '' : '').trim();
+  } else if (kind === 'ppt' || kind === 'pdf') {
+    title = cur?.name || cur?.title || '';
+    if (Number.isInteger(cur?.index)) {
+      detail = `第 ${cur.index + 1} / ${cur.total} 页`;
+    }
+  } else if (kind === 'bible' || kind === 'blank' || kind === 'lobby') {
+    title = cur?.title || cur?.ref || '';
+  }
+
+  return {
     black: cur?.kind === 'black',
-    outKind: cur?.kind || '',
+    outKind: kind,
     module: document.querySelector('.tab.active')?.dataset.module || '',
     programType: programActiveType() || '',
-  });
-  if (state === lastState) return;
-  lastState = state;
-  // 字符串整体透传，remote.rs 原样转发给手机（控制页 JSON.parse 后用）
+    now: {
+      name: now?.name || title || '',
+      step: now ? `${now.index}/${now.total}` : '',
+      show: now?.show || '',
+      kind,
+      title,
+      detail,
+      playing: !!snap.playing,
+    },
+  };
+}
+
+function pushState() {
+  const state = buildState();
+  const encoded = JSON.stringify(state);
+  if (encoded === lastState) return;
+  lastState = encoded;
+  // 直接 emit 对象：Rust 侧 payload() 拿到的就是 JSON 对象文本，手机 parse 即得对象
+  // （之前 emit 字符串会被再包一层编码，手机 parse 出来是字符串、读不到任何字段）
   emit('sp-remote-state', state).catch(() => {});
 }
 
@@ -74,7 +122,17 @@ export function initRemote() {
     }
     pushState();
   }).catch(() => {});
-  // 轻量轮询兜底状态回推（1s，字符串比较去重；输出推送 / 走台都会体现在 current 上）
-  setInterval(pushState, 1000);
+  // 事件驱动：任何输出推送（换行/换页/换内容）与节目单变化都立即回推手机
+  listen('output:set', () => pushState()).catch(() => {});
+  listen('sp:program-changed', () => pushState()).catch(() => {});
+  // 兜底：音频进度走秒等不触发 output:set 的变化，500ms 一拍
+  setInterval(pushState, 500);
+  // 手机连上时立刻推当前状态：状态推送按「变化才发」去重，不补这一下手机要等下一次变化才有画面
+  listen('sp-remote-status', (e) => {
+    if (e?.payload?.clientConnected) {
+      lastState = '';
+      pushState();
+    }
+  }).catch(() => {});
   initRemotePanel();
 }

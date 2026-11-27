@@ -396,6 +396,12 @@ function initKeyboard() {
   // 输出窗口获得焦点时，按键转发到这里（全屏在同一块屏上时常见）
   listen('output:key', (ev) => {
     const k = ev.payload || {};
+    // 手机远程的按键也走这条链：焦点若停在主控的输入框里会被 isTyping 守卫吞掉，
+    // 先失焦再重放，保证远程指令不被输入框挡住
+    const active = document.activeElement;
+    if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+      active.blur();
+    }
     document.dispatchEvent(new KeyboardEvent('keydown', { key: k.key, shiftKey: !!k.shiftKey, bubbles: true, cancelable: true }));
   }).catch(() => {});
 

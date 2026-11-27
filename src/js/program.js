@@ -202,6 +202,21 @@ function activeIndex() {
   return ev.items.findIndex((i) => i.id === activeItemId);
 }
 
+/** 远程控制 / 状态展示用：当前走台到哪一条（名称 + 序号） */
+export function programNowInfo() {
+  const ev = curEvent();
+  const idx = activeIndex();
+  if (!ev || idx < 0) return null;
+  const it = ev.items[idx];
+  return {
+    name: it.name || it.path || it.title || '',
+    type: it.type,
+    index: idx + 1,
+    total: ev.items.length,
+    show: ev.name || '',
+  };
+}
+
 function fmtClock(sec) {
   if (!isFinite(sec) || sec < 0) sec = 0;
   const m = Math.floor(sec / 60);
