@@ -256,13 +256,26 @@ export function renderOutput(stage, payload, opts = {}) {
     return;
   }
 
-  // 视频原地更新：同 path 重推（解冻 / 重同步 / 重复激活同一条）只对账状态，
-  // 不重建解码器——重建会有黑帧且从 startAt 重新缓冲
-  if (kind === 'video' && prev === 'video' && updateVideoInPlace(stage, payload)) {
-    stage.classList.add('out-stage');
-    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
-    setKind(stage, 'video');
-    return;
+  // 视频两条快速路径（都不经过全量重建）：
+  // ① 同 path 重推（解冻 / 重同步 / 重复激活同一条）只对账状态，不重建解码器；
+  // ② 换片：旧片定格在当前帧，新片缓冲就绪后才替换——切换不再黑屏等待
+  if (kind === 'video' && prev === 'video') {
+    const old = stage.querySelector('video.out-fit');
+    const sameReady = old && !old.error && old.dataset.path === payload.path;
+    if (sameReady && updateVideoInPlace(stage, payload)) {
+      if (opts.send) reportVideoTime(stage, payload.path, opts.send);
+      stage.classList.add('out-stage');
+      stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+      setKind(stage, 'video');
+      return;
+    }
+    if (old && !old.error && switchVideoLater(stage, payload, opts)) {
+      setKind(stage, 'video');
+      stage.classList.add('out-stage');
+      stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+      return;
+    }
+    // old 缺失或出错：落回全量重建
   }
 
   // 全量重建
@@ -393,24 +406,10 @@ export function renderOutput(stage, payload, opts = {}) {
   }
 
   if (kind === 'video') {
-    const v = document.createElement('video');
-    v.className = 'out-fit';
-    v.src = convertFileSrc(payload.path);
-    v.dataset.path = payload.path; // 同 path 重推走原地更新
-    v.autoplay = payload.autoplay !== false;
-    v.muted = !!opts.muted;
-    v.playsInline = true;
-    if (typeof payload.volume === 'number') v.volume = payload.volume;
-    if (payload.startAt > 0) {
-      v.addEventListener('loadedmetadata', () => {
-        try { v.currentTime = payload.startAt; } catch { /* ignore */ }
-      }, { once: true });
-    }
-    v.addEventListener('loadeddata', () => {
-      if (payload.autoplay !== false) v.play().catch(() => {});
-    });
+    const v = buildVideoEl(payload, opts);
     stage.appendChild(v);
     activeVideo = v;
+    if (opts.send) reportVideoTime(stage, payload.path, opts.send);
     setKind(stage, 'video');
     return;
   }
@@ -495,10 +494,66 @@ function updateVideoInPlace(stage, payload) {
   return true;
 }
 
+/** 构建输出用 <video> 元素（src 优先走本地媒体服务器） */
+function buildVideoEl(payload, opts = {}) {
+  const v = document.createElement('video');
+  v.className = 'out-fit';
+  v.src = payload.src || convertFileSrc(payload.path);
+  v.dataset.path = payload.path; // 同 path 重推走原地更新
+  v.autoplay = payload.autoplay !== false;
+  v.muted = !!opts.muted;
+  v.playsInline = true;
+  if (typeof payload.volume === 'number') v.volume = payload.volume;
+  if (payload.startAt > 0) {
+    v.addEventListener('loadedmetadata', () => {
+      try { v.currentTime = payload.startAt; } catch { /* ignore */ }
+    }, { once: true });
+  }
+  v.addEventListener('loadeddata', () => {
+    if (payload.autoplay !== false) v.play().catch(() => {});
+  });
+  return v;
+}
+
+/** 换片无缝切换：旧片暂停定格当背景，新片（隐藏）缓冲 ready 后替换。
+ *  返回 false 表示条件不满足（调用方落回全量重建） */
+function switchVideoLater(stage, payload, opts) {
+  const old = stage.querySelector('video.out-fit');
+  if (!old) return false;
+  old.pause(); // 定格当前帧
+  const nv = buildVideoEl(payload, opts);
+  nv.style.opacity = '0';
+  stage.appendChild(nv);
+  const swap = () => {
+    try { old.removeAttribute('src'); old.load(); } catch { /* ignore */ }
+    old.remove();
+    nv.style.opacity = '';
+    activeVideo = nv;
+    if (opts.send) reportVideoTime(stage, payload.path, opts.send);
+  };
+  if (nv.readyState >= 2) swap();
+  else nv.addEventListener('loadeddata', swap, { once: true });
+  nv.addEventListener('error', () => {
+    // 新片打不开：撤掉隐藏的新元素，保留旧画面可播
+    nv.remove();
+    activeVideo = old;
+    if (opts.send) {
+      opts.send({
+        path: payload.path, t: 0, d: 0, paused: true, ended: false,
+        error: '新视频读取失败，已保留原画面',
+      });
+    }
+  }, { once: true });
+  return true;
+}
+
 export function reportVideoTime(stage, path, send) {
-  const v = stage?.querySelector('video');
+  // 缓冲期 stage 里可能同时有新旧两个 video：以 activeVideo 为准
+  const v = activeVideo && stage?.contains(activeVideo)
+    ? activeVideo
+    : stage?.querySelector('video');
   if (!v) return;
-  // 原地更新会复用同一个元素：不重复挂监听
+  // 原地更新 / 换片会复用元素：同一元素同一路径不重复挂监听
   if (v.dataset.rtBound === path) return;
   v.dataset.rtBound = path;
   const report = () => send({

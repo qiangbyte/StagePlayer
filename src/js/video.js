@@ -27,6 +27,24 @@ let durProbeToken = 0;
 const $ = (id) => document.getElementById(id);
 const convertSrc = (p) => window.__TAURI__.core.convertFileSrc(p);
 
+/** 本地媒体服务器地址（127.0.0.1 HTTP + Range）：视频播放/预览/拖动走它，
+ *  缓冲与 seek 响应远好于 asset: 自定义协议。按路径缓存 */
+const mediaUrls = new Map();
+function mediaUrl(path) {
+  if (mediaUrls.has(path)) return Promise.resolve(mediaUrls.get(path));
+  return invoke('media_url', { path }).then((u) => {
+    mediaUrls.set(path, u);
+    return u;
+  });
+}
+
+/** 预热下一首（读前 2MB 进 OS 文件缓存）：走台切到它时更快起播 */
+function warmNext(i) {
+  const next = videos[i + 1];
+  if (!next) return;
+  invoke('media_warm', { path: next }).catch(() => {});
+}
+
 function nameOf(p) {
   return getDisplayName(p, fileName(p).replace(/\.[^.]+$/, ''));
 }
@@ -294,7 +312,13 @@ function loadInPreview(i, autoplay = false) {
   current = i;
   setPreviewTitle(videos[i]);
   fillVideoNote(videos[i]);
-  preview.src = convertSrc(videos[i]);
+  mediaUrl(videos[i])
+    .then((u) => {
+      if (current === i) preview.src = u;
+    })
+    .catch(() => {
+      if (current === i) preview.src = convertSrc(videos[i]);
+    });
   preview.muted = true;
   if (autoplay) preview.play().catch(() => {});
   else preview.pause();
@@ -332,28 +356,34 @@ function outputIsMine() {
 function followOutput(rep, preview) {
   if (!rep || !preview || !outputIsMine() || !panelVisible()) return;
   if (performance.now() - userCtlAt < 800) return;
-  const elapsed = rep.paused ? 0 : (performance.now() - rep.at) / 1000;
-  const target = rep.t + elapsed;
+  const outPlaying = !rep.paused && !rep.ended;
+  // 预览不再跟播：输出播放时主控保持暂停——两个窗口同时解码同一视频是卡顿主因；
+  // 输出暂停时才把预览 seek 到当前帧供查看
+  if (outPlaying) {
+    if (!preview.paused) silently(() => preview.pause());
+    return;
+  }
+  const target = rep.t;
   if (preview.readyState >= 1 && Math.abs(preview.currentTime - target) > DRIFT_MAX) {
     try { preview.currentTime = target; } catch { /* ignore */ }
   }
-  const outPlaying = !rep.paused && !rep.ended;
-  if (outPlaying && preview.paused) silently(() => preview.play().catch(() => {}));
-  else if (!outPlaying && !preview.paused) silently(() => preview.pause());
+  if (!preview.paused) silently(() => preview.pause());
 }
 
-function pushCurrent(outputSeq) {
+function pushCurrent(outputSeq, src = null) {
   if (current < 0) return false;
   const preview = $('video-preview');
   const vol = $('video-volume');
   const ok = pushToOutput({
     kind: 'video',
     path: videos[current],
+    src: src || undefined, // 缺省回退 asset: 协议
     autoplay: true,
     volume: vol ? +vol.value : 0.9,
     startAt: preview?.currentTime || 0,
   }, outputSeq) !== false;
   if (!ok) return false;
+  warmNext(current);
   const btnPush = $('video-push');
   if (btnPush) {
     btnPush.textContent = '已在输出播放';
@@ -361,9 +391,8 @@ function pushCurrent(outputSeq) {
   }
   if (preview) {
     preview.muted = true;
-    // 面板不可见时不解码预览，切回面板时再按输出进度对时
-    if (panelVisible()) silently(() => preview.play().catch(() => {}));
-    else silently(() => preview.pause());
+    // 预览不跟播（省一份解码）：输出暂停时由 followOutput 对帧
+    silently(() => preview.pause());
   }
   updatePlayBtn();
   paintVideoActive();
@@ -461,7 +490,9 @@ export function initVideo() {
     if (pushBtn) {
       const i = +pushBtn.dataset.push;
       loadInPreview(i, false);
-      pushCurrent();
+      mediaUrl(videos[i])
+        .then((src) => pushCurrent(null, src))
+        .catch(() => pushCurrent());
       e.stopPropagation();
       return;
     }
@@ -558,7 +589,10 @@ export function initVideo() {
     else preview.pause();
   });
 
-  btnPush.addEventListener('click', () => pushCurrent());
+  btnPush.addEventListener('click', async () => {
+    const src = current >= 0 ? await mediaUrl(videos[current]).catch(() => null) : null;
+    pushCurrent(null, src);
+  });
   btnStop.addEventListener('click', () => {
     preview.pause();
     sendVideoControl('stop');
@@ -653,7 +687,9 @@ export function restartVideo() {
     sendVideoControl('play');
   } else {
     // 输出还没推这个视频时，重新推一次并从 0 起
-    pushCurrent();
+    mediaUrl(videos[current])
+      .then((src) => pushCurrent(null, src))
+      .catch(() => pushCurrent());
   }
   updatePlayBtn();
   toast('已重新播放');
@@ -661,7 +697,7 @@ export function restartVideo() {
 }
 
 /** 节目单/外部调用；opts.stay=true 时不切换 Tab */
-export function playByPath(path, opts = {}) {
+export async function playByPath(path, opts = {}) {
   if (!opts.stay) {
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'video' }));
   }
@@ -672,7 +708,9 @@ export function playByPath(path, opts = {}) {
     i = videos.length - 1;
   }
   loadInPreview(i, false);
-  if (pushCurrent(opts.outputSeq) === false) {
+  const src = await mediaUrl(path).catch(() => null);
+  if (pushCurrent(opts.outputSeq, src) === false) {
     throw new Error('输出已被更新的节目取代');
   }
+  warmNext(i);
 }

@@ -8,6 +8,7 @@ mod karaoke;
 mod lyric_follow;
 mod ebook;
 mod ocr;
+mod media_server;
 mod output;
 mod remote;
 mod pect;
@@ -139,6 +140,8 @@ pub fn run() {
             store::store_save,
             store::store_backup,
             store::store_dir,
+            media_server::media_url,
+            media_server::media_warm,
             store::transcribe_read_text,
             store::transcribe_write_text,
             store::transcribe_delete_text,

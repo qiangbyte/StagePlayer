@@ -2,7 +2,6 @@
 
 import {
   OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode,
-  reportVideoTime,
 } from './output-core.js';
 import { listen, emit, invoke, lsGet, esc } from './util.js';
 
@@ -40,16 +39,17 @@ window.addEventListener('DOMContentLoaded', async () => {
   await reg(OUTPUT_EVENT, (e) => {
     if (frozen) return;
     try {
-      renderOutput(stage(), e.payload);
+      // 视频的进度回报监听在 renderOutput 内部按元素绑定（opts.send），
+      // 换片缓冲期有新旧两个 video，这里统一交给渲染层处理
+      renderOutput(stage(), e.payload, {
+        send: (rep) => emit(VIDEO_TIME_EVENT, rep).catch(() => {}),
+      });
     } catch (err) {
       // 渲染失败：大屏保持已显示的内容，不再做 fit / 视频回报，通知主控排查
       reportError(`渲染 ${e.payload?.kind || '?'} 内容`, err);
       return;
     }
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
-    if (e.payload?.kind === 'video') {
-      reportVideoTime(stage(), e.payload.path, (rep) => emit(VIDEO_TIME_EVENT, rep).catch(() => {}));
-    }
   });
   await reg('output:config', (e) => {
     if (e.payload?.fitMode) applyFitMode(stage(), e.payload.fitMode);
