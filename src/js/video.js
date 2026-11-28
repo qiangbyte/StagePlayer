@@ -2,6 +2,7 @@
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsSet, fmtTime, fmtTimeLong, toast, VIDEO_EXT } from './util.js';
 import { showCtxMenu } from './ctx-menu.js';
+import { bindCardDrag } from './list-drag.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
@@ -39,6 +40,45 @@ function cardLabel(path) {
 
 function videoItems() {
   return videos.map((path) => ({ path, name: nameOf(path) }));
+}
+
+/** 把 path 挪到 targetPath 之前（videos 数组换位；文件夹/搜索过滤下的相对顺序一致） */
+function videoMoveBefore(path, targetPath) {
+  if (!path || !targetPath || path === targetPath) return;
+  const i = videos.indexOf(path);
+  if (i < 0) return;
+  videos.splice(i, 1);
+  let j = videos.indexOf(targetPath);
+  if (j < 0) videos.push(path);
+  else videos.splice(j, 0, path);
+  lsSet(LS_KEY, videos);
+  renderList();
+}
+
+/** dir=-1 上移 / dir=1 下移（按当前可见列表的相邻项换位） */
+function videoMoveBy(path, dir) {
+  const vis = visibleVideos().map((i) => i.path);
+  const pos = vis.indexOf(path);
+  if (pos < 0) return;
+  if (dir < 0 && pos === 0) {
+    toast('已经在最前面了');
+    return;
+  }
+  if (dir > 0 && pos === vis.length - 1) {
+    toast('已经在最后面了');
+    return;
+  }
+  const other = vis[pos + dir];
+  videoMoveBefore(dir < 0 ? path : other, dir < 0 ? other : path);
+}
+
+function videoMoveTop(path) {
+  const vis = visibleVideos().map((i) => i.path);
+  if (vis[0] === path) {
+    toast('已经在最前面了');
+    return;
+  }
+  videoMoveBefore(path, vis[0]);
 }
 
 function renameVideoItem(path) {
@@ -390,11 +430,33 @@ export function initVideo() {
     const path = item.dataset.path;
     showCtxMenu(e, [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'video') },
+      { label: '上移', action: () => videoMoveBy(path, -1) },
+      { label: '下移', action: () => videoMoveBy(path, 1) },
+      { label: '移到最前', action: () => videoMoveTop(path) },
       { label: '从视频库移除', danger: true, action: () => removeVideoItem(path) },
     ]);
   });
 
+  // 卡片拖拽排序（pointer 实现）：松手按插入位置落盘
+  const videoDragCtl = bindCardDrag(list, {
+    cardSelector: '.video-card',
+    onReorder: (src, target, where) => {
+      const i = videos.indexOf(src);
+      if (i < 0) return;
+      videos.splice(i, 1);
+      let j = videos.indexOf(target);
+      if (j < 0) videos.push(src);
+      else {
+        if (where === 'after') j += 1;
+        videos.splice(j, 0, src);
+      }
+      lsSet(LS_KEY, videos);
+      renderList();
+    },
+  });
+
   list?.addEventListener('click', (e) => {
+    if (videoDragCtl.consumeClickIfDragged()) return;
     const pushBtn = e.target.closest('[data-push]');
     if (pushBtn) {
       const i = +pushBtn.dataset.push;

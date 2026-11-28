@@ -2074,6 +2074,11 @@ button { font-family: inherit; cursor: pointer; }
 #audio-wave-wrap { cursor: ew-resize; touch-action: none; }
 #audio-wave { pointer-events: none; }
 #audio-wave-overlay { pointer-events: none; position: absolute; inset: 0; }
+
+/* 卡片拖拽排序 */
+.audio-card.dragging, .video-card.dragging { opacity: .45; }
+.audio-card.drag-before, .video-card.drag-before { box-shadow: inset 0 3px 0 #3a6fe8; }
+.audio-card.drag-after, .video-card.drag-after { box-shadow: inset 0 -3px 0 #3a6fe8; }
 .audio-leds .vu-box { flex: 0 0 56px; padding: 4px; }
 .audio-leds .vu-box canvas { width: 100%; height: 100%; display: block; }
 .audio-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

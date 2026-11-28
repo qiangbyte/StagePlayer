@@ -2,6 +2,7 @@
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
 import { showCtxMenu } from './ctx-menu.js';
+import { bindCardDrag } from './list-drag.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
@@ -202,6 +203,50 @@ function itemOwner(path) {
   if (playSource === 'program' && path === currentPath && inProgram) return 'program';
   if (libraryRaw().some((i) => i.path === path)) return 'library';
   return inProgram ? 'program' : 'library';
+}
+
+/** 排序助手：把 path 挪到 targetPath 之前（曲库全量数组换位，
+ *  文件夹 / 搜索过滤下的相对顺序一致）；落盘由 updateLibrary 内置 */
+function audioMoveBefore(path, targetPath) {
+  if (!path || !targetPath || path === targetPath) return;
+  updateLibrary((items) => {
+    const i = items.findIndex((x) => x.path === path);
+    if (i < 0) return;
+    const [it] = items.splice(i, 1);
+    let j = items.findIndex((x) => x.path === targetPath);
+    if (j < 0) {
+      items.push(it);
+      return;
+    }
+    items.splice(j, 0, it);
+  });
+  renderList();
+}
+
+/** dir=-1 上移 / dir=1 下移（按当前可见列表的相邻项换位） */
+function audioMoveBy(path, dir) {
+  const vis = visibleAudioItems().map((i) => i.path);
+  const pos = vis.indexOf(path);
+  if (pos < 0) return;
+  if (dir < 0 && pos === 0) {
+    toast('已经在最前面了');
+    return;
+  }
+  if (dir > 0 && pos === vis.length - 1) {
+    toast('已经在最后面了');
+    return;
+  }
+  const other = vis[pos + dir];
+  audioMoveBefore(dir < 0 ? path : other, dir < 0 ? other : path);
+}
+
+function audioMoveTop(path) {
+  const vis = visibleAudioItems().map((i) => i.path);
+  if (vis[0] === path) {
+    toast('已经在最前面了');
+    return;
+  }
+  audioMoveBefore(path, vis[0]);
 }
 
 function libraryItemByPath(path) {
@@ -2108,13 +2153,37 @@ export function initAudio() {
     const path = item.dataset.path;
     showCtxMenu(e, [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'audio') },
+      { label: '上移', action: () => audioMoveBy(path, -1) },
+      { label: '下移', action: () => audioMoveBy(path, 1) },
+      { label: '移到最前', action: () => audioMoveTop(path) },
       { label: '从音乐库移除', danger: true, action: () => removeAudioItem(path) },
     ]);
+  });
+
+  // 卡片拖拽排序（pointer 实现）：松手按插入位置落盘
+  const audioDragCtl = bindCardDrag(list, {
+    cardSelector: '.audio-card',
+    onReorder: (src, target, where) => {
+      updateLibrary((items) => {
+        const i = items.findIndex((x) => x.path === src);
+        if (i < 0) return;
+        const [it] = items.splice(i, 1);
+        let j = items.findIndex((x) => x.path === target);
+        if (j < 0) {
+          items.push(it);
+          return;
+        }
+        if (where === 'after') j += 1;
+        items.splice(j, 0, it);
+      });
+      renderList();
+    },
   });
 
   // 单击卡片即播；右上角切换 单曲循环 ↔ 自动下一首
   let lastCardClick = { path: null, at: 0 };
   list?.addEventListener('click', (e) => {
+    if (audioDragCtl.consumeClickIfDragged()) return;
     const item = e.target.closest('.audio-card, .song-row, .file-item');
     if (!item?.dataset.path) return;
     if (e.target.closest('[data-act="rename"]')) {
