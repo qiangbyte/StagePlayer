@@ -134,9 +134,10 @@ function load(kind) {
       folders: raw.folders.map((f) => ({ ...f })),
       assign: { ...(raw.assign && typeof raw.assign === 'object' ? raw.assign : {}) },
       selected: raw.selected || ALL,
+      uncatLabel: typeof raw.uncatLabel === 'string' ? raw.uncatLabel : undefined,
     };
   }
-  return { folders: [], assign: {}, selected: ALL };
+  return { folders: [], assign: {}, selected: ALL, uncatLabel: undefined };
 }
 
 function save(kind, state) {
@@ -144,6 +145,7 @@ function save(kind, state) {
     folders: state.folders,
     assign: state.assign,
     selected: state.selected,
+    uncatLabel: state.uncatLabel,
   });
 }
 
@@ -174,6 +176,11 @@ export function listFolders(kind) {
   return load(kind).folders.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 
+/** 未分类的自定义显示名（用户可重命名；未设置时用默认名） */
+export function uncatLabelOf(kind) {
+  return load(kind).uncatLabel || '未分类';
+}
+
 export function addFolder(kind, name) {
   const st = load(kind);
   const n = String(name || '').trim() || `目录 ${st.folders.length + 1}`;
@@ -187,10 +194,16 @@ export function addFolder(kind, name) {
 
 export function renameFolder(kind, folderId, name) {
   const st = load(kind);
-  const f = st.folders.find((x) => x.id === folderId);
-  if (!f) return false;
   const n = String(name || '').trim();
   if (!n) return false;
+  // 未分类是虚拟目录：改名即存自定义标签
+  if (folderId === UNCAT) {
+    st.uncatLabel = n;
+    save(kind, st);
+    return true;
+  }
+  const f = st.folders.find((x) => x.id === folderId);
+  if (!f) return false;
   f.name = n;
   save(kind, st);
   return true;
@@ -272,7 +285,7 @@ export function renderDirList(el, kind, items, onSelect) {
   }
   rows.push({
     id: UNCAT,
-    label: '未分类',
+    label: uncatLabelOf(kind),
     icon: '○',
     count: countInFolder(kind, UNCAT, items),
   });
@@ -296,6 +309,6 @@ export function renderDirList(el, kind, items, onSelect) {
 export function folderTitle(kind) {
   const st = load(kind);
   if (st.selected === ALL) return '全部';
-  if (st.selected === UNCAT) return '未分类';
+  if (st.selected === UNCAT) return uncatLabelOf(kind);
   return st.folders.find((f) => f.id === st.selected)?.name || '全部';
 }

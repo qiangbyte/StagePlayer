@@ -1,7 +1,8 @@
 // 视频播放模块：目录 + 卡片网格 + 紧凑预览
 
-import { pickFiles, esc, fileName, fileExt, lsGet, lsSet, fmtTime, fmtTimeLong, toast, VIDEO_EXT } from './util.js';
+import { pickFiles, esc, fileName, fileExt, lsGet, lsSet, fmtTime, fmtTimeLong, toast, invoke, VIDEO_EXT } from './util.js';
 import { showCtxMenu } from './ctx-menu.js';
+import { uncatLabelOf } from './media-library.js';
 import { bindCardDrag } from './list-drag.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
@@ -10,7 +11,7 @@ import {
 } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
-  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
+  assignPath, listFolders, getSelectedFolder, folderOfPath, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, bindViewZoom, getMediaNote, setMediaNote,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
@@ -172,7 +173,7 @@ function fillMoveSelect() {
   if (!sel) return;
   const folders = listFolders('video');
   sel.innerHTML = `<option value="">移入目录…</option>`
-    + `<option value="${FOLDER_UNCAT}">未分类</option>`
+    + `<option value="${FOLDER_UNCAT}">${esc(uncatLabelOf('video'))}</option>`
     + folders.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('');
 }
 
@@ -459,6 +460,12 @@ export function initVideo() {
     const path = item.dataset.path;
     showCtxMenu(e, [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'video') },
+      { label: '移入目录…', action: null, disabled: true },
+      { label: '○ ' + uncatLabelOf('video'), action: () => { assignPath('video', path, null); renderList(); } },
+      ...listFolders('video').map((f) => ({
+        label: `${folderOfPath('video', path) === f.id ? '●' : '📁'} 移入「${f.name}」`,
+        action: () => { assignPath('video', path, f.id); renderList(); toast(`已移入「${f.name}」`); },
+      })),
       { label: '上移', action: () => videoMoveBy(path, -1) },
       { label: '下移', action: () => videoMoveBy(path, 1) },
       { label: '移到最前', action: () => videoMoveTop(path) },
@@ -521,9 +528,11 @@ export function initVideo() {
   });
   $('video-dir-rename')?.addEventListener('click', () => {
     const id = getSelectedFolder('video');
-    if (id === '__all__' || id === FOLDER_UNCAT) return toast('请先选中自定义目录');
-    const cur = listFolders('video').find((f) => f.id === id);
-    const name = window.prompt('重命名目录', cur?.name || '');
+    if (id === '__all__') return toast('「全部」不是目录，无法改名');
+    const defName = id === FOLDER_UNCAT
+      ? uncatLabelOf('video')
+      : listFolders('video').find((f) => f.id === id)?.name || '';
+    const name = window.prompt('重命名目录（含「未分类」）', defName);
     if (name == null) return;
     if (renameFolder('video', id, name)) renderList();
   });

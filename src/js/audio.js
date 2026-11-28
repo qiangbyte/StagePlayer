@@ -3,6 +3,7 @@
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { bindCardDrag } from './list-drag.js';
+import { uncatLabelOf } from './media-library.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
@@ -1732,7 +1733,7 @@ function fillAudioMoveSelect() {
   const folders = listFolders('audio');
   const cur = sel.value;
   sel.innerHTML = `<option value="">移入目录…</option>`
-    + `<option value="${FOLDER_UNCAT}">未分类</option>`
+    + `<option value="${FOLDER_UNCAT}">${esc(uncatLabelOf('audio'))}</option>`
     + folders.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('');
   if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
 }
@@ -1993,12 +1994,12 @@ export function initAudio() {
   });
   $('audio-dir-rename')?.addEventListener('click', () => {
     const id = getSelectedFolder('audio');
-    if (id === FOLDER_ALL || id === FOLDER_UNCAT) {
-      toast('请先选中一个自定义目录');
+    if (id === FOLDER_ALL) {
+      toast('「全部」不是目录，无法改名');
       return;
     }
-    const cur = listFolders('audio').find((f) => f.id === id);
-    const name = window.prompt('重命名目录', cur?.name || '');
+    const defName = id === FOLDER_UNCAT ? uncatLabelOf('audio') : listFolders('audio').find((f) => f.id === id)?.name || '';
+    const name = window.prompt('重命名目录（含「未分类」）', defName);
     if (name == null) return;
     if (renameFolder('audio', id, name)) {
       renderList();
@@ -2151,8 +2152,18 @@ export function initAudio() {
     const item = e.target.closest('.audio-card, .song-row, .file-item');
     if (!item?.dataset.path) return;
     const path = item.dataset.path;
+    const curFolder = folderOfPath('audio', path);
+    const moveItems = [
+      { label: '○ 移出目录（回到未分类）', action: () => { assignPath('audio', path, null); renderList(); } },
+      ...listFolders('audio').map((f) => ({
+        label: `${curFolder === f.id ? '●' : '📁'} 移入「${f.name}」`,
+        action: () => { assignPath('audio', path, f.id); renderList(); toast(`已移入「${f.name}」`); },
+      })),
+    ];
     showCtxMenu(e, [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'audio') },
+      { label: '移入目录…', action: null, disabled: true },
+      ...moveItems,
       { label: '上移', action: () => audioMoveBy(path, -1) },
       { label: '下移', action: () => audioMoveBy(path, 1) },
       { label: '移到最前', action: () => audioMoveTop(path) },
