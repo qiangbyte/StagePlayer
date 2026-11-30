@@ -171,10 +171,20 @@ async function ensureDocLoaded(i) {
   if (i < 0 || i >= docs.length) return -1;
   if (docs[i].doc) return i;
   const path = docs[i].path;
+  toast('正在按原稿导出幻灯片画面（首次较慢，请稍候）…', 8000);
   const doc = await parseOnce(path);
   const j = docs.findIndex((d) => d.path === path);
   if (j < 0) return -1; // 解析期间列表被清空
   docs[j] = { name: docs[j].name || defaultDocName(path), path, doc };
+  const slides = doc.slides || [];
+  const rastered = slides.filter((s) => s.raster).length;
+  if (rastered > 0 && rastered >= slides.length) {
+    toast(`已按原稿样式加载全部 ${rastered} 页`, 4000);
+  } else if (rastered > 0) {
+    toast(`已按原稿加载 ${rastered}/${slides.length} 页（其余为近似还原）`, 6000);
+  } else {
+    toast('未能导出原稿画面，当前为近似还原。请确认已安装 PowerPoint 后重新打开该文稿', 8000);
+  }
   return j;
 }
 

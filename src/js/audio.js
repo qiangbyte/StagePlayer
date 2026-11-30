@@ -591,25 +591,36 @@ function applyAudioPackSettings(settings, items, opts = {}) {
   }
 }
 
-/** 卡片上的本曲循环：只读本曲字段，不跟底部全局（避免一点全变） */
+/** 卡片上的本曲播完行为：只读本曲字段，不跟底部全局（避免一点全变）
+ *  next=播完下一首 · stop=播完即停（当最后一首）· one=仅本曲循环 */
 function getItemLoopMode(path) {
   const it = findItem(path);
-  return it?.loop === 'one' ? 'one' : 'next';
+  if (it?.loop === 'one') return 'one';
+  if (it?.loop === 'stop' || it?.loop === 'end' || it?.loop === 'none') return 'stop';
+  return 'next';
 }
 
-/** 播完时是否重播本曲：本曲 one 优先；未设为 next 时才看底部「单曲循环」 */
+/** 播完时是否重播本曲：本曲 one 优先；stop/next 明确时不看全局；未设才看底部「单曲循环」 */
 function shouldRepeatCurrent(path) {
   const it = findItem(path);
   if (it?.loop === 'one') return true;
-  if (it?.loop === 'next') return false;
+  if (it?.loop === 'next' || it?.loop === 'stop' || it?.loop === 'end' || it?.loop === 'none') return false;
   return loopMode === 'one';
+}
+
+/** 本曲设为「最后一首」：播完停住，不自动往下切 */
+function shouldStopAtEnd(path) {
+  return getItemLoopMode(path) === 'stop';
 }
 
 function loopBtnMeta(mode) {
   if (mode === 'one') {
     return { icon: '🔂', title: '仅本曲循环中 · 再点改为播完下一首', cls: 'is-one' };
   }
-  return { icon: '⏭', title: '本曲播完下一首 · 再点改为仅本曲循环', cls: 'is-next' };
+  if (mode === 'stop') {
+    return { icon: '⏹', title: '播完即停（当最后一首）· 再点改为仅本曲循环', cls: 'is-stop' };
+  }
+  return { icon: '⏭', title: '本曲播完下一首 · 再点改为播完即停', cls: 'is-next' };
 }
 
 /** 本曲是否开启仅伴奏（AI 伴奏轨） */
@@ -769,7 +780,8 @@ async function toggleItemVocalCancel(path) {
 function toggleItemLoopMode(path) {
   if (!path) return;
   const cur = getItemLoopMode(path);
-  const next = cur === 'one' ? 'next' : 'one';
+  // ⏭下一首 → ⏹播完即停 → 🔂单曲循环 → ⏭…
+  const next = cur === 'next' ? 'stop' : cur === 'stop' ? 'one' : 'next';
   const ok = updateItem(path, (item) => {
     item.loop = next;
   });
@@ -785,11 +797,18 @@ function toggleItemLoopMode(path) {
     btn.textContent = m.icon;
     btn.title = m.title;
     btn.classList.toggle('is-one', next === 'one');
+    btn.classList.toggle('is-stop', next === 'stop');
     btn.classList.toggle('is-next', next === 'next');
     card.classList.toggle('loop-one', next === 'one');
+    card.classList.toggle('loop-stop', next === 'stop');
   });
   const name = cardLabel(findItem(path) || { path }) || '本曲';
-  toast(next === 'one' ? `「${name}」仅本曲循环` : `「${name}」播完下一首`);
+  const tip = next === 'one'
+    ? `「${name}」仅本曲循环`
+    : next === 'stop'
+      ? `「${name}」播完即停（当最后一首）`
+      : `「${name}」播完下一首`;
+  toast(tip);
 }
 
 /** 通过节目单模块改数据，避免直接写旧 LS 把内存里的整场演出冲掉 */
@@ -1783,8 +1802,10 @@ function paintSongActive() {
       loopBtn.textContent = m.icon;
       loopBtn.title = m.title;
       loopBtn.classList.toggle('is-one', mode === 'one');
+      loopBtn.classList.toggle('is-stop', mode === 'stop');
       loopBtn.classList.toggle('is-next', mode === 'next');
       row.classList.toggle('loop-one', mode === 'one');
+      row.classList.toggle('loop-stop', mode === 'stop');
     }
     const vocalBtn = row.querySelector('[data-act="vocal"]');
     if (vocalBtn) {
@@ -1829,9 +1850,14 @@ function renderList() {
     const badge = cueBadgeText(cue);
     const note = resolveItemNote(it.path);
     const volInfo = cardVolLabel(it.path);
-    const tipBits = [label, badge, note, vocalOn ? '仅伴奏' : ''].filter(Boolean).join(' · ');
+    const tipBits = [
+      label, badge, note,
+      vocalOn ? '仅伴奏' : '',
+      mode === 'stop' ? '播完即停' : mode === 'one' ? '单曲循环' : '',
+    ].filter(Boolean).join(' · ');
+    const loopCls = mode === 'one' ? 'loop-one' : mode === 'stop' ? 'loop-stop' : '';
     return `
-    <div class="audio-card ${sel ? 'active' : ''} ${keyboardSel ? 'keyboard-selected' : ''} ${on ? 'current' : ''} ${on && playing ? 'playing' : ''} ${mode === 'one' ? 'loop-one' : ''} ${vocalOn ? 'vocal-on' : ''} ${volInfo.preset ? 'has-vol-preset' : ''}" data-path="${esc(it.path)}" title="${esc(tipBits)}">
+    <div class="audio-card ${sel ? 'active' : ''} ${keyboardSel ? 'keyboard-selected' : ''} ${on ? 'current' : ''} ${on && playing ? 'playing' : ''} ${loopCls} ${vocalOn ? 'vocal-on' : ''} ${volInfo.preset ? 'has-vol-preset' : ''}" data-path="${esc(it.path)}" title="${esc(tipBits)}">
       <div class="audio-card-body">
         <span class="audio-card-vol ${volInfo.preset ? 'is-preset' : ''}" title="${esc(volInfo.title)}">${esc(volInfo.text)}</span>
         <button type="button" class="audio-card-rename" data-act="rename" title="重命名显示名">✎</button>
@@ -1842,6 +1868,7 @@ function renderList() {
         ${note ? `<div class="audio-card-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         ${badge ? `<div class="audio-card-cue">${esc(badge)}</div>` : ''}
         ${vocalOn ? '<div class="audio-card-vocal-badge">仅伴奏</div>' : ''}
+        ${mode === 'stop' ? '<div class="audio-card-stop-badge">播完即停</div>' : ''}
         ${on && !playing ? '<div class="audio-card-paused-badge">已暂停</div>' : ''}
         ${on && playing ? '<div class="audio-card-playing-badge">播放中</div>' : ''}
       </div>
@@ -1935,6 +1962,12 @@ export function initAudio() {
         }).catch(() => {});
         return;
       }
+      // 本曲「播完即停」：节目单也不自动走下一条
+      if (currentPath && shouldStopAtEnd(currentPath)) {
+        paintSongActive();
+        toast(`「${cardLabel(findItem(currentPath) || { path: currentPath })}」已播完（设为最后一首）`, 2500);
+        return;
+      }
       document.dispatchEvent(new CustomEvent('sp:program-audio-ended', {
         detail: { path: currentPath },
       }));
@@ -1947,6 +1980,12 @@ export function initAudio() {
     const idx = items.findIndex((i) => i.path === currentPath);
     if (currentPath && shouldRepeatCurrent(currentPath) && idx >= 0) {
       loadFile(items[idx].path, true, { source: 'library', skipList: true }).catch(() => {});
+      return;
+    }
+    // 本曲标成「最后一首」：停住，不自动往下切
+    if (currentPath && shouldStopAtEnd(currentPath)) {
+      paintSongActive();
+      toast(`「${cardLabel(findItem(currentPath) || { path: currentPath })}」已播完（设为最后一首）`, 2500);
       return;
     }
     if (loopMode === 'none' && idx < 0) {
@@ -2683,6 +2722,29 @@ export function getAudioSnapshot() {
     pos,
     duration,
     loopMode,
+  };
+}
+
+/** 手机遥控：刚才 / 当前 / 下一条（按可见列表） */
+export function getAudioNeighbors() {
+  const items = visibleAudioItems();
+  if (!items.length) return { prev: null, now: null, next: null };
+  let idx = items.findIndex((i) => i.path === currentPath);
+  if (idx < 0) idx = items.findIndex((i) => i.path === selectedSongPath);
+  const brief = (it, i) => (it ? {
+    name: cardLabel(it),
+    type: 'audio',
+    typeLabel: '音乐',
+    note: (getMediaNote(it.path) || '').trim().slice(0, 60),
+    index: i + 1,
+  } : null);
+  if (idx < 0) {
+    return { prev: null, now: null, next: brief(items[0], 0) };
+  }
+  return {
+    prev: idx > 0 ? brief(items[idx - 1], idx - 1) : null,
+    now: brief(items[idx], idx),
+    next: idx < items.length - 1 ? brief(items[idx + 1], idx + 1) : null,
   };
 }
 

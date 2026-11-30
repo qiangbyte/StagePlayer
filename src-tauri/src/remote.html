@@ -32,14 +32,68 @@
   .top .name { font-size: 15px; font-weight: 600; }
   .top .state { margin-left: auto; font-size: 12px; color: #9a9aa6; }
 
+  /* 模块切换：点选 + 左右滑 */
+  .mod-bar {
+    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px;
+    margin-bottom: 8px; padding: 4px; border-radius: 14px;
+    background: #1a1a22; border: 1px solid #2a2a34;
+  }
+  .mod-bar button {
+    padding: 11px 6px; border-radius: 10px; border: 0;
+    background: transparent; color: #9a9aa6; font-size: 14px; font-weight: 700;
+  }
+  .mod-bar button.on {
+    background: #2a3f6e; color: #fff;
+    box-shadow: 0 0 0 1px #4a7cff55;
+  }
+  .mod-hint {
+    text-align: center; font-size: 11px; color: #6a6a76;
+    margin-bottom: 12px; letter-spacing: .04em;
+  }
+  #main.swipe-flash { animation: flashMod .28s ease; }
+  @keyframes flashMod {
+    0% { background: #1a2a48; }
+    100% { background: transparent; }
+  }
+
   .now {
     background: #1b1b24; border: 1px solid #2e2e38; border-radius: 12px;
-    padding: 12px 14px; margin-bottom: 14px;
+    padding: 12px 14px; margin-bottom: 10px;
   }
   .now.is-black { border-color: #5a2e33; background: #2a1d20; }
   .now-top { display: flex; justify-content: space-between; font-size: 11px; color: #8a8a96; margin-bottom: 5px; }
   .now-name { font-size: 16px; font-weight: 700; line-height: 1.4; word-break: break-all; }
   .now-detail { font-size: 13px; color: #b8b8c4; margin-top: 4px; line-height: 1.5; max-height: 3em; overflow: hidden; }
+
+  /* 刚才 / 下一条：走台防误播 */
+  .cue-rail {
+    display: grid; gap: 8px; margin-bottom: 14px;
+  }
+  .cue {
+    border-radius: 12px; padding: 10px 12px;
+    border: 1px solid #2a2a34; background: #17171e;
+  }
+  .cue-prev { opacity: .88; }
+  .cue-next {
+    border-color: #3a5a8a; background: #1a2438;
+    box-shadow: inset 0 0 0 1px rgba(74, 140, 255, .18);
+  }
+  .cue-k {
+    font-size: 11px; font-weight: 700; letter-spacing: .06em;
+    color: #8a8a96; margin-bottom: 4px;
+    display: flex; justify-content: space-between; gap: 8px;
+  }
+  .cue-next .cue-k { color: #7eb0ff; }
+  .cue-name {
+    font-size: 14px; font-weight: 700; line-height: 1.35;
+    word-break: break-all; color: #e8e8ee;
+  }
+  .cue-prev .cue-name { color: #b0b0bc; font-weight: 600; }
+  .cue-meta {
+    font-size: 12px; color: #8a8a96; margin-top: 3px;
+    line-height: 1.4; max-height: 2.8em; overflow: hidden;
+  }
+  .cue.empty .cue-name { color: #6a6a76; font-weight: 500; }
 
   .sec { margin-bottom: 14px; }
   .sec > .label { font-size: 12px; color: #8a8a96; margin: 0 2px 6px; }
@@ -86,21 +140,40 @@
       <span class="state" id="stateTxt">未连接</span>
     </div>
 
-    <div class="now" id="nowCard">
-      <div class="now-top">
-        <span id="nowStep"></span>
-        <span id="nowShow"></span>
+    <div class="mod-bar" id="modBar">
+      <button type="button" data-mod="audio" id="mod-audio">音乐</button>
+      <button type="button" data-mod="video" id="mod-video">视频</button>
+      <button type="button" data-mod="program" id="mod-program">节目单</button>
+    </div>
+    <div class="mod-hint">左右滑动切换 · 音乐 / 视频 / 节目单</div>
+
+    <div class="cue-rail" id="cueRail">
+      <div class="cue cue-prev empty" id="cuePrev">
+        <div class="cue-k"><span>刚才播过</span><span id="cuePrevIdx"></span></div>
+        <div class="cue-name" id="cuePrevName">—</div>
+        <div class="cue-meta" id="cuePrevMeta"></div>
       </div>
-      <div class="now-name" id="nowName">— 未在播放 —</div>
-      <div class="now-detail" id="nowDetail"></div>
+      <div class="now" id="nowCard">
+        <div class="now-top">
+          <span id="nowStep"></span>
+          <span id="nowShow"></span>
+        </div>
+        <div class="now-name" id="nowName">— 未在播放 —</div>
+        <div class="now-detail" id="nowDetail"></div>
+      </div>
+      <div class="cue cue-next empty" id="cueNext">
+        <div class="cue-k"><span>预计下一条</span><span id="cueNextIdx"></span></div>
+        <div class="cue-name" id="cueNextName">—</div>
+        <div class="cue-meta" id="cueNextMeta"></div>
+      </div>
     </div>
 
     <div class="sec">
-      <div class="label">节目单走台 · 输出翻页</div>
+      <div class="label" id="ctrlLabel">走台控制 · 输出翻页</div>
       <div class="grid g3">
-        <button class="key wide" data-act="prev">⏮<small>上一条</small></button>
+        <button class="key wide" data-act="prev" id="btn-prev">⏮<small id="btnPrevTip">上一条</small></button>
         <button class="key wide" data-act="play" id="btn-play">▶<small>播放 / 暂停</small></button>
-        <button class="key wide" data-act="next">⏭<small>下一条</small></button>
+        <button class="key wide" data-act="next" id="btn-next">⏭<small id="btnNextTip">下一条</small></button>
         <button class="key wide" data-key="ArrowLeft">◀<small>上一页</small></button>
         <button class="key wide" data-key=" ">空格<small>播放 / 暂停</small></button>
         <button class="key wide" data-key="ArrowRight">▶<small>下一页</small></button>
@@ -154,6 +227,9 @@
   var ws = null;
   var code = sessionStorage.getItem('spRemoteCode') || '';
   var connected = false;
+  var curModule = 'program';
+  var MODS = ['audio', 'video', 'program'];
+  var MOD_LABEL = { audio: '音乐', video: '视频', program: '节目单' };
 
   var $ = function (id) { return document.getElementById(id); };
   function toast(t) {
@@ -168,6 +244,58 @@
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
   }
 
+  function switchModule(m) {
+    if (!MOD_LABEL[m] || m === curModule) return;
+    curModule = m;
+    paintModBar();
+    send({ type: 'action', name: 'switchModule', module: m });
+    toast('切换到' + MOD_LABEL[m]);
+    var main = $('main');
+    main.classList.remove('swipe-flash');
+    void main.offsetWidth;
+    main.classList.add('swipe-flash');
+  }
+
+  function paintModBar() {
+    document.querySelectorAll('#modBar [data-mod]').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.mod === curModule);
+    });
+    var lab = $('ctrlLabel');
+    if (lab) {
+      lab.textContent = curModule === 'program'
+        ? '节目单走台 · 输出翻页'
+        : (MOD_LABEL[curModule] + '控制 · 输出翻页');
+    }
+  }
+
+  function shortName(s) {
+    s = String(s || '');
+    return s.length > 10 ? s.slice(0, 9) + '…' : s;
+  }
+  function paintCue(side, info) {
+    var box = $('cue' + side);
+    var nameEl = $('cue' + side + 'Name');
+    var metaEl = $('cue' + side + 'Meta');
+    var idxEl = $('cue' + side + 'Idx');
+    var tipEl = $(side === 'Prev' ? 'btnPrevTip' : 'btnNextTip');
+    if (!info || !info.name) {
+      box.classList.add('empty');
+      nameEl.textContent = side === 'Prev' ? '（没有上一条）' : '（没有下一条）';
+      metaEl.textContent = '';
+      idxEl.textContent = '';
+      if (tipEl) tipEl.textContent = side === 'Prev' ? '上一条' : '下一条';
+      return;
+    }
+    box.classList.remove('empty');
+    nameEl.textContent = info.name;
+    var bits = [];
+    if (info.typeLabel) bits.push(info.typeLabel);
+    if (info.note) bits.push(info.note);
+    metaEl.textContent = bits.join(' · ');
+    idxEl.textContent = info.index ? '#' + info.index : '';
+    if (tipEl) tipEl.textContent = shortName(info.name);
+  }
+
   function connect() {
     try {
       ws = new WebSocket('ws://' + location.host + '/ws?code=' + encodeURIComponent(code));
@@ -178,6 +306,7 @@
       $('main').style.display = '';
       $('dot').classList.add('on');
       $('stateTxt').textContent = '已连接';
+      paintModBar();
     };
     ws.onclose = function () {
       connected = false;
@@ -189,17 +318,23 @@
     ws.onmessage = function (ev) {
       var m;
       try { m = JSON.parse(ev.data); } catch (e) { return; }
-      // 主控回推的状态（remote.rs 转发 sp-remote-state）
       if (m.black !== undefined) {
+        if (m.module && MOD_LABEL[m.module]) {
+          curModule = m.module;
+          paintModBar();
+        }
         $('btn-black').classList.toggle('is-on', !!m.black);
-        $('stateTxt').textContent = (m.module || '') + (m.outKind ? ' · ' + m.outKind : '');
+        $('stateTxt').textContent = (m.moduleLabel || m.module || '')
+          + (m.outKind ? ' · ' + m.outKind : '');
         var n = m.now || {};
         $('nowCard').classList.toggle('is-black', !!m.black);
-        $('nowStep').textContent = n.step ? '走台 ' + n.step : '';
+        $('nowStep').textContent = n.step ? '正在播 ' + n.step : '正在播';
         $('nowShow').textContent = n.show || '';
         $('nowName').textContent = m.black ? '❄ 黑屏中'
           : (n.name || (n.title || (n.kind === 'clear' ? '已清屏' : '— 未在播放 —')));
         $('nowDetail').textContent = n.detail || '';
+        paintCue('Prev', m.prev);
+        paintCue('Next', m.next);
       }
     };
     setInterval(function () { send({ type: 'ping' }); }, 5000);
@@ -211,8 +346,33 @@
   document.querySelectorAll('button[data-act]').forEach(function (b) {
     b.addEventListener('click', function () { send({ type: 'action', name: b.dataset.act }); });
   });
+  document.querySelectorAll('#modBar [data-mod]').forEach(function (b) {
+    b.addEventListener('click', function () { switchModule(b.dataset.mod); });
+  });
 
-  // 按压动画：pointerdown 加类、抬起/移出/取消即撤（不依赖 click，响应更即时）
+  // 左右滑切换模块（忽略按钮上的滑动，避免误触）
+  (function bindSwipe() {
+    var sx = 0, sy = 0, tracking = false;
+    var main = $('main');
+    main.addEventListener('touchstart', function (e) {
+      if (e.target.closest('button, input')) return;
+      var t = e.changedTouches[0];
+      sx = t.clientX; sy = t.clientY; tracking = true;
+    }, { passive: true });
+    main.addEventListener('touchend', function (e) {
+      if (!tracking) return;
+      tracking = false;
+      var t = e.changedTouches[0];
+      var dx = t.clientX - sx;
+      var dy = t.clientY - sy;
+      if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+      var i = MODS.indexOf(curModule);
+      if (i < 0) i = 2;
+      if (dx < 0) switchModule(MODS[(i + 1) % MODS.length]);
+      else switchModule(MODS[(i - 1 + MODS.length) % MODS.length]);
+    }, { passive: true });
+  })();
+
   document.addEventListener('pointerdown', function (e) {
     var b = e.target.closest('button.key');
     if (!b) return;

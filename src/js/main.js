@@ -2,7 +2,7 @@
 
 import { initTimers } from './timers.js';
 import { initAudio, toggleAudio, audioStep, audioSelectStep, playSelectedAudio, nudgeAudioVolume, restartAudio } from './audio.js';
-import { initVideo, restartVideo } from './video.js';
+import { initVideo, restartVideo, toggleVideo, nudgeVideoVolume } from './video.js';
 import { initPpt, pptNavigate } from './ppt.js';
 import { initPdf, pdfNavigate } from './pdf.js';
 import { initProgram, programGo, programStep, programActiveType } from './program.js';
@@ -491,7 +491,7 @@ function initKeyboard() {
         }
         if (onProgram) programGo();
         else if (module === 'audio') toggleAudio();
-        else if (module === 'video') $('video-play')?.click();
+        else if (module === 'video') toggleVideo();
         return;
       }
     }
@@ -512,13 +512,14 @@ function initKeyboard() {
       case ' ':
         e.preventDefault();
         if (module === 'program') {
-          // 当前是音乐则暂停/继续，否则当作下一条
+          // 当前是音乐/视频则暂停/继续，否则当作下一条
           if (programActiveType() === 'audio') toggleAudio();
+          else if (programActiveType() === 'video') toggleVideo();
           else programStep(1);
         } else if (module === 'audio') {
           toggleAudio();
         } else if (module === 'video') {
-          document.getElementById('video-play')?.click();
+          toggleVideo();
         } else {
           navigatePages(1);
         }
@@ -535,14 +536,16 @@ function initKeyboard() {
         break;
       case 'ArrowUp':
       case 'ArrowDown': {
-        // 音乐推子：↑/↓ 每次 5%，Shift 微调 1%（键盘音量键调的是 Windows 系统总音量，与此无关）
+        // 音量推子：↑/↓ 每次 5%，Shift 微调 1%（系统音量键与此无关）
         const onAudio = module === 'audio' || (module === 'program' && programActiveType() === 'audio');
-        if (!onAudio) break;
+        const onVideo = module === 'video' || (module === 'program' && programActiveType() === 'video');
+        if (!onAudio && !onVideo) break;
         e.preventDefault();
         const step = (e.shiftKey ? 0.01 : 0.05) * (e.key === 'ArrowUp' ? 1 : -1);
-        const v = nudgeAudioVolume(step);
-        // 节目单页看不到推子，给个提示
-        if (v != null && module !== 'audio') showVolumeToast(v);
+        const v = onAudio ? nudgeAudioVolume(step) : nudgeVideoVolume(step);
+        if (v != null && ((onAudio && module !== 'audio') || (onVideo && module !== 'video'))) {
+          showVolumeToast(v);
+        }
         break;
       }
       case 'f':

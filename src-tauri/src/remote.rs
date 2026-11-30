@@ -27,7 +27,10 @@ const DEFAULT_PORT: u16 = 8787;
 /// 这些键在主控会触发 window.confirm / 关窗流程，大屏前没人能点，一律屏蔽
 const BLOCKED_KEYS: &[&str] = &["escape", "x", "X", "f5"];
 /// 动作白名单（remote-main.js 直调的演出动作）
-const ALLOWED_ACTIONS: &[&str] = &["toggleBlack", "clearOutput", "prev", "next", "play"];
+const ALLOWED_ACTIONS: &[&str] = &[
+    "toggleBlack", "clearOutput", "prev", "next", "play", "switchModule",
+];
+const ALLOWED_MODULES: &[&str] = &["audio", "video", "program"];
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -341,9 +344,18 @@ fn handle_msg(app: &AppHandle, shared: &Shared, raw: &str) {
         }
         Some("action") => {
             let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            if ALLOWED_ACTIONS.contains(&name) {
-                let _ = app.emit("remote:cmd", serde_json::json!({ "name": name }));
+            if !ALLOWED_ACTIONS.contains(&name) {
+                return;
             }
+            let mut payload = serde_json::json!({ "name": name });
+            if name == "switchModule" {
+                let m = v.get("module").and_then(|x| x.as_str()).unwrap_or("");
+                if !ALLOWED_MODULES.contains(&m) {
+                    return;
+                }
+                payload["module"] = serde_json::json!(m);
+            }
+            let _ = app.emit("remote:cmd", payload);
         }
         Some("ping") => {
             if let Some(tx) = shared.out_tx.lock().as_ref() {

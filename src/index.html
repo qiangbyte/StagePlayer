@@ -409,7 +409,8 @@
               <div class="video-monitor">
                 <div class="video-wrap compact">
                   <video id="video-preview" preload="metadata"></video>
-                  <span class="video-monitor-tag">本地预览</span>
+                  <span class="video-monitor-tag" id="video-monitor-tag">本地预览</span>
+                  <span class="video-remain-overlay" id="video-remain-overlay" hidden>剩 --:--</span>
                 </div>
                 <div class="video-monitor-side">
                   <div class="video-monitor-head">
@@ -423,13 +424,17 @@
                   <div class="video-controls">
                     <button class="ctrl-btn" id="video-play" title="播放/暂停">▶</button>
                     <div class="progress grow" id="video-bar"><div class="progress-fill" id="video-bar-fill"></div></div>
-                    <span class="mono video-time" id="video-time">00:00 / 00:00</span>
+                    <span class="mono video-time" id="video-time" title="已播 / 总长">00:00 / 00:00</span>
                     <span class="vol-wrap">🔊 <input type="range" id="video-volume" min="0" max="1" step="0.01" value="0.9" /></span>
+                  </div>
+                  <div class="video-remain-row">
+                    <span class="video-remain-label">还有多久播完</span>
+                    <span class="mono video-remain" id="video-remain" title="剩余播放时间">--:--</span>
                   </div>
                   <div class="video-monitor-actions">
                     <button class="btn primary" id="video-push">推送到输出</button>
                     <button class="btn" id="video-stop">停止输出</button>
-                    <span class="hint-inline">单击卡片预览 · ⇥ 推大屏 · ✎改名</span>
+                    <span class="hint-inline">空格/G 播停 · ⇥ 推大屏 · GG 重头 · ↑↓音量</span>
                   </div>
                 </div>
               </div>
@@ -657,12 +662,30 @@
             <button type="button" class="mini-btn" id="pg-view-list" title="列表模式">列表</button>
             <button type="button" class="mini-btn" id="pg-view-grid" title="缩略图模式">缩略图</button>
             <button type="button" class="mini-btn" id="pg-walk-clear" title="清除走台用时统计（走台时自动记录每条实际停留时长）">⏱清零</button>
+            <span class="toolbar-sep"></span>
+            <button type="button" class="mini-btn" id="pg-select-mode" title="多选：点选 / Ctrl 点选 / Shift 连选，可批量移动或删除">多选</button>
+            <button type="button" class="mini-btn hidden" id="pg-select-all" title="全选本场节目">全选</button>
+            <button type="button" class="mini-btn hidden" id="pg-move-sel" title="把所选节目移到指定位置">移到…</button>
+            <button type="button" class="mini-btn danger hidden" id="pg-del-sel" title="删除所选节目">删除所选</button>
+            <button type="button" class="mini-btn danger" id="pg-clear-items" title="清空本场全部节目（活动结束后用）">清空节目</button>
+            <label class="pg-insert-label" title="新导入的音乐/视频/PPT/PDF 插到哪里">
+              导入到
+              <select id="pg-insert-at">
+                <option value="end">末尾</option>
+                <option value="after">当前条后</option>
+                <option value="ask">每次询问</option>
+              </select>
+            </label>
             <span class="grow"></span>
             <button class="mini-btn" id="pg-new" title="新建一场演出">＋新演出</button>
             <button class="mini-btn" id="pg-rename">重命名</button>
             <button class="mini-btn" id="pg-delete">删除</button>
             <button class="mini-btn" id="pg-export" title="把当前演出导出为 .json 文件（备份 / 换电脑）">导出</button>
             <button class="mini-btn" id="pg-import" title="从 .json 节目单或 .pect 诗歌演示文件导入为一场新演出">导入</button>
+          </div>
+          <div class="panel-toolbar pg-sel-bar hidden" id="pg-sel-bar">
+            <span id="pg-sel-count" class="hint-inline">已选 0 条</span>
+            <span class="hint-inline">Ctrl 点选 · Shift 连选 · 可批量移到中间或删除</span>
           </div>
           <div class="panel-toolbar rename-row hidden" id="pg-rename-row">
             <input type="text" id="pg-rename-input" class="rename-input" placeholder="演出名称" />

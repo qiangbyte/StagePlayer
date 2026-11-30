@@ -38,14 +38,156 @@ listen('output:size', (e) => {
 /** 输出窗口最近一次回报的视频进度 { path, t, d, paused, ended, at } */
 let lastVideoReport = null;
 
+/**
+ * 视频进度时钟（节目单 / 任意模块下的「输出预览」剩余倒计时都靠它）
+ * 大屏回报校准；播放中本地外推，暂停后再播不会卡住
+ */
+const videoClock = { path: '', t: 0, d: 0, playing: false, at: 0, ended: false };
+
+function setVideoClock(partial) {
+  let bumpAt = false;
+  if (partial.path != null) videoClock.path = partial.path;
+  if (Number.isFinite(partial.t)) {
+    videoClock.t = Math.max(0, partial.t);
+    bumpAt = true;
+  }
+  if (Number.isFinite(partial.d) && partial.d > 0) videoClock.d = partial.d;
+  if (partial.playing != null) {
+    // 仅改 playing 时先把已外推的 t 落账，再换状态
+    if (!!partial.playing !== videoClock.playing && Number.isFinite(partial.t) === false) {
+      if (videoClock.playing) {
+        videoClock.t += (performance.now() - videoClock.at) / 1000;
+        if (videoClock.d > 0) videoClock.t = Math.min(videoClock.t, videoClock.d);
+      }
+    }
+    videoClock.playing = !!partial.playing;
+    bumpAt = true;
+  }
+  if (partial.ended != null) videoClock.ended = !!partial.ended;
+  if (bumpAt) videoClock.at = performance.now();
+}
+
+function clearVideoClock() {
+  videoClock.path = '';
+  videoClock.t = 0;
+  videoClock.d = 0;
+  videoClock.playing = false;
+  videoClock.ended = false;
+  videoClock.at = performance.now();
+}
+
+/** 视频库 / 探测到的时长写入时钟（path 对上才采纳） */
+export function noteVideoDuration(path, sec) {
+  if (!path || !(sec > 0) || current.kind !== 'video') return;
+  if (path !== current.path && path !== videoClock.path) return;
+  setVideoClock({ d: sec });
+  paintPreviewBadgesFromClock();
+}
+
+/** 从右侧静音预览 video 补时长（大屏回报偶发 d=0） */
+function seedDurationFromPreview() {
+  if (!previewEl || current.kind !== 'video') return;
+  const v = previewEl.querySelector('video.out-preview-video');
+  if (!v) return;
+  if (v.dataset.path && current.path && v.dataset.path !== current.path) return;
+  const d = v.duration;
+  if (Number.isFinite(d) && d > 0) setVideoClock({ d });
+}
+
+/** 预览 video 就绪后挂一次，把时长灌进时钟 */
+function bindPreviewDurationHook() {
+  if (!previewEl || current.kind !== 'video') return;
+  const v = previewEl.querySelector('video.out-preview-video');
+  if (!v || v.dataset.durHook === '1') return;
+  v.dataset.durHook = '1';
+  const onDur = () => {
+    const d = v.duration;
+    if (Number.isFinite(d) && d > 0) {
+      setVideoClock({ d });
+      paintPreviewBadgesFromClock();
+    }
+  };
+  v.addEventListener('loadedmetadata', onDur);
+  v.addEventListener('durationchange', onDur);
+  if (v.readyState >= 1) onDur();
+}
+
+/** 外推后的实时进度（供节目单剩余 / 输出预览角标） */
+export function getLiveVideoProgress() {
+  if (current.kind !== 'video' || !current.path) return null;
+  seedDurationFromPreview();
+  if (videoClock.path && videoClock.path !== current.path) {
+    // 刚换片、回报未到
+    return {
+      path: current.path,
+      t: Number(current.startAt) || 0,
+      d: videoClock.d || 0,
+      playing: current.autoplay !== false,
+      paused: current.autoplay === false,
+      ended: false,
+    };
+  }
+  let t = videoClock.t;
+  if (videoClock.playing) t += (performance.now() - videoClock.at) / 1000;
+  if (videoClock.d > 0) t = Math.min(t, videoClock.d);
+  return {
+    path: current.path,
+    t,
+    d: videoClock.d,
+    playing: videoClock.playing,
+    paused: !videoClock.playing,
+    ended: videoClock.ended && !videoClock.playing,
+  };
+}
+
+function paintPreviewBadgesFromClock() {
+  if (!previewEl || current.kind !== 'video') return;
+  const live = getLiveVideoProgress();
+  if (!live) return;
+  paintVideoTime(previewEl, {
+    path: live.path,
+    t: live.t,
+    d: live.d,
+    paused: live.paused,
+    ended: live.ended,
+  }, { badgesOnly: true });
+}
+
 listen(VIDEO_TIME_EVENT, (e) => {
   const rep = e.payload;
   if (!rep || current.kind !== 'video' || rep.path !== current.path) return;
-  lastVideoReport = { ...rep, at: performance.now() };
-  paintVideoTime(previewEl, rep);
+  const repD = Number(rep.d) || 0;
+  const repT = Number(rep.t) || 0;
+  const guarding = performance.now() < seekGuardUntil;
+  // 拖进度后大屏旧回报会把时钟拽回去：守卫期内只采纳时长/播放态，不改 t
+  setVideoClock({
+    path: rep.path,
+    t: guarding ? undefined : repT,
+    d: repD > 0 ? repD : undefined,
+    playing: guarding ? undefined : (!rep.paused && !rep.ended),
+    ended: guarding ? undefined : !!rep.ended,
+  });
+  seedDurationFromPreview();
+  const live = getLiveVideoProgress();
+  const merged = {
+    ...rep,
+    t: live?.t ?? repT,
+    d: (repD > 0 ? repD : (live?.d || 0)),
+    paused: live ? live.paused : !!rep.paused,
+    ended: live ? live.ended : !!rep.ended,
+  };
+  lastVideoReport = { ...merged, at: performance.now() };
+  // 跟播对帧用 merged；角标也用有时长的版本，避免刷成「/ 00:00:00」
+  paintVideoTime(previewEl, merged, { badgesOnly: guarding });
   if (rep.error) toast(`大屏视频无法播放：${rep.error}`, 7000);
   document.dispatchEvent(new CustomEvent('sp:output-video-time', { detail: lastVideoReport }));
 }).catch(() => {});
+
+// 输出预览剩余倒计时：任何模块下都持续刷新（含节目单页）
+setInterval(() => {
+  if (current.kind !== 'video') return;
+  paintPreviewBadgesFromClock();
+}, 250);
 
 // 输出窗口渲染 / 脚本异常的全局兜底（output.js 上报）：主控必须能感知大屏出了问题
 listen('output:error', (e) => {
@@ -81,9 +223,9 @@ export function isOutputFrozen() {
  * 冻结期间大屏视频仍在播，直接重发原始 payload 会回跳到当初推送的时刻重播 */
 function liveVideoPayload() {
   if (current.kind !== 'video') return current;
-  const rep = getOutputVideoReport();
-  if (!rep || !(rep.t > 0)) return current;
-  return { ...current, startAt: rep.t, autoplay: !(rep.paused || rep.ended) };
+  const live = getLiveVideoProgress();
+  if (!live || !(live.t > 0)) return current;
+  return { ...current, startAt: live.t, autoplay: !!live.playing };
 }
 
 export function setOutputFrozen(v) {
@@ -122,6 +264,11 @@ export function renderCurrent() {
   if (previewEl) {
     renderOutput(previewEl, current, { muted: true, videoPoster: true });
     applyFitMode(previewEl, fitMode());
+    if (current.kind === 'video') {
+      bindPreviewDurationHook();
+      seedDurationFromPreview();
+      paintPreviewBadgesFromClock();
+    }
   }
 }
 
@@ -133,6 +280,18 @@ export function renderCurrent() {
 export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
   current = payload;
+  if (payload?.kind === 'video') {
+    setVideoClock({
+      path: payload.path || '',
+      t: Number(payload.startAt) || 0,
+      d: videoClock.path === payload.path ? videoClock.d : 0,
+      playing: payload.autoplay !== false,
+      ended: false,
+    });
+  } else {
+    clearVideoClock();
+    lastVideoReport = null;
+  }
   renderCurrent();
   if (!frozen) emit(OUTPUT_EVENT, payload);
   return true;
@@ -151,24 +310,55 @@ export function pushFitMode(mode) {
   if (previewEl) applyFitMode(previewEl, mode);
 }
 
-/** 视频控制 */
-export function sendVideoControl(action, value) {
-  if (!frozen) emit('output:video', { action, value });
-  if (previewEl) {
-    const v = previewEl.querySelector('video');
-    if (v) {
-      switch (action) {
-        case 'play': v.play().catch(() => {}); break;
-        case 'pause': v.pause(); break;
-        case 'seek':
-          if (typeof value === 'number') {
-            try { v.currentTime = value; } catch { /* ignore */ }
-          }
-          break;
-        case 'volume':
-          // 预览始终静音，不改预览音量
-          break;
-      }
+/** 拖进度后短时忽略落后的大屏回报，避免滑块被拽回去 */
+let seekGuardUntil = 0;
+
+export function armVideoSeekGuard(ms = 500) {
+  seekGuardUntil = performance.now() + ms;
+}
+
+/**
+ * 视频控制：大屏 + 右侧静音跟播预览
+ * @param {string} action
+ * @param {*} value
+ * @param {{ localOnly?: boolean }} [opts] localOnly=true 时只改时钟/预览，不推大屏（拖动中用）
+ */
+export function sendVideoControl(action, value, opts = {}) {
+  if (!frozen && !opts.localOnly) emit('output:video', { action, value });
+
+  // 乐观更新时钟，节目单页 / 输出预览倒计时立即跟上
+  if (action === 'play') {
+    setVideoClock({ playing: true, ended: false });
+  } else if (action === 'pause') {
+    if (videoClock.playing) {
+      videoClock.t += (performance.now() - videoClock.at) / 1000;
     }
+    setVideoClock({ t: videoClock.t, playing: false });
+  } else if (action === 'seek' && typeof value === 'number' && Number.isFinite(value)) {
+    setVideoClock({ t: value });
+    if (!opts.localOnly) armVideoSeekGuard(550);
+  } else if (action === 'stop') {
+    clearVideoClock();
+    lastVideoReport = null;
+  }
+  paintPreviewBadgesFromClock();
+
+  const v = previewEl?.querySelector('video.out-preview-video');
+  if (!v) return;
+  switch (action) {
+    case 'play': v.play().catch(() => {}); break;
+    case 'pause': v.pause(); break;
+    case 'seek':
+      if (typeof value === 'number') {
+        try { v.currentTime = value; } catch { /* ignore */ }
+      }
+      break;
+    case 'volume':
+      // 预览始终静音，不改预览音量
+      break;
+    case 'stop':
+      try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
+      break;
+    default: break;
   }
 }

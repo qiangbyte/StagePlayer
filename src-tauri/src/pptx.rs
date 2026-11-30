@@ -58,6 +58,9 @@ pub struct Slide {
     pub bg_color: Option<String>,
     pub text_boxes: Vec<TextBox>,
     pub pictures: Vec<Picture>,
+    /// 整页位图（PowerPoint 导出）：有则前端原样显示，不再用 HTML 近似重绘
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raster: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -519,6 +522,7 @@ fn parse_slide_xml(
         bg_color: None,
         text_boxes: Vec::new(),
         pictures: Vec::new(),
+        raster: None,
     };
 
     let doc = match roxmltree::Document::parse(xml) {
@@ -574,10 +578,11 @@ pub async fn parse_pptx(app: AppHandle, path: String) -> Result<PptxDoc, String>
 }
 
 fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<PptxDoc, String> {
-    let dir = cache_root.and_then(|root| {
-        let canon = fs::canonicalize(&path).ok()?;
-        media_dir(&root, &canon)
-    });
+    let canon = fs::canonicalize(&path).ok();
+    let dir = cache_root
+        .as_ref()
+        .zip(canon.as_ref())
+        .and_then(|(root, c)| media_dir(root, c));
     let file = fs::File::open(&path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
 
@@ -764,6 +769,12 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
         slides.push(s);
     }
 
+    // 有 PowerPoint 时导出整页位图，保证舞台上看到的样式与原稿一致
+    #[cfg(windows)]
+    if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
+        attach_slide_rasters(c, root, cx, cy, &mut slides);
+    }
+
     let doc = PptxDoc {
         name: file_name,
         slide_width: cx as f64,
@@ -771,6 +782,237 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
         slides,
     };
     Ok(doc)
+}
+
+/// 读取已缓存的整页 PNG；缺页 / 空文件则视为无效
+fn load_raster_cache(dir: &Path, n: usize) -> Option<Vec<String>> {
+    if n == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 1..=n {
+        let p = dir.join(format!("slide-{i}.png"));
+        let ok = p.is_file() && p.metadata().map(|m| m.len() > 64).unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        out.push(p.to_string_lossy().into_owned());
+    }
+    Some(out)
+}
+
+/// Windows canonicalize 会带 `\\?\` 前缀，PowerPoint/WPS COM 打不开这种路径
+fn path_for_office(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let trimmed = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(|rest| rest.to_string()))
+        .unwrap_or_else(|| s.to_string());
+    PathBuf::from(trimmed)
+}
+
+#[cfg(windows)]
+fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slides: &mut [Slide]) {
+    let n = slides.len();
+    if n == 0 {
+        return;
+    }
+    let Some(dir) = media_dir(cache_root, canon) else {
+        return;
+    };
+    // 位图单独放子目录；版本号升高以丢掉旧失败缓存
+    let raster_dir = dir.join("raster-v3");
+    if let Some(paths) = load_raster_cache(&raster_dir, n) {
+        for (i, p) in paths.into_iter().enumerate() {
+            if let Some(s) = slides.get_mut(i) {
+                s.raster = Some(p);
+            }
+        }
+        return;
+    }
+    let office_src = path_for_office(canon);
+    match export_slides_with_powerpoint(&office_src, &raster_dir, n, cx, cy) {
+        Ok(paths) => {
+            for (i, p) in paths.into_iter().enumerate() {
+                if let Some(s) = slides.get_mut(i) {
+                    s.raster = Some(p);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[pptx] 整页导出跳过（将用近似 HTML 渲染）：{e}");
+        }
+    }
+}
+
+/// 启动隐藏的 powershell（无黑框 CMD）
+#[cfg(windows)]
+fn spawn_hidden_powershell(
+    script_path: &Path,
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        script_path.to_string_lossy().as_ref(),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("无法启动 PowerShell：{e}"))
+}
+
+/// 用本机 PowerPoint（或 WPS）把每页导出为 PNG，保留原稿视觉样式
+#[cfg(windows)]
+fn export_slides_with_powerpoint(
+    src: &Path,
+    out_dir: &Path,
+    expected: usize,
+    cx: i64,
+    cy: i64,
+) -> Result<Vec<String>, String> {
+    use std::time::{Duration, Instant};
+
+    fs::create_dir_all(out_dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    // 清掉半成品，避免旧碎片混进新缓存
+    for i in 1..=expected {
+        let p = out_dir.join(format!("slide-{i}.png"));
+        let _ = fs::remove_file(&p);
+    }
+
+    let w = 1920i64;
+    let h = if cx > 0 {
+        ((w as f64) * (cy as f64) / (cx as f64)).round().max(1.0) as i64
+    } else {
+        1080
+    };
+
+    let script_path = out_dir.join("_export_slides.ps1");
+    // 脚本里不写中文路径：中文 Windows 下 .ps1 默认按系统 ANSI 读，UTF-8 路径会乱码导致 Open 失败。
+    // 路径一律走环境变量（Unicode），脚本本身保持纯 ASCII。
+    // 尽量不弹窗：优先 Microsoft PowerPoint；WPS 可 Visible=0；Open 的 WithWindow=$false。
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$src = $env:SP_PPT_SRC
+$dir = $env:SP_PPT_DIR
+$w = {w}
+$h = {h}
+$expected = {expected}
+if ([string]::IsNullOrWhiteSpace($src)) {{ throw 'SP_PPT_SRC empty' }}
+if ([string]::IsNullOrWhiteSpace($dir)) {{ throw 'SP_PPT_DIR empty' }}
+if (-not (Test-Path -LiteralPath $src)) {{ throw ("missing pptx: " + $src) }}
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$kind = 'ppt'
+$ppt = $null
+try {{ $ppt = New-Object -ComObject PowerPoint.Application; $kind = 'ppt' }} catch {{
+  try {{ $ppt = New-Object -ComObject Kwpp.Application; $kind = 'wps' }} catch {{
+    throw 'PowerPoint/WPS not installed'
+  }}
+}}
+try {{
+  try {{ $ppt.DisplayAlerts = 1 }} catch {{ }}  # ppAlertsNone
+  if ($kind -eq 'wps') {{
+    try {{ $ppt.Visible = $false }} catch {{ try {{ $ppt.Visible = 0 }} catch {{ }} }}
+  }} else {{
+    # MS PowerPoint 常禁止完全隐藏，尽量不抢焦点；文稿窗 WithWindow=false
+    try {{ $ppt.Visible = 0 }} catch {{ try {{ $ppt.Visible = $false }} catch {{ try {{ $ppt.Visible = 1 }} catch {{ }} }} }}
+  }}
+  $pres = $ppt.Presentations.Open($src, $true, $false, $false)
+  try {{
+    $count = [int]$pres.Slides.Count
+    if ($count -le 0) {{ throw 'no slides' }}
+    $n = [Math]::Min($count, $expected)
+    for ($i = 1; $i -le $n; $i++) {{
+      $out = Join-Path $dir ("slide-$i.png")
+      if (Test-Path -LiteralPath $out) {{ Remove-Item -LiteralPath $out -Force }}
+      $pres.Slides.Item($i).Export($out, 'PNG', $w, $h)
+      Start-Sleep -Milliseconds 40
+      if (-not (Test-Path -LiteralPath $out)) {{
+        $alt = Get-ChildItem -LiteralPath $dir -Filter ("slide-$i.*") -ErrorAction SilentlyContinue |
+          Where-Object {{ $_.Extension -match '^\.png$' }} |
+          Select-Object -First 1
+        if ($alt) {{ Rename-Item -LiteralPath $alt.FullName -NewName ("slide-$i.png") -Force }}
+      }}
+      if (-not (Test-Path -LiteralPath $out)) {{ throw ("export failed slide " + $i) }}
+    }}
+  }} finally {{
+    $pres.Close()
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres)
+  }}
+}} finally {{
+  try {{ $ppt.Quit() }} catch {{ }}
+  [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt)
+  [GC]::Collect()
+}}
+"#
+    );
+    fs::write(&script_path, script).map_err(|e| format!("写导出脚本失败：{e}"))?;
+
+    let mut child = spawn_hidden_powershell(
+        &script_path,
+        &[
+            ("SP_PPT_SRC", src.as_os_str()),
+            ("SP_PPT_DIR", out_dir.as_os_str()),
+        ],
+    )?;
+    let drain_out = spawn_pipe_drain(child.stdout.take());
+    let drain_err = spawn_pipe_drain(child.stderr.take());
+    // 页数多时给足时间：打开文稿较慢，每页再留余量
+    let timeout = Duration::from_secs((120 + expected as u64 * 5).min(900));
+    let deadline = Instant::now() + timeout;
+    let waited = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(Some(st)),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(None);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let status = match waited {
+        Ok(Some(st)) => st,
+        Ok(None) => {
+            let _ = fs::remove_file(&script_path);
+            return Err("幻灯片导出超时（PowerPoint 可能弹窗占用）".into());
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&script_path);
+            return Err(format!("等待导出失败：{e}"));
+        }
+    };
+    let out = std::process::Output {
+        status,
+        stdout: drain_out.join().unwrap_or_default(),
+        stderr: drain_err.join().unwrap_or_default(),
+    };
+    let _ = fs::remove_file(&script_path);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = format!("{err}{stdout}").trim().to_string();
+        return Err(if detail.is_empty() {
+            "幻灯片导出失败".into()
+        } else {
+            format!("幻灯片导出失败：{detail}")
+        });
+    }
+    load_raster_cache(out_dir, expected).ok_or_else(|| "导出后未找到完整 PNG".to_string())
 }
 
 /// 读文件头：OOXML（pptx）以 PK 开头，旧版二进制 ppt 是 OLE（D0 CF 11 E0）
@@ -846,49 +1088,51 @@ pub async fn ensure_pptx(app: AppHandle, path: String) -> Result<String, String>
 
 #[cfg(windows)]
 fn convert_ppt_with_powerpoint(src: &Path, dst: &Path) -> Result<(), String> {
-  use std::process::{Command, Stdio};
   use std::time::{Duration, Instant};
-  // 路径写进临时 ps1，避免中文 / 空格在 -Command 里被拆坏
+  // 路径走环境变量，避免中文乱码；powershell 无窗口启动
   let script_path = dst.with_extension("ps1");
-  let src_s = src.to_string_lossy().replace('\'', "''");
-  let dst_s = dst.to_string_lossy().replace('\'', "''");
-  let script = format!(
-    r#"$ErrorActionPreference = 'Stop'
-$src = '{src_s}'
-$dst = '{dst_s}'
-$ppt = New-Object -ComObject PowerPoint.Application
-try {{
-  # 不能隐藏主窗口（Office 限制），但 WithWindow=$false 不单独弹文稿窗
-  $ppt.Visible = 1
+  let script = r#"$ErrorActionPreference = 'Stop'
+$src = $env:SP_PPT_SRC
+$dst = $env:SP_PPT_DST
+if (-not (Test-Path -LiteralPath $src)) { throw ("missing: " + $src) }
+$ppt = $null
+$kind = 'ppt'
+try { $ppt = New-Object -ComObject PowerPoint.Application; $kind = 'ppt' } catch {
+  try { $ppt = New-Object -ComObject Kwpp.Application; $kind = 'wps' } catch {
+    throw 'PowerPoint/WPS not installed'
+  }
+}
+try {
+  try { $ppt.DisplayAlerts = 1 } catch { }
+  if ($kind -eq 'wps') {
+    try { $ppt.Visible = $false } catch { try { $ppt.Visible = 0 } catch { } }
+  } else {
+    try { $ppt.Visible = 0 } catch { try { $ppt.Visible = $false } catch { try { $ppt.Visible = 1 } catch { } } }
+  }
   $pres = $ppt.Presentations.Open($src, $true, $false, $false)
-  try {{
-    if (Test-Path -LiteralPath $dst) {{ Remove-Item -LiteralPath $dst -Force }}
+  try {
+    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
     $pres.SaveAs($dst, 24) # ppSaveAsOpenXMLPresentation
-  }} finally {{
+  } finally {
     $pres.Close()
     [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres)
-  }}
-}} finally {{
-  $ppt.Quit()
+  }
+} finally {
+  try { $ppt.Quit() } catch { }
   [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt)
   [GC]::Collect()
-}}
-if (-not (Test-Path -LiteralPath $dst)) {{ throw '转换后没有生成 pptx 文件' }}
-"#
-  );
+}
+if (-not (Test-Path -LiteralPath $dst)) { throw 'convert produced no pptx' }
+"#;
   fs::write(&script_path, script).map_err(|e| format!("写转换脚本失败：{e}"))?;
-  let mut child = Command::new("powershell")
-    .args([
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      script_path.to_string_lossy().as_ref(),
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .map_err(|e| format!("无法启动 PowerShell：{e}"))?;
+  let office_src = path_for_office(src);
+  let mut child = spawn_hidden_powershell(
+    &script_path,
+    &[
+      ("SP_PPT_SRC", office_src.as_os_str()),
+      ("SP_PPT_DST", dst.as_os_str()),
+    ],
+  )?;
   // 输出独立排空：子进程写满管道缓冲区会把自己卡死，等进程退出后再收集
   let drain_out = spawn_pipe_drain(child.stdout.take());
   let drain_err = spawn_pipe_drain(child.stderr.take());

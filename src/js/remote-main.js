@@ -4,11 +4,24 @@
 
 import { emit, invoke, listen, toast } from './util.js';
 import { toggleBlack, clearOutput, getCurrentOutput } from './output-main.js';
-import { getAudioSnapshot } from './audio.js';
-import { programStep, programGo, programActiveType, programNowInfo } from './program.js';
+import { getAudioSnapshot, toggleAudio, audioStep, getAudioNeighbors } from './audio.js';
+import { toggleVideo, videoStep, getVideoNeighbors } from './video.js';
+import {
+  programStep, programGo, programActiveType, programNowInfo, programNeighbors,
+} from './program.js';
 
 const $ = (id) => document.getElementById(id);
 let lastState = '';
+
+const MODULE_LABEL = {
+  audio: '音乐',
+  video: '视频',
+  program: '节目单',
+};
+
+function currentModule() {
+  return document.querySelector('.tab.active')?.dataset.module || '';
+}
 
 function fmtPos(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
@@ -19,6 +32,7 @@ function buildState() {
   const cur = getCurrentOutput();
   const snap = getAudioSnapshot();
   const now = programNowInfo();
+  const mod = currentModule();
 
   let kind = cur?.kind || '';
   let title = '';
@@ -32,6 +46,9 @@ function buildState() {
       const dur = snap.duration > 0 ? ` / ${fmtPos(snap.duration)}` : '';
       detail = `${detail ? detail + '　' : ''}${fmtPos(snap.pos)}${dur}${snap.playing ? '' : ' · 已暂停'}`;
     }
+  } else if (kind === 'video') {
+    title = cur?.title || cur?.name || (cur?.path ? String(cur.path).split(/[/\\]/).pop() : '') || '';
+    detail = title ? '视频输出' : '';
   } else if (kind === 'lyricshow') {
     title = cur?.title || '';
     detail = String(Array.isArray(cur?.lines) ? cur.lines[cur.active] || '' : '').trim();
@@ -44,20 +61,46 @@ function buildState() {
     title = cur?.title || cur?.ref || '';
   }
 
+  // 按当前主控模块给「刚才 / 下一条」，防误切
+  let prev = null;
+  let next = null;
+  let nowName = now?.name || title || '';
+  let step = now ? `${now.index}/${now.total}` : '';
+  if (mod === 'audio') {
+    const nb = getAudioNeighbors();
+    prev = nb.prev;
+    next = nb.next;
+    if (nb.now?.name) nowName = nb.now.name;
+    if (nb.now?.index) step = `${nb.now.index}`;
+  } else if (mod === 'video') {
+    const nb = getVideoNeighbors();
+    prev = nb.prev;
+    next = nb.next;
+    if (nb.now?.name) nowName = nb.now.name;
+    if (nb.now?.index) step = `${nb.now.index}`;
+  } else {
+    const nb = programNeighbors();
+    prev = nb.prev;
+    next = nb.next;
+  }
+
   return {
     black: cur?.kind === 'black',
     outKind: kind,
-    module: document.querySelector('.tab.active')?.dataset.module || '',
+    module: mod,
+    moduleLabel: MODULE_LABEL[mod] || mod,
     programType: programActiveType() || '',
     now: {
-      name: now?.name || title || '',
-      step: now ? `${now.index}/${now.total}` : '',
-      show: now?.show || '',
+      name: nowName,
+      step,
+      show: now?.show || MODULE_LABEL[mod] || '',
       kind,
       title,
       detail,
-      playing: !!snap.playing,
+      playing: !!snap.playing || (kind === 'video' && cur?.autoplay !== false),
     },
+    prev,
+    next,
   };
 }
 
@@ -67,8 +110,15 @@ function pushState() {
   if (encoded === lastState) return;
   lastState = encoded;
   // 直接 emit 对象：Rust 侧 payload() 拿到的就是 JSON 对象文本，手机 parse 即得对象
-  // （之前 emit 字符串会被再包一层编码，手机 parse 出来是字符串、读不到任何字段）
   emit('sp-remote-state', state).catch(() => {});
+}
+
+function switchToModule(m) {
+  if (!MODULE_LABEL[m]) return;
+  document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: m }));
+  toast(`已切换到${MODULE_LABEL[m]}`, 1800);
+  lastState = '';
+  pushState();
 }
 
 /** 设置面板的远程块：启动 / 停止 / 地址与配对码展示 */
@@ -112,22 +162,42 @@ function initRemotePanel() {
 export function initRemote() {
   listen('remote:cmd', (e) => {
     const name = e?.payload?.name;
+    const mod = currentModule();
     switch (name) {
       case 'toggleBlack': toggleBlack(); break;
       case 'clearOutput': clearOutput(); break;
-      case 'prev': programStep(-1); break;
-      case 'next': programStep(1); break;
-      case 'play': programGo(); break;
+      case 'switchModule':
+        switchToModule(e?.payload?.module);
+        return;
+      case 'prev':
+        if (mod === 'audio') audioStep(-1);
+        else if (mod === 'video') videoStep(-1);
+        else programStep(-1);
+        break;
+      case 'next':
+        if (mod === 'audio') audioStep(1);
+        else if (mod === 'video') videoStep(1);
+        else programStep(1);
+        break;
+      case 'play':
+        if (mod === 'audio') toggleAudio();
+        else if (mod === 'video') toggleVideo();
+        else programGo();
+        break;
       default: return;
     }
     pushState();
   }).catch(() => {});
-  // 事件驱动：任何输出推送（换行/换页/换内容）与节目单变化都立即回推手机
+  // 事件驱动：任何输出推送（换行/换页/换内容）与节目单/模块变化都立即回推手机
   listen('output:set', () => pushState()).catch(() => {});
   listen('sp:program-changed', () => pushState()).catch(() => {});
+  document.addEventListener('sp:module-change', () => {
+    lastState = '';
+    pushState();
+  });
   // 兜底：音频进度走秒等不触发 output:set 的变化，500ms 一拍
   setInterval(pushState, 500);
-  // 手机连上时立刻推当前状态：状态推送按「变化才发」去重，不补这一下手机要等下一次变化才有画面
+  // 手机连上时立刻推当前状态
   listen('sp-remote-status', (e) => {
     if (e?.payload?.clientConnected) {
       lastState = '';

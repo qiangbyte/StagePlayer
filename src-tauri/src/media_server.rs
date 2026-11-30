@@ -15,8 +15,6 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
@@ -198,5 +196,3 @@ pub async fn media_warm(path: String) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?
 }
-
-fn _path_buf_unused(p: PathBuf) {}

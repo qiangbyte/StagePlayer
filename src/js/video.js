@@ -8,6 +8,7 @@ import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
   pushToOutput, clearOutput, sendVideoControl, getCurrentOutput, getOutputVideoReport,
+  getLiveVideoProgress, noteVideoDuration,
 } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
@@ -126,6 +127,12 @@ function durationOf(path) {
   return durCache.get(path) || 0;
 }
 
+function rememberDuration(path, sec) {
+  if (!path || !(sec > 0)) return;
+  durCache.set(path, sec);
+  noteVideoDuration(path, sec);
+}
+
 function paintCardDuration(path, sec) {
   const list = $('video-song-list');
   if (!list || !path) return;
@@ -152,7 +159,7 @@ function scheduleDurProbe(paths) {
       try {
         const d = v.duration;
         if (Number.isFinite(d) && d > 0) {
-          durCache.set(path, d);
+          rememberDuration(path, d);
           paintCardDuration(path, d);
         }
       } catch { /* ignore */ }
@@ -181,21 +188,266 @@ function volumePct() {
   return Math.round(+($('video-volume')?.value || 0.9) * 100);
 }
 
+/** 输出播/停乐观标记（推送后回报未到前先当真） */
+let lastOutPlaying = null;
+let lastUiPlaying = null;
+/** 用户刚操作过时，输出窗口的回报可能还是旧状态，短时间内不据此对时 */
+let userCtlAt = 0;
+
+/**
+ * 进度时钟（UI 唯一依据）：
+ * - 大屏回报用来校准 t/d
+ * - 播放中本地外推，暂停后再播不会因回报空窗把时间卡住
+ * - 用户点暂停/续播立刻改 playing，不被过期回报打回
+ */
+const prog = { path: '', t: 0, d: 0, playing: false, at: 0 };
+
+function setProg( partial ) {
+  if (partial.path != null) prog.path = partial.path;
+  if (Number.isFinite(partial.t)) prog.t = Math.max(0, partial.t);
+  if (Number.isFinite(partial.d) && partial.d > 0) {
+    prog.d = partial.d;
+    rememberDuration(prog.path || partial.path, partial.d);
+  }
+  if (partial.playing != null) prog.playing = !!partial.playing;
+  prog.at = performance.now();
+}
+
+function readProg() {
+  let t = prog.t;
+  if (prog.playing) t += (performance.now() - prog.at) / 1000;
+  if (prog.d > 0) t = Math.min(t, prog.d);
+  return { t, d: prog.d, playing: prog.playing, path: prog.path };
+}
+
+function clearProg() {
+  prog.path = '';
+  prog.t = 0;
+  prog.d = 0;
+  prog.playing = false;
+  prog.at = performance.now();
+}
+
+/** 大屏正在播的视频在列表中的下标（与预览选中可不同） */
+function outputVideoIndex() {
+  const out = getCurrentOutput();
+  if (out.kind !== 'video' || !out.path) return -1;
+  return videos.indexOf(out.path);
+}
+
+function userGuardActive() {
+  return performance.now() - userCtlAt < 900;
+}
+
+/** 输出窗口是否正在播（预览为省解码常暂停，不能只看 preview.paused） */
+function videoIsOutputPlaying() {
+  if (outputVideoIndex() < 0) return false;
+  // 用户刚点播/停：以乐观状态为准
+  if (userGuardActive()) return lastOutPlaying === true;
+  return prog.playing && prog.path === (getCurrentOutput().path || '');
+}
+
+/** 是否“在播”：大屏在播，或（无大屏片时）本地预览在播 */
+function videoIsLivePlaying() {
+  if (outputVideoIndex() >= 0) return videoIsOutputPlaying();
+  if (current < 0) return false;
+  const preview = $('video-preview');
+  return !!(preview && !preview.paused);
+}
+
+function paintVideoProgress(t, d) {
+  const fill = $('video-bar-fill');
+  const timeEl = $('video-time');
+  const remainEl = $('video-remain');
+  const overlay = $('video-remain-overlay');
+  const sec = Number.isFinite(t) ? t : 0;
+  let dur = Number.isFinite(d) && d > 0 ? d : 0;
+  if (!(dur > 0)) {
+    const preview = $('video-preview');
+    const fallback = (preview?.duration > 0 ? preview.duration : 0)
+      || (prog.d > 0 ? prog.d : 0)
+      || (current >= 0 ? durationOf(videos[current]) : 0);
+    if (fallback > 0) dur = fallback;
+  }
+  const remain = Math.max(0, dur - sec);
+  const remTxt = dur > 0 ? fmtTime(remain) : '--:--';
+  if (timeEl) {
+    timeEl.textContent = dur > 0
+      ? `${fmtTime(sec)} / ${fmtTime(dur)}`
+      : `${fmtTime(sec)} / --:--`;
+  }
+  if (remainEl) {
+    remainEl.textContent = remTxt;
+    remainEl.title = dur > 0 ? `还有 ${remTxt} 播放完` : '等待视频时长…';
+    remainEl.classList.toggle('is-ending', dur > 0 && remain > 0 && remain <= 30);
+    remainEl.classList.toggle('is-ready', dur > 0);
+  }
+  if (overlay) {
+    const show = dur > 0 && (videoIsLivePlaying() || outputVideoIndex() >= 0 || prog.path);
+    overlay.hidden = !show;
+    if (show) {
+      overlay.textContent = `剩 ${remTxt}`;
+      overlay.classList.toggle('is-ending', remain > 0 && remain <= 30);
+    }
+  }
+  if (fill) fill.style.width = (dur ? (sec / dur) * 100 : 0) + '%';
+}
+
+/** 把时钟画到进度条 / 剩余时间（播放中会外推） */
+function paintFromProg() {
+  const p = readProg();
+  paintVideoProgress(p.t, p.d);
+}
+
+/** 暂停大屏 + 预览（空格 / G / 卡片 ⏸ 共用） */
+function pauseOutputAndPreview() {
+  const p = readProg();
+  userCtlAt = performance.now();
+  lastOutPlaying = false;
+  lastUiPlaying = false;
+  setProg({ t: p.t, d: p.d || prog.d, playing: false });
+  if (getCurrentOutput().kind === 'video') sendVideoControl('pause');
+  const preview = $('video-preview');
+  if (preview && !preview.paused) silently(() => preview.pause());
+  paintFromProg();
+  updatePlayBtn();
+  paintVideoActive();
+  paintMonitorTag();
+}
+
+/** 大屏已有视频时继续播（不重推，避免闪黑；不要求预览选中同一条） */
+function resumeOutputIfCurrent() {
+  if (outputVideoIndex() < 0) return false;
+  const p = readProg();
+  const out = getCurrentOutput();
+  userCtlAt = performance.now();
+  lastOutPlaying = true;
+  lastUiPlaying = true;
+  setProg({
+    path: out.path || prog.path,
+    t: p.t,
+    d: p.d || prog.d || durationOf(out.path) || 0,
+    playing: true,
+  });
+  // 先 play；再同点 seek 踢一脚 timeupdate，避免续播后回报空窗进度不动
+  sendVideoControl('play');
+  if (Number.isFinite(p.t)) sendVideoControl('seek', p.t);
+  paintFromProg();
+  updatePlayBtn();
+  paintVideoActive();
+  paintMonitorTag();
+  return true;
+}
+
+/** 播放/暂停：优先控大屏（点了下一张卡片时，空格仍停大屏上的片） */
+export function toggleVideo() {
+  if (outputVideoIndex() >= 0) {
+    if (videoIsOutputPlaying()) pauseOutputAndPreview();
+    else resumeOutputIfCurrent();
+    return;
+  }
+  if (current < 0) {
+    if (videos.length) loadInPreview(0, true);
+    return;
+  }
+  const preview = $('video-preview');
+  if (preview?.paused) preview.play().catch(() => {});
+  else preview?.pause();
+}
+
+/** 音量 ±step（0~1），供 ↑/↓ 快捷键 */
+export function nudgeVideoVolume(step) {
+  const el = $('video-volume');
+  if (!el) return null;
+  const next = Math.min(1, Math.max(0, Math.round((+el.value + step) * 100) / 100));
+  el.value = String(next);
+  sendVideoControl('volume', next);
+  paintVideoActive();
+  return next;
+}
+
+/** 手机遥控：切上/下一条视频并推大屏 */
+export function videoStep(delta) {
+  const items = visibleVideos();
+  if (!items.length) return false;
+  const outIdx = outputVideoIndex();
+  let pos = outIdx >= 0
+    ? items.findIndex((it) => videos.indexOf(it.path) === outIdx)
+    : items.findIndex((it) => videos.indexOf(it.path) === current);
+  if (pos < 0) pos = delta > 0 ? -1 : 0;
+  const next = items[(pos + delta + items.length) % items.length];
+  const i = videos.indexOf(next.path);
+  if (i < 0) return false;
+  loadInPreview(i, false);
+  mediaUrl(next.path)
+    .then((src) => pushCurrent(null, src))
+    .catch(() => pushCurrent());
+  return true;
+}
+
+/** 手机遥控：刚才 / 当前 / 下一条 */
+export function getVideoNeighbors() {
+  const items = visibleVideos();
+  if (!items.length) return { prev: null, now: null, next: null };
+  const outIdx = outputVideoIndex();
+  let pos = outIdx >= 0
+    ? items.findIndex((it) => videos.indexOf(it.path) === outIdx)
+    : items.findIndex((it) => videos.indexOf(it.path) === current);
+  const brief = (it, i) => (it ? {
+    name: cardLabel(it.path),
+    type: 'video',
+    typeLabel: '视频',
+    note: getMediaNote(it.path).trim().slice(0, 60),
+    index: i + 1,
+  } : null);
+  if (pos < 0) {
+    return { prev: null, now: null, next: brief(items[0], 0) };
+  }
+  return {
+    prev: pos > 0 ? brief(items[pos - 1], pos - 1) : null,
+    now: brief(items[pos], pos),
+    next: pos < items.length - 1 ? brief(items[pos + 1], pos + 1) : null,
+  };
+}
+
+function syncVideoCardBadge(card, on, playing) {
+  let badge = card.querySelector('.audio-card-paused-badge, .audio-card-playing-badge');
+  if (!on) {
+    badge?.remove();
+    return;
+  }
+  const cls = playing ? 'audio-card-playing-badge' : 'audio-card-paused-badge';
+  const text = playing ? '播放中' : '已暂停';
+  if (!badge) {
+    badge = document.createElement('div');
+    card.querySelector('.audio-card-body')?.appendChild(badge);
+  }
+  badge.className = cls;
+  badge.textContent = text;
+}
+
 function paintVideoActive() {
   const list = $('video-song-list') || $('video-list');
   if (!list) return;
-  const preview = $('video-preview');
-  const playing = preview && !preview.paused && current >= 0;
+  const outIdx = outputVideoIndex();
+  const playing = videoIsLivePlaying();
   const vol = volumePct();
   list.querySelectorAll('.video-card').forEach((card) => {
     const idx = +card.dataset.i;
-    const on = idx === current;
-    card.classList.toggle('active', on);
-    card.classList.toggle('playing', on && playing);
+    const isOut = outIdx >= 0 && idx === outIdx;
+    const isSel = idx === current;
+    // 绿底优先标大屏那条；仅预览选中时用紫 active
+    card.classList.toggle('active', isSel && !isOut);
+    card.classList.toggle('current', isOut || (outIdx < 0 && isSel));
+    card.classList.toggle('playing', isOut ? playing : (outIdx < 0 && isSel && playing));
+    syncVideoCardBadge(card, isOut || (outIdx < 0 && isSel), isOut ? playing : (outIdx < 0 && isSel && playing));
     const volEl = card.querySelector('.audio-card-vol');
     if (volEl) volEl.textContent = `🔊 ${vol}`;
     const go = card.querySelector('.audio-card-go');
-    if (go) go.textContent = on && playing ? '⏸' : '⇥';
+    if (go) {
+      go.textContent = isOut && playing ? '⏸' : '⇥';
+      go.title = isOut && playing ? '暂停输出' : (isOut ? '继续播放' : '推送到输出');
+    }
   });
   const title = $('video-folder-title');
   if (title) title.textContent = folderTitle('video');
@@ -218,25 +470,35 @@ function renderList() {
     list.innerHTML = '<div class="empty-tip">此目录暂无视频<br/><span style="font-size:12px;opacity:.75">点上方导入添加</span></div>';
     return;
   }
-  const preview = $('video-preview');
-  const playing = preview && !preview.paused && current >= 0;
+  const outIdx = outputVideoIndex();
+  const playing = videoIsLivePlaying();
   const vol = volumePct();
   list.innerHTML = items.map((it) => {
     const idx = videos.indexOf(it.path);
-    const on = idx === current;
+    const isOut = outIdx >= 0 && idx === outIdx;
+    const isSel = idx === current;
+    const on = isOut || (outIdx < 0 && isSel);
+    const livePlay = isOut ? playing : (outIdx < 0 && isSel && playing);
     const label = cardLabel(it.path);
     const dur = durationOf(it.path);
     const note = getMediaNote(it.path).trim();
     const tip = note ? `${label} · ${note}` : label;
+    const stateCls = [
+      isSel && !isOut ? 'active' : '',
+      on ? 'current' : '',
+      livePlay ? 'playing' : '',
+    ].filter(Boolean).join(' ');
     return `
-    <div class="audio-card video-card ${on ? 'active' : ''} ${on && playing ? 'playing' : ''}"
+    <div class="audio-card video-card ${stateCls}"
          data-i="${idx}" data-path="${esc(it.path)}" title="${esc(tip)}">
       <div class="audio-card-body">
         <span class="audio-card-vol">🔊 ${vol}</span>
         <button type="button" class="audio-card-rename" data-act="rename" title="重命名显示名">✎</button>
-        <button type="button" class="audio-card-go" data-push="${idx}" title="推送到输出">${on && playing ? '⏸' : '⇥'}</button>
+        <button type="button" class="audio-card-go" data-push="${idx}" title="${isOut && livePlay ? '暂停输出' : (isOut ? '继续播放' : '推送到输出')}">${isOut && livePlay ? '⏸' : '⇥'}</button>
         <div class="audio-card-name">${esc(label)}</div>
         ${note ? `<div class="audio-card-note" title="${esc(note)}">📝 ${esc(note)}</div>` : ''}
+        ${on && livePlay ? '<div class="audio-card-playing-badge">播放中</div>' : ''}
+        ${on && !livePlay ? '<div class="audio-card-paused-badge">已暂停</div>' : ''}
       </div>
       <div class="audio-card-foot">
         <span class="audio-card-dur mono">${dur > 0 ? fmtTimeLong(dur) : '--:--:--'}</span>
@@ -307,39 +569,142 @@ function saveVideoNote() {
   toast(note ? '备注已保存' : '已清除备注');
 }
 
+/** 立刻用输出进度时钟刷新（切回视频页 / 点回当前片时用，与节目单/输出预览同源） */
+function refreshProgressFromOutput() {
+  const out = getCurrentOutput();
+  if (out.kind !== 'video') return false;
+  const live = getLiveVideoProgress();
+  const rep = getOutputVideoReport();
+  if (live && live.d > 0) {
+    const playing = userGuardActive()
+      ? lastOutPlaying === true
+      : !!live.playing;
+    setProg({
+      path: live.path || out.path,
+      t: live.t,
+      d: live.d,
+      playing,
+    });
+    if (!userGuardActive()) lastOutPlaying = playing;
+  } else if (rep) {
+    const playing = userGuardActive()
+      ? lastOutPlaying === true
+      : !rep.paused && !rep.ended;
+    setProg({
+      path: rep.path || out.path,
+      t: rep.t,
+      d: rep.d,
+      playing,
+    });
+    if (!userGuardActive()) lastOutPlaying = playing;
+  } else if (prog.path && prog.path === out.path) {
+    // 尚无回报：保持时钟，只保证 path
+    setProg({ path: out.path, playing: lastOutPlaying === true });
+  } else {
+    setProg({
+      path: out.path,
+      t: 0,
+      d: durationOf(out.path) || 0,
+      playing: lastOutPlaying === true,
+    });
+  }
+  paintFromProg();
+  updatePlayBtn();
+  paintVideoActive();
+  paintMonitorTag();
+  return true;
+}
+
 function loadInPreview(i, autoplay = false) {
   const preview = $('video-preview');
   if (!preview || i < 0 || i >= videos.length) return;
   current = i;
-  setPreviewTitle(videos[i]);
-  fillVideoNote(videos[i]);
-  mediaUrl(videos[i])
+  const path = videos[i];
+  setPreviewTitle(path);
+  fillVideoNote(path);
+  preview.muted = true;
+
+  const outIdx = outputVideoIndex();
+  const sameAsOutput = outIdx === i;
+  const alreadyLoaded = preview.dataset.path === path && !!preview.src;
+
+  // 点回大屏正在播的那条：不要重载 src（会误触 pause 把大屏停掉，进度也没了）
+  if (alreadyLoaded && sameAsOutput) {
+    silently(() => { if (!preview.paused) preview.pause(); });
+    refreshProgressFromOutput();
+    const rep = getOutputVideoReport();
+    if (rep && preview.readyState >= 1) {
+      try { preview.currentTime = Number(rep.t) || 0; } catch { /* ignore */ }
+    }
+    updatePlayBtn();
+    paintVideoActive();
+    paintMonitorTag();
+    return;
+  }
+
+  preview.dataset.path = path;
+  // 换源期间拉长静默，避免 loaded/pause 事件误控大屏
+  silentUntil = performance.now() + 1200;
+  mediaUrl(path)
     .then((u) => {
-      if (current === i) preview.src = u;
+      if (current !== i || preview.dataset.path !== path) return;
+      silentUntil = performance.now() + 800;
+      if (preview.src !== u) preview.src = u;
+      silently(() => { if (!autoplay) preview.pause(); });
+      if (sameAsOutput) {
+        const sync = () => {
+          const rep = getOutputVideoReport();
+          if (rep && preview.readyState >= 1) {
+            try { preview.currentTime = Number(rep.t) || 0; } catch { /* ignore */ }
+          }
+          refreshProgressFromOutput();
+        };
+        if (preview.readyState >= 1) sync();
+        else preview.addEventListener('loadedmetadata', sync, { once: true });
+      }
     })
     .catch(() => {
-      if (current === i) preview.src = convertSrc(videos[i]);
+      if (current !== i || preview.dataset.path !== path) return;
+      silentUntil = performance.now() + 800;
+      preview.src = convertSrc(path);
+      silently(() => { if (!autoplay) preview.pause(); });
     });
-  preview.muted = true;
-  if (autoplay) preview.play().catch(() => {});
-  else preview.pause();
+  if (autoplay && !sameAsOutput) preview.play().catch(() => {});
+  else silently(() => preview.pause());
+  // 大屏有片时进度始终跟时钟；无大屏才用本地 0
+  if (!refreshProgressFromOutput()) {
+    setProg({ path, t: 0, d: durationOf(path) || 0, playing: !!autoplay });
+    paintFromProg();
+  }
   updatePlayBtn();
   paintVideoActive();
-  // 预览加载后补时长
+  paintMonitorTag();
   const onMeta = () => {
     const d = preview.duration;
     if (Number.isFinite(d) && d > 0) {
-      durCache.set(videos[i], d);
-      paintCardDuration(videos[i], d);
+      rememberDuration(path, d);
+      paintCardDuration(path, d);
+      if (outputVideoIndex() < 0) {
+        setProg({ path, t: preview.currentTime || 0, d, playing: !preview.paused });
+        paintFromProg();
+      } else {
+        refreshProgressFromOutput();
+      }
     }
   };
   preview.addEventListener('loadedmetadata', onMeta, { once: true });
 }
 
+function paintMonitorTag() {
+  const tag = $('video-monitor-tag');
+  if (!tag) return;
+  if (outputIsMine() && videoIsOutputPlaying()) tag.textContent = '跟播预览';
+  else if (outputIsMine()) tag.textContent = '大屏同片';
+  else tag.textContent = '本地预览';
+}
+
 /** 程序内部的 play/pause（对时、面板隐藏）不转发给输出窗口 */
 let silentUntil = 0;
-/** 用户刚操作过时，输出窗口的回报可能还是旧状态，短时间内不据此对时 */
-let userCtlAt = 0;
 const DRIFT_MAX = 0.4;
 
 function silently(fn) {
@@ -349,39 +714,83 @@ function silently(fn) {
 function isSilent() { return performance.now() < silentUntil; }
 function panelVisible() { return !!$('panel-video')?.classList.contains('active'); }
 function outputIsMine() {
-  const out = getCurrentOutput();
-  return out.kind === 'video' && current >= 0 && out.path === videos[current];
+  return outputVideoIndex() >= 0 && current >= 0 && outputVideoIndex() === current;
 }
 
-/** 视频面板预览跟随输出窗口（输出窗口是观众看到的，以它为准） */
-function followOutput(rep, preview) {
-  if (!rep || !preview || !outputIsMine() || !panelVisible()) return;
-  if (performance.now() - userCtlAt < 800) return;
-  const outPlaying = !rep.paused && !rep.ended;
-  // 预览不再跟播：输出播放时主控保持暂停——两个窗口同时解码同一视频是卡顿主因；
-  // 输出暂停时才把预览 seek 到当前帧供查看
-  if (outPlaying) {
-    if (!preview.paused) silently(() => preview.pause());
+/** 预览跟大屏对帧（静音暂停 + seek，避免双解码卡顿；画面仍会实时跟着走） */
+let lastPreviewSeekAt = 0;
+function syncPreviewToOutput(preview, rep, outPlaying) {
+  if (!preview || !rep || current < 0 || videos[current] !== rep.path) return;
+  preview.muted = true;
+  if (!preview.paused) silently(() => preview.pause());
+  // 预览还没切到大屏同片时先对齐 src
+  if (preview.dataset.path !== rep.path) {
+    preview.dataset.path = rep.path;
+    mediaUrl(rep.path)
+      .then((u) => { if (preview.dataset.path === rep.path) preview.src = u; })
+      .catch(() => { if (preview.dataset.path === rep.path) preview.src = convertSrc(rep.path); });
     return;
   }
-  const target = rep.t;
-  if (preview.readyState >= 1 && Math.abs(preview.currentTime - target) > DRIFT_MAX) {
-    try { preview.currentTime = target; } catch { /* ignore */ }
-  }
-  if (!preview.paused) silently(() => preview.pause());
+  if (preview.readyState < 1) return;
+  const target = Number(rep.t) || 0;
+  const drift = Math.abs((preview.currentTime || 0) - target);
+  const now = performance.now();
+  // 播放中约 2 次/秒对帧；暂停时更紧，方便定点查看
+  const due = outPlaying
+    ? (drift > 0.6 || (drift > 0.28 && now - lastPreviewSeekAt > 480))
+    : drift > DRIFT_MAX;
+  if (!due) return;
+  lastPreviewSeekAt = now;
+  try { preview.currentTime = target; } catch { /* ignore */ }
 }
 
-function pushCurrent(outputSeq, src = null) {
+/** 视频面板进度/状态跟随输出窗口（输出窗口是观众看到的，以它为准） */
+function followOutput(rep, preview) {
+  const out = getCurrentOutput();
+  if (!rep || out.kind !== 'video' || rep.path !== out.path) return;
+  const outPlaying = !rep.paused && !rep.ended;
+  const guard = userGuardActive();
+
+  // 校准时钟：用户刚点播/停时，只接受与乐观状态一致的回报，避免过期包把进度打回卡住
+  if (guard) {
+    if (outPlaying === (lastOutPlaying === true)) {
+      setProg({ path: rep.path, t: rep.t, d: rep.d, playing: outPlaying });
+    }
+    // 状态不一致的过期包一律忽略；播放中时钟自行外推
+  } else {
+    setProg({ path: rep.path, t: rep.t, d: rep.d, playing: outPlaying });
+    if (outPlaying !== lastOutPlaying) {
+      lastOutPlaying = outPlaying;
+      lastUiPlaying = outPlaying;
+      updatePlayBtn();
+      paintVideoActive();
+    }
+  }
+  paintFromProg();
+  updatePlayBtn();
+  paintMonitorTag();
+  if (!preview || !panelVisible()) return;
+  if (guard) return;
+  syncPreviewToOutput(preview, rep, outPlaying);
+}
+
+/** 推到大屏。opts.startAt 可强制从头；默认仅同片才沿用预览进度 */
+function pushCurrent(outputSeq, src = null, opts = {}) {
   if (current < 0) return false;
   const preview = $('video-preview');
   const vol = $('video-volume');
+  const path = videos[current];
+  const samePreview = preview?.dataset?.path === path;
+  const startAt = opts.startAt != null
+    ? opts.startAt
+    : (samePreview ? (preview.currentTime || 0) : 0);
   const ok = pushToOutput({
     kind: 'video',
-    path: videos[current],
+    path,
     src: src || undefined, // 缺省回退 asset: 协议
     autoplay: true,
     volume: vol ? +vol.value : 0.9,
-    startAt: preview?.currentTime || 0,
+    startAt,
   }, outputSeq) !== false;
   if (!ok) return false;
   warmNext(current);
@@ -392,25 +801,62 @@ function pushCurrent(outputSeq, src = null) {
   }
   if (preview) {
     preview.muted = true;
-    // 预览不跟播（省一份解码）：输出暂停时由 followOutput 对帧
+    preview.dataset.path = path;
+    // 预览静音对帧跟播，不本地出声解码抢 CPU
     silently(() => preview.pause());
   }
+  // 输出回报尚未到达时先乐观标「播放中」，并启动进度时钟
+  userCtlAt = performance.now();
+  lastOutPlaying = true;
+  lastUiPlaying = true;
+  setProg({
+    path,
+    t: startAt || 0,
+    d: durationOf(path) || prog.d || 0,
+    playing: true,
+  });
+  paintFromProg();
   updatePlayBtn();
   paintVideoActive();
+  paintMonitorTag();
   return true;
 }
 
-let lastPreviewPlaying = null;
+/** 切另一条并推大屏：先对齐预览 src，再推，避免带上旧片进度、减少闪一下 */
+async function pushByIndex(i) {
+  if (i < 0 || i >= videos.length) return false;
+  current = i;
+  const path = videos[i];
+  setPreviewTitle(path);
+  fillVideoNote(path);
+  paintVideoActive();
+  const preview = $('video-preview');
+  let src = null;
+  try { src = await mediaUrl(path); } catch { src = null; }
+  if (current !== i) return false;
+  if (preview) {
+    preview.muted = true;
+    silently(() => preview.pause());
+    const nextSrc = src || convertSrc(path);
+    if (preview.dataset.path !== path || !preview.src) {
+      preview.src = nextSrc;
+      preview.dataset.path = path;
+    }
+  }
+  return pushCurrent(null, src, { startAt: 0 });
+}
+
 function updatePlayBtn() {
   const btn = $('video-play');
-  const preview = $('video-preview');
-  if (!btn || !preview) return;
-  const playing = !preview.paused;
+  if (!btn) return;
+  const playing = videoIsLivePlaying();
   btn.textContent = playing ? '⏸' : '▶';
-  if (playing !== lastPreviewPlaying) {
-    lastPreviewPlaying = playing;
+  btn.title = playing ? '暂停（空格 / G）' : '播放（空格 / G）';
+  if (playing !== lastUiPlaying) {
+    lastUiPlaying = playing;
     paintVideoActive();
   }
+  paintMonitorTag();
 }
 
 function currentModule() {
@@ -425,9 +871,6 @@ export function initVideo() {
   const btnStop = $('video-stop');
   const vol = $('video-volume');
   const bar = $('video-bar');
-  const fill = $('video-bar-fill');
-  const timeEl = $('video-time');
-
   // 旧版过小预览（如 120）自动抬到默认，避免监视器条太空
   const savedH = lsGet('sp.ui.videoSize', 200);
   if (typeof savedH === 'number' && savedH < 160) lsSet('sp.ui.videoSize', 200);
@@ -496,10 +939,14 @@ export function initVideo() {
     const pushBtn = e.target.closest('[data-push]');
     if (pushBtn) {
       const i = +pushBtn.dataset.push;
-      loadInPreview(i, false);
-      mediaUrl(videos[i])
-        .then((src) => pushCurrent(null, src))
-        .catch(() => pushCurrent());
+      // 该片已在大屏：⏸=暂停，⇥=继续；避免重推闪黑
+      if (i === outputVideoIndex()) {
+        if (videoIsOutputPlaying()) pauseOutputAndPreview();
+        else resumeOutputIfCurrent();
+        e.stopPropagation();
+        return;
+      }
+      pushByIndex(i);
       e.stopPropagation();
       return;
     }
@@ -513,7 +960,8 @@ export function initVideo() {
       renameVideoItem(item.dataset.path);
       return;
     }
-    if (item) loadInPreview(+item.dataset.i, true);
+    // 单击只选中/加载预览，不自动播（大屏另有片时避免误控、双解码）
+    if (item) loadInPreview(+item.dataset.i, false);
   });
 
   $('video-search')?.addEventListener('input', (e) => {
@@ -552,30 +1000,33 @@ export function initVideo() {
   });
 
   preview.addEventListener('timeupdate', () => {
-    timeEl.textContent = `${fmtTime(preview.currentTime)} / ${fmtTime(preview.duration || 0)}`;
-    fill.style.width = (preview.duration ? (preview.currentTime / preview.duration) * 100 : 0) + '%';
+    // 仅本地预览（大屏没片）时用预览进度；大屏有片一律走时钟
+    if (outputVideoIndex() < 0) {
+      setProg({
+        path: videos[current] || '',
+        t: preview.currentTime || 0,
+        d: preview.duration || 0,
+        playing: !preview.paused,
+      });
+      paintFromProg();
+    }
     updatePlayBtn();
   });
 
-  preview.addEventListener('play', () => {
-    updatePlayBtn();
-    if (isSilent()) return;
-    userCtlAt = performance.now();
-    if (getCurrentOutput().kind === 'video') sendVideoControl('play');
-  });
-  preview.addEventListener('pause', () => {
-    updatePlayBtn();
-    if (isSilent()) return;
-    userCtlAt = performance.now();
-    if (getCurrentOutput().kind === 'video' && !preview.ended) sendVideoControl('pause');
-  });
-  preview.addEventListener('ended', () => {
-    updatePlayBtn();
-    if (isSilent()) return;
-    if (getCurrentOutput().kind === 'video') sendVideoControl('pause');
-  });
+  // 预览元素的 play/pause 不再转发大屏：换源/对帧会产生假 pause，会把大屏停掉、进度卡死。
+  // 播停只走 toggleVideo / 空格 / 卡片 ⏸。
+  preview.addEventListener('play', () => { updatePlayBtn(); });
+  preview.addEventListener('pause', () => { updatePlayBtn(); });
+  preview.addEventListener('ended', () => { updatePlayBtn(); });
 
   document.addEventListener('sp:output-video-time', (e) => followOutput(e.detail, preview));
+  // 时钟外推：播放中每 250ms 刷新 UI，暂停/续播都连续，不依赖回报频率
+  setInterval(() => {
+    if (getCurrentOutput().kind !== 'video' && !prog.playing) return;
+    if (!panelVisible() && document.hidden) return;
+    paintFromProg();
+  }, 250);
+
   const panel = $('panel-video');
   if (panel) {
     let wasVisible = panelVisible();
@@ -583,30 +1034,46 @@ export function initVideo() {
       const vis = panelVisible();
       if (vis === wasVisible) return;
       wasVisible = vis;
-      if (!outputIsMine()) return;
+      if (outputVideoIndex() < 0) return;
       if (!vis) {
         if (!preview.paused) silently(() => preview.pause());
       } else {
+        // 切回视频页：立刻恢复进度显示并对帧
+        refreshProgressFromOutput();
         followOutput(getOutputVideoReport(), preview);
+        paintVideoActive();
+        paintMonitorTag();
       }
     }).observe(panel, { attributes: true, attributeFilter: ['class'] });
   }
 
-  btnPlay.addEventListener('click', () => {
-    if (current < 0 && videos.length) return loadInPreview(0, true);
-    if (preview.paused) preview.play().catch(() => {});
-    else preview.pause();
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail !== 'video') return;
+    refreshProgressFromOutput();
+    followOutput(getOutputVideoReport(), preview);
   });
 
+  btnPlay.addEventListener('click', () => toggleVideo());
+
   btnPush.addEventListener('click', async () => {
+    // 预览选中的就是大屏那条且已暂停：继续播，不重载
+    if (outputIsMine() && !videoIsOutputPlaying()) {
+      resumeOutputIfCurrent();
+      return;
+    }
     const src = current >= 0 ? await mediaUrl(videos[current]).catch(() => null) : null;
     pushCurrent(null, src);
   });
   btnStop.addEventListener('click', () => {
-    preview.pause();
+    silently(() => preview.pause());
     sendVideoControl('stop');
     clearOutput();
+    lastOutPlaying = false;
+    lastUiPlaying = false;
+    clearProg();
+    paintFromProg();
     updatePlayBtn();
+    paintVideoActive();
   });
 
   vol.addEventListener('input', () => {
@@ -615,11 +1082,24 @@ export function initVideo() {
   });
 
   bar.addEventListener('click', (e) => {
-    if (!preview.duration) return;
+    const p = readProg();
+    const rep = getOutputVideoReport();
+    const dur = p.d
+      || (preview.duration > 0 ? preview.duration : 0)
+      || (rep?.d > 0 ? rep.d : 0)
+      || durationOf(videos[current]);
+    if (!dur) return;
     const r = bar.getBoundingClientRect();
-    const t = ((e.clientX - r.left) / r.width) * preview.duration;
-    preview.currentTime = t;
+    const t = ((e.clientX - r.left) / r.width) * dur;
     userCtlAt = performance.now();
+    setProg({
+      path: getCurrentOutput().path || videos[current] || prog.path,
+      t,
+      d: dur,
+      playing: lastOutPlaying === true || (outputVideoIndex() < 0 && preview && !preview.paused),
+    });
+    try { preview.currentTime = t; } catch { /* ignore */ }
+    paintFromProg();
     if (getCurrentOutput().kind === 'video') sendVideoControl('seek', t);
   });
 
@@ -672,35 +1152,42 @@ export function initVideo() {
     fillVideoNote(null);
     sendVideoControl('stop');
     clearOutput();
-    timeEl.textContent = '00:00 / 00:00';
-    fill.style.width = '0%';
+    lastOutPlaying = false;
+    lastUiPlaying = false;
+    clearProg();
+    paintFromProg();
     updatePlayBtn();
     renderList();
   });
 }
 
-/** 从头重新播放当前视频（预览 + 输出）；G 连按两次用 */
+/** 从头重新播放当前视频；G 连按两次用。大屏在播时只控输出，避免双解码卡顿 */
 export function restartVideo() {
   const preview = $('video-preview');
   if (current < 0 || !preview?.src) {
     toast('请先选择视频');
     return false;
   }
-  try {
-    preview.currentTime = 0;
-  } catch { /* ignore */ }
-  preview.play().catch(() => {});
+  const path = videos[current];
+  const dur = preview.duration || durationOf(path) || prog.d || 0;
   userCtlAt = performance.now();
-  if (getCurrentOutput().kind === 'video') {
+  setProg({ path, t: 0, d: dur, playing: true });
+  paintFromProg();
+  if (outputVideoIndex() >= 0) {
+    try { preview.currentTime = 0; } catch { /* ignore */ }
+    silently(() => preview.pause());
+    lastOutPlaying = true;
+    lastUiPlaying = true;
     sendVideoControl('seek', 0);
     sendVideoControl('play');
+    updatePlayBtn();
+    paintVideoActive();
   } else {
-    // 输出还没推这个视频时，重新推一次并从 0 起
-    mediaUrl(videos[current])
-      .then((src) => pushCurrent(null, src))
-      .catch(() => pushCurrent());
+    try { preview.currentTime = 0; } catch { /* ignore */ }
+    mediaUrl(path)
+      .then((src) => pushCurrent(null, src, { startAt: 0 }))
+      .catch(() => pushCurrent(null, null, { startAt: 0 }));
   }
-  updatePlayBtn();
   toast('已重新播放');
   return true;
 }

@@ -1,5 +1,6 @@
 // PPT 幻灯片渲染器：把后端解析的 slide 数据渲染为 HTML
-// 坐标均为相对幻灯片宽高的百分比；字号 size 为占幻灯片高度的百分比（用 cqh 容器单位）
+// 优先使用 PowerPoint 导出的整页位图（样式与原稿一致）；
+// 无位图时回退到「背景 + 图片 + 文字框」合成（文字不能丢）。
 
 import { convertFileSrc } from './util.js';
 
@@ -14,10 +15,33 @@ const ALIGN_MAP = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist:
 export function renderSlide(el, slide) {
   el.classList.add('slide-canvas');
   el.innerHTML = '';
-  // 缺省白底（贴近 PowerPoint）；绿幕等颜色由解析结果 bg_color 提供
-  el.style.background = slide.bg_color || '#FFFFFF';
 
-  if (slide.background) {
+  // 整页位图：视觉与 PowerPoint 一致（字体/形状/版式不丢）
+  if (slide?.raster) {
+    el.style.background = '#000';
+    const img = document.createElement('img');
+    img.className = 'slide-raster';
+    img.src = imgSrc(slide.raster);
+    img.alt = '';
+    img.draggable = false;
+    // 位图加载失败时回退合成，避免只剩黑屏
+    img.onerror = () => {
+      try { img.remove(); } catch { /* ignore */ }
+      renderSlideComposite(el, slide);
+    };
+    el.appendChild(img);
+    return;
+  }
+
+  renderSlideComposite(el, slide);
+}
+
+/** HTML 近似合成：背景 + 图片 + 文字（文字必须保留） */
+function renderSlideComposite(el, slide) {
+  el.innerHTML = '';
+  el.style.background = slide?.bg_color || '#FFFFFF';
+
+  if (slide?.background) {
     const bg = document.createElement('img');
     bg.className = 'slide-bg';
     bg.src = imgSrc(slide.background);
@@ -25,7 +49,7 @@ export function renderSlide(el, slide) {
     el.appendChild(bg);
   }
 
-  for (const pic of slide.pictures || []) {
+  for (const pic of slide?.pictures || []) {
     const box = document.createElement('div');
     box.className = 'slide-pic';
     box.style.left = pic.x + '%';
@@ -39,17 +63,16 @@ export function renderSlide(el, slide) {
     el.appendChild(box);
   }
 
-  for (const tb of slide.text_boxes || []) {
+  for (const tb of slide?.text_boxes || []) {
     const box = document.createElement('div');
     box.className = 'slide-tb';
     box.style.left = tb.x + '%';
     box.style.top = tb.y + '%';
     box.style.width = tb.w + '%';
     box.style.height = tb.h + '%';
-    // 垂直居中（大多数演出字幕场景文本在形状中部）
     box.style.display = 'flex';
     box.style.flexDirection = 'column';
-    box.style.justifyContent = 'center';
+    box.style.justifyContent = 'flex-start';
     for (const line of tb.lines || []) {
       const div = document.createElement('div');
       div.className = 'slide-line';

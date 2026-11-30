@@ -1,7 +1,7 @@
 // 输出内容核心：渲染任意输出载荷（主控预览 & 输出窗口共用）
 
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
-import { convertFileSrc, fmtTimeLong, invoke } from './util.js';
+import { convertFileSrc, fmtTimeLong } from './util.js';
 import { renderBlankInto } from './blank-page.js';
 import { renderBibleInto, updateBibleDom } from './bible-page.js';
 import { renderLyricShowInto, updateLyricShowInPlace } from './lyrics-show-render.js';
@@ -256,10 +256,29 @@ export function renderOutput(stage, payload, opts = {}) {
     return;
   }
 
+  // 主控右侧「输出预览」：静音跟播 video，同 path 只对帧不重建
+  if (kind === 'video' && prev === 'video' && opts.videoPoster) {
+    const pv = stage.querySelector('video.out-preview-video');
+    if (pv && !pv.error && pv.dataset.path === payload.path) {
+      if (typeof payload.volume === 'number') { /* 预览始终静音 */ }
+      const startAt = Number(payload.startAt) || 0;
+      if (startAt > 0 && Math.abs((pv.currentTime || 0) - startAt) > 0.45) {
+        try { pv.currentTime = startAt; } catch { /* ignore */ }
+      }
+      if (payload.autoplay !== false && pv.paused) pv.play().catch(() => {});
+      if (payload.autoplay === false && !pv.paused) pv.pause();
+      stage.classList.add('out-stage');
+      stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+      setKind(stage, 'video');
+      return;
+    }
+    // 换片：落回下面全量重建（预览窗小，重建代价可接受）
+  }
+
   // 视频两条快速路径（都不经过全量重建）：
   // ① 同 path 重推（解冻 / 重同步 / 重复激活同一条）只对账状态，不重建解码器；
   // ② 换片：旧片定格在当前帧，新片缓冲就绪后才替换——切换不再黑屏等待
-  if (kind === 'video' && prev === 'video') {
+  if (kind === 'video' && prev === 'video' && !opts.videoPoster) {
     const old = stage.querySelector('video.out-fit');
     const sameReady = old && !old.error && old.dataset.path === payload.path;
     if (sameReady && updateVideoInPlace(stage, payload)) {
@@ -387,21 +406,33 @@ export function renderOutput(stage, payload, opts = {}) {
   }
 
   if (kind === 'video' && opts.videoPoster) {
-    // 主控预览不再自己解码一份视频：显示缩略图 + 输出窗口回报的进度
+    // 右侧输出预览：静音跟播（小窗），进度/剩余由输出窗口回报刷新
     const ph = document.createElement('div');
     ph.className = 'out-video-poster';
-    const img = document.createElement('img');
-    img.className = 'out-fit';
-    img.draggable = false;
+    const v = document.createElement('video');
+    v.className = 'out-fit out-preview-video';
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    v.dataset.path = payload.path || '';
+    v.src = payload.src || convertFileSrc(payload.path);
+    if (payload.startAt > 0) {
+      v.addEventListener('loadedmetadata', () => {
+        try { v.currentTime = payload.startAt; } catch { /* ignore */ }
+      }, { once: true });
+    }
+    if (payload.autoplay !== false) {
+      v.addEventListener('loadeddata', () => { v.play().catch(() => {}); }, { once: true });
+    }
     const badge = document.createElement('span');
     badge.className = 'out-video-time';
     badge.textContent = '▶ 输出中';
-    ph.append(img, badge);
+    const rem = document.createElement('span');
+    rem.className = 'out-video-remain';
+    rem.textContent = '剩余 --:--:--';
+    ph.append(v, badge, rem);
     stage.appendChild(ph);
     setKind(stage, 'video');
-    invoke('make_video_thumb', { path: payload.path })
-      .then((url) => { if (url) img.src = url; })
-      .catch(() => {});
     return;
   }
 
@@ -462,17 +493,66 @@ export function applyFitMode(stage, mode) {
 }
 
 /** 输出端视频控制 */
-/** 更新主控预览上的视频进度角标（rep 来自 VIDEO_TIME_EVENT） */
-export function paintVideoTime(stage, rep) {
-  const badge = stage?.querySelector('.out-video-time');
-  if (!badge || !rep) return;
-  badge.classList.toggle('is-error', !!rep.error);
-  if (rep.error) {
-    badge.textContent = `⚠ 大屏无法播放：${rep.error}`;
-    return;
+/**
+ * 更新主控预览上的视频进度角标 + 静音跟播对帧
+ * @param {object} [opts]
+ * @param {boolean} [opts.badgesOnly] 只刷新角标/剩余（外推 tick 用，避免频繁 seek）
+ */
+export function paintVideoTime(stage, rep, opts = {}) {
+  if (!stage || !rep) return;
+  const badge = stage.querySelector('.out-video-time');
+  const remBadge = stage.querySelector('.out-video-remain');
+  const t = Number(rep.t) || 0;
+  let d = Number(rep.d) || 0;
+  // 回报偶发 d=0：回退读预览/输出 video 的 metadata
+  if (!(d > 0)) {
+    const vv = stage.querySelector('video.out-preview-video, video.out-fit');
+    const raw = vv?.duration;
+    if (Number.isFinite(raw) && raw > 0) d = raw;
   }
-  const state = rep.ended ? '■ 已播完' : rep.paused ? '⏸ 已暂停' : '▶ 输出中';
-  badge.textContent = `${state} ${fmtTimeLong(rep.t)} / ${fmtTimeLong(rep.d)}`;
+  const remain = Math.max(0, d - t);
+  if (badge) {
+    badge.classList.toggle('is-error', !!rep.error);
+    if (rep.error) {
+      badge.textContent = `⚠ 大屏无法播放：${rep.error}`;
+    } else {
+      const state = rep.ended ? '■ 已播完' : rep.paused ? '⏸ 已暂停' : '▶ 输出中';
+      badge.textContent = `${state} ${fmtTimeLong(t)} / ${fmtTimeLong(d)}`;
+    }
+  }
+  if (remBadge) {
+    if (rep.error) {
+      remBadge.hidden = true;
+    } else {
+      remBadge.hidden = false;
+      remBadge.textContent = rep.ended || !(d > 0)
+        ? '剩余 00:00:00'
+        : `剩余 ${fmtTimeLong(remain)}`;
+      remBadge.classList.toggle('is-ending', d > 0 && remain > 0 && remain <= 30);
+    }
+  }
+  if (opts.badgesOnly) return;
+  // 右侧预览静音 video：跟大屏播/停，偏差大时 seek 对齐
+  const v = stage.querySelector('video.out-preview-video');
+  if (!v || rep.error) return;
+  if (rep.path && v.dataset.path && v.dataset.path !== rep.path) return;
+  try {
+    if (rep.ended) {
+      if (!v.paused) v.pause();
+      return;
+    }
+    if (rep.paused) {
+      if (!v.paused) v.pause();
+      if (v.readyState >= 1 && Math.abs((v.currentTime || 0) - t) > 0.25) {
+        v.currentTime = t;
+      }
+      return;
+    }
+    if (v.paused) v.play().catch(() => {});
+    if (v.readyState >= 1 && Math.abs((v.currentTime || 0) - t) > 0.55) {
+      v.currentTime = t;
+    }
+  } catch { /* ignore */ }
 }
 
 /** 输出窗口：把当前视频的实际进度回报给主控（timeupdate 约 4 次/秒） */
@@ -556,16 +636,22 @@ export function reportVideoTime(stage, path, send) {
   // 原地更新 / 换片会复用元素：同一元素同一路径不重复挂监听
   if (v.dataset.rtBound === path) return;
   v.dataset.rtBound = path;
-  const report = () => send({
-    path,
-    t: v.currentTime || 0,
-    d: Number.isFinite(v.duration) ? v.duration : 0,
-    paused: v.paused,
-    ended: v.ended,
-  });
-  for (const ev of ['loadedmetadata', 'timeupdate', 'play', 'pause', 'ended', 'seeked']) {
+  const report = () => {
+    const raw = v.duration;
+    const d = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    send({
+      path,
+      t: v.currentTime || 0,
+      d,
+      paused: v.paused,
+      ended: v.ended,
+    });
+  };
+  for (const ev of ['loadedmetadata', 'durationchange', 'timeupdate', 'play', 'pause', 'ended', 'seeked']) {
     v.addEventListener(ev, report);
   }
+  // 已就绪时立刻回一次，避免卡住「总时长 0 / 剩余 0」
+  if (v.readyState >= 1) report();
   // 文件不存在 / 格式不支持时大屏只会黑着：把原因回报给主控
   v.addEventListener('error', () => {
     const code = v.error?.code;
