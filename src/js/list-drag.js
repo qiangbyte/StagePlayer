@@ -2,10 +2,26 @@
 //（Tauri 的 dragDropEnabled 会拦截 WebView2 的原生拖拽事件，HTML5 DnD 在卡片区不可靠）。
 // 按下后移动超过 8px 进入拖拽，其他卡片上显示插入位置，松手回调 onReorder。
 
-export function bindCardDrag(list, { cardSelector, onReorder }) {
+/**
+ * @param {HTMLElement} list
+ * @param {{ cardSelector: string, onReorder: (src: string, target: string, where: 'before'|'after') => void, dataKey?: 'path'|'id', disabled?: () => boolean }} opts
+ */
+export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', disabled } = {}) {
   if (!list) return { consumeClickIfDragged: () => false };
 
-  let dragPath = null;
+  const readKey = (el) => (dataKey === 'id' ? el?.dataset?.id : el?.dataset?.path) || null;
+  const isGridMode = () => {
+    try {
+      const st = getComputedStyle(list);
+      if (st.display !== 'grid') return false;
+      const cols = st.gridTemplateColumns.trim().split(/\s+/).filter(Boolean);
+      return cols.length > 1;
+    } catch {
+      return false;
+    }
+  };
+
+  let dragKey = null;
   let started = false;
   let startX = 0;
   let startY = 0;
@@ -19,16 +35,18 @@ export function bindCardDrag(list, { cardSelector, onReorder }) {
 
   list.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
+    if (disabled?.()) return;
     const card = e.target.closest(cardSelector);
-    if (!card?.dataset.path) return;
-    if (e.target.closest('button, input, select, textarea')) return; // 控件不触发拖拽
-    dragPath = card.dataset.path;
+    const key = readKey(card);
+    if (!key) return;
+    if (e.target.closest('button, input, select, textarea, a')) return; // 控件不触发拖拽
+    dragKey = key;
     started = false;
     startX = e.clientX;
     startY = e.clientY;
 
     const move = (ev) => {
-      if (!dragPath) return;
+      if (!dragKey) return;
       if (!started && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 8) return;
       if (!started) {
         started = true;
@@ -36,9 +54,13 @@ export function bindCardDrag(list, { cardSelector, onReorder }) {
       }
       const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(cardSelector);
       clearMark();
-      if (over && over.dataset.path && over.dataset.path !== dragPath) {
+      const overKey = readKey(over);
+      if (over && overKey && overKey !== dragKey) {
         const rect = over.getBoundingClientRect();
-        over.classList.add(ev.clientY < rect.top + rect.height / 2 ? 'drag-before' : 'drag-after');
+        const before = isGridMode()
+          ? ev.clientX < rect.left + rect.width / 2
+          : ev.clientY < rect.top + rect.height / 2;
+        over.classList.add(before ? 'drag-before' : 'drag-after');
       }
     };
     const finish = (ev) => {
@@ -48,10 +70,10 @@ export function bindCardDrag(list, { cardSelector, onReorder }) {
       card.classList.remove('dragging');
       const over = started ? document.elementFromPoint(ev.clientX, ev.clientY)?.closest(cardSelector) : null;
       const mark = over?.classList.contains('drag-before') ? 'before' : 'after';
-      const target = over?.dataset.path || null;
+      const target = readKey(over);
       clearMark();
-      const src = dragPath;
-      dragPath = null;
+      const src = dragKey;
+      dragKey = null;
       if (!started) return; // 没动 = 普通点击
       justDragged = true;   // 随后的 click 让调用方忽略（松手不触发播放）
       if (target && target !== src) onReorder(src, target, mark);

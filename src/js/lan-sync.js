@@ -1,0 +1,770 @@
+// 局域网双机联动（LAN Sync）：
+// - 主控机（A 机）：毫秒级广播当前画面与黑屏状态给局域网从机；支持一键推送当前整场包（含素材）
+// - 从机（B 机）：支持「🟢 直播绿幕字幕跟随（接 BMD 导播台，非字幕自动清字留纯绿幕）」与「🖥 主备镜像跟随（接视频矩阵）」，随时一键开关或暂停跟随
+
+import { invoke, listen, lsGet, lsSet, toast } from './util.js';
+import {
+  pushToOutput,
+  claimOutputSeq,
+  setOutputBlack,
+  getCurrentOutput,
+  isOutputBlack,
+} from './output-main.js';
+import { exportShowPackToPath, importShowPackFromPath } from './program-io.js';
+import { getCurrentProgramEvent, appendImportedProgramEvent } from './program.js';
+
+const $ = (id) => document.getElementById(id);
+
+const LS_CFG = 'sp.lanSync.cfg';
+
+let cfg = {
+  role: 'off', // 'off' | 'master' | 'slave'
+  pin: '',
+  host: '',
+  port: 19830,
+  slaveMode: 'chroma', // 'chroma' | 'mirror'
+};
+
+let masterStatus = { running: false, ip: '', port: 0, clients: 0 };
+let slaveWs = null;
+let slaveConnected = false;
+let slavePaused = false;
+let slaveReconnectTimer = 0;
+let slaveMasterName = '';
+let applyingRemote = false;
+let lastPackNotice = null;
+let pendingRemoteOutput = null;
+let pendingRemoteBlack = false;
+let subCleared = false;
+
+function loadCfg() {
+  const saved = lsGet(LS_CFG, null);
+  if (saved && typeof saved === 'object') {
+    cfg = {
+      role: ['off', 'master', 'slave'].includes(saved.role) ? saved.role : 'off',
+      pin: String(saved.pin || '').trim(),
+      host: String(saved.host || '').trim(),
+      port: Number(saved.port) || 19830,
+      slaveMode: saved.slaveMode === 'mirror' ? 'mirror' : 'chroma',
+    };
+  }
+}
+
+function saveCfg() {
+  lsSet(LS_CFG, cfg);
+}
+
+function fmtSizeMB(bytes) {
+  const n = Number(bytes) || 0;
+  return n >= 1024 * 1024 ? `${(n / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+/** 生成纯绿幕空字幕帧（BMD 抠像专用：清字但保持纯绿底 #00b140，绝不闪黑） */
+function makeEmptyChromaPayload() {
+  return {
+    kind: 'lyricshow',
+    songId: '__lan_chroma_empty__',
+    title: '',
+    lines: [''],
+    secOf: [0],
+    sections: [{ name: '', type: 'verse', start: 0, end: 1 }],
+    active: 0,
+    view: 'page',
+    step: 1,
+    bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+    style: {
+      scale: 1,
+      font: 'fzchs',
+      anim: 'none',
+      showLabel: false,
+      showTitle: false,
+      textColor: '#ffffff',
+      chromaBox: false,
+    },
+  };
+}
+
+/** 从 PPT 单页（slide.overlay 或 slide.text_boxes）提取干净字幕行，自动过滤常见页眉水印与纯页码 */
+function extractPptSubtitleLines(slide) {
+  if (!slide || typeof slide !== 'object') return [];
+  const raw = [];
+  if (slide.overlay?.text) {
+    for (const ln of String(slide.overlay.text).split(/\r?\n/)) {
+      const t = ln.trim();
+      if (t) raw.push(t);
+    }
+  } else {
+    const boxes = Array.isArray(slide.text_boxes) ? [...slide.text_boxes] : [];
+    // 按页面从上到下排序
+    boxes.sort((a, b) => (Number(a?.y) || 0) - (Number(b?.y) || 0));
+    for (const tb of boxes) {
+      for (const ln of tb?.lines || []) {
+        const t = String(ln?.text || '').replace(/\s+/g, ' ').trim();
+        if (t) raw.push(t);
+      }
+    }
+  }
+  // 通用过滤：任意教会的页眉/水印（如“XX基督教会 / XX CHURCH”）与纯页码
+  const NOISE_RE = /^(.{0,18}(基督教会|教堂|教会)|[a-z\s·•\-]{2,42}church|church|\d{1,3}\s*\/\s*\d{1,3}|\d{1,3})$/i;
+  const seen = new Set();
+  const out = [];
+  for (const t of raw) {
+    if (NOISE_RE.test(t)) continue;
+    if (seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+/** 把主控推送的任意载荷转换为「直播绿幕下三分之一字幕」载荷 */
+function toChromaSubtitlePayload(p, isBlack) {
+  if (isBlack || !p || !p.kind) return makeEmptyChromaPayload();
+  const savedStyle = lsGet('sp.lshow.style', {}) || {};
+  const textColor = /^#[0-9a-fA-F]{6}$/.test(String(savedStyle.textColor || '')) ? savedStyle.textColor : '#ffffff';
+  const baseStyle = {
+    scale: Number(savedStyle.scale) || 1,
+    font: savedStyle.font || 'fzchs',
+    anim: 'none',
+    letterSpacing: Number(savedStyle.letterSpacing) || 0,
+    lineHeight: Number(savedStyle.lineHeight) || 1.35,
+    showLabel: false,
+    showTitle: false,
+    textColor,
+    chromaBox: !!savedStyle.chromaBox,
+    chromaBottom: Number.isFinite(+savedStyle.chromaBottom) ? +savedStyle.chromaBottom : 4.5,
+  };
+
+  if (p.kind === 'lyricshow') {
+    return {
+      ...p,
+      bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+      style: { ...(p.style || {}), ...baseStyle },
+    };
+  }
+
+  if (p.kind === 'bible') {
+    const lines = [];
+    const verses = Array.isArray(p.verses) ? p.verses : [];
+    for (const v of verses) {
+      const txt = typeof v === 'string' ? v : `${v?.num ? `${v.num} ` : ''}${v?.text || ''}`.trim();
+      if (txt) lines.push(txt);
+    }
+    const ref = String(p.ref || p.title || '').trim();
+    if (ref) lines.push(`—— ${ref}`);
+    if (!lines.length) return makeEmptyChromaPayload();
+    return {
+      kind: 'lyricshow',
+      songId: `__lan_bible_${ref}__`,
+      title: ref,
+      lines,
+      secOf: lines.map(() => 0),
+      sections: [{ name: '经文', type: 'bible', start: 0, end: lines.length }],
+      active: 0,
+      view: 'page',
+      step: 1,
+      bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+      style: baseStyle,
+    };
+  }
+
+  if (p.kind === 'ppt') {
+    const lines = extractPptSubtitleLines(p.slide);
+    if (!lines.length) return makeEmptyChromaPayload();
+    return {
+      kind: 'lyricshow',
+      songId: `__lan_ppt_${p.path || ''}_${p.page ?? p.index ?? 0}__`,
+      title: '',
+      lines,
+      secOf: lines.map(() => 0),
+      sections: [{ name: '', type: 'verse', start: 0, end: lines.length }],
+      active: 0,
+      view: 'page',
+      step: 1,
+      bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+      style: baseStyle,
+    };
+  }
+
+  // PDF / 图片 / 视频 / 音频 / 黑屏 / 清屏：自动清字留纯绿幕，让导播台干净露出摄像机画面
+  return makeEmptyChromaPayload();
+}
+
+/** 主控机在广播前把本机文件路径注册成局域网 HTTP URL，供镜像从机拉取 */
+async function rewritePayloadForLan(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const copy = JSON.parse(JSON.stringify(payload));
+  const regPath = async (rawPath) => {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    if (/^(https?:|data:|blob:)/i.test(rawPath)) return rawPath;
+    try {
+      return await invoke('lan_sync_register_media', { path: rawPath });
+    } catch {
+      return null;
+    }
+  };
+
+  if (copy.kind === 'ppt' && copy.slide && typeof copy.slide === 'object') {
+    if (copy.slide.raster) {
+      const u = await regPath(copy.slide.raster);
+      if (u) copy.slide.raster = u;
+    }
+    if (copy.slide.background) {
+      const u = await regPath(copy.slide.background);
+      if (u) copy.slide.background = u;
+    }
+    if (Array.isArray(copy.slide.pictures)) {
+      for (const pic of copy.slide.pictures) {
+        if (pic?.src) {
+          const u = await regPath(pic.src);
+          if (u) pic.src = u;
+        }
+      }
+    }
+  }
+  if ((copy.kind === 'image' || copy.kind === 'pdf') && !copy.dataUrl && copy.path) {
+    const url = await regPath(copy.path);
+    if (url) copy.src = url;
+  }
+  if (copy.kind === 'video' && copy.path) {
+    const url = await regPath(copy.path);
+    if (url) copy.src = url;
+    // 镜像从机静音跟播，避免双机同时出声回啸
+    copy.volume = 0;
+  }
+  if (copy.kind === 'lyricshow' && copy.bg) {
+    if (copy.bg.mode === 'image' && copy.bg.image) {
+      const url = await regPath(copy.bg.image);
+      if (url) copy.bg.image = url;
+    }
+    if (copy.bg.mode === 'video' && copy.bg.video) {
+      const url = await regPath(copy.bg.video);
+      if (url) copy.bg.video = url;
+    }
+  }
+  return copy;
+}
+
+async function broadcastOutputFromMaster(payload) {
+  if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
+  // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
+  if (subCleared) {
+    subCleared = false;
+    paintUi();
+  }
+  try {
+    const wire = await rewritePayloadForLan(payload);
+    const msg = JSON.stringify({ type: 'output', payload: wire });
+    await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: true, black: null });
+  } catch { /* ignore */ }
+}
+
+async function broadcastClearSubFromMaster(cleared) {
+  subCleared = !!cleared;
+  paintUi();
+  if (cfg.role !== 'master' || !masterStatus.running) return;
+  try {
+    const msg = JSON.stringify({ type: 'clear-sub', cleared: subCleared });
+    await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: false, black: null });
+  } catch { /* ignore */ }
+}
+
+async function broadcastBlackFromMaster(black) {
+  if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
+  try {
+    const msg = JSON.stringify({ type: 'black', black: !!black });
+    await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: false, black: !!black });
+  } catch { /* ignore */ }
+}
+
+function applyRemoteState(payload, black) {
+  if (cfg.role !== 'slave' || slavePaused) return;
+  applyingRemote = true;
+  try {
+    if (cfg.slaveMode === 'chroma') {
+      // 直播绿幕字幕模式：始终不盖黑幕；间隙清字 / 黑屏 / 非字幕页均转成纯绿幕空字帧
+      if (isOutputBlack()) setOutputBlack(false);
+      const chromaPayload = subCleared
+        ? makeEmptyChromaPayload()
+        : toChromaSubtitlePayload(payload, black);
+      pushToOutput(chromaPayload, claimOutputSeq());
+    } else {
+      // 主备镜像模式：完整同步画面与黑屏
+      if (payload) pushToOutput(payload, claimOutputSeq());
+      setOutputBlack(!!black);
+    }
+  } finally {
+    applyingRemote = false;
+  }
+}
+
+function paintUi() {
+  const roleSel = $('lan-role');
+  const masterBox = $('lan-master-box');
+  const slaveBox = $('lan-slave-box');
+  const masterBtn = $('btn-lan-master-toggle');
+  const masterStat = $('lan-master-status');
+  const slaveBtn = $('btn-lan-slave-toggle');
+  const slavePauseBtn = $('btn-lan-slave-pause');
+  const slaveStat = $('lan-slave-status');
+  const pill = $('btn-lan-pill');
+  const clearSubBtn = $('btn-lan-clear-sub');
+  const slaveClearBtn = $('btn-lan-slave-clear-sub');
+  const chromaTune = $('lan-chroma-tune');
+
+  if (roleSel && roleSel.value !== cfg.role) roleSel.value = cfg.role;
+  masterBox?.classList.toggle('hidden', cfg.role !== 'master');
+  slaveBox?.classList.toggle('hidden', cfg.role !== 'slave');
+  chromaTune?.classList.toggle('hidden', cfg.slaveMode !== 'chroma');
+
+  if (slaveClearBtn) {
+    slaveClearBtn.textContent = subCleared ? '恢复字幕' : '🧹 清字幕';
+    slaveClearBtn.classList.toggle('active', subCleared);
+  }
+  if (clearSubBtn) {
+    const showClear =
+      (cfg.role === 'master' && masterStatus.running && masterStatus.clients > 0) ||
+      (cfg.role === 'slave' && !!slaveWs && cfg.slaveMode === 'chroma');
+    clearSubBtn.classList.toggle('hidden', !showClear);
+    clearSubBtn.classList.toggle('is-paused', subCleared);
+    clearSubBtn.textContent = subCleared ? '🟢 恢复直播字' : '🧹 直播清字';
+  }
+
+  if (masterBtn) {
+    masterBtn.textContent = masterStatus.running ? '关闭主控服务' : '开启主控服务';
+    masterBtn.classList.toggle('danger', masterStatus.running);
+    masterBtn.classList.toggle('primary', !masterStatus.running);
+  }
+  if (masterStat) {
+    masterStat.textContent = masterStatus.running
+      ? `运行中 · ${masterStatus.ip}:${masterStatus.port}${masterStatus.pin ? ` · 配对码 ${masterStatus.pin}` : ' · 无配对码'} · 已连 ${masterStatus.clients} 台从机`
+      : '未开启（开启后同局域网另一台电脑可自动发现并跟随翻页）';
+  }
+
+  const pushBtn = $('btn-lan-push-pack');
+  if (pushBtn) pushBtn.disabled = !masterStatus.running;
+
+  if (slaveBtn) {
+    const active = !!slaveWs;
+    slaveBtn.textContent = active ? '断开主控' : '连接主控';
+    slaveBtn.classList.toggle('danger', active);
+    slaveBtn.classList.toggle('primary', !active);
+  }
+  if (slavePauseBtn) {
+    slavePauseBtn.classList.toggle('hidden', !slaveWs);
+    slavePauseBtn.textContent = slavePaused ? '恢复跟随' : '暂停跟随';
+    slavePauseBtn.classList.toggle('active', slavePaused);
+  }
+  if (slaveStat) {
+    if (!slaveWs) {
+      slaveStat.textContent = '未连接（点「扫描局域网」或手动填主控 IP 连接）';
+    } else if (!slaveConnected) {
+      slaveStat.textContent = `正在重连 ${cfg.host}:${cfg.port}…（画面已保持最后一帧不动）`;
+    } else if (slavePaused) {
+      slaveStat.textContent = `已连接 ${slaveMasterName || cfg.host} · 已暂停跟随（当前可本地独立操作）`;
+    } else {
+      const mTxt = cfg.slaveMode === 'chroma' ? '🟢 直播绿幕字幕跟随中' : '🖥 主备镜像跟随中';
+      slaveStat.textContent = `已连接 ${slaveMasterName || cfg.host} · ${mTxt}`;
+    }
+  }
+
+  // 顶栏状态胶囊：关闭时隐藏，开启时一目了然
+  if (pill) {
+    if (cfg.role === 'master' && masterStatus.running) {
+      pill.classList.remove('hidden', 'is-warn', 'is-paused');
+      pill.classList.add('is-master');
+      pill.classList.remove('is-slave');
+      pill.textContent = `📡 主控 · ${masterStatus.clients}台`;
+      pill.title = `局域网主控已开启（${masterStatus.ip}:${masterStatus.port}），点此打开设置`;
+    } else if (cfg.role === 'slave' && slaveWs) {
+      pill.classList.remove('hidden', 'is-master');
+      pill.classList.add('is-slave');
+      pill.classList.toggle('is-warn', !slaveConnected);
+      pill.classList.toggle('is-paused', slaveConnected && slavePaused);
+      if (!slaveConnected) {
+        pill.textContent = '⚠ 联动重连中';
+        pill.title = '与主控机断线，画面已保持不动，正在自动重连';
+      } else if (slavePaused) {
+        pill.textContent = '⏸ 已暂停跟随';
+        pill.title = '点击恢复跟随主控机翻页';
+      } else {
+        pill.textContent = cfg.slaveMode === 'chroma' ? '🟢 绿幕联动中' : '🖥 镜像联动中';
+        pill.title = '点击可临时暂停/恢复跟随（本地接管）';
+      }
+    } else {
+      pill.classList.add('hidden');
+    }
+  }
+}
+
+async function startMaster() {
+  const pin = ($('lan-master-pin')?.value || cfg.pin || '').trim();
+  cfg.pin = pin;
+  saveCfg();
+  try {
+    masterStatus = await invoke('lan_sync_start_master', { pin, name: null });
+    toast(`局域网主控已开启：${masterStatus.ip}:${masterStatus.port}`, 4500);
+    // 立即写入当前画面，刚连上的从机能立刻同步
+    await broadcastOutputFromMaster(getCurrentOutput());
+    await broadcastBlackFromMaster(isOutputBlack());
+  } catch (err) {
+    toast('开启局域网主控失败：' + (err?.message || err), 6000);
+  }
+  paintUi();
+}
+
+async function stopMaster() {
+  try {
+    masterStatus = await invoke('lan_sync_stop_master');
+  } catch { /* ignore */ }
+  paintUi();
+}
+
+function disconnectSlave(silent = false) {
+  clearTimeout(slaveReconnectTimer);
+  slaveReconnectTimer = 0;
+  if (slaveWs) {
+    try {
+      slaveWs.onclose = null;
+      slaveWs.onerror = null;
+      slaveWs.onmessage = null;
+      slaveWs.close();
+    } catch { /* ignore */ }
+    slaveWs = null;
+  }
+  slaveConnected = false;
+  slaveMasterName = '';
+  if (!silent) toast('已断开局域网联动');
+  paintUi();
+}
+
+function connectSlave() {
+  const host = ($('lan-slave-host')?.value || cfg.host || '').trim();
+  const port = Number($('lan-slave-port')?.value || cfg.port || 19830) || 19830;
+  const pin = ($('lan-slave-pin')?.value || cfg.pin || '').trim();
+  if (!host) return toast('请先扫描或输入主控机局域网 IP');
+  cfg.host = host;
+  cfg.port = port;
+  cfg.pin = pin;
+  saveCfg();
+
+  disconnectSlave(true);
+  const q = pin ? `?pin=${encodeURIComponent(pin)}` : '';
+  const url = `ws://${host}:${port}/ws${q}`;
+
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (err) {
+    toast('连接主控失败：' + (err?.message || err), 5000);
+    paintUi();
+    return;
+  }
+  slaveWs = ws;
+  slaveConnected = false;
+  paintUi();
+
+  ws.onopen = () => {
+    if (slaveWs !== ws) return;
+    slaveConnected = true;
+    toast(`已连接局域网主控 ${host}:${port}`);
+    paintUi();
+  };
+
+  ws.onmessage = (ev) => {
+    if (slaveWs !== ws) return;
+    let msg;
+    try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
+    if (!msg || !msg.type) return;
+    if (msg.type === 'hello') {
+      slaveMasterName = msg.name || host;
+      pendingRemoteBlack = !!msg.black;
+      paintUi();
+      return;
+    }
+    if (msg.type === 'output') {
+      pendingRemoteOutput = msg.payload || null;
+      // 主控翻到新页时自动恢复显示字幕（间隙清字仅针对当前停顿期间）
+      if (subCleared) {
+        subCleared = false;
+        paintUi();
+      }
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      return;
+    }
+    if (msg.type === 'clear-sub') {
+      subCleared = !!msg.cleared;
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      paintUi();
+      return;
+    }
+    if (msg.type === 'black') {
+      pendingRemoteBlack = !!msg.black;
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      return;
+    }
+    if (msg.type === 'pack-ready') {
+      lastPackNotice = msg;
+      toast(`主控机推送了整场包「${msg.name || '演出'}」（${fmtSizeMB(msg.size)}），可在局域网联动里一键拉取`, 7000);
+    }
+  };
+
+  ws.onerror = () => {
+    // 交给 onclose 统一重连
+  };
+
+  ws.onclose = () => {
+    if (slaveWs !== ws) return;
+    const wasConnected = slaveConnected;
+    slaveConnected = false;
+    paintUi();
+    if (wasConnected) {
+      toast('与主控机断线：当前画面保持不动，正在自动重连…', 5000);
+    }
+    if (cfg.role === 'slave') {
+      clearTimeout(slaveReconnectTimer);
+      slaveReconnectTimer = setTimeout(() => {
+        if (cfg.role === 'slave' && slaveWs === ws) connectSlave();
+      }, 2500);
+    }
+  };
+}
+
+async function discoverPeers() {
+  const btn = $('btn-lan-discover');
+  const box = $('lan-peer-list');
+  if (btn) btn.disabled = true;
+  if (box) {
+    box.classList.remove('hidden');
+    box.innerHTML = '<div class="pop-tip" style="margin:4px 0">正在扫描同一局域网内的主控机（约 2 秒）…</div>';
+  }
+  try {
+    const peers = await invoke('lan_sync_discover');
+    if (!box) return;
+    if (!peers || !peers.length) {
+      box.innerHTML = '<div class="pop-tip" style="margin:4px 0">未扫描到主控机（请确认主控机已开启「局域网主控」，或手动输入 IP）</div>';
+      return;
+    }
+    box.innerHTML = '';
+    for (const p of peers) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'mini-btn lan-peer-item';
+      row.textContent = `📡 ${p.name} (${p.ip}:${p.port})${p.hasPin ? ' 🔒' : ''}`;
+      row.addEventListener('click', () => {
+        if ($('lan-slave-host')) $('lan-slave-host').value = p.ip;
+        if ($('lan-slave-port')) $('lan-slave-port').value = String(p.port);
+        cfg.host = p.ip;
+        cfg.port = p.port;
+        saveCfg();
+        if (!p.hasPin || ($('lan-slave-pin')?.value || '').trim()) {
+          connectSlave();
+        } else {
+          $('lan-slave-pin')?.focus();
+          toast('该主控机设置了配对码，请输入配对码后点「连接主控」');
+        }
+      });
+      box.appendChild(row);
+    }
+  } catch (err) {
+    if (box) box.innerHTML = `<div class="pop-tip" style="margin:4px 0">扫描失败：${err?.message || err}</div>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function pushCurrentShowPack() {
+  if (!masterStatus.running) return toast('请先开启主控服务');
+  const ev = getCurrentProgramEvent();
+  if (!ev) return toast('当前没有可同步的节目单');
+  const btn = $('btn-lan-push-pack');
+  if (btn) btn.disabled = true;
+  try {
+    toast(`正在打包「${ev.name}」准备推送到局域网从机…`, 5000);
+    const dest = await invoke('lan_sync_temp_pack_path');
+    await exportShowPackToPath(ev, dest);
+    const info = await invoke('lan_sync_stage_pack', { path: dest, name: ev.name || '演出' });
+    masterStatus = await invoke('lan_sync_status');
+    toast(`已推送「${info.name}」（${fmtSizeMB(info.size)}），从机可直接一键拉取`, 6000);
+    paintUi();
+  } catch (err) {
+    toast('推送整场包失败：' + (err?.message || err), 6000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function pullShowPackFromMaster() {
+  const host = ($('lan-slave-host')?.value || cfg.host || '').trim();
+  const port = Number($('lan-slave-port')?.value || cfg.port || 19830) || 19830;
+  const pin = ($('lan-slave-pin')?.value || cfg.pin || '').trim();
+  if (!host) return toast('请先填写或扫描主控机 IP');
+  const btn = $('btn-lan-pull-pack');
+  if (btn) btn.disabled = true;
+  try {
+    toast(`正在从主控机 ${host} 拉取整场演出包…`, 6000);
+    const localPath = await invoke('lan_sync_pull_pack', { host, port, pin: pin || null });
+    const genId = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const ev = await importShowPackFromPath(localPath, genId);
+    if (ev) {
+      appendImportedProgramEvent(ev);
+      lastPackNotice = null;
+    }
+  } catch (err) {
+    toast('拉取整场包失败：' + (err?.message || err), 6000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+export function initLanSync() {
+  loadCfg();
+
+  // 回填设置表单
+  if ($('lan-role')) $('lan-role').value = cfg.role;
+  if ($('lan-master-pin')) $('lan-master-pin').value = cfg.pin;
+  if ($('lan-slave-host')) $('lan-slave-host').value = cfg.host;
+  if ($('lan-slave-port')) $('lan-slave-port').value = String(cfg.port || 19830);
+  if ($('lan-slave-pin')) $('lan-slave-pin').value = cfg.pin;
+  if ($('lan-slave-mode')) $('lan-slave-mode').value = cfg.slaveMode;
+
+  $('lan-role')?.addEventListener('change', async (e) => {
+    const next = e.target.value;
+    if (next !== 'master' && masterStatus.running) await stopMaster();
+    if (next !== 'slave' && slaveWs) disconnectSlave(true);
+    cfg.role = next;
+    saveCfg();
+    paintUi();
+  });
+
+  $('btn-lan-master-toggle')?.addEventListener('click', () => {
+    if (masterStatus.running) stopMaster();
+    else startMaster();
+  });
+
+  $('btn-lan-push-pack')?.addEventListener('click', pushCurrentShowPack);
+  $('btn-lan-discover')?.addEventListener('click', discoverPeers);
+
+  $('btn-lan-slave-toggle')?.addEventListener('click', () => {
+    if (slaveWs) disconnectSlave();
+    else connectSlave();
+  });
+
+  $('btn-lan-slave-pause')?.addEventListener('click', () => {
+    slavePaused = !slavePaused;
+    if (!slavePaused && pendingRemoteOutput) {
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+    }
+    paintUi();
+  });
+
+  $('lan-slave-mode')?.addEventListener('change', (e) => {
+    cfg.slaveMode = e.target.value === 'mirror' ? 'mirror' : 'chroma';
+    saveCfg();
+    if (slaveConnected && !slavePaused && pendingRemoteOutput) {
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+    }
+    paintUi();
+  });
+
+  $('btn-lan-pull-pack')?.addEventListener('click', pullShowPackFromMaster);
+
+  // 同步当前绿幕字号滑条初值
+  const savedStyle = lsGet('sp.lshow.style', {}) || {};
+  const initScale = Number(savedStyle.scale) || 1;
+  const initBottom = Number.isFinite(+savedStyle.chromaBottom) ? +savedStyle.chromaBottom : 4.5;
+  if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(initScale);
+  if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = initScale.toFixed(2);
+  if ($('lan-chroma-bottom')) $('lan-chroma-bottom').value = String(initBottom);
+  if ($('lan-chroma-bottom-val')) $('lan-chroma-bottom-val').textContent = `${initBottom.toFixed(1)}%`;
+
+  // B 机实时调节绿幕字幕字号、距底高度与颜色（原地更新 CSS 变量，零闪动）
+  const updateChromaStyle = (patch) => {
+    const cur = { ...(lsGet('sp.lshow.style', {}) || {}), ...patch };
+    lsSet('sp.lshow.style', cur);
+    if (patch.scale != null) {
+      if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(patch.scale);
+      if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = Number(patch.scale).toFixed(2);
+      if ($('lshow-scale')) $('lshow-scale').value = String(patch.scale);
+    }
+    if (patch.chromaBottom != null) {
+      if ($('lan-chroma-bottom')) $('lan-chroma-bottom').value = String(patch.chromaBottom);
+      if ($('lan-chroma-bottom-val')) $('lan-chroma-bottom-val').textContent = `${Number(patch.chromaBottom).toFixed(1)}%`;
+      if ($('lshow-chroma-bottom')) $('lshow-chroma-bottom').value = String(patch.chromaBottom);
+      if ($('lshow-chroma-bottom-val')) $('lshow-chroma-bottom-val').textContent = `${Number(patch.chromaBottom).toFixed(1)}%`;
+    }
+    if (patch.textColor && $('lshow-text-color')) $('lshow-text-color').value = patch.textColor;
+    if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && !slavePaused) {
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+    }
+  };
+  $('lan-chroma-scale')?.addEventListener('input', (e) => {
+    updateChromaStyle({ scale: +e.target.value });
+  });
+  $('lan-chroma-bottom')?.addEventListener('input', (e) => {
+    updateChromaStyle({ chromaBottom: +e.target.value });
+  });
+  $('lan-chroma-colors')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-lcolor]');
+    if (!b) return;
+    updateChromaStyle({ textColor: b.dataset.lcolor });
+  });
+
+  // 歌词面板里调字号/字体/颜色时，也实时同步到 B 机当前绿幕输出
+  document.addEventListener('sp:lshow-style-change', (e) => {
+    const st = e?.detail || {};
+    if (st.scale != null) {
+      if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(st.scale);
+      if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = Number(st.scale).toFixed(2);
+    }
+    if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && !slavePaused) {
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+    }
+  });
+
+  // 一键间隙清字幕（A 机可遥控 B 机清字，B 机也可本地清字；翻下一页自动恢复）
+  const toggleClearSub = () => {
+    if (cfg.role === 'master' && masterStatus.running) {
+      broadcastClearSubFromMaster(!subCleared);
+      toast(subCleared ? '已清空直播绿幕字幕（现场大屏不变，翻下一页自动恢复）' : '已恢复直播绿幕字幕');
+    } else if (cfg.role === 'slave' && cfg.slaveMode === 'chroma') {
+      subCleared = !subCleared;
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      paintUi();
+      toast(subCleared ? '已清空本机绿幕字幕（翻下一页自动恢复）' : '已恢复绿幕字幕');
+    }
+  };
+  $('btn-lan-clear-sub')?.addEventListener('click', toggleClearSub);
+  $('btn-lan-slave-clear-sub')?.addEventListener('click', toggleClearSub);
+
+  // 顶栏胶囊快捷操作：从机点一下切暂停/恢复；主控点一下打开设置
+  $('btn-lan-pill')?.addEventListener('click', () => {
+    if (cfg.role === 'slave' && slaveWs) {
+      slavePaused = !slavePaused;
+      if (!slavePaused && pendingRemoteOutput) {
+        applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      }
+      paintUi();
+      toast(slavePaused ? '已暂停跟随主控（可本地独立操作）' : '已恢复跟随主控翻页');
+    } else {
+      $('btn-settings')?.click();
+      document.querySelector('[data-pop-tab="audio"]')?.click();
+    }
+  });
+
+  // 监听主控输出与黑屏事件，实时推送给已连接从机
+  document.addEventListener('sp:output-pushed', (e) => {
+    broadcastOutputFromMaster(e.detail);
+  });
+  document.addEventListener('sp:output-black-change', (e) => {
+    broadcastBlackFromMaster(!!e.detail);
+  });
+
+  // 监听后端上报的从机连接数变化
+  listen('lan-sync:clients', (e) => {
+    masterStatus.clients = Number(e?.payload) || 0;
+    paintUi();
+  }).catch(() => {});
+
+  paintUi();
+}

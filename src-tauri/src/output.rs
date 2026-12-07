@@ -1,5 +1,5 @@
 use serde::Serialize;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Serialize, Clone)]
 pub struct MonitorInfo {
@@ -38,17 +38,25 @@ fn collect_monitors(app: &AppHandle) -> Result<Vec<(MonitorInfo, tauri::Monitor)
         .collect())
 }
 
+/// 输出窗口定位代数：快速切换显示器或关闭窗口时作废旧的 ensure_fills 后台任务
+static PLACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_place_gen() -> u64 {
+    PLACE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
 /// 打开（或聚焦）输出窗口；可选在指定显示器上创建
 #[tauri::command]
 pub async fn open_output_window(
     app: AppHandle,
     monitor_index: Option<usize>,
 ) -> Result<(), String> {
+    next_place_gen();
     if let Some(win) = app.get_webview_window("output") {
         let _ = win.show();
         let _ = win.set_focus();
         if let Some(idx) = monitor_index {
-            place_on_monitor(&app, idx, false)?;
+            place_on_monitor(&app, idx, false, true)?;
         }
         return Ok(());
     }
@@ -58,6 +66,8 @@ pub async fn open_output_window(
             .title("输出画面")
             .resizable(true)
             .decorations(false)
+            .theme(Some(tauri::Theme::Dark))
+            .background_color(tauri::window::Color(0, 0, 0, 255))
             .visible(true)
             .skip_taskbar(false);
 
@@ -78,6 +88,12 @@ pub async fn open_output_window(
     }
 
     let win = builder.build().map_err(|e| e.to_string())?;
+    let emit_app = app.clone();
+    win.on_window_event(move |ev| {
+        if matches!(ev, WindowEvent::Destroyed) {
+            let _ = emit_app.emit("output:closed", ());
+        }
+    });
     let _ = win.set_focus();
 
     // 创建后再用物理坐标钉死一次，避免 DPI 换算偏差
@@ -88,7 +104,7 @@ pub async fn open_output_window(
         })
         .await
         .ok();
-        let _ = place_on_monitor(&app, idx, false);
+        let _ = place_on_monitor(&app, idx, false, true);
     }
     Ok(())
 }
@@ -116,6 +132,7 @@ async fn sleep_ms(ms: u64) {
 /// 全屏 / 置顶状态下在 Windows 上偶尔石沉大海，窗口就一直挂在扩展屏上
 #[tauri::command]
 pub async fn close_output_window(app: AppHandle) -> Result<(), String> {
+    next_place_gen();
     let Some(win) = app.get_webview_window("output") else {
         return Ok(());
     };
@@ -127,7 +144,10 @@ pub async fn close_output_window(app: AppHandle) -> Result<(), String> {
     for _ in 0..10 {
         sleep_ms(50).await;
         match app.get_webview_window("output") {
-            None => return Ok(()),
+            None => {
+                let _ = app.emit("output:closed", ());
+                return Ok(());
+            }
             Some(w) => {
                 let _ = w.hide();
                 let _ = w.destroy();
@@ -140,9 +160,11 @@ pub async fn close_output_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 上次「关主窗口」的时间（毫秒）。5 秒内再点一次 ✕ 直接关闭：
-/// 万一主界面卡死、确认框弹不出来，也不会关不掉
+/// 上次「关主窗口」的时间（毫秒）与前端确认状态。
+/// 若主界面真正卡死（未回执处理），1.2–8 秒内再次点 ✕ 则强制退出；
+/// 若主界面正常弹出确认框或用户点过取消，则不绕过确认直接强退，防止演出误触。
 static LAST_CLOSE_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLOSE_HANDLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -151,11 +173,28 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 第一次关闭先交给前端保存；5 秒内再次点关闭则作为卡死时的强制退出。
+/// 第一次关闭先交给前端保存与确认；仅当主界面无响应（未调用 ack）且短时间内再次点击时强制退出。
 pub fn should_intercept_close() -> bool {
     let now = now_ms();
-    let last = LAST_CLOSE_ASK.swap(now, std::sync::atomic::Ordering::Relaxed);
-    now.saturating_sub(last) > 5000
+    let last = LAST_CLOSE_ASK.load(std::sync::atomic::Ordering::SeqCst);
+    let handled = CLOSE_HANDLED.load(std::sync::atomic::Ordering::SeqCst);
+    let delta = now.saturating_sub(last);
+    // 前端已正常接管（确认框打开中或已处理），或距离上次极短（防手抖双击）：继续拦截，不强退
+    if handled || last == 0 || delta < 1200 || delta > 8000 {
+        LAST_CLOSE_ASK.store(now, std::sync::atomic::Ordering::SeqCst);
+        CLOSE_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// 前端接到 main:close-requested 后立即回执 active=true；用户点取消时回执 active=false 复位。
+#[tauri::command]
+pub fn close_request_handled(active: bool) {
+    CLOSE_HANDLED.store(active, std::sync::atomic::Ordering::SeqCst);
+    if !active {
+        LAST_CLOSE_ASK.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 用户确认退出：先关大屏再退出程序
@@ -167,6 +206,7 @@ pub fn quit_app(app: AppHandle) {
 
 /// 主窗口关闭时一并销毁输出窗口，避免扩展屏上留下孤儿窗口、程序关不掉
 pub fn destroy_output(app: &AppHandle) {
+    next_place_gen();
     if let Some(win) = app.get_webview_window("output") {
         let _ = win.set_always_on_top(false);
         let _ = win.hide();
@@ -198,8 +238,9 @@ pub async fn place_output_on_monitor(
     index: usize,
     fullscreen: bool,
 ) -> Result<MonitorInfo, String> {
+    let gen = next_place_gen();
     // 分两步：先无边框铺满，再尝试独占全屏到该监视器
-    let info = place_on_monitor(&app, index, false)?;
+    let info = place_on_monitor(&app, index, false, true)?;
 
     if fullscreen {
         tauri::async_runtime::spawn_blocking(|| {
@@ -207,6 +248,9 @@ pub async fn place_output_on_monitor(
         })
         .await
         .ok();
+        if PLACE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Ok(info);
+        }
 
         if let Some(win) = app.get_webview_window("output") {
             let cx = info.x as f64 + info.width as f64 / 2.0;
@@ -217,7 +261,7 @@ pub async fn place_output_on_monitor(
                 .is_err()
             {
                 // 回退：保持无边框铺满（演出场景同样可用）
-                let _ = place_on_monitor(&app, index, false);
+                let _ = place_on_monitor(&app, index, false, false);
             } else {
                 // 校验窗口是否落在目标屏；若仍跑偏则强制无边框铺满
                 tauri::async_runtime::spawn_blocking(|| {
@@ -225,9 +269,12 @@ pub async fn place_output_on_monitor(
                 })
                 .await
                 .ok();
+                if PLACE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return Ok(info);
+                }
                 if !window_on_monitor(&win, &info) {
                     let _ = win.set_fullscreen(false);
-                    let _ = place_on_monitor(&app, index, false);
+                    let _ = place_on_monitor(&app, index, false, false);
                 }
             }
         }
@@ -236,7 +283,7 @@ pub async fn place_output_on_monitor(
     // 跨屏（两块屏缩放比例不同）时 Windows 会在窗口挪过去后按新 DPI 再改一次窗口大小，
     // 晚到的这一次会把刚铺满的窗口改小 = 画面一圈黑边。后台盯一会儿，发现没铺满就校正
     let (app2, info2) = (app.clone(), info.clone());
-    tauri::async_runtime::spawn(async move { ensure_fills(&app2, index, &info2).await });
+    tauri::async_runtime::spawn(async move { ensure_fills(&app2, index, &info2, gen).await });
 
     Ok(info)
 }
@@ -253,16 +300,19 @@ fn window_fills(win: &tauri::WebviewWindow, info: &MonitorInfo) -> bool {
 }
 
 /// 反复确认窗口铺满目标屏；没铺满就退出全屏改用无边框铺满（效果相同，最稳）
-async fn ensure_fills(app: &AppHandle, index: usize, info: &MonitorInfo) {
+async fn ensure_fills(app: &AppHandle, index: usize, info: &MonitorInfo, gen: u64) {
     for wait in [150u64, 250, 500, 1000] {
         sleep_ms(wait).await;
+        if PLACE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return;
+        }
         let Some(win) = app.get_webview_window("output") else {
             return;
         };
         if window_fills(&win, info) {
             continue;
         }
-        let _ = place_on_monitor(app, index, false);
+        let _ = place_on_monitor(app, index, false, false);
     }
 }
 
@@ -278,7 +328,12 @@ fn window_on_monitor(win: &tauri::WebviewWindow, info: &MonitorInfo) -> bool {
 }
 
 /// 无边框铺满指定显示器（投影/LED 最稳妥的方式）
-fn place_on_monitor(app: &AppHandle, index: usize, _fullscreen: bool) -> Result<MonitorInfo, String> {
+fn place_on_monitor(
+    app: &AppHandle,
+    index: usize,
+    _fullscreen: bool,
+    focus: bool,
+) -> Result<MonitorInfo, String> {
     let win = app
         .get_webview_window("output")
         .ok_or("请先打开输出窗口")?;
@@ -304,7 +359,9 @@ fn place_on_monitor(app: &AppHandle, index: usize, _fullscreen: bool) -> Result<
     let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
     let _ = win.set_size(PhysicalSize::new(size.width, size.height));
     win.show().map_err(|e| e.to_string())?;
-    let _ = win.set_focus();
+    if focus {
+        let _ = win.set_focus();
+    }
 
     Ok(info)
 }

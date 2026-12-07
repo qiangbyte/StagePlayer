@@ -463,6 +463,7 @@ pub fn run_transcribe(
     let mut seg = Seg::new();
     let mut tmp: Vec<f32> = Vec::with_capacity(8);
     let mut bad_packets = 0usize;
+    let mut consecutive_bad = 0usize;
     loop {
       let packet = match format.next_packet() {
         Ok(p) => p,
@@ -475,11 +476,15 @@ pub fn run_transcribe(
         continue;
       }
       let buf = match sym_decoder.decode(&packet) {
-        Ok(b) => b,
-        // 个别坏包跳过；连续太多才认为文件损坏
+        Ok(b) => {
+          consecutive_bad = 0;
+          b
+        }
+        // 个别坏包跳过；连续太多或全程无有效块才认为文件损坏
         Err(SymError::DecodeError(_)) => {
           bad_packets += 1;
-          if bad_packets > 200 && worker.chunks == 0 {
+          consecutive_bad += 1;
+          if consecutive_bad > 500 || (bad_packets > 200 && worker.chunks == 0) {
             return Err("音频损坏，无法解码".into());
           }
           continue;

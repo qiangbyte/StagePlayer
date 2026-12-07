@@ -4,20 +4,24 @@ import { pickFiles, esc, fileName, fileExt, invoke, lsGet, lsSet, toast } from '
 import { pushToOutput, clearOutput } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import {
-  renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
-  assignPath, listFolders, getSelectedFolder, FOLDER_ALL, FOLDER_UNCAT,
+  renderDirList, filterByFolder, folderTitle,
+  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, setDisplayName, bindViewZoom,
+  uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
+import { applySlideOverride, slideToPageText } from './page-overrides.js';
+import { openPageEditor } from './page-edit.js';
 
 const LS_KEY = 'sp.ppt.paths';
 
 let docs = [];          // [{ name, path, doc|null }] doc 惰性解析
 let currentDoc = -1;
 let currentSlide = -1;
+let selectDocToken = 0;
 /** path → 正在解析的 Promise，节目单并发取缩略图时只解析一次 */
 const parsing = new Map();
 
@@ -89,7 +93,7 @@ function renderDocs() {
   const move = $('ppt-move-folder');
   if (move) {
     move.innerHTML = `<option value="">移入目录…</option>`
-      + `<option value="${FOLDER_UNCAT}">未分类</option>`
+      + `<option value="${FOLDER_UNCAT}">${esc(uncatLabelOf('ppt'))}</option>`
       + listFolders('ppt').map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('');
   }
 
@@ -141,9 +145,16 @@ function renderGrid() {
     const cell = document.createElement('div');
     cell.className = 'thumb-cell' + (i === currentSlide ? ' active' : '');
     cell.dataset.i = i;
+    cell.title = '单击投屏 · 双击编辑本页文字';
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'thumb-edit-btn';
+    editBtn.textContent = '✎';
+    editBtn.title = '编辑本页文字';
     const num = document.createElement('div');
     num.className = 'thumb-num';
     num.textContent = i + 1;
+    cell.appendChild(editBtn);
     cell.appendChild(num);
     grid.appendChild(cell);
     return cell;
@@ -159,7 +170,8 @@ function renderGrid() {
     if (myToken !== gridToken) return;
     for (let k = 0; k < 2 && i < slides.length; k++, i++) {
       const canvas = makeSlideCanvas(r);
-      renderSlide(canvas, slides[i]);
+      const path = docs[currentDoc]?.path || '';
+      renderSlide(canvas, applySlideOverride(slides[i], path, i));
       cells[i].insertBefore(canvas, cells[i].firstChild);
     }
     if (i < slides.length) requestAnimationFrame(fill);
@@ -167,7 +179,7 @@ function renderGrid() {
   requestAnimationFrame(fill);
 }
 
-async function ensureDocLoaded(i) {
+async function ensureDocLoaded(i, token = selectDocToken) {
   if (i < 0 || i >= docs.length) return -1;
   if (docs[i].doc) return i;
   const path = docs[i].path;
@@ -176,6 +188,7 @@ async function ensureDocLoaded(i) {
   const j = docs.findIndex((d) => d.path === path);
   if (j < 0) return -1; // 解析期间列表被清空
   docs[j] = { name: docs[j].name || defaultDocName(path), path, doc };
+  if (token !== selectDocToken) return j;
   const slides = doc.slides || [];
   const rastered = slides.filter((s) => s.raster).length;
   if (rastered > 0 && rastered >= slides.length) {
@@ -190,16 +203,22 @@ async function ensureDocLoaded(i) {
 
 async function selectDoc(i) {
   if (i < 0 || i >= docs.length) return;
+  const token = ++selectDocToken;
+  const targetPath = docs[i].path;
   currentDoc = i;
   currentSlide = -1;
   renderDocs();
   try {
-    await ensureDocLoaded(i);
+    await ensureDocLoaded(i, token);
   } catch (err) {
-    toast(`解析失败：${fileName(docs[i].path)} — ${err}`, 6000);
+    if (token !== selectDocToken || docs[currentDoc]?.path !== targetPath) return;
+    toast(`解析失败：${fileName(targetPath)} — ${err}`, 6000);
     renderGrid();
     return;
   }
+  if (token !== selectDocToken) return;
+  const idx = docs.findIndex((d) => d.path === targetPath);
+  if (idx >= 0) currentDoc = idx;
   renderDocs();
   renderGrid();
 }
@@ -228,8 +247,10 @@ function goto(i, opts = {}) {
   if (i < 0 || i >= slides.length) return false;
   currentSlide = i;
   if (!highlightSlide(i)) renderGrid();
+  const path = docs[currentDoc]?.path || '';
+  const slide = applySlideOverride(slides[i], path, i);
   const ok = pushToOutput(
-    { kind: 'ppt', slide: slides[i], index: i, total: slides.length },
+    { kind: 'ppt', slide, index: i, total: slides.length, path, page: i },
     opts.outputSeq,
   );
   return ok !== false;
@@ -268,16 +289,39 @@ function defaultDocName(path) {
   return getDisplayName(path, fileName(path).replace(/\.pptx$/i, ''));
 }
 
-function renameCurrentDoc() {
+async function renameCurrentDoc() {
   if (currentDoc < 0) return toast('请先选择文稿');
   const d = docs[currentDoc];
-  const n = promptRenameMedia(d.path, d.name);
+  const n = await promptRenameMedia(d.path, d.name);
   if (n == null) return;
   if (n === false) return toast('名称不能为空');
   d.name = n;
   persistPaths();
   renderDocs();
   toast('已重命名');
+}
+
+async function editCurrentPage() {
+  if (currentDoc < 0) return toast('请先选择文稿');
+  const d = docs[currentDoc];
+  if (!d?.doc) {
+    try { await ensureDocLoaded(currentDoc); } catch (err) {
+      return toast(`无法编辑：${err}`, 5000);
+    }
+  }
+  const page = currentSlide >= 0 ? currentSlide : 0;
+  const slide = d.doc?.slides?.[page];
+  if (!slide) return toast('请先点选一页');
+  await openPageEditor({
+    kind: 'ppt',
+    path: d.path,
+    page,
+    loadText: () => slideToPageText(slide),
+    onSaved: () => {
+      renderGrid();
+      goto(page);
+    },
+  });
 }
 
 function currentModule() {
@@ -335,6 +379,9 @@ export function initPpt() {
     if (!d?.path) return;
     showCtxMenu(e, [
       { label: '加入节目单（按页展开）', action: () => requestAddToProgram([d.path], 'ppt') },
+      { sep: true },
+      ...buildMoveFolderMenuItems('ppt', d.path, () => renderDocs()),
+      { sep: true },
       { label: '从列表移除', danger: true, action: () => removeDoc(i) },
     ]);
   });
@@ -343,25 +390,13 @@ export function initPpt() {
     if (Number.isFinite(i) && i >= 0) selectDoc(i).catch(() => {});
   });
   $('ppt-dir-add')?.addEventListener('click', () => {
-    const name = window.prompt('新建目录名称', '敬拜 PPT');
-    if (name == null) return;
-    if (addFolder('ppt', name)) { renderDocs(); toast('已创建目录'); }
-    else toast('目录名无效或已存在');
+    promptAddFolder('ppt', { defaultName: '敬拜 PPT', onDone: () => renderDocs() });
   });
   $('ppt-dir-rename')?.addEventListener('click', () => {
-    const id = getSelectedFolder('ppt');
-    if (id === FOLDER_ALL || id === FOLDER_UNCAT) return toast('请先选中自定义目录');
-    const cur = listFolders('ppt').find((f) => f.id === id);
-    const name = window.prompt('重命名目录', cur?.name || '');
-    if (name == null) return;
-    if (renameFolder('ppt', id, name)) renderDocs();
+    promptRenameFolder('ppt', getSelectedFolder('ppt'), { onDone: () => renderDocs() });
   });
   $('ppt-dir-del')?.addEventListener('click', () => {
-    const id = getSelectedFolder('ppt');
-    if (id === FOLDER_ALL || id === FOLDER_UNCAT) return toast('请先选中自定义目录');
-    if (!window.confirm('删除此目录？文稿会回到未分类')) return;
-    removeFolder('ppt', id);
-    renderDocs();
+    promptRemoveFolder('ppt', getSelectedFolder('ppt'), { onDone: () => renderDocs() });
   });
   $('ppt-move-folder')?.addEventListener('change', (e) => {
     const fid = e.target.value;
@@ -372,11 +407,43 @@ export function initPpt() {
     toast('已移动到目录');
   });
   $('ppt-rename-doc')?.addEventListener('click', () => renameCurrentDoc());
+  $('ppt-edit-page')?.addEventListener('click', () => editCurrentPage());
   bindViewZoom('ppt', { def: 180 });
 
   grid.addEventListener('click', (e) => {
+    const editBtn = e.target.closest('.thumb-edit-btn');
     const cell = e.target.closest('.thumb-cell');
-    if (cell) goto(+cell.dataset.i);
+    if (!cell) return;
+    if (editBtn) {
+      e.stopPropagation();
+      goto(+cell.dataset.i);
+      editCurrentPage();
+      return;
+    }
+    goto(+cell.dataset.i);
+  });
+  grid.addEventListener('dblclick', (e) => {
+    const cell = e.target.closest('.thumb-cell');
+    if (!cell) return;
+    e.preventDefault();
+    goto(+cell.dataset.i);
+    editCurrentPage();
+  });
+  grid.addEventListener('contextmenu', (e) => {
+    const cell = e.target.closest('.thumb-cell');
+    if (!cell || currentDoc < 0) return;
+    const i = +cell.dataset.i;
+    showCtxMenu(e, [
+      { label: '编辑本页文字', action: () => { goto(i); editCurrentPage(); } },
+      { label: '播放本页', action: () => goto(i) },
+    ]);
+  });
+
+  document.addEventListener('sp:page-override-changed', () => {
+    if (currentModule() === 'ppt' && currentDoc >= 0 && docs[currentDoc]?.doc) {
+      renderGrid();
+      if (currentSlide >= 0) goto(currentSlide);
+    }
   });
 
   async function importPptPaths(paths) {
@@ -396,7 +463,9 @@ export function initPpt() {
     }
     persistPaths();
     renderDocs();
-    if (currentDoc < 0 && docs.length) {
+    if (added > 0 && (currentDoc < 0 || added === 1)) {
+      selectDoc(docs.length - 1);
+    } else if (currentDoc < 0 && docs.length) {
       const grid = $('ppt-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文稿列表打开预览</div>';
     }
@@ -472,6 +541,55 @@ export function pptNavigate(delta) {
   return goto(start + delta);
 }
 
+function slidePreviewText(s) {
+  for (const tb of s?.text_boxes || []) {
+    for (const l of tb.lines || []) {
+      const t = String(l.text || '').trim();
+      if (t) return t.slice(0, 60);
+    }
+  }
+  return '';
+}
+
+/** Pad 触控导播台：当前 PPT 页数、页码、文稿列表与每页位图路径 */
+export function getPptRemoteState() {
+  const docList = docs.map((d, i) => ({ index: i, name: d.name || '未命名文稿' }));
+  if (currentDoc < 0 || !docs[currentDoc]) return { docIndex: -1, name: '', page: -1, total: 0, docs: docList, slides: [] };
+  const d = docs[currentDoc];
+  const slides = (d.doc?.slides || []).map((s, i) => ({
+    index: i,
+    raster: s?.raster || '',
+    text: slidePreviewText(s),
+  }));
+  return { docIndex: currentDoc, name: d.name || '', page: currentSlide, total: slides.length, docs: docList, slides };
+}
+
+/** 供节目单 Pad 缩略图复用已解析的 PPT 页位图 */
+export function getPptSlideRaster(path, pageIndex = 0) {
+  const d = docs.find((x) => x.path === path);
+  const s = d?.doc?.slides?.[pageIndex || 0];
+  return s ? { raster: s.raster || '', text: slidePreviewText(s) } : null;
+}
+
+/** 本页全部可编辑文字（多行） */
+export function getPptSlideText(path, pageIndex = 0) {
+  const d = docs.find((x) => x.path === path);
+  const s = d?.doc?.slides?.[pageIndex || 0];
+  return s ? slideToPageText(s) : '';
+}
+
+export function pptSelectDoc(idx) {
+  const i = Number(idx);
+  if (!Number.isInteger(i) || i < 0 || i >= docs.length) return false;
+  selectDoc(i);
+  return true;
+}
+
+export function pptJumpPage(idx) {
+  if (currentDoc < 0) return false;
+  return goto(Number(idx) || 0);
+}
+
 /** 返回幻灯片页数（节目单按页展开用） */
 export async function getPageCount(path) {
   const di = await loadDoc(path);
@@ -499,7 +617,7 @@ export async function mountSlidePreview(container, path, pageIndex = 0) {
     canvas.style.width = '100%';
     canvas.style.height = 'auto';
   }
-  renderSlide(canvas, slide);
+  renderSlide(canvas, applySlideOverride(slide, path, pageIndex));
   container.appendChild(canvas);
   for (const node of keep) container.appendChild(node);
   return true;
@@ -518,8 +636,16 @@ export async function playPage(path, pageIndex = 0, opts = {}) {
   if (opts.stay) {
     currentDoc = di;
     currentSlide = pageIndex;
+    const pathNow = docs[di]?.path || path;
     const ok = pushToOutput(
-      { kind: 'ppt', slide: slides[pageIndex], index: pageIndex, total: slides.length },
+      {
+        kind: 'ppt',
+        slide: applySlideOverride(slides[pageIndex], pathNow, pageIndex),
+        index: pageIndex,
+        total: slides.length,
+        path: pathNow,
+        page: pageIndex,
+      },
       opts.outputSeq,
     );
     if (ok === false) throw new Error('输出已被更新的节目取代');

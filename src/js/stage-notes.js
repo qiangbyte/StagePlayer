@@ -6,6 +6,27 @@ const $ = (id) => document.getElementById(id);
 
 let notes = loadNotes();
 
+/** Pad 触控导播台：同步读取当前演出备忘 */
+export function getStageNotesSnapshot() {
+  return notes
+    .filter((n) => (n.text || '').trim())
+    .map((n) => ({ text: n.text.trim(), color: n.color }));
+}
+
+/** Pad 触控导播台：远程添加一条演出备忘并同步到电脑侧栏 */
+export function addStageNoteFromRemote(text, color) {
+  const t = String(text || '').trim().slice(0, 200);
+  if (!t) return false;
+  notes.push({
+    id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text: t,
+    color: validColor(color),
+  });
+  lsSet(KEY, notes);
+  render();
+  return true;
+}
+
 function validColor(value) {
   return /^#[\da-f]{6}$/i.test(value || '') ? value : DEFAULT_COLOR;
 }

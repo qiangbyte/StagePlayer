@@ -7,9 +7,10 @@
 
 use rodio::Source;
 use sha2::{Digest, Sha256};
-use std::io::BufReader;
 use std::path::PathBuf;
 use tauri::Manager;
+
+use crate::audio_decode::SymFileSource;
 
 /// 波形柱数（与前端绘制一致）
 const PEAKS: usize = 900;
@@ -95,9 +96,7 @@ fn build(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
         return Ok(hit);
     }
 
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开音频: {e}"))?;
-    let decoder =
-        rodio::Decoder::new(BufReader::new(file)).map_err(|e| format!("无法解码: {e}"))?;
+    let decoder = SymFileSource::open(path).map_err(|e| format!("无法解码: {e}"))?;
     let channels = decoder.channels().max(1) as usize;
     let sr = decoder.sample_rate().max(1);
     let dec = (sr / MONO_SR).max(1) as usize;

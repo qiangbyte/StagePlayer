@@ -278,9 +278,48 @@ pub(crate) fn spawn_sidecar() -> Result<(std::process::Child, std::process::Chil
     cmd.creation_flags(CREATE_NO_WINDOW);
   }
   let mut child = cmd.spawn().map_err(|e| format!("启动 sidecar 失败: {e}"))?;
-  let child_in = child.stdin.take().ok_or("sidecar 无 stdin")?;
-  let child_out = child.stdout.take().ok_or("sidecar 无 stdout")?;
+  let Some(child_in) = child.stdin.take() else {
+    let _ = child.kill();
+    let _ = child.wait();
+    return Err("sidecar 无 stdin".into());
+  };
+  let Some(child_out) = child.stdout.take() else {
+    drop(child_in);
+    let _ = child.kill();
+    let _ = child.wait();
+    return Err("sidecar 无 stdout".into());
+  };
   Ok((child, child_in, BufReader::new(child_out)))
+}
+
+/// 保证 sidecar 在正常结束或提前返回 `?` 时都能被杀掉并回收，防止僵尸进程与模型内存泄漏。
+pub(crate) struct SidecarGuard {
+  child: std::process::Child,
+  stdin: Option<std::process::ChildStdin>,
+}
+
+impl SidecarGuard {
+  pub fn new(child: std::process::Child, stdin: std::process::ChildStdin) -> Self {
+    Self {
+      child,
+      stdin: Some(stdin),
+    }
+  }
+
+  pub fn stdin_mut(&mut self) -> Result<&mut std::process::ChildStdin, String> {
+    self.stdin.as_mut().ok_or_else(|| "sidecar stdin 已关闭".to_string())
+  }
+}
+
+impl Drop for SidecarGuard {
+  fn drop(&mut self) {
+    if let Some(mut s) = self.stdin.take() {
+      let _ = s.write_all(b"STOP");
+      let _ = s.flush();
+    }
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
 }
 
 pub(crate) fn wait_ready(rx: &mpsc::Receiver<serde_json::Value>, timeout: Duration) -> Result<(), String> {
@@ -332,7 +371,8 @@ pub fn refine_with_sensevoice(dir: &Path, samples: &[f32]) -> Result<String, Str
   }
   let model = dir.join("model.int8.onnx");
   let tokens = dir.join("tokens.txt");
-  let (mut child, mut child_in, child_out) = spawn_sidecar()?;
+  let (child, child_in, child_out) = spawn_sidecar()?;
+  let mut guard = SidecarGuard::new(child, child_in);
   let (tx, rx) = mpsc::channel();
   std::thread::spawn(move || {
     for line in child_out.lines().flatten() {
@@ -350,7 +390,7 @@ pub fn refine_with_sensevoice(dir: &Path, samples: &[f32]) -> Result<String, Str
     "language": "zh",
     "use_itn": true,
   });
-  write_frame(&mut child_in, b"INIT", init.to_string().as_bytes())?;
+  write_frame(guard.stdin_mut()?, b"INIT", init.to_string().as_bytes())?;
   wait_ready(&rx, Duration::from_secs(45))?;
 
   let chunks = split_pcm_chunks(samples, 16_000);
@@ -359,8 +399,6 @@ pub fn refine_with_sensevoice(dir: &Path, samples: &[f32]) -> Result<String, Str
   let started = Instant::now();
   for (i, chunk) in chunks.into_iter().enumerate() {
     if started.elapsed() > SV_TOTAL_BUDGET {
-      let _ = child_in.write_all(b"STOP");
-      let _ = child.kill();
       if parts.is_empty() {
         return Err("精修超时，改用文本润色".into());
       }
@@ -379,9 +417,9 @@ pub fn refine_with_sensevoice(dir: &Path, samples: &[f32]) -> Result<String, Str
     });
     // 大块分片写入，避免单帧过大堵死管道
     for piece in chunk.chunks(16_000 * 2) {
-      write_audio_frame(&mut child_in, piece)?;
+      write_audio_frame(guard.stdin_mut()?, piece)?;
     }
-    write_frame(&mut child_in, b"FIN\0", &[])?;
+    write_frame(guard.stdin_mut()?, b"FIN\0", &[])?;
     let deadline = Instant::now() + SV_CHUNK_TIMEOUT;
     let mut got = false;
     while Instant::now() < deadline {
@@ -399,8 +437,6 @@ pub fn refine_with_sensevoice(dir: &Path, samples: &[f32]) -> Result<String, Str
             break;
           }
           if kind == "error" {
-            let _ = child_in.write_all(b"STOP");
-            let _ = child.kill();
             return Err(
               v.get("message")
                 .and_then(|x| x.as_str())
@@ -414,19 +450,13 @@ pub fn refine_with_sensevoice(dir: &Path, samples: &[f32]) -> Result<String, Str
       }
     }
     if !got {
-      let _ = child_in.write_all(b"STOP");
-      let _ = child.kill();
       if parts.is_empty() {
         return Err(format!("精修超时（块 {}/{}），改用文本润色", i + 1, total));
       }
       break;
     }
   }
-  let _ = child_in.write_all(b"STOP");
-  let _ = child_in.flush();
-  drop(child_in);
-  let _ = child.kill();
-  let _ = child.wait();
+  drop(guard);
   if parts.is_empty() {
     return Err("精修无结果，改用文本润色".into());
   }
@@ -443,7 +473,8 @@ pub fn punctuate_text(dir: &Path, text: &str) -> Result<String, String> {
     return Ok(String::new());
   }
   let model = dir.join("model.int8.onnx");
-  let (mut child, mut child_in, child_out) = spawn_sidecar()?;
+  let (child, child_in, child_out) = spawn_sidecar()?;
+  let mut guard = SidecarGuard::new(child, child_in);
   let (tx, rx) = mpsc::channel();
   std::thread::spawn(move || {
     for line in child_out.lines().flatten() {
@@ -458,7 +489,7 @@ pub fn punctuate_text(dir: &Path, text: &str) -> Result<String, String> {
     "mode": "punct",
     "model": model.to_string_lossy(),
   });
-  write_frame(&mut child_in, b"INIT", init.to_string().as_bytes())?;
+  write_frame(guard.stdin_mut()?, b"INIT", init.to_string().as_bytes())?;
   wait_ready(&rx, Duration::from_secs(45))?;
 
   // 按行/按段处理，避免一次过长
@@ -485,18 +516,14 @@ pub fn punctuate_text(dir: &Path, text: &str) -> Result<String, String> {
       vec![line.to_string()]
     };
     for piece in pieces {
-      write_frame(&mut child_in, b"TEXT", piece.as_bytes())?;
+      write_frame(guard.stdin_mut()?, b"TEXT", piece.as_bytes())?;
       let polished = recv_final(&rx, Duration::from_secs(30))?;
       if !polished.is_empty() {
         out_lines.push(polished);
       }
     }
   }
-  let _ = child_in.write_all(b"STOP");
-  let _ = child_in.flush();
-  drop(child_in);
-  let _ = child.kill();
-  let _ = child.wait();
+  drop(guard);
   Ok(out_lines.join("\n"))
 }
 

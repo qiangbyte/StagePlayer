@@ -1,20 +1,74 @@
-// 计时器模块：正计时（秒表）+ 倒计时
+// 计时器与聚会倒计时模块：正计时（秒表）+ 聚会大屏倒计时（顶部实时同步 + 动画主题）
 
-import { fmtTimeLong, toast } from './util.js';
+import { fmtTimeLong, toast, lsGet, lsSet, pickFiles, fileName } from './util.js';
+import { pushToOutput, getCurrentOutput } from './output-main.js';
+import {
+  COUNTDOWN_THEMES,
+  COUNTDOWN_DIGIT_STYLES,
+  COUNTDOWN_FONTS,
+  getCountdownTheme,
+  fmtCountdownClock,
+  renderCountdownInto,
+  updateCountdownInPlace,
+  stopCountdownEffect,
+} from './countdown-render.js';
+
+const $ = (id) => document.getElementById(id);
+const LS_CD_CFG = 'sp.countdown.cfg';
+
+const DEFAULT_CFG = {
+  mode: 'duration', // 'duration' | 'target'
+  minutes: 10,
+  targetTime: '09:00',
+  title: '请将手机关闭或调至振动 安静默祷，离开始还有',
+  subtitle: '',
+  endText: '聚会即将开始',
+  theme: 'wave-night',
+  digitStyle: 'clean',
+  fontFamily: 'serif',
+  bgAnim: 'waves',
+  digitAnim: 'pulse',
+  bgImage: '',
+};
+
+function loadCfg() {
+  const saved = lsGet(LS_CD_CFG, null);
+  return { ...DEFAULT_CFG, ...(saved && typeof saved === 'object' ? saved : {}) };
+}
+
+function saveCfg(cfg) {
+  lsSet(LS_CD_CFG, cfg);
+}
+
+/** 计算「离固定时间还有多久」的目标毫秒时间戳与是否次日 */
+function computeTargetMs(timeStr) {
+  const m = String(timeStr || '09:00').match(/^(\d{1,2}):(\d{2})$/);
+  const hh = m ? Math.min(23, Math.max(0, parseInt(m[1], 10))) : 9;
+  const mm = m ? Math.min(59, Math.max(0, parseInt(m[2], 10))) : 0;
+  const now = new Date();
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+  let tomorrow = false;
+  if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1);
+    tomorrow = true;
+  }
+  return { ms: target.getTime(), tomorrow, label: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` };
+}
 
 export function initTimers() {
-  // ---------- 正计时 ----------
-  const swEl = document.getElementById('sw-display');
-  const swStart = document.getElementById('sw-start');
-  const swReset = document.getElementById('sw-reset');
+  // ---------- 1. 正计时（台口秒表） ----------
+  const swEl = $('sw-display');
+  const swStart = $('sw-start');
+  const swReset = $('sw-reset');
   let swRunning = false;
-  let swBase = 0;       // 累计毫秒
-  let swT0 = 0;         // 本次起点
+  let swBase = 0;
+  let swT0 = 0;
   let swTimer = null;
 
-  const swRender = () => { swEl.textContent = fmtTimeLong(swBase / 1000); };
+  const swRender = () => { if (swEl) swEl.textContent = fmtTimeLong(swBase / 1000); };
 
   function swToggle() {
+    if (!swStart) return;
     if (swRunning) {
       swBase += performance.now() - swT0;
       clearInterval(swTimer);
@@ -24,7 +78,7 @@ export function initTimers() {
     } else {
       swT0 = performance.now();
       swTimer = setInterval(() => {
-        swEl.textContent = fmtTimeLong((swBase + performance.now() - swT0) / 1000);
+        if (swEl) swEl.textContent = fmtTimeLong((swBase + performance.now() - swT0) / 1000);
       }, 100);
       swRunning = true;
       swStart.textContent = '暂停';
@@ -32,81 +86,532 @@ export function initTimers() {
     }
   }
 
-  swStart.addEventListener('click', swToggle);
-  swReset.addEventListener('click', () => {
+  swStart?.addEventListener('click', swToggle);
+  swReset?.addEventListener('click', () => {
     clearInterval(swTimer);
     swRunning = false;
     swBase = 0;
-    swStart.textContent = '开始';
-    swStart.classList.remove('active');
+    if (swStart) {
+      swStart.textContent = '开始';
+      swStart.classList.remove('active');
+    }
     swRender();
   });
-  swRender();
 
-  // ---------- 倒计时 ----------
-  const cdEl = document.getElementById('cd-display');
-  const cdMin = document.getElementById('cd-minutes');
-  const cdStart = document.getElementById('cd-start');
-  const cdReset = document.getElementById('cd-reset');
+  if (typeof window.__spTakeFallbackStopwatch === 'function') {
+    const snap = window.__spTakeFallbackStopwatch();
+    if (snap && snap.base > 0) {
+      swBase = snap.base;
+      swRender();
+    }
+    if (snap?.running) swToggle();
+  } else {
+    swRender();
+  }
+
+  // ---------- 2. 聚会倒计时（顶栏同步 + 大屏动画投屏） ----------
+  const cfg = loadCfg();
+  const cdEl = $('cd-display');
+  const cdMin = $('cd-minutes');
+  const cdStart = $('cd-start');
+  const cdReset = $('cd-reset');
+  const topBtn = $('btn-timers-toggle');
+  const topPill = $('topbar-cd-pill');
+
+  const modal = $('countdown-modal');
+  const previewEl = $('cd-live-preview');
+  const statusEl = $('cd-status-text');
+  const modalPauseBtn = $('cd-modal-pause');
+  const modalResetBtn = $('cd-modal-reset');
+  const modeDurBtn = $('cd-mode-duration');
+  const modeTgtBtn = $('cd-mode-target');
+  const panelDur = $('cd-panel-duration');
+  const panelTgt = $('cd-panel-target');
+  const modalMinInput = $('cd-modal-minutes');
+  const targetTimeInput = $('cd-target-time');
+  const targetHintEl = $('cd-target-hint');
+  const titleInput = $('cd-title-input');
+  const subInput = $('cd-sub-input');
+  const endInput = $('cd-end-input');
+  const themeGrid = $('cd-theme-grid');
+  const styleGrid = $('cd-style-grid');
+  const fontSel = $('cd-font-sel');
+  const pickBgBtn = $('cd-pick-bg');
+  const clearBgBtn = $('cd-clear-bg');
+  const bgNameEl = $('cd-bg-name');
+  const bgAnimSel = $('cd-bg-anim');
+  const digitAnimSel = $('cd-digit-anim');
+
   let cdRunning = false;
-  let cdRemain = 0;     // 秒
+  let cdRemain = Math.max(0, (Number(cfg.minutes) || 10) * 60);
+  let cdEndAtEpoch = 0; // Date.now() 截止时间（毫秒）
   let cdTimer = null;
-  let cdEndAt = 0;      // performance.now() 计时截止点，避免后台/卡顿导致倒计时变慢
+  let modalOpen = false;
+  let targetHintTimer = null;
 
-  const cdRender = () => {
-    cdEl.textContent = fmtTimeLong(cdRemain);
-    cdEl.classList.toggle('danger', cdRunning && cdRemain <= 60);
-    cdEl.classList.toggle('stopped', cdRemain === 0);
-  };
+  if (cdMin) cdMin.value = String(cfg.minutes || 10);
 
-  function cdStop(run) {
-    cdRunning = run;
-    if (!run) {
-      clearInterval(cdTimer);
-      cdStart.textContent = '开始';
-      cdStart.classList.remove('active');
-    } else {
-      cdStart.textContent = '暂停';
-      cdStart.classList.add('active');
+  function plannedRemainSec() {
+    if (cfg.mode === 'target') {
+      const info = computeTargetMs(cfg.targetTime);
+      return Math.max(0, Math.ceil((info.ms - Date.now()) / 1000));
+    }
+    return Math.max(0, Math.round((Number(cfg.minutes) || 0) * 60));
+  }
+
+  function buildPayload() {
+    return {
+      kind: 'countdown',
+      title: cfg.title || DEFAULT_CFG.title,
+      subtitle: cfg.subtitle || '',
+      endText: cfg.endText || '',
+      theme: cfg.theme || 'wave-night',
+      digitStyle: cfg.digitStyle || 'clean',
+      fontFamily: cfg.fontFamily || 'serif',
+      bgAnim: cfg.bgAnim || 'waves',
+      digitAnim: cfg.digitAnim || 'pulse',
+      bgImage: cfg.bgImage || '',
+      running: cdRunning,
+      endAt: cdRunning ? cdEndAtEpoch : 0,
+      remainSec: cdRunning ? Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000)) : cdRemain,
+    };
+  }
+
+  function syncTopbarAndStatus() {
+    const remain = cdRunning
+      ? Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000))
+      : cdRemain;
+    cdRemain = remain;
+
+    if (cdEl) {
+      cdEl.textContent = fmtTimeLong(remain);
+      cdEl.classList.toggle('danger', cdRunning && remain <= 60);
+      cdEl.classList.toggle('stopped', remain === 0);
+    }
+    if (cdStart) {
+      cdStart.textContent = cdRunning ? '暂停' : '开始';
+      cdStart.classList.toggle('active', cdRunning);
+    }
+    if (topPill) {
+      const showPill = cdRunning || (remain > 0 && remain !== plannedRemainSec());
+      topPill.classList.toggle('hidden', !showPill);
+      topPill.textContent = fmtCountdownClock(remain);
+      topPill.classList.toggle('is-urgent', cdRunning && remain <= 60);
+    }
+    if (topBtn) {
+      topBtn.classList.toggle('is-cd-running', cdRunning);
+      topBtn.title = cdRunning
+        ? `聚会倒计时进行中：剩余 ${fmtCountdownClock(remain)}（点击打开设置 / Alt+T）`
+        : '打开聚会倒计时设置与投屏（Alt+T）';
+    }
+    if (statusEl) {
+      const onAir = getCurrentOutput()?.kind === 'countdown';
+      if (cdRunning) {
+        statusEl.textContent = `${onAir ? '大屏倒计时中' : '顶部倒计时中'} · 剩 ${fmtCountdownClock(remain)}`;
+      } else if (remain === 0) {
+        statusEl.textContent = '已归零';
+      } else {
+        statusEl.textContent = `已就绪 · ${fmtCountdownClock(remain)}`;
+      }
+      statusEl.classList.toggle('is-live', cdRunning);
+    }
+    if (modalPauseBtn) {
+      modalPauseBtn.disabled = !cdRunning && remain <= 0;
+      modalPauseBtn.textContent = cdRunning ? '暂停' : '继续';
     }
   }
 
-  cdStart.addEventListener('click', () => {
-    if (cdRunning) {
-      cdRemain = Math.max(0, Math.ceil((cdEndAt - performance.now()) / 1000));
-      cdStop(false);
-      cdRender();
-      return;
-    }
-    if (cdRemain <= 0) {
-      cdRemain = Math.max(0, parseInt(cdMin.value || '0', 10) * 60);
-    }
-    if (cdRemain <= 0) return;
-    cdEndAt = performance.now() + cdRemain * 1000;
-    cdStop(true);
-    cdTimer = setInterval(() => {
-      cdRemain = Math.max(0, Math.ceil((cdEndAt - performance.now()) / 1000));
-      cdRender();
-      if (cdRemain === 0) {
-        cdStop(false);
-        toast('⏰ 倒计时时间到！', 6000);
+  function syncPreviewAndLiveOutput(forcePush = false) {
+    const payload = buildPayload();
+    if (modalOpen && previewEl) {
+      if (!updateCountdownInPlace(previewEl, payload)) {
+        previewEl.innerHTML = '';
+        renderCountdownInto(previewEl, payload);
       }
-    }, 100);
-  });
+    }
+    if (forcePush || getCurrentOutput()?.kind === 'countdown') {
+      pushToOutput(payload);
+    }
+  }
 
-  cdReset.addEventListener('click', () => {
-    cdStop(false);
-    cdRemain = Math.max(0, parseInt(cdMin.value || '0', 10) * 60);
-    cdRender();
-  });
+  function stopTick() {
+    if (cdTimer) {
+      clearInterval(cdTimer);
+      cdTimer = null;
+    }
+  }
 
-  cdMin.addEventListener('change', () => {
-    if (!cdRunning) {
-      cdRemain = Math.max(0, parseInt(cdMin.value || '0', 10) * 60);
-      cdRender();
+  function startCountdown({ pushScreen = false, fresh = false } = {}) {
+    if (fresh || cdRemain <= 0 || cfg.mode === 'target') {
+      if (cfg.mode === 'target') {
+        const info = computeTargetMs(cfg.targetTime);
+        cdEndAtEpoch = info.ms;
+        cdRemain = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
+      } else {
+        const mins = Math.max(1, Number(cfg.minutes) || 10);
+        cfg.minutes = mins;
+        cdRemain = Math.round(mins * 60);
+        cdEndAtEpoch = Date.now() + cdRemain * 1000;
+      }
+    } else {
+      cdEndAtEpoch = Date.now() + cdRemain * 1000;
+    }
+
+    if (cdRemain <= 0) {
+      toast('请先设置大于 0 的倒计时时长');
+      return false;
+    }
+
+    cdRunning = true;
+    stopTick();
+    syncTopbarAndStatus();
+    syncPreviewAndLiveOutput(pushScreen);
+
+    cdTimer = setInterval(() => {
+      const rem = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
+      cdRemain = rem;
+      syncTopbarAndStatus();
+      if (rem === 0) {
+        cdRunning = false;
+        stopTick();
+        syncTopbarAndStatus();
+        syncPreviewAndLiveOutput(false);
+        toast('⏰ 聚会倒计时时间到！', 6000);
+      }
+    }, 200);
+    return true;
+  }
+
+  function pauseCountdown() {
+    if (!cdRunning) return;
+    cdRemain = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
+    cdRunning = false;
+    stopTick();
+    syncTopbarAndStatus();
+    syncPreviewAndLiveOutput(false);
+  }
+
+  function resetCountdown() {
+    cdRunning = false;
+    stopTick();
+    cdRemain = plannedRemainSec();
+    cdEndAtEpoch = 0;
+    syncTopbarAndStatus();
+    syncPreviewAndLiveOutput(false);
+  }
+
+  // 顶栏旧按钮同步联动
+  cdStart?.addEventListener('click', () => {
+    if (cdRunning) {
+      pauseCountdown();
+    } else {
+      if (cdRemain <= 0 && cdMin) {
+        cfg.mode = 'duration';
+        cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
+        saveCfg(cfg);
+      }
+      startCountdown({ pushScreen: false, fresh: cdRemain <= 0 });
     }
   });
 
-  cdRemain = Math.max(0, parseInt(cdMin.value || '0', 10) * 60);
-  cdRender();
+  cdReset?.addEventListener('click', () => {
+    if (cdMin) {
+      cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
+      saveCfg(cfg);
+    }
+    resetCountdown();
+  });
+
+  cdMin?.addEventListener('change', () => {
+    cfg.mode = 'duration';
+    cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
+    saveCfg(cfg);
+    if (!cdRunning) {
+      cdRemain = cfg.minutes * 60;
+      syncTopbarAndStatus();
+      syncPreviewAndLiveOutput(false);
+    }
+  });
+
+  cdEl?.addEventListener('click', () => openModal());
+  if (cdEl) {
+    cdEl.style.cursor = 'pointer';
+    cdEl.title = '点击打开聚会倒计时设置与大屏投屏';
+  }
+
+  // ---------- 3. 弹窗 UI 渲染与交互 ----------
+  function updateTargetHint() {
+    if (!targetHintEl) return;
+    const info = computeTargetMs(cfg.targetTime);
+    const sec = Math.max(0, Math.ceil((info.ms - Date.now()) / 1000));
+    targetHintEl.textContent = `距${info.tomorrow ? '明日' : '今日'} ${info.label} 还有 ${fmtCountdownClock(sec)}`;
+  }
+
+  function renderThemeGrid() {
+    if (!themeGrid) return;
+    themeGrid.innerHTML = COUNTDOWN_THEMES.map((t) => `
+      <button type="button" class="cd-theme-card ${cfg.theme === t.id && !cfg.bgImage ? 'active' : ''}" data-cd-theme="${t.id}" title="${t.name}">
+        <span class="cd-theme-swatch" style="background:${t.swatch}"></span>
+        <span class="cd-theme-name">${t.name}</span>
+      </button>`).join('');
+    themeGrid.querySelectorAll('[data-cd-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = getCountdownTheme(btn.dataset.cdTheme);
+        cfg.theme = t.id;
+        cfg.bgImage = '';
+        cfg.bgAnim = t.defaultAnim || 'waves';
+        if (bgAnimSel) bgAnimSel.value = cfg.bgAnim;
+        saveCfg(cfg);
+        paintModalFields();
+        syncPreviewAndLiveOutput(false);
+      });
+    });
+  }
+
+  function renderStyleAndFontControls() {
+    if (styleGrid) {
+      styleGrid.innerHTML = COUNTDOWN_DIGIT_STYLES.map((s) => `
+        <button type="button" class="mini-btn ${(cfg.digitStyle || 'clean') === s.id ? 'active' : ''}" data-cd-style="${s.id}">${s.name}</button>`).join('');
+      styleGrid.querySelectorAll('[data-cd-style]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          cfg.digitStyle = btn.dataset.cdStyle || 'clean';
+          saveCfg(cfg);
+          renderStyleAndFontControls();
+          syncPreviewAndLiveOutput(false);
+        });
+      });
+    }
+    if (fontSel && !fontSel.options.length) {
+      fontSel.innerHTML = COUNTDOWN_FONTS.map((f) => `<option value="${f.id}">${f.name}</option>`).join('');
+    }
+    if (fontSel) fontSel.value = cfg.fontFamily || 'serif';
+  }
+
+  function paintModalFields() {
+    const isTgt = cfg.mode === 'target';
+    modeDurBtn?.classList.toggle('active', !isTgt);
+    modeTgtBtn?.classList.toggle('active', isTgt);
+    panelDur?.classList.toggle('hidden', isTgt);
+    panelTgt?.classList.toggle('hidden', !isTgt);
+
+    if (modalMinInput) modalMinInput.value = String(cfg.minutes || 10);
+    if (cdMin) cdMin.value = String(cfg.minutes || 10);
+    if (targetTimeInput) targetTimeInput.value = cfg.targetTime || '09:00';
+    if (titleInput && titleInput.value !== cfg.title) titleInput.value = cfg.title || DEFAULT_CFG.title;
+    if (subInput && subInput.value !== cfg.subtitle) subInput.value = cfg.subtitle || '';
+    if (endInput && endInput.value !== cfg.endText) endInput.value = cfg.endText || '';
+    if (bgAnimSel) bgAnimSel.value = cfg.bgAnim || 'waves';
+    if (digitAnimSel) digitAnimSel.value = cfg.digitAnim || 'pulse';
+
+    if (clearBgBtn) clearBgBtn.classList.toggle('hidden', !cfg.bgImage);
+    if (bgNameEl) bgNameEl.textContent = cfg.bgImage ? `已选图片：${fileName(cfg.bgImage)}` : '';
+
+    modal?.querySelectorAll('[data-cd-min]').forEach((b) => {
+      b.classList.toggle('active', !isTgt && Number(b.dataset.cdMin) === Number(cfg.minutes));
+    });
+    modal?.querySelectorAll('[data-cd-time]').forEach((b) => {
+      b.classList.toggle('active', isTgt && b.dataset.cdTime === cfg.targetTime);
+    });
+    renderThemeGrid();
+    renderStyleAndFontControls();
+    updateTargetHint();
+  }
+
+  function openModal() {
+    if (!modal) return;
+    modalOpen = true;
+    modal.classList.remove('hidden');
+    if (!cdRunning) {
+      cdRemain = plannedRemainSec();
+    }
+    paintModalFields();
+    syncTopbarAndStatus();
+    if (previewEl) {
+      previewEl.innerHTML = '';
+      renderCountdownInto(previewEl, buildPayload());
+    }
+    clearInterval(targetHintTimer);
+    targetHintTimer = setInterval(() => {
+      if (modalOpen && cfg.mode === 'target') {
+        updateTargetHint();
+        if (!cdRunning) {
+          cdRemain = plannedRemainSec();
+          syncPreviewAndLiveOutput(false);
+        }
+      }
+    }, 1000);
+  }
+
+  function closeModal() {
+    if (!modal) return;
+    modalOpen = false;
+    modal.classList.add('hidden');
+    clearInterval(targetHintTimer);
+    targetHintTimer = null;
+    if (previewEl) {
+      stopCountdownEffect(previewEl);
+      previewEl.innerHTML = '';
+    }
+  }
+
+  topBtn?.addEventListener('click', () => {
+    if (modalOpen) closeModal();
+    else openModal();
+  });
+
+  $('cd-modal-x')?.addEventListener('click', closeModal);
+  $('cd-modal-close')?.addEventListener('click', closeModal);
+  modal?.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+  document.addEventListener('keydown', (e) => {
+    if (modalOpen && e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  });
+
+  // 切换模式：固定时长 / 目标时刻
+  const setMode = (mode) => {
+    cfg.mode = mode === 'target' ? 'target' : 'duration';
+    saveCfg(cfg);
+    if (!cdRunning) cdRemain = plannedRemainSec();
+    paintModalFields();
+    syncTopbarAndStatus();
+    syncPreviewAndLiveOutput(false);
+  };
+  modeDurBtn?.addEventListener('click', () => setMode('duration'));
+  modeTgtBtn?.addEventListener('click', () => setMode('target'));
+
+  // 快捷分钟按钮
+  modal?.querySelectorAll('[data-cd-min]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      cfg.mode = 'duration';
+      cfg.minutes = Math.max(1, parseInt(btn.dataset.cdMin, 10) || 10);
+      saveCfg(cfg);
+      if (!cdRunning) cdRemain = cfg.minutes * 60;
+      paintModalFields();
+      syncTopbarAndStatus();
+      syncPreviewAndLiveOutput(false);
+    });
+  });
+
+  modalMinInput?.addEventListener('input', () => {
+    const v = Math.max(1, Math.min(600, parseInt(modalMinInput.value || '10', 10) || 10));
+    cfg.mode = 'duration';
+    cfg.minutes = v;
+    saveCfg(cfg);
+    if (cdMin) cdMin.value = String(v);
+    if (!cdRunning) cdRemain = v * 60;
+    modal?.querySelectorAll('[data-cd-min]').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.cdMin) === v);
+    });
+    syncTopbarAndStatus();
+    syncPreviewAndLiveOutput(false);
+  });
+
+  // 目标时刻输入与快捷按钮
+  targetTimeInput?.addEventListener('change', () => {
+    cfg.mode = 'target';
+    cfg.targetTime = targetTimeInput.value || '09:00';
+    saveCfg(cfg);
+    if (!cdRunning) cdRemain = plannedRemainSec();
+    paintModalFields();
+    syncTopbarAndStatus();
+    syncPreviewAndLiveOutput(false);
+  });
+
+  modal?.querySelectorAll('[data-cd-time]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      cfg.mode = 'target';
+      cfg.targetTime = btn.dataset.cdTime || '09:00';
+      saveCfg(cfg);
+      if (!cdRunning) cdRemain = plannedRemainSec();
+      paintModalFields();
+      syncTopbarAndStatus();
+      syncPreviewAndLiveOutput(false);
+    });
+  });
+
+  // 文案输入与快捷模板
+  titleInput?.addEventListener('input', () => {
+    cfg.title = titleInput.value;
+    saveCfg(cfg);
+    syncPreviewAndLiveOutput(false);
+  });
+  subInput?.addEventListener('input', () => {
+    cfg.subtitle = subInput.value;
+    saveCfg(cfg);
+    syncPreviewAndLiveOutput(false);
+  });
+  endInput?.addEventListener('input', () => {
+    cfg.endText = endInput.value;
+    saveCfg(cfg);
+    syncPreviewAndLiveOutput(false);
+  });
+  modal?.querySelectorAll('[data-cd-title]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      cfg.title = btn.dataset.cdTitle || DEFAULT_CFG.title;
+      if (titleInput) titleInput.value = cfg.title;
+      saveCfg(cfg);
+      syncPreviewAndLiveOutput(false);
+    });
+  });
+
+  // 自定义背景图
+  pickBgBtn?.addEventListener('click', async () => {
+    const picked = await pickFiles(['png', 'jpg', 'jpeg', 'webp', 'bmp'], '选择倒计时背景图片');
+    const first = Array.isArray(picked) ? picked[0] : picked;
+    if (!first) return;
+    cfg.bgImage = first;
+    saveCfg(cfg);
+    paintModalFields();
+    syncPreviewAndLiveOutput(false);
+  });
+  clearBgBtn?.addEventListener('click', () => {
+    cfg.bgImage = '';
+    saveCfg(cfg);
+    paintModalFields();
+    syncPreviewAndLiveOutput(false);
+  });
+
+  // 字体与动画选择
+  fontSel?.addEventListener('change', () => {
+    cfg.fontFamily = fontSel.value || 'serif';
+    saveCfg(cfg);
+    syncPreviewAndLiveOutput(false);
+  });
+  bgAnimSel?.addEventListener('change', () => {
+    cfg.bgAnim = bgAnimSel.value || 'waves';
+    saveCfg(cfg);
+    syncPreviewAndLiveOutput(false);
+  });
+  digitAnimSel?.addEventListener('change', () => {
+    cfg.digitAnim = digitAnimSel.value || 'pulse';
+    saveCfg(cfg);
+    syncPreviewAndLiveOutput(false);
+  });
+
+  // 暂停 / 重置 / 仅顶部开启 / 开启并投屏
+  modalPauseBtn?.addEventListener('click', () => {
+    if (cdRunning) pauseCountdown();
+    else startCountdown({ pushScreen: getCurrentOutput()?.kind === 'countdown', fresh: false });
+  });
+  modalResetBtn?.addEventListener('click', () => resetCountdown());
+
+  $('cd-modal-only-start')?.addEventListener('click', () => {
+    if (startCountdown({ pushScreen: false, fresh: true })) {
+      toast('已开启顶部倒计时');
+      closeModal();
+    }
+  });
+
+  $('cd-modal-go')?.addEventListener('click', () => {
+    if (startCountdown({ pushScreen: true, fresh: true })) {
+      toast('已开启聚会倒计时并投屏（点击任意 PPT/歌词即可直接换页）', 4000);
+      closeModal();
+    }
+  });
+
+  // 初始同步
+  cdRemain = plannedRemainSec();
+  syncTopbarAndStatus();
 }

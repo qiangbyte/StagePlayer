@@ -1,7 +1,5 @@
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::Serialize;
-use std::fs::File;
-use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -9,6 +7,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 use cpal::traits::{DeviceTrait, HostTrait};
+
+use crate::audio_decode::SymFileSource;
 
 /// 一阶低通状态（可串联成更陡的滚降）
 #[derive(Clone, Copy, Default)]
@@ -296,6 +296,7 @@ enum AudioCmd {
 pub struct AudioHandle {
     tx: Mutex<Sender<AudioCmd>>,
     /// 用户音量（f32 bits）。音频线程 panic 重启后据此恢复音量，而不是重置回 100%
+    #[allow(dead_code)]
     volume: Arc<AtomicU32>,
 }
 
@@ -364,23 +365,13 @@ fn open_stream(dev: &DeviceReq) -> Result<(OutputStream, OutputStreamHandle, boo
     Ok((s, h, wanted))
 }
 
-fn short_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-type Decoded = rodio::source::SamplesConverter<Decoder<BufReader<File>>, f32>;
+type Decoded = rodio::source::SamplesConverter<SymFileSource, f32>;
 
 /// 打开并定位音源（不碰输出设备）。失败时给中文原因，正在放的歌不受影响。
-/// 关键：先在 Decoder 上原生 seek，再包消人声闸门（避免仅伴奏时逐采样跳还做中置消除）。
+/// 关键：先原生 seek，再包消人声闸门（避免仅伴奏时逐采样跳还做中置消除）。
+/// 解码走 SymFileSource（File + byte_len），可播微信/网易云常见的「moov 在尾」m4a。
 fn open_source(path: &str, target_sec: f64) -> Result<(Decoded, f64), String> {
-    let name = short_name(path);
-    let file = File::open(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("文件不存在或已被移动：{name}"),
-        std::io::ErrorKind::PermissionDenied => format!("没有权限读取：{name}"),
-        _ => format!("无法打开文件「{name}」：{e}"),
-    })?;
-    let mut decoder = Decoder::new(BufReader::new(file))
-        .map_err(|_| format!("格式不支持或文件已损坏：{name}"))?;
+    let mut decoder = SymFileSource::open(path)?;
 
     // 非有限值（inf/NaN）或离谱大的目标位置会让 Duration::from_secs_f64 panic，
     // 直接把音频线程炸重启、演出中断；这里统一拦下
@@ -400,8 +391,7 @@ fn open_source(path: &str, target_sec: f64) -> Result<(Decoded, f64), String> {
     }
 
     let mut decoded = decoder.convert_samples::<f32>();
-    // 兜底逐采样跳：必须在消人声闸门之前，否则仅伴奏会把每个丢弃采样都算一遍。
-    // OGG 走 symphonia 后基本不再触发；剩余场景用 take 批量丢弃
+    // 兜底逐采样跳：必须在消人声闸门之前，否则仅伴奏会把每个丢弃采样都算一遍
     if need_skip {
         let sr = decoded.sample_rate().max(1) as f64;
         let ch = decoded.channels().max(1) as f64;
@@ -495,10 +485,12 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                 start_paused,
                 reply,
             } => {
-                let res = (|| -> Result<(), String> {
+                // 单条命令 catch_unwind：解码器 panic 时仍回传错误，避免前端收到
+                // 「receiving on a closed channel」；外层 run_loop 仍会重启引擎。
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let at = start_at.unwrap_or(0.0).max(0.0);
                     // 先把新文件打开、定位好：文件丢失 / 格式不支持时，正在放的歌继续放
-                    let (src, offset) = open_source(&path, at)?;
+                    let (src, mut offset) = open_source(&path, at)?;
                     if let Some(v) = volume {
                         last_volume = v.clamp(0.0, 1.0);
                         vol_store.store(last_volume.to_bits(), Ordering::Relaxed);
@@ -526,8 +518,31 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                             let _ = app.emit("sp-audio-device-fallback", label);
                         }
                     }
-                    let h = handle.as_ref().ok_or_else(|| "音频输出未就绪".to_string())?;
-                    let (sk, flag) = make_sink(h, src, vocal_cancel)?;
+                    let mut built = handle
+                        .as_ref()
+                        .ok_or_else(|| "音频输出未就绪".to_string())
+                        .and_then(|h| make_sink(h, src, vocal_cancel));
+                    if built.is_err() {
+                        // 旧输出流句柄可能因热插拔/睡眠失效：重开输出流再试一次
+                        handle = None;
+                        stream = None;
+                        let (s, h, fell_back) = open_stream(&device)?;
+                        stream = Some(s);
+                        handle = Some(h);
+                        bound_device = Some(device.clone());
+                        if fell_back {
+                            let label = device
+                                .name
+                                .clone()
+                                .or(device.index.map(|i| format!("第 {} 个声卡", i + 1)))
+                                .unwrap_or_default();
+                            let _ = app.emit("sp-audio-device-fallback", label);
+                        }
+                        let (src2, offset2) = open_source(&path, at)?;
+                        offset = offset2;
+                        built = make_sink(handle.as_ref().unwrap(), src2, vocal_cancel);
+                    }
+                    let (sk, flag) = built?;
                     if start_paused {
                         sk.pause();
                     } else {
@@ -539,7 +554,15 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                     vocal_flag = Some(flag);
                     position_offset = offset;
                     Ok(())
-                })();
+                }))
+                .unwrap_or_else(|_| {
+                    // panic 时上面可能已 take 掉 sink：清干净，让下次播放重建
+                    sink = None;
+                    current_path = None;
+                    vocal_flag = None;
+                    position_offset = 0.0;
+                    Err("音频引擎异常，已自动恢复，请再点一次播放".into())
+                });
                 let _ = reply.send(res);
             }
             AudioCmd::Pause => {
@@ -693,22 +716,26 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
     }
 }
 
-/// 枚举系统音频输出设备（声卡）
+/// 枚举系统音频输出设备（声卡）；放到阻塞线程池避免 WASAPI/蓝牙枚举卡住 tokio worker
 #[tauri::command]
 pub async fn list_audio_output_devices() -> Result<Vec<AudioDeviceInfo>, String> {
-    let host = cpal::default_host();
-    let default_name = host.default_output_device().and_then(|d| d.name().ok());
-    let mut devices = Vec::new();
-    for (i, d) in output_devices(&host)?.into_iter().enumerate() {
-        let name = d.name().unwrap_or_else(|_| format!("设备 {}", i + 1));
-        let is_default = default_name.as_ref().map(|n| *n == name).unwrap_or(false);
-        devices.push(AudioDeviceInfo {
-            index: i,
-            name,
-            is_default,
-        });
-    }
-    Ok(devices)
+    tauri::async_runtime::spawn_blocking(|| {
+        let host = cpal::default_host();
+        let default_name = host.default_output_device().and_then(|d| d.name().ok());
+        let mut devices = Vec::new();
+        for (i, d) in output_devices(&host)?.into_iter().enumerate() {
+            let name = d.name().unwrap_or_else(|_| format!("设备 {}", i + 1));
+            let is_default = default_name.as_ref().map(|n| *n == name).unwrap_or(false);
+            devices.push(AudioDeviceInfo {
+                index: i,
+                name,
+                is_default,
+            });
+        }
+        Ok(devices)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 播放音频。
@@ -743,10 +770,22 @@ pub async fn audio_play(
     })?;
     // recv 放到 blocking 线程：音频线程处理跳转（长曲逐采样定位可能到分钟级）时
     // 只占用一个 blocking 线程，不把 tokio worker 一起堵住
-    tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?
+    map_audio_reply(
+        tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
+            .await
+            .map_err(|e| e.to_string())?,
+    )?
+}
+
+fn map_audio_reply<T>(r: Result<T, std::sync::mpsc::RecvError>) -> Result<T, String> {
+    r.map_err(|e| {
+        let s = e.to_string();
+        if s.contains("closed channel") {
+            "音频引擎异常，已自动恢复，请再点一次播放".into()
+        } else {
+            s
+        }
+    })
 }
 
 /// 运行时无缝切换消人声（不重开文件）
@@ -786,10 +825,11 @@ pub async fn audio_seek(h: State<'_, AudioHandle>, t: f64) -> Result<(), String>
         t,
         reply: reply_tx,
     })?;
-    tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?
+    map_audio_reply(
+        tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
+            .await
+            .map_err(|e| e.to_string())?,
+    )?
 }
 
 /// async：音频线程在做几十毫秒渐变 / 跳转时，查询不卡主线程；
@@ -798,8 +838,9 @@ pub async fn audio_seek(h: State<'_, AudioHandle>, t: f64) -> Result<(), String>
 pub async fn audio_state(h: State<'_, AudioHandle>) -> Result<AudioState, String> {
     let (reply_tx, reply_rx) = channel();
     h.send(AudioCmd::State { reply: reply_tx })?;
-    tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    map_audio_reply(
+        tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
+            .await
+            .map_err(|e| e.to_string())?,
+    )
 }

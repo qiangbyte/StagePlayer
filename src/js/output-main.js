@@ -1,13 +1,14 @@
 // 输出推送 + 主控预览
 
 import {
-  OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, applyFitMode, paintVideoTime,
+  OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime,
 } from './output-core.js';
 import { emit, listen, lsGet, lsSet, toast } from './util.js';
 
 let previewEl = null;
 let current = { kind: 'clear' };
 let frozen = false;
+let blacked = false;
 /** 快速切条时只采纳最新一次输出 */
 let outputSeq = 0;
 /** 输出屏宽高比：预览框按它显示（2048×896 这类长条屏与 16:9 差别很大） */
@@ -129,7 +130,13 @@ export function getLiveVideoProgress() {
   }
   let t = videoClock.t;
   if (videoClock.playing) t += (performance.now() - videoClock.at) / 1000;
-  if (videoClock.d > 0) t = Math.min(t, videoClock.d);
+  if (videoClock.d > 0) {
+    if (current.loop && videoClock.playing) {
+      t = t % videoClock.d;
+    } else {
+      t = Math.min(t, videoClock.d);
+    }
+  }
   return {
     path: current.path,
     t,
@@ -206,8 +213,13 @@ export function fitMode() {
   return lsGet('sp.output.fit', 'contain');
 }
 
+export function transitionMode() {
+  return lsGet('sp.output.transition', 'fast');
+}
+
 export function setPreviewEl(el) {
   previewEl = el;
+  applyTransitionMode(previewEl, transitionMode());
   renderCurrent();
 }
 
@@ -217,6 +229,23 @@ export function getCurrentOutput() {
 
 export function isOutputFrozen() {
   return frozen;
+}
+
+export function isOutputBlack() {
+  return blacked;
+}
+
+export function isLowSpecMode() {
+  return !!lsGet('sp.ui.lowSpec', false);
+}
+
+/** 推送低配流畅模式到输出窗口（静态背景、无切屏转场、禁预览双路解码） */
+export function pushLowSpecMode(on) {
+  const v = !!on;
+  lsSet('sp.ui.lowSpec', v);
+  document.documentElement.toggleAttribute('data-low-spec', v);
+  emit('output:config', { lowSpec: v });
+  renderCurrent();
 }
 
 /** 解冻 / 重同步前把视频 payload 对到输出窗口的实际进度：
@@ -231,9 +260,10 @@ function liveVideoPayload() {
 export function setOutputFrozen(v) {
   frozen = !!v;
   emit('output:freeze', { frozen });
-  // 解冻时把主控当前画面重新推给输出窗口
+  // 解冻时把主控当前画面与实时字幕重新推给输出窗口
   if (!frozen) {
     emit(OUTPUT_EVENT, liveVideoPayload());
+    document.dispatchEvent(new CustomEvent('sp:output-unfrozen'));
   }
 }
 
@@ -247,12 +277,22 @@ export function currentOutputSeq() {
 }
 
 /**
- * 手动黑屏 / 恢复。先声明新世代：仍在路上的异步推送（如找完歌词才到的标题卡）会被丢弃，
- * 否则刚按下的黑屏会被晚到的画面顶掉
+ * 演播级独立黑幕层：瞬时覆盖大屏与预览（<1ms），不销毁底层 PPT/歌词/视频；
+ * 再按一次秒恢复原画面；即使处于「冻结」状态也强制立即生效。
  */
+export function setOutputBlack(v) {
+  blacked = !!v;
+  const wrap = document.getElementById('preview-wrap');
+  if (wrap) wrap.classList.toggle('is-blackout', blacked);
+  const btn = document.getElementById('btn-black');
+  if (btn) btn.classList.toggle('active', blacked);
+  emit('output:black', { black: blacked });
+  document.dispatchEvent(new CustomEvent('sp:output-black-change', { detail: blacked }));
+  return blacked;
+}
+
 export function toggleBlack() {
-  const seq = claimOutputSeq();
-  return pushToOutput(current.kind === 'black' ? { kind: 'clear' } : { kind: 'black' }, seq);
+  return setOutputBlack(!blacked);
 }
 
 /** 手动清屏（同样作废在途的异步推送） */
@@ -293,21 +333,31 @@ export function pushToOutput(payload, seq) {
     lastVideoReport = null;
   }
   renderCurrent();
-  if (!frozen) emit(OUTPUT_EVENT, payload);
+  if (!frozen) {
+    emit(OUTPUT_EVENT, payload);
+    document.dispatchEvent(new CustomEvent('sp:output-pushed', { detail: payload }));
+  }
   return true;
 }
 
 /** 强制把当前内容同步到输出窗口（打开窗口后调用） */
 export function resyncOutput() {
   emit(OUTPUT_EVENT, liveVideoPayload());
-  emit('output:config', { fitMode: fitMode() });
+  emit('output:config', { fitMode: fitMode(), transition: transitionMode(), lowSpec: isLowSpecMode() });
   emit('output:freeze', { frozen });
+  emit('output:black', { black: blacked });
 }
 
 /** 推送适配模式设置到输出窗口 */
 export function pushFitMode(mode) {
   emit('output:config', { fitMode: mode });
   if (previewEl) applyFitMode(previewEl, mode);
+}
+
+/** 推送切屏转场模式到输出窗口 */
+export function pushTransitionMode(mode) {
+  emit('output:config', { transition: mode });
+  if (previewEl) applyTransitionMode(previewEl, mode);
 }
 
 /** 拖进度后短时忽略落后的大屏回报，避免滑块被拽回去 */
@@ -337,6 +387,11 @@ export function sendVideoControl(action, value, opts = {}) {
   } else if (action === 'seek' && typeof value === 'number' && Number.isFinite(value)) {
     setVideoClock({ t: value });
     if (!opts.localOnly) armVideoSeekGuard(550);
+  } else if (action === 'loop') {
+    if (current?.kind === 'video') current.loop = !!value;
+    if (value && videoClock.d > 0 && videoClock.t >= videoClock.d - 0.15) {
+      setVideoClock({ t: 0, playing: true, ended: false });
+    }
   } else if (action === 'stop') {
     clearVideoClock();
     lastVideoReport = null;
@@ -355,6 +410,12 @@ export function sendVideoControl(action, value, opts = {}) {
       break;
     case 'volume':
       // 预览始终静音，不改预览音量
+      break;
+    case 'loop':
+      v.loop = !!value;
+      if (v.loop && v.ended) {
+        try { v.currentTime = 0; v.play().catch(() => {}); } catch { /* ignore */ }
+      }
       break;
     case 'stop':
       try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }

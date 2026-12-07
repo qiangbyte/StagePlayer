@@ -1,29 +1,38 @@
 mod audio;
+mod audio_decode;
 mod audio_pack;
 mod llm;
 mod dialog;
 mod dictation_polish;
 mod fileio;
 mod karaoke;
+mod lan_sync;
 mod lyric_follow;
 mod ebook;
 mod ocr;
+mod score_search;
 mod media_server;
 mod output;
 mod remote;
 mod pect;
 mod pptx;
+mod show_pack;
 mod spl;
 mod stem;
 mod store;
 mod sysvol;
 mod transcribe;
+mod updater;
+mod video_compat;
 mod wave;
 
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 /// 若主窗口完全落在所有显示器之外，拉回主显示器居中。
 fn ensure_main_on_screen(win: &tauri::WebviewWindow) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
     let Ok(pos) = win.outer_position() else {
         return;
     };
@@ -73,9 +82,9 @@ pub fn run() {
         // 必须最先注册：第二个实例在这里就退出，并把主窗口唤到前台
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
-                ensure_main_on_screen(&win);
                 let _ = win.unminimize();
                 let _ = win.show();
+                ensure_main_on_screen(&win);
                 let _ = win.set_focus();
             }
         }))
@@ -83,10 +92,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(fileio::ApprovedSavePaths::default())
         .manage(stem::StemLock(std::sync::atomic::AtomicBool::new(false)))
+        .manage(stem::StemCancel(std::sync::atomic::AtomicBool::new(false)))
         .manage(lyric_follow::LyricFollowHandle::new())
         .manage(transcribe::TranscribeState::default())
         .manage(llm::SummaryState::default())
         .manage(remote::RemoteState::new())
+        .manage(lan_sync::LanSyncState::new())
         .manage(karaoke::KaraokeState(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))))
         .setup(|app| {
             app.manage(audio::AudioHandle::new(app.handle().clone()));
@@ -131,6 +142,10 @@ pub fn run() {
             fileio::copy_file,
             fileio::import_media,
             fileio::media_library_dir,
+            fileio::bg_assets_dir,
+            fileio::list_media_files,
+            fileio::media_library_stats,
+            fileio::media_library_cleanup,
             fileio::make_image_thumb,
             fileio::make_video_thumb,
             fileio::existing_files,
@@ -142,6 +157,8 @@ pub fn run() {
             store::store_dir,
             media_server::media_url,
             media_server::media_warm,
+            video_compat::ensure_playable_video,
+            video_compat::ffmpeg_available,
             store::transcribe_read_text,
             store::transcribe_write_text,
             store::transcribe_delete_text,
@@ -157,9 +174,12 @@ pub fn run() {
             output::set_output_always_on_top,
             output::list_monitors,
             output::place_output_on_monitor,
+            output::close_request_handled,
             output::quit_app,
             audio_pack::audio_pack_export,
             audio_pack::audio_pack_import,
+            show_pack::show_pack_export,
+            show_pack::show_pack_import,
             audio::list_audio_output_devices,
             audio::audio_play,
             audio::audio_pause,
@@ -175,6 +195,7 @@ pub fn run() {
             stem::stem_get_instrumental,
             stem::stem_ensure_instrumental,
             stem::stem_job_status,
+            stem::stem_cancel,
             spl::spl_list_inputs,
             spl::spl_start,
             spl::spl_stop,
@@ -195,15 +216,37 @@ pub fn run() {
             remote::remote_start,
             remote::remote_stop,
             remote::remote_status,
+            remote::remote_register_thumb_files,
+            remote::remote_register_thumb_data,
             ocr::ocr_status,
             ocr::ocr_image,
+            ocr::ocr_image_lines,
+            score_search::search_song_scores,
+            score_search::score_image_to_lyrics,
+            score_search::score_image_to_lyrics_ai,
             ebook::extract_doc_text,
             llm::ai_settings_get,
             llm::ai_settings_set,
             llm::ai_local_probe,
             llm::ai_summarize,
             llm::ai_refine,
-            llm::ai_cancel
+            llm::ai_cancel,
+            llm::ai_score_lyrics,
+            llm::ai_recall_lyrics,
+            llm::ai_generate_bg_image,
+            updater::updater_get_config,
+            updater::updater_save_config,
+            updater::updater_check,
+            updater::updater_download_and_apply,
+            lan_sync::lan_sync_start_master,
+            lan_sync::lan_sync_stop_master,
+            lan_sync::lan_sync_status,
+            lan_sync::lan_sync_broadcast,
+            lan_sync::lan_sync_register_media,
+            lan_sync::lan_sync_stage_pack,
+            lan_sync::lan_sync_discover,
+            lan_sync::lan_sync_pull_pack,
+            lan_sync::lan_sync_temp_pack_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

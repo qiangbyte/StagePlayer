@@ -11,6 +11,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 同时只跑一个分离任务，避免内存爆掉
 pub struct StemLock(pub AtomicBool);
+/// 取消标记：可在下载模型、推理前后、混音阶段中止任务
+pub struct StemCancel(pub AtomicBool);
 
 static STEM_APP: OnceLock<AppHandle> = OnceLock::new();
 static STEM_JOB_PATH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -244,6 +246,7 @@ pub fn stem_get_instrumental(app: AppHandle, path: String) -> Result<StemInfo, S
 pub async fn stem_ensure_instrumental(
   app: AppHandle,
   lock: State<'_, StemLock>,
+  cancel: State<'_, StemCancel>,
   path: String,
 ) -> Result<StemInfo, String> {
   if !Path::new(&path).is_file() {
@@ -266,6 +269,7 @@ pub async fn stem_ensure_instrumental(
     // 不抛错：前端用进度面板提示「进行中」
     return Err("BUSY".into());
   }
+  cancel.0.store(false, Ordering::SeqCst);
 
   // 双重检查
   if out.is_file() {
@@ -305,12 +309,31 @@ pub async fn stem_ensure_instrumental(
   };
 
   let app_bg = app.clone();
+  let cancel_bg = cancel.inner().0.load(Ordering::SeqCst);
+  let _ = cancel_bg;
+  let cancel_arc = std::sync::Arc::new(AtomicBool::new(false));
+  // 轮询同步外部取消请求到任务内 AtomicBool
+  let cancel_flag = std::sync::Arc::clone(&cancel_arc);
+  let app_cancel = app.clone();
+  let poll_stop = std::sync::Arc::new(AtomicBool::new(false));
+  let poll_stop2 = std::sync::Arc::clone(&poll_stop);
+  std::thread::spawn(move || {
+    while !poll_stop2.load(Ordering::Relaxed) {
+      if app_cancel.state::<StemCancel>().0.load(Ordering::SeqCst) {
+        cancel_flag.store(true, Ordering::SeqCst);
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+  });
+
   let result = tauri::async_runtime::spawn_blocking(move || {
-    run_separation(&app_bg, &path_clone, &work_dir, &out_clone)
+    run_separation(&app_bg, &path_clone, &work_dir, &out_clone, &cancel_arc)
   })
   .await
   .map_err(|e| format!("分离任务失败: {e}"));
 
+  poll_stop.store(true, Ordering::Relaxed);
   lock.0.store(false, Ordering::SeqCst);
   if let Ok(mut g) = job_path_slot().lock() {
     *g = None;
@@ -348,6 +371,11 @@ pub async fn stem_ensure_instrumental(
       Err(e)
     }
   }
+}
+
+#[tauri::command]
+pub fn stem_cancel(cancel: State<'_, StemCancel>) {
+  cancel.0.store(true, Ordering::SeqCst);
 }
 
 /// 国内直连 HuggingFace 常失败；优先用内置/手工模型，再尝试镜像下载
@@ -501,31 +529,63 @@ fn copy_model_with_progress(src: &Path, dest: &Path) -> Result<(), String> {
   Ok(())
 }
 
-/// 本地起一个一次性 HTTP，给 stem-splitter 读内置 manifest（完全离线）
-fn serve_local_manifest() -> Result<String, String> {
+struct ManifestServerGuard {
+  port: u16,
+  stop: std::sync::Arc<AtomicBool>,
+}
+
+impl Drop for ManifestServerGuard {
+  fn drop(&mut self) {
+    self.stop.store(true, Ordering::SeqCst);
+    // 主动连一次唤醒 accept()，确保线程立刻退出不泄漏
+    let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+  }
+}
+
+/// 本地起一个临时 HTTP，给 stem-splitter 读内置 manifest（完全离线、支持多次请求、随 Guard 销毁退出）
+fn serve_local_manifest() -> Result<(String, ManifestServerGuard), String> {
   let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
   let port = listener.local_addr().map_err(|e| e.to_string())?.port();
   let body = BUNDLED_MANIFEST_JSON.to_string();
+  let stop = std::sync::Arc::new(AtomicBool::new(false));
+  let stop_bg = std::sync::Arc::clone(&stop);
   std::thread::spawn(move || {
     let _ = listener.set_nonblocking(false);
-    if let Ok((mut stream, _)) = listener.accept() {
-      let mut buf = [0u8; 2048];
-      let _ = stream.read(&mut buf);
-      let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-      );
-      let _ = stream.write_all(resp.as_bytes());
-      let _ = stream.flush();
+    let mut served = 0u32;
+    while !stop_bg.load(Ordering::SeqCst) && served < 16 {
+      match listener.accept() {
+        Ok((mut stream, _)) => {
+          if stop_bg.load(Ordering::SeqCst) {
+            break;
+          }
+          served += 1;
+          let mut buf = [0u8; 2048];
+          let _ = stream.read(&mut buf);
+          let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+          );
+          let _ = stream.write_all(resp.as_bytes());
+          let _ = stream.flush();
+        }
+        Err(_) => break,
+      }
     }
   });
-  // 给监听线程一点时间 bind 完成
-  std::thread::sleep(std::time::Duration::from_millis(30));
-  Ok(format!("http://127.0.0.1:{port}/manifest.json"))
+  Ok((
+    format!("http://127.0.0.1:{port}/manifest.json"),
+    ManifestServerGuard { port, stop },
+  ))
 }
 
-fn ensure_model_ready(app: &AppHandle) -> Result<String, String> {
+fn ensure_model_ready(
+  app: &AppHandle,
+  cancel: &AtomicBool,
+) -> Result<(String, ManifestServerGuard), String> {
+  if cancel.load(Ordering::SeqCst) {
+    return Err("已取消".into());
+  }
   let local = cached_model_path()?;
   if model_file_ok(&local) {
     emit_progress(StemProgressEvent {
@@ -558,13 +618,14 @@ fn ensure_model_ready(app: &AppHandle) -> Result<String, String> {
   }
 
   // 回退：尝试镜像下载
-  match download_model_via_mirror(&local) {
+  match download_model_via_mirror(&local, cancel) {
     Ok(()) => serve_local_manifest(),
+    Err(e) if e == "已取消" => Err(e),
     Err(e) => Err(format!("{e}\n{}", manual_install_hint(&local))),
   }
 }
 
-fn download_model_via_mirror(local: &Path) -> Result<(), String> {
+fn download_model_via_mirror(local: &Path, cancel: &AtomicBool) -> Result<(), String> {
   emit_progress(StemProgressEvent {
     phase: "download".into(),
     percent: 0.0,
@@ -584,6 +645,9 @@ fn download_model_via_mirror(local: &Path) -> Result<(), String> {
   let urls = [HF_MIRROR_MODEL, HF_MODEL];
   let mut last_err = String::from("无可用下载源");
   for url in urls {
+    if cancel.load(Ordering::SeqCst) {
+      return Err("已取消".into());
+    }
     let tmp = local.with_extension("ort.part");
     let result = (|| -> Result<(), String> {
       let mut resp = client
@@ -599,6 +663,9 @@ fn download_model_via_mirror(local: &Path) -> Result<(), String> {
       let mut buf = [0u8; 64 * 1024];
       let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
       loop {
+        if cancel.load(Ordering::SeqCst) {
+          return Err("已取消".into());
+        }
         let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
           break;
@@ -656,8 +723,11 @@ fn download_model_via_mirror(local: &Path) -> Result<(), String> {
         return Ok(());
       }
       Err(e) => {
-        last_err = e;
         let _ = fs::remove_file(local.with_extension("ort.part"));
+        if e == "已取消" {
+          return Err(e);
+        }
+        last_err = e;
       }
     }
   }
@@ -669,13 +739,18 @@ fn run_separation(
   src: &str,
   work_dir: &Path,
   out_wav: &Path,
+  cancel: &AtomicBool,
 ) -> Result<(), String> {
   let _ = fs::remove_dir_all(work_dir);
   fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
   configure_stem_accel();
 
   // 本地/内置优先；失败再给手工安装指引
-  let manifest_url = ensure_model_ready(app)?;
+  let (manifest_url, _srv_guard) = ensure_model_ready(app, cancel)?;
+  if cancel.load(Ordering::SeqCst) {
+    let _ = fs::remove_dir_all(work_dir);
+    return Err("已取消".into());
+  }
 
   emit_progress(StemProgressEvent {
     phase: "split".into(),
@@ -699,6 +774,12 @@ fn run_separation(
       .unwrap_or_default();
     format!("AI 分离失败: {e}\n{hint}")
   })?;
+  drop(_srv_guard);
+
+  if cancel.load(Ordering::SeqCst) {
+    let _ = fs::remove_dir_all(work_dir);
+    return Err("已取消".into());
+  }
 
   emit_progress(StemProgressEvent {
     phase: "mix".into(),
@@ -715,6 +796,7 @@ fn run_separation(
     Path::new(&split.bass_path),
     Path::new(&split.other_path),
     out_wav,
+    cancel,
   )?;
 
   // 清理中间 stem，只留伴奏
@@ -723,7 +805,13 @@ fn run_separation(
   Ok(())
 }
 
-fn mix_stems_to_wav(drums: &Path, bass: &Path, other: &Path, out: &Path) -> Result<(), String> {
+fn mix_stems_to_wav(
+  drums: &Path,
+  bass: &Path,
+  other: &Path,
+  out: &Path,
+  cancel: &AtomicBool,
+) -> Result<(), String> {
   let mut r_d = hound::WavReader::open(drums).map_err(|e| e.to_string())?;
   let mut r_b = hound::WavReader::open(bass).map_err(|e| e.to_string())?;
   let mut r_o = hound::WavReader::open(other).map_err(|e| e.to_string())?;
@@ -737,53 +825,52 @@ fn mix_stems_to_wav(drums: &Path, bass: &Path, other: &Path, out: &Path) -> Resu
   }
 
   let tmp = out.with_extension("tmp.wav");
-  {
+  let res: Result<(), String> = (|| {
     let mut writer = hound::WavWriter::create(&tmp, spec).map_err(|e| e.to_string())?;
-    // 统一按 f32 混音再写回
+    let mut idx: u64 = 0;
+    // 流式逐采样混音，避免把三路整首解码进内存（长曲省数百 MB 峰值）
     match spec.sample_format {
       hound::SampleFormat::Int => {
-        let sd: Vec<i32> = r_d
-          .samples::<i32>()
-          .collect::<Result<_, _>>()
-          .map_err(|e| e.to_string())?;
-        let sb: Vec<i32> = r_b
-          .samples::<i32>()
-          .collect::<Result<_, _>>()
-          .map_err(|e| e.to_string())?;
-        let so: Vec<i32> = r_o
-          .samples::<i32>()
-          .collect::<Result<_, _>>()
-          .map_err(|e| e.to_string())?;
-        let n = sd.len().min(sb.len()).min(so.len());
-        // 位深按 1 起步：0 会在 debug 构建下溢 panic、release 下移位行为未定义
         let max_a = (1i64 << (spec.bits_per_sample.min(31).max(1) - 1)) as f32;
-        for i in 0..n {
-          let v = (sd[i] as f32 + sb[i] as f32 + so[i] as f32) / max_a;
-          let o = (v * 0.92 * max_a).clamp(-max_a, max_a - 1.0) as i32;
-          writer.write_sample(o).map_err(|e| e.to_string())?;
+        let mut id = r_d.samples::<i32>();
+        let mut ib = r_b.samples::<i32>();
+        let mut io = r_o.samples::<i32>();
+        while let (Some(sd), Some(sb), Some(so)) = (id.next(), ib.next(), io.next()) {
+          if idx % 65536 == 0 && cancel.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+          }
+          idx += 1;
+          let d = sd.map_err(|e| e.to_string())? as f32;
+          let b = sb.map_err(|e| e.to_string())? as f32;
+          let o = so.map_err(|e| e.to_string())? as f32;
+          let v = (d + b + o) / max_a;
+          let out_s = (v * 0.92 * max_a).clamp(-max_a, max_a - 1.0) as i32;
+          writer.write_sample(out_s).map_err(|e| e.to_string())?;
         }
       }
       hound::SampleFormat::Float => {
-        let sd: Vec<f32> = r_d
-          .samples::<f32>()
-          .collect::<Result<_, _>>()
-          .map_err(|e| e.to_string())?;
-        let sb: Vec<f32> = r_b
-          .samples::<f32>()
-          .collect::<Result<_, _>>()
-          .map_err(|e| e.to_string())?;
-        let so: Vec<f32> = r_o
-          .samples::<f32>()
-          .collect::<Result<_, _>>()
-          .map_err(|e| e.to_string())?;
-        let n = sd.len().min(sb.len()).min(so.len());
-        for i in 0..n {
-          let v = ((sd[i] + sb[i] + so[i]) * 0.92).clamp(-1.0, 1.0);
+        let mut id = r_d.samples::<f32>();
+        let mut ib = r_b.samples::<f32>();
+        let mut io = r_o.samples::<f32>();
+        while let (Some(sd), Some(sb), Some(so)) = (id.next(), ib.next(), io.next()) {
+          if idx % 65536 == 0 && cancel.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+          }
+          idx += 1;
+          let d = sd.map_err(|e| e.to_string())?;
+          let b = sb.map_err(|e| e.to_string())?;
+          let o = so.map_err(|e| e.to_string())?;
+          let v = ((d + b + o) * 0.92).clamp(-1.0, 1.0);
           writer.write_sample(v).map_err(|e| e.to_string())?;
         }
       }
     }
     writer.finalize().map_err(|e| e.to_string())?;
+    Ok(())
+  })();
+  if let Err(e) = res {
+    let _ = fs::remove_file(&tmp);
+    return Err(e);
   }
 
   // 原子替换

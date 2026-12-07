@@ -102,13 +102,28 @@ pub async fn write_text_file(
     .map_err(|e| e.to_string())?
 }
 
-/// 读节目单导出文件（只允许 .json，最大 50MB）
+/// 读节目单导出文件（只允许 .json，最大 50MB，禁止读取应用配置目录内的敏感文件）
 #[tauri::command]
-pub async fn read_show_file(path: String) -> Result<String, String> {
+pub async fn read_show_file(app: AppHandle, path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = std::path::Path::new(&path);
         if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
             return Err("只能导入 .json 节目单文件".into());
+        }
+        let target_key = normalize_media_key(p);
+        if let Ok(ad) = app.path().app_data_dir() {
+            let ad_key = normalize_media_key(&ad);
+            if !ad_key.is_empty() && target_key.starts_with(&ad_key) {
+                return Err("不允许读取应用配置目录中的文件".into());
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                let data_key = normalize_media_key(&parent.join("data"));
+                if !data_key.is_empty() && target_key.starts_with(&data_key) {
+                    return Err("不允许读取应用数据目录中的文件".into());
+                }
+            }
         }
         let len = std::fs::metadata(p).map_err(|e| e.to_string())?.len();
         if len > 50 * 1024 * 1024 {
@@ -148,7 +163,6 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
   use std::fs;
   use std::io::Read;
   use std::path::PathBuf;
-  use std::time::UNIX_EPOCH;
 
   let kind = kind.trim().to_ascii_lowercase();
   let kind = match kind.as_str() {
@@ -159,28 +173,56 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
   if !src.is_file() {
     return Err(format!("找不到文件：{}", src.display()));
   }
-  let media_root = app
-    .path()
-    .app_data_dir()
-    .map_err(|e| e.to_string())?
-    .join("media");
+  // 图片/视频背景：进程序根 data/image|video（与 PerfectCast 同布局）
+  // 其它类型仍进 AppData/media
+  let media_root = if kind == "image" || kind == "video" {
+    portable_data_dir(app)?
+  } else {
+    app
+      .path()
+      .app_data_dir()
+      .map_err(|e| e.to_string())?
+      .join("media")
+  };
   let canon_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
-  // 已经在应用库里：不再复制
+  // 已经在素材库里：不再复制
   if let Ok(root) = fs::canonicalize(&media_root) {
     if canon_src.starts_with(&root) {
       return Ok(canon_src.to_string_lossy().into_owned());
     }
   }
-  let meta = fs::metadata(&src).map_err(|e| format!("读取文件信息失败：{e}"))?;
-  let mut hasher = Sha256::new();
-  hasher.update(canon_src.to_string_lossy().as_bytes());
-  hasher.update(meta.len().to_le_bytes());
-  if let Ok(t) = meta.modified() {
-    if let Ok(d) = t.duration_since(UNIX_EPOCH) {
-      hasher.update(d.as_secs().to_le_bytes());
+  // 也认 AppData/media（旧导入）
+  if let Ok(ad) = app.path().app_data_dir() {
+    if let Ok(root) = fs::canonicalize(ad.join("media")) {
+      if canon_src.starts_with(&root) {
+        return Ok(canon_src.to_string_lossy().into_owned());
+      }
     }
   }
-  let key = format!("{:x}", hasher.finalize());
+  let meta = fs::metadata(&src).map_err(|e| format!("读取文件信息失败：{e}"))?;
+  // 按内容指纹（大小 + 头尾各 64KB 哈希）去重：同一文件换目录/换 U 盘再次导入不重复占磁盘
+  let key = {
+    use std::io::{Seek, SeekFrom};
+    let len = meta.len();
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    let mut f = fs::File::open(&src).map_err(|e| format!("打开源文件失败：{e}"))?;
+    let mut head = vec![0u8; (64 * 1024usize).min(len as usize)];
+    if !head.is_empty() {
+      let n = f.read(&mut head).map_err(|e| format!("读取源文件失败：{e}"))?;
+      hasher.update(&head[..n]);
+    }
+    if len > 64 * 1024 {
+      let tail_len = (64 * 1024u64).min(len - 64 * 1024) as usize;
+      if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
+        let mut tail = vec![0u8; tail_len];
+        if let Ok(n) = f.read(&mut tail) {
+          hasher.update(&tail[..n]);
+        }
+      }
+    }
+    format!("{:x}", hasher.finalize())
+  };
   let short = &key[..16];
   let raw_name = src
     .file_name()
@@ -203,20 +245,34 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
       return Ok(dest.to_string_lossy().into_owned());
     }
   }
-  // 大文件边读边写，避免一次性读进内存
-  {
+  // 大文件边读边写到临时文件再原子改名，避免中断留下半截损坏素材
+  let tmp = dir.join(format!("{short}_{safe}.part"));
+  let copy_res = (|| -> Result<(), String> {
+    use std::io::Write;
     let mut from = fs::File::open(&src).map_err(|e| format!("打开源文件失败：{e}"))?;
-    let mut to = fs::File::create(&dest).map_err(|e| format!("写入应用库失败：{e}"))?;
+    let mut to = fs::File::create(&tmp).map_err(|e| format!("写入应用库失败：{e}"))?;
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
       let n = from.read(&mut buf).map_err(|e| format!("读取源文件失败：{e}"))?;
       if n == 0 {
         break;
       }
-      use std::io::Write;
       to.write_all(&buf[..n]).map_err(|e| format!("写入应用库失败：{e}"))?;
     }
+    to.flush().map_err(|e| format!("写入应用库失败：{e}"))?;
+    Ok(())
+  })();
+  if let Err(e) = copy_res {
+    let _ = fs::remove_file(&tmp);
+    return Err(e);
   }
+  if dest.exists() {
+    let _ = fs::remove_file(&dest);
+  }
+  fs::rename(&tmp, &dest).map_err(|e| {
+    let _ = fs::remove_file(&tmp);
+    format!("写入应用库失败：{e}")
+  })?;
   Ok(dest.to_string_lossy().into_owned())
 }
 
@@ -229,7 +285,297 @@ pub fn media_library_dir(app: AppHandle) -> Result<String, String> {
     .map_err(|e| e.to_string())?
     .join("media");
   std::fs::create_dir_all(&dir).ok();
+  std::fs::create_dir_all(dir.join("image")).ok();
+  std::fs::create_dir_all(dir.join("video")).ok();
   Ok(dir.to_string_lossy().into_owned())
+}
+
+/// 程序根目录旁的便携 data/（与 PerfectCast 一致：data/image、data/video）
+/// 优先 exe 同级 data/；不可写时回退到 AppData/data
+pub fn portable_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+  if let Ok(exe) = std::env::current_exe() {
+    if let Some(parent) = exe.parent() {
+      let dir = parent.join("data");
+      if std::fs::create_dir_all(&dir).is_ok() {
+        let probe = dir.join(".sp_write_probe");
+        if std::fs::write(&probe, b"ok").is_ok() {
+          let _ = std::fs::remove_file(&probe);
+          std::fs::create_dir_all(dir.join("image")).ok();
+          std::fs::create_dir_all(dir.join("video")).ok();
+          return Ok(dir);
+        }
+      }
+    }
+  }
+  let dir = app
+    .path()
+    .app_data_dir()
+    .map_err(|e| e.to_string())?
+    .join("data");
+  std::fs::create_dir_all(&dir).map_err(|e| format!("创建 data 目录失败：{e}"))?;
+  std::fs::create_dir_all(dir.join("image")).ok();
+  std::fs::create_dir_all(dir.join("video")).ok();
+  Ok(dir)
+}
+
+/// 背景素材根目录：程序目录/data（内含 image、video）
+#[tauri::command]
+pub fn bg_assets_dir(app: AppHandle) -> Result<String, String> {
+  let dir = portable_data_dir(&app)?;
+  Ok(dir.to_string_lossy().into_owned())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFileItem {
+  pub path: String,
+  pub name: String,
+  pub kind: String,
+  pub size: u64,
+  pub updated_at: u64,
+}
+
+/// 列出程序 data/{kind}/ 下的背景素材（image | video），兼容旧版 AppData/media/{kind}
+#[tauri::command]
+pub async fn list_media_files(app: AppHandle, kind: String) -> Result<Vec<MediaFileItem>, String> {
+  tauri::async_runtime::spawn_blocking(move || list_media_files_sync(&app, &kind))
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn list_media_files_sync(app: &AppHandle, kind: &str) -> Result<Vec<MediaFileItem>, String> {
+  use std::collections::HashSet;
+  use std::fs;
+  use std::time::SystemTime;
+
+  let kind = kind.trim().to_ascii_lowercase();
+  let kind = match kind.as_str() {
+    "image" | "video" => kind,
+    _ => return Err("kind 仅支持 image / video".into()),
+  };
+
+  let mut dirs = Vec::new();
+  // 主目录：程序根/data/image|video（打包后与 PerfectCast 相同布局）
+  if let Ok(data) = portable_data_dir(app) {
+    dirs.push(data.join(&kind));
+  }
+  // 兼容：以前写进 AppData/media 的素材也继续能选
+  if let Ok(ad) = app.path().app_data_dir() {
+    dirs.push(ad.join("media").join(&kind));
+  }
+
+  let mut out = Vec::new();
+  let mut seen = HashSet::new();
+  for dir in dirs {
+    fs::create_dir_all(&dir).ok();
+    let Ok(entries) = fs::read_dir(&dir) else { continue };
+    for ent in entries.flatten() {
+      let path = ent.path();
+      if !path.is_file() {
+        continue;
+      }
+      let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+      if name.ends_with(".part") || name.starts_with('.') {
+        continue;
+      }
+      let key = normalize_media_key(&path);
+      if !seen.insert(key) {
+        continue;
+      }
+      let meta = ent.metadata().ok();
+      let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+      let updated_at = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+      out.push(MediaFileItem {
+        path: path.to_string_lossy().into_owned(),
+        name,
+        kind: kind.clone(),
+        size,
+        updated_at,
+      });
+    }
+  }
+  out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+  Ok(out)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaLibraryStats {
+  pub dir: String,
+  pub file_count: u32,
+  pub total_bytes: u64,
+  pub orphan_count: u32,
+  pub orphan_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCleanupResult {
+  pub removed_count: u32,
+  pub freed_bytes: u64,
+}
+
+fn normalize_media_key(p: &std::path::Path) -> String {
+  let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+  let mut s = canon.to_string_lossy().into_owned();
+  if let Some(rest) = s.strip_prefix(r"\\?\") {
+    s = rest.to_string();
+  }
+  #[cfg(windows)]
+  {
+    s = s.replace('/', "\\").to_ascii_lowercase();
+  }
+  s
+}
+
+fn scan_media_library(
+  media_root: &std::path::Path,
+  keep_paths: &[String],
+) -> (u32, u64, Vec<(std::path::PathBuf, u64)>) {
+  use std::collections::HashSet;
+  use std::time::SystemTime;
+
+  let mut keep: HashSet<String> = HashSet::with_capacity(keep_paths.len());
+  for raw in keep_paths {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+      keep.insert(normalize_media_key(std::path::Path::new(trimmed)));
+    }
+  }
+
+  let now = SystemTime::now();
+  let mut total_count = 0u32;
+  let mut total_bytes = 0u64;
+  let mut orphans: Vec<(std::path::PathBuf, u64)> = Vec::new();
+  let mut stack = vec![media_root.to_path_buf()];
+
+  while let Some(dir) = stack.pop() {
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+      continue;
+    };
+    for entry in rd.flatten() {
+      let path = entry.path();
+      if path.is_dir() {
+        stack.push(path);
+        continue;
+      }
+      if !path.is_file() {
+        continue;
+      }
+      let Ok(meta) = entry.metadata() else {
+        continue;
+      };
+      let len = meta.len();
+      total_count = total_count.saturating_add(1);
+      total_bytes = total_bytes.saturating_add(len);
+
+      let is_part = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("part"));
+      if is_part {
+        continue;
+      }
+      // 保留 120 秒内新建/导入的文件，防止误删刚导入或正在操作中的文件
+      let recent = meta
+        .modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|d| d.as_secs() < 120);
+      if recent {
+        continue;
+      }
+      if !keep.contains(&normalize_media_key(&path)) {
+        orphans.push((path, len));
+      }
+    }
+  }
+
+  (total_count, total_bytes, orphans)
+}
+
+fn media_vault_roots(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+  let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+  let media = base.join("media");
+  std::fs::create_dir_all(&media).ok();
+  let mut roots = vec![media];
+  for extra in ["pect", "audio-library", "show-packs"] {
+    let dir = base.join(extra);
+    if dir.is_dir() {
+      roots.push(dir);
+    }
+  }
+  Ok(roots)
+}
+
+/// 统计应用素材库（media / pect / audio-library）空间占用与可清理的未引用孤儿文件数量/体积
+#[tauri::command]
+pub async fn media_library_stats(
+  app: AppHandle,
+  keep_paths: Vec<String>,
+) -> Result<MediaLibraryStats, String> {
+  tauri::async_runtime::spawn_blocking(move || {
+    let roots = media_vault_roots(&app)?;
+    let main_dir = roots[0].to_string_lossy().into_owned();
+    let mut file_count = 0u32;
+    let mut total_bytes = 0u64;
+    let mut orphan_count = 0u32;
+    let mut orphan_bytes = 0u64;
+    for root in &roots {
+      let (fc, tb, orphans) = scan_media_library(root, &keep_paths);
+      file_count = file_count.saturating_add(fc);
+      total_bytes = total_bytes.saturating_add(tb);
+      orphan_count = orphan_count.saturating_add(orphans.len() as u32);
+      orphan_bytes = orphan_bytes.saturating_add(orphans.iter().map(|(_, len)| *len).sum::<u64>());
+    }
+    Ok(MediaLibraryStats {
+      dir: main_dir,
+      file_count,
+      total_bytes,
+      orphan_count,
+      orphan_bytes,
+    })
+  })
+  .await
+  .map_err(|e| format!("统计任务失败：{e}"))?
+}
+
+/// 清理应用素材库（media / pect / audio-library）中未被任何曲库、文稿库或节目单引用的孤儿副本
+#[tauri::command]
+pub async fn media_library_cleanup(
+  app: AppHandle,
+  keep_paths: Vec<String>,
+) -> Result<MediaCleanupResult, String> {
+  tauri::async_runtime::spawn_blocking(move || {
+    let roots = media_vault_roots(&app)?;
+    let mut removed_count = 0u32;
+    let mut freed_bytes = 0u64;
+    for root in &roots {
+      if !root.is_dir() {
+        continue;
+      }
+      let (_, _, orphans) = scan_media_library(root, &keep_paths);
+      for (path, len) in orphans {
+        if std::fs::remove_file(&path).is_ok() {
+          removed_count = removed_count.saturating_add(1);
+          freed_bytes = freed_bytes.saturating_add(len);
+        }
+      }
+    }
+    Ok(MediaCleanupResult {
+      removed_count,
+      freed_bytes,
+    })
+  })
+  .await
+  .map_err(|e| format!("清理任务失败：{e}"))?
 }
 
 /// 原生生成图片缩略图（最长边 320px 的 JPEG dataURL）

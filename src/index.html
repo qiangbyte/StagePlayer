@@ -15,47 +15,53 @@
       if (t === 'auto') t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
       if (t && t !== 'dark') r.setAttribute('data-theme', t);
       if (a && a !== 'blue') r.setAttribute('data-accent', a);
+      if (JSON.parse(localStorage.getItem('sp.ui.lowSpec') || 'false')) r.setAttribute('data-low-spec', '1');
     } catch (e) {}
   </script>
 </head>
 <body>
   <div id="app">
-    <!-- 顶栏 -->
+    <!-- 顶栏：52px 专业演播控台栏 -->
     <header id="topbar">
       <div class="logo">
-        <span class="logo-icon">▶</span>
-        <span class="logo-text">StagePlayer</span>
-        <span class="logo-sub">演出播放器</span>
+        <button type="button" id="btn-rail-toggle" class="btn-icon-top rail-toggle-btn" title="收起/展开左侧模块导航（Alt+N）" aria-label="收起或展开左侧模块导航">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+        </button>
+        <span class="logo-sub" id="topbar-mod-badge">节目单</span>
       </div>
-
-      <nav class="tabs">
-        <button class="tab active" data-module="program">节目单</button>
-        <button class="tab" data-module="lyrics">歌词</button>
-        <button class="tab" data-module="audio">音频</button>
-        <button class="tab" data-module="video">视频</button>
-        <button class="tab" data-module="ppt">PPT</button>
-        <button class="tab" data-module="pdf">PDF</button>
-        <button class="tab" data-module="spl">声压</button>
-        <button class="tab" data-module="talk">讲话记录</button>
-        <button class="tab" data-module="transcribe" title="录音文件转文字（本地模型）+ DeepSeek 总结">转写</button>
-      </nav>
 
       <div class="spacer"></div>
 
-      <!-- 计时器 -->
-      <div class="timers">
+      <!-- 圣经快插放在正计前，远离全屏输出，减少误触 -->
+      <button id="btn-bible-quick" class="btn btn-ghost-top btn-bible-quick" title="任意模块插入经文（Ctrl+J）">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h6"/></svg>
+        <span>圣经</span>
+      </button>
+      <button type="button" id="btn-notice-open" class="btn btn-ghost-top" title="大屏临时通知条（挪车 / 静音提醒，不打断 PPT/视频）">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11v2a1 1 0 0 0 1 1h2l4 4V6L6 10H4a1 1 0 0 0-1 1z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>
+        <span>通知</span>
+      </button>
+
+      <!-- 聚会倒计时入口（打开设置弹窗 + 顶部实时同步倒计时显示） -->
+      <button type="button" id="btn-timers-toggle" class="btn btn-ghost-top timers-toggle-btn" title="打开聚会倒计时设置与投屏（Alt+T）">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M9 2h6"/></svg>
+        <span class="timers-toggle-txt">倒计时</span>
+        <span id="topbar-cd-pill" class="topbar-cd-pill hidden">00:00</span>
+      </button>
+      <div class="timers" id="topbar-timers">
         <div class="timer-box">
-          <span class="timer-label">正计时</span>
+          <span class="timer-label">正计</span>
           <span class="timer-display green" id="sw-display">00:00:00</span>
           <span class="timer-btns">
             <button id="sw-start" class="mini-btn">开始</button>
             <button id="sw-reset" class="mini-btn">清零</button>
           </span>
         </div>
+        <div class="timer-divider" aria-hidden="true"></div>
         <div class="timer-box">
-          <span class="timer-label">倒计时</span>
+          <span class="timer-label">倒计</span>
           <span class="timer-display red" id="cd-display">00:00:00</span>
-          <input type="number" id="cd-minutes" min="0" max="600" value="5" class="cd-input" title="分钟" />
+          <input type="number" id="cd-minutes" min="0" max="600" value="5" class="cd-input" title="倒计时分钟" />
           <span class="timer-btns">
             <button id="cd-start" class="mini-btn">开始</button>
             <button id="cd-reset" class="mini-btn">重置</button>
@@ -63,95 +69,360 @@
         </div>
       </div>
 
-      <!-- 输出控制（均在主控操作，无需到扩展屏点击） -->
+      <div class="spacer"></div>
+
+      <!-- 大屏输出控制岛（主 CTA + 分段胶囊 + 系统工具） -->
       <div class="output-controls">
-        <button id="btn-fs-output" class="btn primary" title="投到扩展屏并全屏（快捷键 F）">全屏输出</button>
-        <button id="btn-close-output" class="btn danger" title="关闭扩展屏输出（快捷键 Esc / X）">关闭输出</button>
+        <button type="button" id="btn-lan-pill" class="btn btn-ghost-top lan-pill hidden" title="局域网双机联动状态"></button>
+        <button type="button" id="btn-lan-clear-sub" class="btn btn-ghost-top lan-pill hidden" title="仅清空直播绿幕字幕（保持纯绿底、不影响现场大屏），翻下一页自动恢复（快捷键 Alt+K）">🧹 直播清字</button>
+        <button id="btn-fs-output" class="btn primary btn-onair-cta" title="投到扩展屏并全屏（快捷键 F）">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          <span>全屏输出</span>
+        </button>
         <button id="btn-open-output" class="btn" title="仅打开输出窗口（不全屏）" style="display:none">打开输出</button>
-        <button id="btn-black" class="btn dark" title="黑屏 / 恢复（快捷键 B）">黑屏</button>
-        <button id="btn-freeze" class="btn" title="冻结输出：主控可切换内容，输出画面保持不动">冻结</button>
-        <div class="settings-wrap">
-          <button id="btn-settings" class="btn" title="显示器 / 画面适配 / 音频声卡">⚙ 设置</button>
-          <div id="settings-pop" class="pop hidden">
-            <div class="pop-title">界面主题</div>
-            <div class="theme-grid" id="theme-grid">
-              <button type="button" class="theme-card" data-theme="auto" title="跟随系统的明暗设置"><span class="theme-sw"></span>跟随系统</button>
-              <button type="button" class="theme-card" data-theme="dark"><span class="theme-sw"></span>深色</button>
-              <button type="button" class="theme-card" data-theme="light"><span class="theme-sw"></span>浅色</button>
-              <button type="button" class="theme-card" data-theme="sepia" title="米黄底色，长时间看更舒服"><span class="theme-sw"></span>护眼</button>
-              <button type="button" class="theme-card" data-theme="midnight"><span class="theme-sw"></span>深蓝</button>
-            </div>
-            <div class="pop-row accent-row">
-              <label>强调色</label>
-              <span class="accent-dots" id="accent-dots">
-                <button type="button" class="accent-dot" data-accent="blue" title="蓝色"></button>
-                <button type="button" class="accent-dot" data-accent="green" title="青绿"></button>
-                <button type="button" class="accent-dot" data-accent="purple" title="紫色"></button>
-                <button type="button" class="accent-dot" data-accent="orange" title="橙色"></button>
-                <button type="button" class="accent-dot" data-accent="rose" title="玫红"></button>
-              </span>
-            </div>
-            <div class="pop-tip">只改主控界面；扩展屏上的输出画面不受影响</div>
-            <div class="pop-divider"></div>
-            <div class="pop-title">投屏设置</div>
-            <div class="pop-row">
-              <label>输出显示器</label>
-              <select id="sel-monitor"></select>
-            </div>
-            <div class="pop-row">
-              <label>画面适配</label>
-              <select id="sel-fit">
-                <option value="contain">适配（留黑边）</option>
-                <option value="stretch">拉伸铺满</option>
-                <option value="cover">填充裁切</option>
-              </select>
-            </div>
-            <button id="btn-apply-monitor" class="btn primary full">投屏到所选显示器并全屏</button>
-            <div class="pop-tip">有扩展屏时，「全屏输出」默认投到扩展屏；可在此改选并点上方按钮</div>
-            <label class="check pop-check"><input type="checkbox" id="chk-topmost" /> 输出窗口置顶（防止被其他窗口遮挡）</label>
-            <div class="pop-divider"></div>
-            <div class="pop-title">音频输出设备（声卡）</div>
-            <div class="pop-row">
-              <select id="sel-audio-device" style="flex:1"></select>
-              <button id="btn-refresh-devices" class="mini-btn">刷新</button>
-            </div>
-            <div class="pop-tip">切换声卡后立即生效，正在播放的音频会无缝续播</div>
-            <div class="pop-divider"></div>
-            <div class="pop-title">场地方案</div>
-            <div class="pop-row">
-              <select id="sel-venue" style="flex:1"></select>
-            </div>
-            <div class="pop-row">
-              <input id="venue-name" placeholder="方案名（如：主堂 / 副堂）" style="flex:1" />
-              <button id="btn-venue-save" class="mini-btn" title="把当前的显示器 / 画面适配 / 置顶 / 声卡存为方案">存当前</button>
-            </div>
-            <div class="pop-row">
-              <button id="btn-venue-apply" class="mini-btn" style="flex:1">应用选中方案</button>
-              <button id="btn-venue-del" class="mini-btn danger">删除</button>
-            </div>
-            <div class="pop-tip">一键换场地：显示器、画面适配、置顶、声卡批量切换；投屏本身仍用上面的投屏按钮</div>
-            <div class="pop-divider"></div>
-            <div class="pop-title">远程控制（手机）</div>
-            <div id="remote-box">
-              <button id="btn-remote-toggle" class="btn primary full">启动远程控制</button>
-              <div id="remote-info" class="hidden" style="margin-top:10px">
-                <div class="pop-row" style="align-items:flex-start">
-                  <div id="remote-qr" style="flex-shrink:0;width:96px;height:96px"></div>
-                  <div style="flex:1;min-width:0">
-                    <div style="font-size:12px;color:var(--c-9a9aa6);margin-bottom:4px">手机浏览器打开（同一局域网）：</div>
-                    <div id="remote-addr" class="mono" style="font-size:13px;word-break:break-all;color:var(--c-ffffff)"></div>
-                    <div style="font-size:12px;color:var(--c-9a9aa6);margin-top:6px">配对码：<b id="remote-code" class="mono" style="font-size:16px;color:var(--c-ffffff)"></b> <span id="remote-client" class="hidden" style="color:#3dd55f">· 手机已连接</span></div>
-                  </div>
-                </div>
-              </div>
-              <div class="pop-tip">首次启动会弹 Windows 防火墙授权，点「允许访问」；控制页可翻页、走台、翻歌词、黑屏</div>
-            </div>
-          </div>
+        <div class="output-pill" role="group" aria-label="输出画面控制">
+          <button id="btn-black" class="btn dark" title="黑屏 / 恢复（快捷键 B）">黑屏</button>
+          <button id="btn-freeze" class="btn" title="冻结输出（快捷键 Shift+F）：主控可切换内容，输出画面保持不动">冻结</button>
+          <button id="btn-close-output" class="btn danger" title="关闭扩展屏输出（快捷键 Esc / X）">关闭</button>
         </div>
+        <button id="btn-live-lock" class="btn btn-ghost-top" title="现场防误触锁（Ctrl+L）：锁定后禁用清空、删除、导入与误关大屏单键">
+          <svg class="ic-unlock" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+          <svg class="ic-lock" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span class="lock-txt">现场锁</span>
+        </button>
       </div>
     </header>
 
     <main id="body">
+      <!-- 左侧 60px 专业图标导航轨 -->
+      <aside id="nav-rail" aria-label="模块导航">
+        <nav class="tabs">
+          <button class="tab active" data-module="program" title="节目单（Alt+1 · 按演出时间轴走台）">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+            <span>节目单</span>
+          </button>
+          <button class="tab" data-module="lyrics" title="歌词投屏与语音跟词（Alt+2）">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h11M4 17h8"/><circle cx="18" cy="16" r="2.5"/><path d="M20.5 16V10.5l2-0.5"/></svg>
+            <span>歌词</span>
+          </button>
+          <button class="tab" data-module="audio" title="音乐库与伴奏播放（Alt+3）">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <span>音频</span>
+          </button>
+          <button class="tab" data-module="video" title="视频播放与扩展屏投屏（Alt+4）">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2.5"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+            <span>视频</span>
+          </button>
+          <button class="tab" data-module="ppt" title="PPT 演示文稿（Alt+5）">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8M9 11h2.5a1.5 1.5 0 0 0 0-3H9v5"/></svg>
+            <span>PPT</span>
+          </button>
+          <button class="tab" data-module="pdf" title="PDF 文档演示（Alt+6）">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 13h6M9 17h4"/></svg>
+            <span>PDF</span>
+          </button>
+          <span class="tabs-sep" aria-hidden="true" title="下方为测量与会后整理工具"></span>
+          <button class="tab tab-tool" data-module="spl" title="实时声压计与 RTA 频谱">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3l2.5-6 4 12 2.5-6H21"/></svg>
+            <span>声压</span>
+          </button>
+          <button class="tab tab-tool" data-module="talk" title="实时语音听写与讲话记录">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/></svg>
+            <span>讲话</span>
+          </button>
+          <button class="tab tab-tool" data-module="transcribe" title="录音文件离线转文字 + AI 总结">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            <span>转写</span>
+          </button>
+        </nav>
+
+        <!-- 左下角设置入口（向右上展开，永不裁切） -->
+        <div class="rail-bottom">
+          <div class="settings-wrap">
+            <button id="btn-settings" class="rail-settings-btn" title="设置（外观 / 投屏 / AI / 声卡 / 远程 / 存储）" aria-label="设置">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>设置</span>
+            </button>
+            <div id="settings-pop" class="pop settings-modal-mask hidden" role="dialog" aria-modal="true" aria-label="系统设置">
+              <div class="settings-dialog">
+                <div class="settings-dialog-head">
+                  <span class="settings-dialog-title">⚙ 系统设置</span>
+                  <button type="button" id="btn-settings-close" class="settings-close-btn" title="关闭设置（Esc）" aria-label="关闭设置">×</button>
+                </div>
+                <div class="pop-tabs" id="settings-tabs" role="tablist">
+                  <button type="button" class="pop-tab active" data-pop-tab="appearance" role="tab">外观与功能</button>
+                  <button type="button" class="pop-tab" data-pop-tab="display" role="tab">投屏与场地</button>
+                  <button type="button" class="pop-tab" data-pop-tab="ai" role="tab">AI</button>
+                  <button type="button" class="pop-tab" data-pop-tab="audio" role="tab">音频与联动</button>
+                  <button type="button" class="pop-tab" data-pop-tab="storage" role="tab">存储与更新</button>
+                </div>
+                <div class="settings-dialog-body">
+
+              <div class="pop-pane" data-pop-pane="appearance">
+                <div class="pop-title">界面主题</div>
+                <div class="theme-grid" id="theme-grid">
+                  <button type="button" class="theme-card" data-theme="auto" title="跟随系统的明暗设置"><span class="theme-sw"></span>跟随系统</button>
+                  <button type="button" class="theme-card" data-theme="dark"><span class="theme-sw"></span>深色</button>
+                  <button type="button" class="theme-card" data-theme="light"><span class="theme-sw"></span>浅色</button>
+                  <button type="button" class="theme-card" data-theme="sepia" title="米黄底色，长时间看更舒服"><span class="theme-sw"></span>护眼</button>
+                  <button type="button" class="theme-card" data-theme="midnight"><span class="theme-sw"></span>深蓝</button>
+                </div>
+                <div class="pop-row accent-row">
+                  <label>强调色</label>
+                  <span class="accent-dots" id="accent-dots">
+                    <button type="button" class="accent-dot" data-accent="blue" title="蓝色"></button>
+                    <button type="button" class="accent-dot" data-accent="green" title="青绿"></button>
+                    <button type="button" class="accent-dot" data-accent="purple" title="紫色"></button>
+                    <button type="button" class="accent-dot" data-accent="orange" title="橙色"></button>
+                    <button type="button" class="accent-dot" data-accent="rose" title="玫红"></button>
+                  </span>
+                </div>
+                <div class="pop-tip">只改主控界面；扩展屏上的输出画面不受影响</div>
+                <div class="pop-divider"></div>
+                <div class="pop-title">功能模块开关（按需精简，隐藏不删数据）</div>
+                <div class="pop-row" style="margin-bottom:6px">
+                  <button type="button" id="feat-preset-lite" class="mini-btn" style="flex:1" title="只保留节目单、歌词、音频、PPT、圣经，适合日常敬拜">精简敬拜模式</button>
+                  <button type="button" id="feat-preset-all" class="mini-btn primary" style="flex:1">全部开启</button>
+                </div>
+                <div id="feature-toggle-grid" class="feat-grid">
+                  <label class="check"><input type="checkbox" data-feat="mod_lyrics" checked />歌词投屏</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_audio" checked />音频库</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_video" checked />视频库</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_ppt" checked />PPT 演示</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_pdf" checked />PDF 文档</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_spl" checked />声压测量</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_talk" checked />讲话记录</label>
+                  <label class="check"><input type="checkbox" data-feat="mod_transcribe" checked />录音转写</label>
+                  <label class="check"><input type="checkbox" data-feat="feat_bible" checked />圣经快插</label>
+                  <label class="check"><input type="checkbox" data-feat="feat_notice" checked />大屏通知条</label>
+                  <label class="check"><input type="checkbox" data-feat="feat_timers" checked />顶部计时器</label>
+                  <label class="check"><input type="checkbox" data-feat="feat_livestream" checked />直播绿幕/双机</label>
+                  <label class="check"><input type="checkbox" data-feat="feat_karaoke" checked />消除人声</label>
+                </div>
+              </div>
+
+              <div class="pop-pane hidden" data-pop-pane="display">
+                <div class="pop-title">投屏设置</div>
+                <div class="pop-row">
+                  <label>输出显示器</label>
+                  <select id="sel-monitor"></select>
+                </div>
+                <div class="pop-row">
+                  <label>画面适配</label>
+                  <select id="sel-fit">
+                    <option value="contain">适配（留黑边）</option>
+                    <option value="stretch">拉伸铺满</option>
+                    <option value="cover">填充裁切</option>
+                  </select>
+                </div>
+                <div class="pop-row">
+                  <label>切屏转场</label>
+                  <select id="sel-transition">
+                    <option value="fast">柔切（200ms）</option>
+                    <option value="smooth">淡入淡出（420ms）</option>
+                    <option value="none">关闭（直接硬切）</option>
+                  </select>
+                </div>
+                <button id="btn-apply-monitor" class="btn primary full">投屏到所选显示器并全屏</button>
+                <div class="pop-tip">有扩展屏时，「全屏输出」默认按显示器特征自动匹配原大屏</div>
+                <label class="check pop-check"><input type="checkbox" id="chk-topmost" /> 输出窗口置顶（防止被其他窗口遮挡）</label>
+                <label class="check pop-check" title="适合配置较低的电脑：歌词静态渐变背景、禁预览双路视频解码、直切无转场、自动收起音频监视器"><input type="checkbox" id="chk-low-spec" /> 低配电脑流畅模式（省 CPU / 显卡）</label>
+                <div class="pop-divider"></div>
+                <div class="pop-title">场地方案</div>
+                <div class="pop-row">
+                  <select id="sel-venue" style="flex:1"></select>
+                </div>
+                <div class="pop-row">
+                  <input id="venue-name" placeholder="方案名（如：主堂 / 副堂）" style="flex:1" />
+                  <button id="btn-venue-save" class="mini-btn" title="把当前的显示器 / 画面适配 / 置顶 / 声卡存为方案">存当前</button>
+                </div>
+                <div class="pop-row">
+                  <button id="btn-venue-apply" class="mini-btn" style="flex:1">应用选中方案</button>
+                  <button id="btn-venue-del" class="mini-btn danger">删除</button>
+                </div>
+                <div class="pop-tip">一键换场地：显示器、画面适配、置顶、声卡批量切换</div>
+              </div>
+
+              <div class="pop-pane hidden" data-pop-pane="ai">
+                <div class="pop-title">AI 服务（全系统共用）</div>
+                <div class="pop-tip" id="ai-key-state" style="margin-top:0">正在读取…</div>
+                <div class="pop-row">
+                  <label for="ai-provider">当前服务</label>
+                  <select id="ai-provider" title="文本任务默认用这家；GPT 网不好可切 DeepSeek">
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="qwen">千问</option>
+                    <option value="chatgpt">ChatGPT（识谱看图）</option>
+                  </select>
+                </div>
+                <div class="pop-row">
+                  <label for="ai-model">模型</label>
+                  <input type="text" id="ai-model" list="ai-model-list" spellcheck="false" placeholder="模型名" style="flex:1" />
+                  <datalist id="ai-model-list"></datalist>
+                </div>
+                <div class="pop-row">
+                  <label for="ai-key">API Key</label>
+                  <input type="password" id="ai-key" spellcheck="false" placeholder="只保存在本机" style="flex:1" autocomplete="off" />
+                </div>
+                <div class="pop-row">
+                  <button type="button" class="mini-btn primary" id="ai-key-save" style="flex:1">保存当前服务</button>
+                  <button type="button" class="mini-btn danger" id="ai-key-clear">清除 Key</button>
+                </div>
+                <div class="pop-tip" id="ai-hint">总结 / 找词 / 精修跟「当前服务」；歌谱看图识词需要 ChatGPT Key。</div>
+                <div class="pop-divider"></div>
+                <div class="pop-title">长文本地预处理（可选）</div>
+                <div class="pop-row">
+                  <label for="ai-local-mode">模式</label>
+                  <select id="ai-local-mode" style="flex:1">
+                    <option value="off">关闭</option>
+                    <option value="map">本地蒸馏分段 → 云端终稿</option>
+                    <option value="map_merge">本地分段+合并 → 云端终稿</option>
+                  </select>
+                </div>
+                <div class="pop-row">
+                  <input type="text" id="ai-local-url" spellcheck="false" placeholder="本地 API 如 http://127.0.0.1:1234/v1" style="flex:1" />
+                </div>
+                <div class="pop-row">
+                  <input type="text" id="ai-local-model" spellcheck="false" placeholder="本地模型名" style="flex:1" />
+                  <button type="button" class="mini-btn" id="ai-local-save">保存</button>
+                </div>
+                <div class="pop-tip">Key 只写入本机 ai.json，不进导出文件。各模块（转写、搜歌谱找词等）共用这里的配置。</div>
+              </div>
+
+              <div class="pop-pane hidden" data-pop-pane="audio">
+                <div class="pop-title">音频输出设备（声卡）</div>
+                <div class="pop-row">
+                  <select id="sel-audio-device" style="flex:1"></select>
+                  <button id="btn-refresh-devices" class="mini-btn">刷新</button>
+                </div>
+                <div class="pop-tip">切换声卡后立即生效，正在播放的音频会无缝续播</div>
+                <div class="pop-divider"></div>
+                <div class="pop-title">远程控制（手机）</div>
+                <div id="remote-box">
+                  <button id="btn-remote-toggle" class="btn primary full">启动远程控制</button>
+                  <div id="remote-info" class="hidden" style="margin-top:10px">
+                    <div class="pop-row" style="align-items:flex-start">
+                      <div id="remote-qr" style="flex-shrink:0;width:96px;height:96px"></div>
+                      <div style="flex:1;min-width:0">
+                        <div style="font-size:12px;color:var(--c-9a9aa6);margin-bottom:4px">手机浏览器打开（同一局域网）：</div>
+                        <div id="remote-addr" class="mono" style="font-size:13px;word-break:break-all;color:var(--c-ffffff)"></div>
+                        <div style="font-size:12px;color:var(--c-9a9aa6);margin-top:6px">配对码：<b id="remote-code" class="mono" style="font-size:16px;color:var(--c-ffffff)"></b> <span id="remote-client" class="hidden" style="color:#3dd55f">· 手机已连接</span></div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="pop-tip">首次启动会弹 Windows 防火墙授权，点「允许访问」；控制页可翻页、走台、翻歌词、黑屏</div>
+                </div>
+                <div class="pop-divider"></div>
+                <div class="pop-title">局域网双机联动（矩阵热备 / BMD 直播字幕）</div>
+                <div id="lan-sync-box">
+                  <div class="pop-row">
+                    <label for="lan-role">本机角色</label>
+                    <select id="lan-role" style="flex:1">
+                      <option value="off">关闭（单机独立运行）</option>
+                      <option value="master">主控机（发送给局域网另一台电脑）</option>
+                      <option value="slave">从机（接收主控翻页与内容同步）</option>
+                    </select>
+                  </div>
+                  <div id="lan-master-box" class="hidden" style="margin-top:8px">
+                    <div class="pop-row">
+                      <input type="text" id="lan-master-pin" maxlength="8" placeholder="可选配对码（留空免密）" style="flex:1" />
+                      <button type="button" id="btn-lan-master-toggle" class="mini-btn primary">开启主控服务</button>
+                    </div>
+                    <div id="lan-master-status" class="pop-tip" style="margin-top:4px">未开启</div>
+                    <div class="pop-row" style="margin-top:8px">
+                      <button type="button" id="btn-lan-push-pack" class="mini-btn" style="flex:1" disabled title="把当前整场节目单与全部素材通过局域网推送给从机，免 U 盘拷贝">📤 推送当前整场到从机（含素材）</button>
+                    </div>
+                  </div>
+                  <div id="lan-slave-box" class="hidden" style="margin-top:8px">
+                    <div class="pop-row">
+                      <button type="button" id="btn-lan-discover" class="mini-btn" style="flex:1">🔍 扫描局域网主控机</button>
+                    </div>
+                    <div id="lan-peer-list" class="lan-peer-list hidden"></div>
+                    <div class="pop-row" style="margin-top:6px">
+                      <input type="text" id="lan-slave-host" placeholder="主控 IP 如 192.168.1.10" style="flex:1.6" />
+                      <input type="number" id="lan-slave-port" value="19830" style="width:66px" title="端口" />
+                      <input type="text" id="lan-slave-pin" maxlength="8" placeholder="配对码" style="width:62px" />
+                    </div>
+                    <div class="pop-row" style="margin-top:6px">
+                      <label for="lan-slave-mode">跟随模式</label>
+                      <select id="lan-slave-mode" style="flex:1">
+                        <option value="chroma">🟢 直播绿幕字幕（接导播台 · 非字幕清字留绿幕）</option>
+                        <option value="mirror">🖥 主备镜像（接矩阵 · 全画面同步）</option>
+                      </select>
+                    </div>
+                    <div id="lan-chroma-tune" style="margin-top:6px">
+                      <div class="pop-row">
+                        <label for="lan-chroma-scale">字幕字号</label>
+                        <input type="range" id="lan-chroma-scale" min="0.6" max="1.6" step="0.05" value="1" style="flex:1" />
+                        <span id="lan-chroma-scale-val" class="mono" style="width:36px;text-align:right;font-size:11px">1.00</span>
+                      </div>
+                      <div class="pop-row" style="margin-top:4px">
+                        <label for="lan-chroma-bottom">距底高度</label>
+                        <input type="range" id="lan-chroma-bottom" min="0.5" max="24" step="0.5" value="4.5" style="flex:1" />
+                        <span id="lan-chroma-bottom-val" class="mono" style="width:36px;text-align:right;font-size:11px">4.5%</span>
+                      </div>
+                      <div class="pop-row" style="margin-top:4px;gap:4px" id="lan-chroma-colors">
+                        <span style="font-size:11px;color:var(--c-9a9aa6)">字幕色</span>
+                        <button type="button" class="mini-btn" data-lcolor="#ffffff">白</button>
+                        <button type="button" class="mini-btn" data-lcolor="#ffe45e">黄</button>
+                        <button type="button" class="mini-btn" data-lcolor="#ffd040">金</button>
+                        <button type="button" class="mini-btn" data-lcolor="#bce4ff">蓝</button>
+                        <span class="grow"></span>
+                        <button type="button" id="btn-lan-slave-clear-sub" class="mini-btn" title="间隙临时清空绿幕字幕，翻下一页自动恢复">🧹 清字幕</button>
+                      </div>
+                    </div>
+                    <div class="pop-row" style="margin-top:8px">
+                      <button type="button" id="btn-lan-slave-toggle" class="mini-btn primary" style="flex:1">连接主控</button>
+                      <button type="button" id="btn-lan-slave-pause" class="mini-btn hidden">暂停跟随</button>
+                    </div>
+                    <div class="pop-row" style="margin-top:6px">
+                      <button type="button" id="btn-lan-pull-pack" class="mini-btn" style="flex:1" title="从主控机一键拉取最新整场节目单与素材，不覆盖本机原有活动">📥 从主控机拉取整场内容</button>
+                    </div>
+                    <div id="lan-slave-status" class="pop-tip" style="margin-top:4px">未连接</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pop-pane hidden" data-pop-pane="storage">
+                <div class="pop-title">素材库与配置空间</div>
+                <div id="media-vault-box">
+                  <div id="media-vault-summary" class="pop-tip" style="margin-top:0">正在统计素材库空间…</div>
+                  <div class="pop-row" style="margin-top:8px">
+                    <button type="button" id="btn-media-stats" class="mini-btn">重新统计</button>
+                    <button type="button" id="btn-media-clean" class="mini-btn danger" style="flex:1">清理未引用副本</button>
+                  </div>
+                  <div class="pop-tip">按内容指纹自动去重；清理范围包含导入素材、诗歌包、曲库包及整场包中不再被引用的旧副本</div>
+                </div>
+                <div class="pop-divider"></div>
+                <div class="pop-title">在线更新（CNB Releases · 原地覆盖）</div>
+                <div id="updater-box">
+                  <div class="pop-row" style="justify-content:space-between;font-size:12px">
+                    <span class="muted">当前版本</span>
+                    <b id="upd-cur-ver" class="mono">v0.1.60</b>
+                  </div>
+                  <div class="pop-row" style="margin-top:6px">
+                    <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
+                  </div>
+                  <div class="pop-row" style="margin-top:6px">
+                    <input type="password" id="upd-gitee-token" style="flex:1" placeholder="私有仓库选填 CNB Token（公开仓库留空）" />
+                  </div>
+                  <label class="pop-check" style="margin-top:6px;display:flex;align-items:center;gap:6px;font-size:12px">
+                    <input type="checkbox" id="upd-auto-check" checked /> 启动时自动静默检查新版本
+                  </label>
+                  <div class="pop-row" style="margin-top:8px">
+                    <button type="button" id="btn-upd-save" class="mini-btn">保存配置</button>
+                    <button type="button" id="btn-upd-check" class="mini-btn primary" style="flex:1">立即检查更新</button>
+                  </div>
+                  <div id="upd-status" class="pop-tip" style="margin-top:6px">默认检查 cnb.cool/meilizhou/stagePlayer。发现新版本将原地覆盖替换当前程序并自动重启，不提示卸载，原目录 data 数据完整保留。</div>
+                </div>
+              </div>
+                </div>
+                <div class="pop-ver" id="app-version">StagePlayer</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
       <!-- 侧栏 -->
       <aside id="sidebar">
         <div class="side-head">
@@ -159,15 +430,16 @@
           <span class="side-actions">
             <button id="btn-import" class="mini-btn">导入</button>
             <button id="btn-clear" class="mini-btn">清空</button>
+            <button type="button" id="sidebar-toggle" class="side-toggle" title="收起左侧列表栏（Alt+S）">◂</button>
           </span>
         </div>
         <!-- 左栏：目录（媒体库）/ 演出列表 -->
         <div id="audio-list-wrap" class="file-list-wrap dir-wrap" style="display:none">
           <div id="audio-dirs" class="dir-list"></div>
           <div class="dir-foot">
-            <button type="button" class="mini-btn" id="audio-dir-add" title="新建目录">＋目录</button>
-            <button type="button" class="mini-btn" id="audio-dir-rename" title="重命名当前目录">改名</button>
-            <button type="button" class="mini-btn danger" id="audio-dir-del" title="删除当前目录">删</button>
+            <button type="button" class="mini-btn" id="audio-dir-add" title="新建目录（也可右键目录）">＋目录</button>
+            <button type="button" class="mini-btn" id="audio-dir-rename" title="重命名当前目录（也可右键 / 双击）">改名</button>
+            <button type="button" class="mini-btn danger" id="audio-dir-del" title="删除当前目录（也可右键）">删</button>
             <button type="button" class="mini-btn" id="audio-pack-export" title="把曲库与设置打成包，换电脑可导入">打包导出</button>
             <button type="button" class="mini-btn" id="audio-pack-import" title="导入 .spaudio 曲库包（含设置）">打包导入</button>
           </div>
@@ -175,9 +447,9 @@
         <div id="video-list-wrap" class="file-list-wrap dir-wrap" style="display:none">
           <div id="video-dirs" class="dir-list"></div>
           <div class="dir-foot">
-            <button type="button" class="mini-btn" id="video-dir-add">＋目录</button>
-            <button type="button" class="mini-btn" id="video-dir-rename">改名</button>
-            <button type="button" class="mini-btn danger" id="video-dir-del">删</button>
+            <button type="button" class="mini-btn" id="video-dir-add" title="新建目录（也可右键目录）">＋目录</button>
+            <button type="button" class="mini-btn" id="video-dir-rename" title="重命名（也可右键 / 双击）">改名</button>
+            <button type="button" class="mini-btn danger" id="video-dir-del" title="删除（也可右键）">删</button>
           </div>
         </div>
         <div id="ppt-docs-wrap" class="file-list-wrap dir-wrap" style="display:none">
@@ -185,9 +457,9 @@
           <div class="dir-docs-head">文稿列表 <span class="dir-docs-count" id="ppt-docs-count">0</span></div>
           <div id="ppt-docs" class="file-list dir-docs"></div>
           <div class="dir-foot">
-            <button type="button" class="mini-btn" id="ppt-dir-add">＋目录</button>
-            <button type="button" class="mini-btn" id="ppt-dir-rename">改名</button>
-            <button type="button" class="mini-btn danger" id="ppt-dir-del">删</button>
+            <button type="button" class="mini-btn" id="ppt-dir-add" title="新建目录（也可右键目录）">＋目录</button>
+            <button type="button" class="mini-btn" id="ppt-dir-rename" title="重命名（也可右键 / 双击）">改名</button>
+            <button type="button" class="mini-btn danger" id="ppt-dir-del" title="删除（也可右键）">删</button>
           </div>
         </div>
         <div id="pdf-docs-wrap" class="file-list-wrap dir-wrap" style="display:none">
@@ -195,16 +467,33 @@
           <div class="dir-docs-head">文档列表 <span class="dir-docs-count" id="pdf-docs-count">0</span></div>
           <div id="pdf-docs" class="file-list dir-docs"></div>
           <div class="dir-foot">
-            <button type="button" class="mini-btn" id="pdf-dir-add">＋目录</button>
-            <button type="button" class="mini-btn" id="pdf-dir-rename">改名</button>
-            <button type="button" class="mini-btn danger" id="pdf-dir-del">删</button>
+            <button type="button" class="mini-btn" id="pdf-dir-add" title="新建目录（也可右键目录）">＋目录</button>
+            <button type="button" class="mini-btn" id="pdf-dir-rename" title="重命名（也可右键 / 双击）">改名</button>
+            <button type="button" class="mini-btn danger" id="pdf-dir-del" title="删除（也可右键）">删</button>
           </div>
         </div>
         <div id="program-events-wrap" class="file-list-wrap" style="display:none"><div id="program-events" class="file-list"></div></div>
         <div id="lyrics-list-wrap" class="file-list-wrap lyrics-list-wrap" style="display:none">
           <div class="lyrics-list-head">
             <input type="search" id="lyrics-search" class="rename-input" placeholder="搜索歌名 / 歌词" />
+            <button type="button" class="mini-btn" id="lyrics-score" title="搜歌谱，按诗本版本 OCR 生成歌词">搜歌谱</button>
             <button type="button" class="mini-btn accent" id="lyrics-new" title="新建一首歌词">＋新歌</button>
+          </div>
+          <div class="lyrics-list-tools">
+            <button type="button" class="mini-btn" id="lyrics-expand-all" title="展开全部分类">全开</button>
+            <button type="button" class="mini-btn" id="lyrics-collapse-all" title="收起全部分类">全关</button>
+            <button type="button" class="mini-btn" id="lyrics-batch" title="批量选择 / 删除">批量</button>
+            <button type="button" class="mini-btn" id="lyrics-cat-edit" title="给当前选中的歌改分类">分类</button>
+            <button type="button" class="mini-btn" id="lyrics-export" title="导出：全部 / 按分类 / 已勾选">导出</button>
+            <button type="button" class="mini-btn" id="lyrics-import" title="导入歌词库 JSON">导入</button>
+            <button type="button" class="mini-btn accent" id="lyrics-import-ppt" title="歌词专用：把敬拜 PPT 拆成歌曲+经文（一份 PPT 一个分类）。要按页播原文稿请用左侧「PPT」模块">导入PPT</button>
+            <button type="button" class="mini-btn" id="lyrics-import-live-ppt" title="直播绿幕专用：识别直播 PPT 每页歌词与经文，自动去重并生成纯绿幕底部字幕输出">直播PPT</button>
+          </div>
+          <div id="lyrics-batch-bar" class="lyrics-batch-bar hidden">
+            <span id="lyrics-batch-count" class="lyrics-batch-count">点选左侧勾选</span>
+            <button type="button" class="mini-btn" id="lyrics-batch-all" title="全选当前列表">全选</button>
+            <button type="button" class="mini-btn" id="lyrics-batch-export" disabled title="导出已勾选">导出</button>
+            <button type="button" class="mini-btn danger" id="lyrics-batch-del" disabled title="批量删除（本地缓存仍可搜回）">删除</button>
           </div>
           <div id="lyrics-songs" class="file-list"></div>
         </div>
@@ -223,6 +512,7 @@
           <div id="tr-list" class="file-list"></div>
         </div>
       </aside>
+      <div class="split-handle" id="split-sidebar" title="拖动调整侧栏宽度（双击恢复默认）" aria-hidden="true"></div>
 
       <!-- 主区域 -->
       <section id="stage">
@@ -254,11 +544,13 @@
             <div class="lib-dock audio-pro" id="audio-dock">
               <div class="audio-dock-bar">
                 <button type="button" class="mini-btn" id="audio-extra-toggle" title="起播点 / 渐起 / 渐弱">本曲设置</button>
-                <button type="button" class="mini-btn is-on" id="audio-monitor-toggle" title="显示/隐藏波形与计时">监视器</button>
+                <button type="button" class="mini-btn is-on" id="audio-monitor-toggle" title="显示/隐藏波形与计时监视器">监视器</button>
+                <button type="button" class="mini-btn" id="audio-note-toggle" title="显示/隐藏本曲备注栏">备注</button>
                 <span class="audio-file" id="audio-title">未选择音频</span>
+                <span class="audio-mini-time mono" id="audio-mini-time">00:00 / 00:00</span>
                 <span class="audio-tech mono" id="audio-tech">总时长 --:--:-- · 采样率 --</span>
               </div>
-              <div class="media-note-bar audio-note-bar">
+              <div class="media-note-bar audio-note-bar" id="audio-note-bar">
                 <span class="cue-kicker">备注</span>
                 <input type="text" id="audio-note" class="media-note-input" maxlength="200"
                   placeholder="开播前提示，例如：等司仪介绍完再放…" />
@@ -344,11 +636,21 @@
                 </div>
               </div>
 
+              <div class="audio-top-seek" id="audio-top-seek" title="点击或拖动进度条快速跳转">
+                <div class="audio-top-seek-track">
+                  <div class="audio-top-seek-fill" id="audio-top-seek-fill"></div>
+                  <div class="audio-top-seek-thumb" id="audio-top-seek-thumb"></div>
+                </div>
+                <div class="audio-top-seek-tip hidden mono" id="audio-top-seek-tip">00:00</div>
+              </div>
+
               <div class="audio-controls">
                 <div class="audio-ctrl-row audio-ctrl-main">
                   <button class="ctrl-btn" id="audio-prev" title="上一首">⏮</button>
                   <button class="ctrl-btn big" id="audio-play" title="播放/暂停">▶</button>
                   <button class="ctrl-btn" id="audio-next" title="下一首">⏭</button>
+                  <button class="mini-btn" id="audio-fade-pause" title="2.5 秒柔和淡出并暂停（快捷键 Shift+Space）">淡出停</button>
+                  <button class="mini-btn" id="audio-duck" title="司仪/牧师讲话时平滑压低背景音乐到 22%（快捷键 Alt+D）">🎙 压低</button>
                   <span class="vol-wrap" title="软件推子 · 键盘 ↑/↓ 每次 5%，Shift+↑/↓ 每次 1%。若本曲设了预设音量，开播会自动切到该值">
                     <span class="vol-label">VOL</span>
                     <input type="range" id="audio-volume" min="0" max="1" step="0.01" value="0.9" />
@@ -366,6 +668,7 @@
                 <div class="audio-ctrl-row audio-ctrl-extra">
                   <button class="mini-btn" id="audio-push-card" title="推到扩展屏：有同名 .lrc/.txt 则滚歌词，否则标题卡">推送歌词/标题</button>
                   <button class="mini-btn hl" id="audio-karaoke" title="消除立体声中置人声（保留贝斯），导出 WAV 伴奏文件">消除人声导出</button>
+                  <button type="button" class="mini-btn" id="audio-bg-only" title="音频库音画分离（背景播）：只放背景音乐、绝不覆盖大屏画面，切到 PPT/歌词/PDF 等模块时右侧持续显示当前在播歌曲">🎵 音画分离</button>
                   <label class="check"><input type="checkbox" id="audio-auto-push" checked />自动推送</label>
                   <span class="grow"></span>
                   <span class="hint-inline">↑/↓ 调推子（Shift 微调）· 本曲音量在「本曲设置」</span>
@@ -400,7 +703,7 @@
               </div>
             </div>
             <div class="lib-dock video-dock">
-              <div class="media-note-bar video-note-bar">
+              <div class="media-note-bar video-note-bar hidden" id="video-note-bar">
                 <span class="cue-kicker">备注</span>
                 <input type="text" id="video-note" class="media-note-input" maxlength="200"
                   placeholder="开播前提示，例如：等祷告结束再推屏…" />
@@ -434,6 +737,8 @@
                   <div class="video-monitor-actions">
                     <button class="btn primary" id="video-push">推送到输出</button>
                     <button class="btn" id="video-stop">停止输出</button>
+                    <button class="btn" id="video-loop" title="切换当前视频单曲循环（同步大屏）">↻ 单曲循环</button>
+                    <button type="button" class="mini-btn" id="video-note-toggle" title="显示/隐藏本条视频备注栏">备注</button>
                     <span class="hint-inline">空格/G 播停 · ⇥ 推大屏 · GG 重头 · ↑↓音量</span>
                   </div>
                 </div>
@@ -442,32 +747,28 @@
           </div>
         </div>
 
-        <!-- PPT：中页列表 + 底部署控（缩略图不再铺满） -->
+        <!-- PPT：单行紧凑工具栏 + 缩略图网格 -->
         <div class="panel" data-module="ppt" id="panel-ppt">
           <div class="lib-layout slide-lib">
             <div class="lib-main">
-              <div class="lib-toolbar">
-                <div class="lib-title-wrap">
-                  <span class="lib-kicker">文稿 / 页面</span>
-                  <span class="lib-folder-title" id="ppt-folder-title">全部</span>
-                </div>
+              <div class="lib-toolbar slide-bar-unified">
+                <span class="lib-folder-title" id="ppt-folder-title">全部</span>
                 <select id="ppt-doc-select" class="lib-move" title="选择文稿"></select>
                 <button type="button" class="mini-btn" id="ppt-rename-doc" title="重命名当前文稿显示名">改名</button>
                 <select id="ppt-move-folder" class="lib-move" title="文稿移入目录">
                   <option value="">移入目录…</option>
                 </select>
-              </div>
-              <div class="panel-toolbar tight">
-                <button class="mini-btn" id="ppt-prev">◀ 上一页</button>
-                <button class="mini-btn" id="ppt-next">下一页 ▶</button>
+                <span class="toolbar-sep"></span>
+                <button class="mini-btn" id="ppt-prev" title="上一页">◀</button>
                 <span class="mono" id="ppt-info"></span>
+                <button class="mini-btn" id="ppt-next" title="下一页">▶</button>
+                <button type="button" class="mini-btn" id="ppt-edit-page" title="编辑当前页文字（不改原文件）">编辑本页</button>
                 <span class="grow"></span>
-                <label class="view-zoom-inline">
+                <label class="view-zoom-inline" title="缩略图大小">
                   <span class="pg-zoom-label">大小</span>
                   <input type="range" id="ppt-zoom" min="120" max="420" value="180" />
                   <span class="pg-zoom-val mono" id="ppt-zoom-val">180</span>
                 </label>
-                <span class="hint-inline">点击页面即输出</span>
               </div>
               <div id="ppt-grid" class="thumb-grid compact-grid">
                 <div class="empty-tip">导入 .pptx 后在此浏览页面</div>
@@ -476,32 +777,28 @@
           </div>
         </div>
 
-        <!-- PDF -->
+        <!-- PDF：单行紧凑工具栏 + 缩略图网格 -->
         <div class="panel" data-module="pdf" id="panel-pdf">
           <div class="lib-layout slide-lib">
             <div class="lib-main">
-              <div class="lib-toolbar">
-                <div class="lib-title-wrap">
-                  <span class="lib-kicker">文档 / 页面</span>
-                  <span class="lib-folder-title" id="pdf-folder-title">全部</span>
-                </div>
+              <div class="lib-toolbar slide-bar-unified">
+                <span class="lib-folder-title" id="pdf-folder-title">全部</span>
                 <select id="pdf-doc-select" class="lib-move" title="选择文档"></select>
                 <button type="button" class="mini-btn" id="pdf-rename-doc" title="重命名当前文档显示名">改名</button>
                 <select id="pdf-move-folder" class="lib-move" title="文档移入目录">
                   <option value="">移入目录…</option>
                 </select>
-              </div>
-              <div class="panel-toolbar tight">
-                <button class="mini-btn" id="pdf-prev">◀ 上一页</button>
-                <button class="mini-btn" id="pdf-next">下一页 ▶</button>
+                <span class="toolbar-sep"></span>
+                <button class="mini-btn" id="pdf-prev" title="上一页">◀</button>
                 <span class="mono" id="pdf-info"></span>
+                <button class="mini-btn" id="pdf-next" title="下一页">▶</button>
+                <button type="button" class="mini-btn" id="pdf-edit-page" title="编辑当前页文字（不改原文件）">编辑本页</button>
                 <span class="grow"></span>
-                <label class="view-zoom-inline">
+                <label class="view-zoom-inline" title="缩略图大小">
                   <span class="pg-zoom-label">大小</span>
                   <input type="range" id="pdf-zoom" min="120" max="420" value="180" />
                   <span class="pg-zoom-val mono" id="pdf-zoom-val">180</span>
                 </label>
-                <span class="hint-inline">点击页面即输出</span>
               </div>
               <div id="pdf-grid" class="thumb-grid compact-grid">
                 <div class="empty-tip">导入 PDF 后在此浏览页面</div>
@@ -521,11 +818,15 @@
                 </div>
                 <button type="button" class="mini-btn accent" id="lshow-push" title="把当前行投到大屏（Enter）">投屏</button>
                 <button type="button" class="mini-btn" id="lshow-auto" title="语音跟词：听主领干声自动换行并预计下一句（需 ASR 模型）">自动播放</button>
+                <button type="button" class="mini-btn" id="lshow-chroma-toggle" title="一键切换直播绿幕输出（纯绿幕 + 底部下三分之一大字字幕，供 OBS/vMix/导播台抠像叠加）">🟢 直播绿幕</button>
+                <button type="button" class="mini-btn" id="lshow-side-toggle" title="收起/展开右侧歌词编辑与背景显示设置（720p 小屏更宽敞）">收起设置</button>
                 <button type="button" class="mini-btn" id="lshow-to-program" title="加入当前节目单">加入节目单</button>
-                <button type="button" class="mini-btn danger" id="lshow-del">删除</button>
+                <button type="button" class="mini-btn" id="lshow-reedit" title="再次编辑：搜谱 / AI 找词 / 更新当前歌">再改</button>
+                <button type="button" class="mini-btn" id="lshow-cat" title="设置分类">分类</button>
+                <button type="button" class="mini-btn danger" id="lshow-del" title="从列表删除（AI 已做好的仍可在搜歌谱里找回）">删除</button>
               </div>
               <div class="lshow-secs" id="lshow-secs"></div>
-              <div class="lshow-keys hint-inline">↑↓ / 空格 换行 · C 副歌 · V 主歌 · Q 桥段 · P 预副歌 · E 尾声 · 1–9 第几段 · Home 回开头 · B 黑屏</div>
+              <div class="lshow-keys hint-inline">↑↓ / 空格 换行 · V 主歌 · C 副歌 · I 前奏 · N 间奏 · E 尾奏 · L 衔接 · Q 桥段 · 1–9 第几段 · Home 回开头 · B 黑屏</div>
               <div id="lshow-auto-bar" class="lshow-auto-bar hidden" aria-live="polite">
                 <div class="lshow-auto-hd">
                   <span class="lshow-auto-kicker">自动跟词</span>
@@ -554,18 +855,21 @@
             </div>
             <div class="lshow-side" id="lshow-editor">
               <div class="lshow-mini out-stage" id="lshow-mini"></div>
-              <details class="lshow-box" open>
+              <details class="lshow-box">
                 <summary>歌词</summary>
-                <textarea id="lshow-text" class="lshow-text" spellcheck="false" placeholder="粘贴歌词，用方括号标段落：
-[主歌1]
-奇异恩典 何等甘甜
-[副歌]
+                <textarea id="lshow-text" class="lshow-text" spellcheck="false" placeholder="粘贴歌词，用编曲标签标段落：
+[封面]
+歌名
+作词：
+原唱：
+[V]
+奇异恩典，何等甘甜，
+[C]
 ……
-[桥段]
-……
-也支持 Chorus: / V1 / 【副歌】；不标记时按空行分段，重复出现的段落自动认作副歌。按 Esc 退出编辑。"></textarea>
+[Intro] 前奏 · [Inter] 间奏 · [E] 尾奏 · [L] 衔接
+按 Esc 退出编辑。"></textarea>
               </details>
-              <details class="lshow-box" open>
+              <details class="lshow-box">
                 <summary>背景</summary>
                 <div class="lshow-form">
                   <label>类型
@@ -573,6 +877,7 @@
                       <option value="gradient">渐变</option>
                       <option value="image">图片</option>
                       <option value="video">视频（循环静音）</option>
+                      <option value="chroma">直播绿幕（下三分之一字幕）</option>
                     </select>
                   </label>
                   <div class="lshow-swatches" id="lshow-swatches"></div>
@@ -581,7 +886,7 @@
                     <button type="button" class="mini-btn" id="lshow-bg-random" title="随机生成一组渐变">随机配色</button>
                   </div>
                   <div class="lshow-row2">
-                    <button type="button" class="mini-btn" id="lshow-bg-pick">选择图片 / 视频</button>
+                    <button type="button" class="mini-btn" id="lshow-bg-pick" title="从素材库选择 / 导入 / AI 生成">选择图片 / 视频</button>
                     <button type="button" class="mini-btn" id="lshow-bg-from-img" title="按背景图片的主色生成渐变">从图片取色</button>
                   </div>
                   <span class="lshow-file mono" id="lshow-bg-file"></span>
@@ -619,9 +924,25 @@
                     </select>
                   </label>
                   <span class="lshow-font-tip hidden" id="lshow-font-tip">本机未安装「方正粗黑宋简体」，暂用微软雅黑显示。安装字体后重启软件即可生效</span>
-                  <label>字号 <input type="range" id="lshow-scale" min="0.6" max="1.6" step="0.05" value="1" /></label>
-                  <label class="lshow-check"><input type="checkbox" id="lshow-show-label" checked /> 显示段落名（主歌 / 副歌）</label>
-                  <label class="lshow-check"><input type="checkbox" id="lshow-show-title" /> 显示歌名</label>
+                  <label class="lshow-range"><span class="lshow-range-hd">字号</span><input type="range" id="lshow-scale" min="0.6" max="1.6" step="0.05" value="1" /></label>
+                  <label class="lshow-range"><span class="lshow-range-hd">字间距 <em class="mono" id="lshow-letter-val">0.00em</em></span><input type="range" id="lshow-letter" min="0" max="0.35" step="0.01" value="0" /></label>
+                  <label class="lshow-range"><span class="lshow-range-hd">行间距 <em class="mono" id="lshow-line-val">1.35</em></span><input type="range" id="lshow-line" min="1" max="2.2" step="0.05" value="1.35" /></label>
+                  <div class="lshow-checks">
+                    <label class="lshow-check"><input type="checkbox" id="lshow-show-label" checked /> 显示段落名</label>
+                    <label class="lshow-check"><input type="checkbox" id="lshow-show-title" /> 显示歌名</label>
+                  </div>
+                  <div class="lshow-color-row">
+                    <span class="lshow-color-lbl">字幕颜色</span>
+                    <div class="lshow-color-presets" id="lshow-text-presets">
+                      <button type="button" class="mini-btn" data-tcolor="#ffffff" title="纯白字幕">白</button>
+                      <button type="button" class="mini-btn" data-tcolor="#ffe45e" title="经典黄色字幕">黄</button>
+                      <button type="button" class="mini-btn" data-tcolor="#ffd040" title="暖金字幕">金</button>
+                      <button type="button" class="mini-btn" data-tcolor="#bce4ff" title="浅蓝字幕">蓝</button>
+                    </div>
+                    <input type="color" id="lshow-text-color" value="#ffffff" title="自定义字幕颜色" />
+                  </div>
+                  <label class="lshow-range"><span class="lshow-range-hd">绿幕距底 <em class="mono" id="lshow-chroma-bottom-val">4.5%</em></span><input type="range" id="lshow-chroma-bottom" min="0.5" max="24" step="0.5" value="4.5" /></label>
+                  <label class="lshow-check"><input type="checkbox" id="lshow-chroma-box" /> 绿幕显示半透明灰底框（关闭更利于抠像）</label>
                 </div>
               </details>
             </div>
@@ -644,44 +965,56 @@
               <button type="button" class="mini-btn" id="pg-audio-loop" title="列表策略（非卡片本曲循环）：列表循环 / 全局单曲 / 顺序停">列表循环</button>
             </div>
           </div>
-          <div class="panel-toolbar">
+          <div class="panel-toolbar pg-toolbar-clean">
             <button class="mini-btn primary" id="pg-add-mixed" title="一次多选，按文件顺序加入">＋混排导入</button>
+            <div class="pg-menu-wrap">
+              <button type="button" class="mini-btn pg-menu-trigger" data-pg-menu="add">＋添加节目 ▾</button>
+              <div class="pg-menu hidden" id="pg-menu-add">
+                <button type="button" class="pg-menu-item" id="pg-add-audio">♪ 添加音乐</button>
+                <button type="button" class="pg-menu-item" id="pg-add-video">▶ 添加视频</button>
+                <button type="button" class="pg-menu-item" id="pg-add-image">🖼 添加图片</button>
+                <button type="button" class="pg-menu-item" id="pg-add-ppt">P 添加 PPT</button>
+                <button type="button" class="pg-menu-item" id="pg-add-pdf">📄 添加 PDF</button>
+                <div class="pg-menu-sep"></div>
+                <button type="button" class="pg-menu-item" id="pg-add-blank" title="新建歌名片或歌词段空白页">＋ 空白页 / 歌名片</button>
+                <button type="button" class="pg-menu-item" id="pg-add-songset" title="歌名 + 歌词空行分段，一次生成多页">＋ 歌曲页组</button>
+              </div>
+            </div>
             <span class="toolbar-sep"></span>
-            <button class="mini-btn" id="pg-add-audio">＋音乐</button>
-            <button class="mini-btn" id="pg-add-image">＋图片</button>
-            <button class="mini-btn" id="pg-add-video">＋视频</button>
-            <button class="mini-btn" id="pg-add-ppt">＋PPT</button>
-            <button class="mini-btn" id="pg-add-pdf">＋PDF</button>
-            <button class="mini-btn" id="pg-add-blank" title="新建歌名片或歌词段空白页">＋空白页</button>
-            <button class="mini-btn" id="pg-add-songset" title="歌名 + 歌词空行分段，一次生成多页">＋歌曲页组</button>
-            <button class="mini-btn accent" id="pg-add-bible" title="查经：和合本快速定位并投屏">＋圣经</button>
-            <span class="toolbar-sep"></span>
-            <button class="mini-btn accent" id="pg-lobby-toggle" title="设置开场时间与扩展屏待机页">开场倒计时</button>
-            <button class="mini-btn" id="pg-lobby-push" title="把开场页推到扩展屏">推送到扩展屏</button>
+            <button type="button" class="mini-btn" id="pg-split-av" title="音画分离（背景音乐模式）：点音乐只在后台播放不抢大屏，上下/左右/回车专注翻 PPT/PDF/经文/歌词">🎵 音画分离</button>
             <span class="toolbar-sep"></span>
             <button type="button" class="mini-btn" id="pg-view-list" title="列表模式">列表</button>
             <button type="button" class="mini-btn" id="pg-view-grid" title="缩略图模式">缩略图</button>
-            <button type="button" class="mini-btn" id="pg-walk-clear" title="清除走台用时统计（走台时自动记录每条实际停留时长）">⏱清零</button>
-            <span class="toolbar-sep"></span>
             <button type="button" class="mini-btn" id="pg-select-mode" title="多选：点选 / Ctrl 点选 / Shift 连选，可批量移动或删除">多选</button>
             <button type="button" class="mini-btn hidden" id="pg-select-all" title="全选本场节目">全选</button>
             <button type="button" class="mini-btn hidden" id="pg-move-sel" title="把所选节目移到指定位置">移到…</button>
             <button type="button" class="mini-btn danger hidden" id="pg-del-sel" title="删除所选节目">删除所选</button>
-            <button type="button" class="mini-btn danger" id="pg-clear-items" title="清空本场全部节目（活动结束后用）">清空节目</button>
+            <span class="grow"></span>
+            <input type="search" id="pg-search" class="pg-search" placeholder="筛选节目 / 备注…" title="按节目名称、备注或类型快速过滤（不影响原序号）" />
             <label class="pg-insert-label" title="新导入的音乐/视频/PPT/PDF 插到哪里">
-              导入到
+              插入
               <select id="pg-insert-at">
                 <option value="end">末尾</option>
-                <option value="after">当前条后</option>
-                <option value="ask">每次询问</option>
+                <option value="after">当前后</option>
+                <option value="ask">询问</option>
               </select>
             </label>
-            <span class="grow"></span>
-            <button class="mini-btn" id="pg-new" title="新建一场演出">＋新演出</button>
-            <button class="mini-btn" id="pg-rename">重命名</button>
-            <button class="mini-btn" id="pg-delete">删除</button>
-            <button class="mini-btn" id="pg-export" title="把当前演出导出为 .json 文件（备份 / 换电脑）">导出</button>
-            <button class="mini-btn" id="pg-import" title="从 .json 节目单或 .pect 诗歌演示文件导入为一场新演出">导入</button>
+            <div class="pg-menu-wrap">
+              <button type="button" class="mini-btn pg-menu-trigger" data-pg-menu="manage">演出管理 ▾</button>
+              <div class="pg-menu pg-menu-right hidden" id="pg-menu-manage">
+                <button type="button" class="pg-menu-item" id="pg-new" title="新建一场演出">＋ 新建演出</button>
+                <button type="button" class="pg-menu-item" id="pg-rename">✎ 重命名本场</button>
+                <button type="button" class="pg-menu-item" id="pg-walk-clear" title="清除走台用时统计">⏱ 清零走台计时</button>
+                <button type="button" class="pg-menu-item" id="pg-preshow-check" title="一键检查本场缺失文件、扩展屏、声卡与存储空间">🩺 演前一键自检</button>
+                <div class="pg-menu-sep"></div>
+                <button type="button" class="pg-menu-item" id="pg-pack-export" title="把当前演出连同全部音视频/图片/PPT/PDF/背景打成 .spshow 整场包">📦 打包整场 (.spshow)</button>
+                <button type="button" class="pg-menu-item" id="pg-export" title="把当前演出导出为 .json 文件（轻量备份）">↗ 导出清单 (.json)</button>
+                <button type="button" class="pg-menu-item" id="pg-import" title="导入 .spshow 整场包、.json 节目单或 .pect 诗歌演示">↙ 导入演出 / 整场包</button>
+                <div class="pg-menu-sep"></div>
+                <button type="button" class="pg-menu-item is-danger" id="pg-clear-items" title="清空本场全部节目">🗑 清空本场节目</button>
+                <button type="button" class="pg-menu-item is-danger" id="pg-delete">✕ 删除本场演出</button>
+              </div>
+            </div>
           </div>
           <div class="panel-toolbar pg-sel-bar hidden" id="pg-sel-bar">
             <span id="pg-sel-count" class="hint-inline">已选 0 条</span>
@@ -776,7 +1109,15 @@
               </label>
               <label>从节 <input type="number" id="pg-bible-from" min="1" value="1" /></label>
               <label>到节 <input type="number" id="pg-bible-to" min="1" value="1" /></label>
-              <label>强调色 <input type="color" id="pg-bible-accent" value="#e8c56a" /></label>
+              <label>主题
+                <select id="pg-bible-theme">
+                  <option value="ink">墨夜</option>
+                  <option value="azure">霁青</option>
+                  <option value="pine">松墨</option>
+                  <option value="dusk">暮黛</option>
+                  <option value="paper">素宣</option>
+                </select>
+              </label>
               <label class="span2">关键字搜索
                 <span class="pg-lobby-bgimg-row">
                   <input type="text" id="pg-bible-kw" placeholder="例如：爱世人 · 十字架 · 信" />
@@ -989,48 +1330,18 @@
                   <button type="button" class="mini-btn" id="tr-sum-export" title="导出总结为 Markdown">导出</button>
                 </div>
                 <details class="tr-settings" id="tr-settings">
-                  <summary>AI 设置与提示词 <span class="tr-key-state" id="tr-key-state">未设置 Key</span></summary>
+                  <summary>AI 与提示词 <span class="tr-key-state" id="tr-key-state">未设置 Key</span></summary>
                   <div class="tr-settings-body">
                     <div class="tr-settings-row">
-                      <label class="tr-lbl" for="tr-provider">总结服务</label>
-                      <select id="tr-provider" title="选择用哪家大模型做总结">
+                      <label class="tr-lbl" for="tr-provider">本次总结用</label>
+                      <select id="tr-provider" title="跟系统 AI 配置同步；可临时切换">
                         <option value="deepseek">DeepSeek</option>
                         <option value="qwen">千问 Qwen</option>
-                        <option value="chatgpt">ChatGPT（sub.601730.xyz）</option>
+                        <option value="chatgpt">ChatGPT</option>
                       </select>
+                      <button type="button" class="mini-btn" id="tr-open-ai-settings" title="打开左侧设置 → AI">系统 AI 设置</button>
                     </div>
-                    <div class="tr-settings-row">
-                      <input type="password" id="tr-key" autocomplete="off" spellcheck="false" placeholder="DeepSeek API Key（sk-…），只保存在本机" />
-                      <input type="text" id="tr-model" list="tr-model-list" spellcheck="false" placeholder="模型" />
-                      <datalist id="tr-model-list">
-                        <option value="deepseek-chat"></option>
-                        <option value="deepseek-reasoner"></option>
-                      </datalist>
-                      <button type="button" class="mini-btn primary" id="tr-key-save">保存</button>
-                      <button type="button" class="mini-btn danger" id="tr-key-clear" title="从本机删除已保存的 Key">清除 Key</button>
-                    </div>
-                    <div class="tr-settings-row">
-                      <label class="tr-lbl" for="tr-local-mode">长文预处理</label>
-                      <select id="tr-local-mode" title="长文先本地蒸馏再云端终稿，可减少污染与费用；短文仍直接云端">
-                        <option value="off">关闭（全程云端）</option>
-                        <option value="map">本地蒸馏分段 → 云端终稿</option>
-                        <option value="map_merge">本地分段+合并 → 云端终稿</option>
-                      </select>
-                    </div>
-                    <div class="tr-settings-row" id="tr-local-cfg">
-                      <input type="text" id="tr-local-url" spellcheck="false" placeholder="本地地址 http://127.0.0.1:1234/v1" title="LM Studio Local Server（默认 1234）或 Ollama 11434" />
-                      <input type="text" id="tr-local-model" list="tr-local-model-list" spellcheck="false" placeholder="本地模型 qwen/qwen3.6-27b" />
-                      <datalist id="tr-local-model-list">
-                        <option value="qwen/qwen3.6-27b"></option>
-                        <option value="qwen2.5:7b"></option>
-                        <option value="qwen2.5:3b"></option>
-                        <option value="phi3:mini"></option>
-                      </datalist>
-                      <button type="button" class="mini-btn" id="tr-local-probe" title="检测本机 LM Studio / Ollama 是否可用">检测本地</button>
-                      <button type="button" class="mini-btn primary" id="tr-local-save">保存本地</button>
-                    </div>
-                    <div class="hint" id="tr-local-hint">已适配 LM Studio：先在 LM Studio 开启 Local Server（端口 1234）并加载模型。长文分段本地完成，终稿再交云端。</div>
-                    <div class="hint" id="tr-hint">Key 只写入本机配置文件，不进入节目单/导出文件。</div>
+                    <div class="hint" id="tr-hint">API Key / 模型请到「设置 → AI」统一配置；转写、找词、总结都共用。</div>
                     <div class="tr-prompt-compact">
                       <div class="tr-prompt-compact-head">
                         <span class="tr-lbl">当前模板预览</span>
@@ -1213,20 +1524,28 @@
       </section>
 
       <!-- 输出预览 -->
+      <div class="split-handle" id="split-preview" title="拖动调整右侧预览宽度（双击恢复默认）" aria-hidden="true"></div>
       <aside id="preview">
         <div class="preview-head">
-          <span class="preview-head-title">输出预览（实时）</span>
+          <span class="preview-head-title">输出预览</span>
+          <span id="onair-badge" class="onair-badge is-off" title="扩展屏实时状态">
+            <i class="onair-dot" aria-hidden="true"></i>
+            <span id="onair-text">未投屏</span>
+          </span>
+          <span class="spacer"></span>
+          <button type="button" class="mini-btn preview-kb-btn" id="btn-shortcuts" title="查看全部演出快捷键" aria-label="快捷键速查">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>
+          </button>
           <button type="button" class="preview-toggle" id="preview-toggle" title="收起右侧栏（腾出更多空间）">▸</button>
         </div>
-        <div id="preview-wrap"><div id="preview-stage"></div></div>
-        <div class="preview-tips">
-          <div>演出快捷键（主控操作）</div>
-          <div>Enter 下一条节目 · G 播放当前</div>
-          <div>F 全屏 · Esc 关闭输出 · B 黑屏</div>
-          <div>音频：←/→ 切歌 · A/D 预选 · Enter 播放</div>
-          <div>PPT/PDF：←/→ 翻页</div>
-          <div>空格 音乐暂停/播放</div>
+        <div id="preview-wrap">
+          <div id="preview-stage"></div>
+          <div id="preview-notice-bar" class="preview-notice-bar hidden"></div>
         </div>
+        <button type="button" id="preview-next" class="preview-next hidden" title="点击播放下一条节目（Enter）">
+          <span class="preview-next-tag">NEXT</span>
+          <span id="preview-next-text" class="preview-next-text"></span>
+        </button>
         <section class="stage-notes" id="stage-notes" aria-label="演出备忘">
           <div class="stage-notes-head">
             <span>演出备忘</span>
@@ -1234,17 +1553,300 @@
           </div>
           <div class="stage-note-list" id="stage-note-list"></div>
         </section>
+        <!-- 音画分离模式专属：当前节目单全部背景音乐集中控台（替换备注区） -->
+        <section class="bg-audio-dock hidden" id="bg-audio-dock" aria-label="背景音乐控台">
+          <div class="bg-audio-dock-hd">
+            <span class="bg-audio-dock-title" title="支持直接拖拽排序 · 快捷键 [ 上首 / ] 下首 / \ 播停">🎵 背景音乐 <em id="bg-audio-count" class="mono">0</em></span>
+            <button type="button" class="mini-btn" id="bg-audio-add" title="向当前节目单添加背景音乐">＋ 加音乐</button>
+          </div>
+          <div class="bg-audio-now" id="bg-audio-now">
+            <span class="bg-audio-now-dot" id="bg-audio-now-dot"></span>
+            <span class="bg-audio-now-name" id="bg-audio-now-name">暂无播放中的背景音乐</span>
+            <span class="bg-audio-now-src hidden" id="bg-audio-now-src"></span>
+          </div>
+          <div class="bg-audio-dock-tip">拖拽可调序 · <kbd>[</kbd> 上首 <kbd>]</kbd> 下首 <kbd>\</kbd> 播停</div>
+          <div class="bg-audio-dock-ctrl">
+            <button type="button" class="mini-btn" id="bg-audio-prev" title="上一首">⏮</button>
+            <button type="button" class="mini-btn primary" id="bg-audio-toggle" title="播放/暂停">▶</button>
+            <button type="button" class="mini-btn" id="bg-audio-next" title="下一首">⏭</button>
+            <button type="button" class="mini-btn" id="bg-audio-mode" title="播完策略：播完停 / 单曲循环 / 顺播下首">播完停</button>
+            <button type="button" class="mini-btn" id="bg-audio-fade" title="2.5 秒柔和淡出停（Shift+Space）">淡出</button>
+            <button type="button" class="mini-btn" id="bg-audio-duck" title="讲话时平滑压低背景音乐到 22%（Alt+D）">🎙 压低</button>
+            <button type="button" class="mini-btn danger" id="bg-audio-stop" title="停止背景音乐">停</button>
+          </div>
+          <div class="bg-audio-dock-prog">
+            <span id="bg-audio-pos" class="mono">0:00</span>
+            <input type="range" id="bg-audio-seek" min="0" max="1000" value="0" step="1" title="拖动背景音乐进度" />
+            <span id="bg-audio-dur" class="mono">0:00</span>
+          </div>
+          <div class="bg-audio-list" id="bg-audio-list"></div>
+        </section>
       </aside>
     </main>
 
-    <!-- 背景音乐叠播时漂浮条：随时暂停/关闭，不打断当前画面 -->
+    <!-- 全局圣经快插（任意模块可用） -->
+    <div id="bible-quick-modal" class="sp-modal-mask hidden" role="dialog" aria-modal="true" aria-label="插入经文">
+      <div class="sp-modal-card bible-quick-card is-simple">
+        <header class="bible-quick-top">
+          <div class="sp-modal-title">插入圣经经文</div>
+          <button type="button" class="bible-quick-x" id="bible-quick-close" aria-label="关闭">×</button>
+        </header>
+
+        <div class="bible-quick-toolbar">
+          <input type="text" class="sp-modal-input" id="bible-quick-input" placeholder="例：诗篇 30:4-6　约3:16" autocomplete="off" spellcheck="false" />
+          <button type="button" class="mini-btn" id="bible-quick-pick-toggle" title="展开新约/旧约 · 章 · 节（默认收起）">选书卷</button>
+        </div>
+
+        <div class="bible-quick-themes" id="bible-quick-themes" aria-label="投屏主题">
+          <span class="bible-quick-themes-label">主题</span>
+          <div class="bible-theme-chips" id="bible-quick-theme-chips"></div>
+        </div>
+
+        <div class="bible-quick-pages" id="bible-quick-pages" aria-label="生成页数">
+          <span class="bible-quick-pages-label">生成页数</span>
+          <div class="bible-quick-page-chips" id="bible-quick-page-chips"></div>
+          <span class="bible-quick-pages-tip muted" id="bible-quick-status">输入引用后回车投屏</span>
+        </div>
+
+        <section class="bible-pick hidden" id="bible-pick-panel" aria-label="点选经文">
+          <div class="bible-pick-col bible-pick-books">
+            <div class="bible-pick-head">
+              <div class="bible-pick-tabs" id="bible-pick-testament" role="tablist">
+                <button type="button" class="bible-pick-tab active" data-t="all">全部</button>
+                <button type="button" class="bible-pick-tab" data-t="ot">旧约</button>
+                <button type="button" class="bible-pick-tab" data-t="nt">新约</button>
+              </div>
+            </div>
+            <div class="bible-pick-grid books" id="bible-pick-books"></div>
+          </div>
+          <div class="bible-pick-col">
+            <div class="bible-pick-head"><span>章</span><em id="bible-pick-book-name"></em></div>
+            <div class="bible-pick-grid nums" id="bible-pick-chapters"></div>
+          </div>
+          <div class="bible-pick-col bible-pick-verses">
+            <div class="bible-pick-head"><span>节</span><em>先点起始，再点结束</em></div>
+            <div class="bible-pick-grid nums" id="bible-pick-verse-nums"></div>
+            <div class="bible-pick-range" id="bible-pick-range-label">未选节</div>
+          </div>
+        </section>
+
+        <section class="bible-quick-preview-wrap" aria-label="投屏预览">
+          <div class="bible-quick-preview-label">预览</div>
+          <pre class="bible-quick-preview" id="bible-quick-preview"></pre>
+        </section>
+
+        <div class="sp-modal-actions bible-quick-actions">
+          <button type="button" class="btn" id="bible-quick-cancel">取消</button>
+          <button type="button" class="btn" id="bible-quick-add-lyrics" title="Alt+Enter · 有当前歌：插到当前段后；无当前歌：新建到「圣经」分类">插入歌词 <kbd>Alt+↵</kbd></button>
+          <button type="button" class="btn" id="bible-quick-add" title="Ctrl+Enter · 静默插到当前节目后面，不打断当前大屏播放">加入节目单 <kbd>Ctrl+↵</kbd></button>
+          <button type="button" class="btn primary" id="bible-quick-project" title="Enter · 立即投屏，不改动节目单">立即投屏 <kbd>↵</kbd></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 大屏临时通知条弹窗（挪车 / 静音提醒） -->
+    <div id="notice-modal" class="sp-modal-mask hidden" role="dialog" aria-modal="true" aria-label="大屏临时通知条">
+      <div class="sp-modal-card" style="width:min(480px,92vw)">
+        <div class="sp-modal-title">📢 大屏临时通知条</div>
+        <div class="pop-tip" style="margin:0 0 10px">浮于大屏最底部，绝不打断正在播放的 PPT、视频或歌词</div>
+        <input type="text" id="notice-text" class="rename-input" style="width:100%;height:36px;font-size:14px" maxlength="120" placeholder="例如：请浙A·88888 车主尽快挪车 / 请将手机调至静音" />
+        <div class="cue-chip-row" style="margin-top:8px">
+          <button type="button" class="mini-btn" data-notice-preset="请将手机调至静音或震动模式，感谢配合">手机静音</button>
+          <button type="button" class="mini-btn" data-notice-preset="聚会即将开始，请弟兄姊妹尽快入座预备心">即将开始</button>
+          <button type="button" class="mini-btn" data-notice-preset="请车牌号【   】的车主尽快到停车场挪车">挪车模板</button>
+        </div>
+        <div class="pop-row" style="margin-top:8px">
+          <label for="notice-duration">显示时长</label>
+          <select id="notice-duration" style="flex:1">
+            <option value="15">15 秒后自动关闭</option>
+            <option value="30" selected>30 秒后自动关闭</option>
+            <option value="60">60 秒后自动关闭</option>
+            <option value="0">一直显示（手动关闭）</option>
+          </select>
+          <label class="check"><input type="checkbox" id="notice-scroll" checked /> 横向滚动</label>
+        </div>
+        <div class="sp-modal-actions" style="margin-top:14px">
+          <button type="button" class="btn danger" id="notice-stop" disabled>关闭通知条</button>
+          <span class="grow"></span>
+          <button type="button" class="btn" id="notice-close">取消</button>
+          <button type="button" class="btn primary" id="notice-send">推送到大屏</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 聚会倒计时设置与大屏投放弹窗 -->
+    <div id="countdown-modal" class="sp-modal-mask hidden" role="dialog" aria-modal="true" aria-label="聚会倒计时设置">
+      <div class="sp-modal-card cd-modal-card">
+        <div class="cd-modal-head">
+          <div class="sp-modal-title" style="margin:0">⏱ 聚会倒计时</div>
+          <label class="check" style="font-size:12px;color:var(--c-9a9aa2)" title="在软件顶栏同时显示正计时与倒计时控制条">
+            <input type="checkbox" id="cd-show-topbar-bar" /> 显示顶栏计时条
+          </label>
+          <button type="button" class="mini-btn" id="cd-modal-x" title="关闭">✕</button>
+        </div>
+
+        <div class="cd-modal-body">
+          <!-- 左：实时 16:9 效果预览 + 快捷控制 + 背景主题 -->
+          <div class="cd-modal-left">
+            <div id="cd-live-preview" class="cd-live-preview"></div>
+            <div class="cd-preview-meta">
+              <span id="cd-status-text" class="cd-status-text">未启动</span>
+              <span class="grow"></span>
+              <button type="button" class="mini-btn" id="cd-modal-pause" disabled>暂停</button>
+              <button type="button" class="mini-btn" id="cd-modal-reset">重置</button>
+            </div>
+            <div class="cd-sec" style="margin-top:4px">
+              <div class="cd-sec-label">背景主题与自定义图片</div>
+              <div id="cd-theme-grid" class="cd-theme-grid"></div>
+              <div class="pop-row" style="margin-top:4px;gap:6px">
+                <button type="button" class="mini-btn" id="cd-pick-bg">选择自定义背景图…</button>
+                <button type="button" class="mini-btn hidden" id="cd-clear-bg">恢复主题背景</button>
+                <span id="cd-bg-name" style="font-size:11px;color:var(--c-8a8a92);overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+              </div>
+            </div>
+            <div class="pop-tip" style="margin:2px 0 0">投屏后顶部「倒计时」同步走秒；点击任意 PPT / 歌词 / 视频直接换页</div>
+          </div>
+
+          <!-- 右：计时模式、文案、样式模板、字体与动画 -->
+          <div class="cd-modal-right">
+            <div class="cd-sec">
+              <div class="cd-sec-label">计时方式</div>
+              <div class="cd-mode-tabs">
+                <button type="button" class="mini-btn active" id="cd-mode-duration" data-cd-mode="duration">固定时长</button>
+                <button type="button" class="mini-btn" id="cd-mode-target" data-cd-mode="target">离固定时间还有多久</button>
+              </div>
+              <div id="cd-panel-duration" class="cd-mode-panel">
+                <div class="cue-chip-row">
+                  <button type="button" class="mini-btn" data-cd-min="3">3分</button>
+                  <button type="button" class="mini-btn" data-cd-min="5">5分</button>
+                  <button type="button" class="mini-btn" data-cd-min="10">10分</button>
+                  <button type="button" class="mini-btn" data-cd-min="15">15分</button>
+                  <button type="button" class="mini-btn" data-cd-min="20">20分</button>
+                  <button type="button" class="mini-btn" data-cd-min="30">30分</button>
+                </div>
+                <div class="pop-row" style="margin-top:6px">
+                  <label for="cd-modal-minutes">自定义分钟</label>
+                  <input type="number" id="cd-modal-minutes" min="1" max="600" value="10" class="cd-input" style="width:76px" />
+                  <span style="font-size:12px;color:var(--c-8a8a92)">分钟</span>
+                </div>
+              </div>
+              <div id="cd-panel-target" class="cd-mode-panel hidden">
+                <div class="pop-row">
+                  <label for="cd-target-time">目标时刻</label>
+                  <input type="time" id="cd-target-time" value="09:00" class="cd-input" style="width:118px" />
+                  <span id="cd-target-hint" style="font-size:12px;color:var(--c-7ea6ff)"></span>
+                </div>
+                <div class="cue-chip-row" style="margin-top:6px">
+                  <button type="button" class="mini-btn" data-cd-time="08:30">08:30</button>
+                  <button type="button" class="mini-btn" data-cd-time="09:00">09:00</button>
+                  <button type="button" class="mini-btn" data-cd-time="09:30">09:30</button>
+                  <button type="button" class="mini-btn" data-cd-time="14:00">14:00</button>
+                  <button type="button" class="mini-btn" data-cd-time="19:00">19:00</button>
+                  <button type="button" class="mini-btn" data-cd-time="19:30">19:30</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="cd-sec">
+              <div class="cd-sec-label">大屏提示内容</div>
+              <textarea id="cd-title-input" class="cd-textarea" rows="2" maxlength="120" placeholder="例如：请将手机关闭或调至振动 安静默祷，离开始还有"></textarea>
+              <div class="cue-chip-row" style="margin-top:4px">
+                <button type="button" class="mini-btn" data-cd-title="请将手机关闭或调至振动 安静默祷，离开始还有">安静默祷</button>
+                <button type="button" class="mini-btn" data-cd-title="主日敬拜即将开始，请预备心安静等候">主日敬拜</button>
+                <button type="button" class="mini-btn" data-cd-title="聚会即将开始，请弟兄姊妹尽快入座">入座预备</button>
+                <button type="button" class="mini-btn" data-cd-title="祷告会即将开始，请将手机调至静音">祷告会</button>
+              </div>
+              <div class="pop-row" style="margin-top:5px;gap:6px">
+                <input type="text" id="cd-sub-input" class="cd-input" style="flex:1" maxlength="80" placeholder="底部补充说明（可选，如教会名称）" />
+                <input type="text" id="cd-end-input" class="cd-input" style="width:140px" maxlength="40" placeholder="归零后文案（可选）" />
+              </div>
+            </div>
+
+            <div class="cd-sec">
+              <div class="cd-sec-label">倒计时样式模板与字体</div>
+              <div id="cd-style-grid" class="cue-chip-row"></div>
+              <div class="pop-row" style="margin-top:5px;gap:8px">
+                <label for="cd-font-sel" style="font-size:12px">字体风格</label>
+                <select id="cd-font-sel" style="flex:1"></select>
+              </div>
+            </div>
+
+            <div class="cd-sec">
+              <div class="cd-sec-label">动画效果</div>
+              <div class="pop-row" style="gap:8px">
+                <label for="cd-bg-anim" style="font-size:12px">背景动画</label>
+                <select id="cd-bg-anim" style="flex:1">
+                  <option value="waves">流动光波（推荐）</option>
+                  <option value="particles">金色微尘粒子</option>
+                  <option value="aurora">呼吸极光星点</option>
+                  <option value="none">静态无动画（低配节能）</option>
+                </select>
+                <label for="cd-digit-anim" style="font-size:12px">数字动画</label>
+                <select id="cd-digit-anim" style="flex:1">
+                  <option value="pulse">柔和呼吸脉冲</option>
+                  <option value="flip">翻页淡入跳动</option>
+                  <option value="none">稳定静止</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sp-modal-actions" style="margin-top:12px">
+          <button type="button" class="btn" id="cd-modal-only-start" title="只在顶部同步倒计时，不切大屏画面">仅顶部倒计时</button>
+          <span class="grow"></span>
+          <button type="button" class="btn" id="cd-modal-close">关闭</button>
+          <button type="button" class="btn primary" id="cd-modal-go">开启并投屏倒计时</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 快捷键速查弹窗 -->
+    <div id="shortcuts-modal" class="sp-modal-mask hidden" role="dialog" aria-modal="true" aria-label="演出快捷键速查">
+      <div class="sp-modal-card sp-kb-card">
+        <div class="sp-modal-title">⌨ 演出快捷键速查</div>
+        <div class="sp-kb-grid">
+          <div class="sp-kb-group">
+            <div class="sp-kb-head">节目单与大屏</div>
+            <div class="sp-kb-row"><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span><span>下一条 / 上一条节目</span></div>
+            <div class="sp-kb-row"><span><kbd>G</kbd> / 双击 <kbd>G</kbd></span><span>播放当前 / 从头重播</span></div>
+            <div class="sp-kb-row"><span><kbd>F</kbd> / <kbd>Shift</kbd>+<kbd>F</kbd></span><span>全屏输出 / 冻结画面</span></div>
+            <div class="sp-kb-row"><span><kbd>B</kbd></span><span>黑屏 / 恢复画面</span></div>
+            <div class="sp-kb-row"><span><kbd>Ctrl</kbd>+<kbd>J</kbd></span><span>任意模块插入经文</span></div>
+            <div class="sp-kb-row"><span><kbd>Alt</kbd>+<kbd>1</kbd>~<kbd>6</kbd></span><span>快切 6 个主演播模块</span></div>
+            <div class="sp-kb-row"><span><kbd>Alt</kbd>+<kbd>N</kbd>/<kbd>S</kbd>/<kbd>P</kbd>/<kbd>T</kbd></span><span>折叠导航 / 侧栏 / 预览 / 计时</span></div>
+            <div class="sp-kb-row"><span><kbd>Alt</kbd>+<kbd>K</kbd></span><span>直播绿幕间隙清字 / 恢复</span></div>
+            <div class="sp-kb-row"><span><kbd>Esc</kbd> / <kbd>X</kbd></span><span>分层收起 / 关大屏确认</span></div>
+          </div>
+          <div class="sp-kb-group">
+            <div class="sp-kb-head">音视频、歌词与安全</div>
+            <div class="sp-kb-row"><span><kbd>Space</kbd> / <kbd>Shift</kbd>+<kbd>Space</kbd></span><span>暂停继续 / 2.5s 淡出停</span></div>
+            <div class="sp-kb-row"><span><kbd>[</kbd> <kbd>]</kbd> / <kbd>\</kbd></span><span>全局秒切上/下首音乐 · 播停</span></div>
+            <div class="sp-kb-row"><span><kbd>←</kbd> <kbd>→</kbd> / <kbd>PgUp</kbd> <kbd>PgDn</kbd></span><span>切歌 / PPT·PDF·经文翻页</span></div>
+            <div class="sp-kb-row"><span><kbd>↑</kbd> <kbd>↓</kbd>（<kbd>Shift</kbd> 微调）</span><span>音量增减 / 歌词换行</span></div>
+            <div class="sp-kb-row"><span><kbd>V</kbd> <kbd>C</kbd> <kbd>Q</kbd> / <kbd>1</kbd>~<kbd>9</kbd> / <kbd>Home</kbd></span><span>歌词主歌/副歌/桥段跳转</span></div>
+            <div class="sp-kb-row"><span><kbd>A</kbd> / <kbd>D</kbd></span><span>音频预选上一首 / 下一首</span></div>
+            <div class="sp-kb-row"><span><kbd>Ctrl</kbd>+<kbd>L</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd></span><span>现场防误触锁 / 撤销删除</span></div>
+          </div>
+        </div>
+        <div class="sp-modal-actions">
+          <button type="button" class="btn primary" id="shortcuts-close">知道了</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 背景音乐叠播时漂浮条：随时切歌/淡出/改播完策略，不打断当前画面 -->
     <div id="audio-float" class="audio-float hidden" aria-live="polite">
       <span class="audio-float-icon" aria-hidden="true">♪</span>
       <div class="audio-float-meta">
         <div class="audio-float-title" id="audio-float-title">音乐播放中</div>
         <div class="audio-float-sub" id="audio-float-sub">00:00 / 00:00</div>
       </div>
+      <button type="button" class="mini-btn" id="audio-float-prev" title="上一首背景音乐">⏮</button>
       <button type="button" class="mini-btn" id="audio-float-toggle" title="暂停/继续">⏸</button>
+      <button type="button" class="mini-btn" id="audio-float-next" title="下一首背景音乐">⏭</button>
+      <button type="button" class="mini-btn" id="audio-float-mode" title="切换节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目">播完停</button>
+      <button type="button" class="mini-btn" id="audio-float-fade" title="2.5 秒柔和淡出并暂停（Shift+Space）">淡出停</button>
       <button type="button" class="mini-btn danger" id="audio-float-stop" title="停止背景音乐">关闭</button>
     </div>
 
@@ -1255,7 +1857,10 @@
           <span class="stem-progress-kicker" id="stem-progress-phase">AI 伴奏</span>
           <span class="stem-progress-title" id="stem-progress-title">准备中</span>
         </div>
-        <button type="button" class="stem-progress-close" id="stem-progress-hide" title="收起（任务继续）">收起</button>
+        <div class="stem-progress-actions">
+          <button type="button" class="stem-progress-cancel" id="stem-progress-cancel" title="取消当前下载/分离任务">取消</button>
+          <button type="button" class="stem-progress-close" id="stem-progress-hide" title="收起（任务继续）">收起</button>
+        </div>
       </div>
       <div class="stem-progress-song mono" id="stem-progress-song">—</div>
       <div class="stem-progress-track" aria-hidden="true">
@@ -1303,21 +1908,34 @@
       if (swStart && swEl && !swStart.dataset.fallbackBound) {
         swStart.dataset.fallbackBound = '1';
         var running = false, base = 0, t0 = 0, timer = null;
+        window.__spTakeFallbackStopwatch = function () {
+          clearInterval(timer);
+          timer = null;
+          var snap = { running: running, base: running ? (base + performance.now() - t0) : base };
+          running = false;
+          base = 0;
+          return snap;
+        };
         swStart.addEventListener('click', function (ev) {
-          // 主模块就绪后由 timers.js 接管（两个监听在同元素上都会触发）：
-          // 这里只负责启动等待期的兜底，就绪后直接让位，避免双计时器
+          // 主模块就绪后由 timers.js 接管；这里只负责启动等待期的兜底
           if (window.__spMainReady) return;
           ev.preventDefault();
           ev.stopPropagation();
           if (running) {
             base += performance.now() - t0;
             clearInterval(timer);
+            timer = null;
             running = false;
             swStart.textContent = '开始';
             swStart.classList.remove('active');
           } else {
             t0 = performance.now();
             timer = setInterval(function () {
+              if (window.__spMainReady) {
+                clearInterval(timer);
+                timer = null;
+                return;
+              }
               swEl.textContent = fmt((base + performance.now() - t0) / 1000);
             }, 100);
             running = true;
@@ -1331,6 +1949,7 @@
             ev.preventDefault();
             ev.stopPropagation();
             clearInterval(timer);
+            timer = null;
             running = false;
             base = 0;
             swStart.textContent = '开始';

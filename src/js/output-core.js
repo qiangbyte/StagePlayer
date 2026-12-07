@@ -4,7 +4,9 @@ import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import { convertFileSrc, fmtTimeLong } from './util.js';
 import { renderBlankInto } from './blank-page.js';
 import { renderBibleInto, updateBibleDom } from './bible-page.js';
-import { renderLyricShowInto, updateLyricShowInPlace } from './lyrics-show-render.js';
+import { renderLyricShowInto, updateLyricShowInPlace, rebuildLyricShowKeepChroma } from './lyrics-show-render.js';
+import { renderCountdownInto, updateCountdownInPlace, stopCountdownEffect } from './countdown-render.js';
+import { mountTextOverlay } from './page-overrides.js';
 
 export const OUTPUT_EVENT = 'output:set';
 export const VIDEO_CTRL_EVENT = 'output:video';
@@ -12,28 +14,61 @@ export const VIDEO_CTRL_EVENT = 'output:video';
 export const VIDEO_TIME_EVENT = 'output:video-time';
 
 let activeVideo = null;
-let lobbyTimer = null;
+let videoSwitchSeq = 0;
 
-function stopLobbyTimer() {
-  if (lobbyTimer) {
-    clearInterval(lobbyTimer);
-    lobbyTimer = null;
-  }
+function syncPageOverlay(holder, payload) {
+  if (!holder) return;
+  holder.querySelectorAll(':scope > .page-text-overlay').forEach((n) => n.remove());
+  if (payload?.overlay?.text) mountTextOverlay(holder, payload.overlay);
 }
 
-export function stopActiveVideo() {
-  stopLobbyTimer();
-  if (activeVideo) {
-    try { activeVideo.pause(); } catch { /* ignore */ }
-    activeVideo.removeAttribute('src');
-    try { activeVideo.load(); } catch { /* ignore */ }
-    activeVideo.remove();
+function unloadVideoEl(v) {
+  if (!v) return;
+  try { v.pause(); } catch { /* ignore */ }
+  v.removeAttribute('src');
+  try { v.load(); } catch { /* ignore */ }
+  v.remove();
+}
+
+function stopLobbyTimer(stage = null) {
+  if (stage?._lobbyTimer) {
+    clearInterval(stage._lobbyTimer);
+    stage._lobbyTimer = null;
+  }
+  stopCountdownEffect(stage);
+}
+
+export function stopActiveVideo(stage = null) {
+  stopLobbyTimer(stage);
+  videoSwitchSeq += 1;
+  const host = stage || activeVideo?.parentElement;
+  if (host) {
+    host.querySelectorAll('video.out-fit').forEach((v) => unloadVideoEl(v));
+  }
+  if (activeVideo && (!stage || stage.contains(activeVideo) || !activeVideo.isConnected)) {
+    unloadVideoEl(activeVideo);
     activeVideo = null;
   }
 }
 
 function setKind(stage, kind) {
   stage.dataset.outKind = kind || 'clear';
+}
+
+/** 切屏淡入转场（遵循设置：fast=200ms / smooth=420ms / none=关闭；低配模式自动直切） */
+function triggerStageFade(stage) {
+  if (!stage || stage.dataset.outTrans === 'none' || document.documentElement.hasAttribute('data-low-spec')) return;
+  stage.classList.remove('is-fading');
+  // 触发重排以重放淡入动画
+  void stage.offsetWidth;
+  stage.classList.add('is-fading');
+}
+
+/** 应用切屏转场模式 */
+export function applyTransitionMode(stage, mode) {
+  if (!stage) return;
+  const m = mode === 'none' || mode === 'smooth' ? mode : 'fast';
+  stage.dataset.outTrans = m;
 }
 
 /** 空白页：同类型就地改文案/背景，避免整树闪烁 */
@@ -117,9 +152,9 @@ function updateLobbyInPlace(stage, payload) {
   wrap.dataset.startAt = String(startAt);
 
   // startAt 未变则复用已有 timer，避免反复拆建
-  if (prevAt === startAt && lobbyTimer) return true;
+  if (prevAt === startAt && stage._lobbyTimer) return true;
 
-  stopLobbyTimer();
+  stopLobbyTimer(stage);
   const digits = wrap.querySelector('.out-lobby-digits');
   const status = wrap.querySelector('.out-lobby-status');
   if (!digits || !status) return false;
@@ -135,7 +170,7 @@ function updateLobbyInPlace(stage, payload) {
       : (wrap.dataset.countingText || '距离开始还有');
   };
   tick();
-  lobbyTimer = setInterval(tick, 250);
+  stage._lobbyTimer = setInterval(tick, 250);
   return true;
 }
 
@@ -218,7 +253,7 @@ export function renderOutput(stage, payload, opts = {}) {
   if (kind === 'ppt' && prev === 'ppt') {
     const canvas = stage.querySelector('.slide-canvas');
     if (canvas) {
-      stopLobbyTimer();
+      stopLobbyTimer(stage);
       renderSlide(canvas, payload.slide || {});
       stage.classList.add('out-stage');
       stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
@@ -227,11 +262,16 @@ export function renderOutput(stage, payload, opts = {}) {
     }
   }
   if ((kind === 'pdf' || kind === 'image') && (prev === 'pdf' || prev === 'image')) {
-    const img = stage.querySelector('img.out-fit');
+    const holder = stage.querySelector('.out-page-stage') || stage;
+    const img = holder.querySelector('img.out-fit');
     if (img) {
-      stopLobbyTimer();
+      stopLobbyTimer(stage);
       const next = payload.dataUrl || payload.src || '';
-      if (img.src !== next) img.src = next;
+      if (img.src !== next) {
+        img.src = next;
+        triggerStageFade(stage);
+      }
+      syncPageOverlay(holder, payload);
       stage.classList.add('out-stage');
       stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
       setKind(stage, kind);
@@ -240,8 +280,14 @@ export function renderOutput(stage, payload, opts = {}) {
   }
   if (kind === 'lobby' && prev === 'lobby' && updateLobbyInPlace(stage, payload)) {
     stage.classList.add('out-stage', 'is-lobby');
-    stage.classList.remove('is-black', 'is-idle', 'is-blank');
+    stage.classList.remove('is-black', 'is-idle', 'is-blank', 'is-countdown');
     setKind(stage, 'lobby');
+    return;
+  }
+  if (kind === 'countdown' && prev === 'countdown' && updateCountdownInPlace(stage, payload)) {
+    stage.classList.add('out-stage', 'is-countdown');
+    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+    setKind(stage, 'countdown');
     return;
   }
   if (kind === 'audio' && prev === 'audio' && updateAudioInPlace(stage, payload)) {
@@ -251,9 +297,25 @@ export function renderOutput(stage, payload, opts = {}) {
     return;
   }
 
-  if (kind === 'lyricshow' && prev === 'lyricshow' && updateLyricShowInPlace(stage, payload)) {
-    setKind(stage, 'lyricshow');
-    return;
+  if (kind === 'lyricshow' && prev === 'lyricshow') {
+    if (updateLyricShowInPlace(stage, payload)) {
+      if (payload?.bg?.mode === 'chroma') {
+        const c = /^#[0-9a-fA-F]{6}$/.test(String(payload.bg.color || '')) ? payload.bg.color : '#00b140';
+        stage.style.background = c;
+      } else {
+        stage.style.background = '';
+      }
+      setKind(stage, 'lyricshow');
+      return;
+    }
+    // 绿幕换歌：保留绿底 DOM，跳过清空/淡入，避免抠像闪黑
+    if (payload?.bg?.mode === 'chroma' && rebuildLyricShowKeepChroma(stage, payload)) {
+      const c = /^#[0-9a-fA-F]{6}$/.test(String(payload.bg.color || '')) ? payload.bg.color : '#00b140';
+      stage.style.background = c;
+      stage.classList.remove('is-fading');
+      setKind(stage, 'lyricshow');
+      return;
+    }
   }
 
   // 主控右侧「输出预览」：静音跟播 video，同 path 只对帧不重建
@@ -279,16 +341,23 @@ export function renderOutput(stage, payload, opts = {}) {
   // ① 同 path 重推（解冻 / 重同步 / 重复激活同一条）只对账状态，不重建解码器；
   // ② 换片：旧片定格在当前帧，新片缓冲就绪后才替换——切换不再黑屏等待
   if (kind === 'video' && prev === 'video' && !opts.videoPoster) {
-    const old = stage.querySelector('video.out-fit');
+    const old = (activeVideo && stage.contains(activeVideo))
+      ? activeVideo
+      : stage.querySelector('video.out-fit');
     const sameReady = old && !old.error && old.dataset.path === payload.path;
     if (sameReady && updateVideoInPlace(stage, payload)) {
+      videoSwitchSeq += 1;
+      stage.querySelectorAll('video.out-fit').forEach((v) => {
+        if (v !== old) unloadVideoEl(v);
+      });
       if (opts.send) reportVideoTime(stage, payload.path, opts.send);
       stage.classList.add('out-stage');
       stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
       setKind(stage, 'video');
       return;
     }
-    if (old && !old.error && switchVideoLater(stage, payload, opts)) {
+    const seq = ++videoSwitchSeq;
+    if (old && !old.error && switchVideoLater(stage, payload, opts, seq, old)) {
       setKind(stage, 'video');
       stage.classList.add('out-stage');
       stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
@@ -298,14 +367,23 @@ export function renderOutput(stage, payload, opts = {}) {
   }
 
   // 全量重建
-  stopActiveVideo();
+  stopActiveVideo(stage);
   // 歌词背景视频：先释放解码器再移除
   stage.querySelectorAll('video.lshow-media').forEach((v) => {
     try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
   });
+  const nextChroma = kind === 'lyricshow' && payload?.bg?.mode === 'chroma';
+  const chromaCol = nextChroma
+    ? (/^#[0-9a-fA-F]{6}$/.test(String(payload.bg.color || '')) ? payload.bg.color : '#00b140')
+    : '';
+  // 进绿幕/绿幕间切换：先铺绿再清空，避免空窗露出黑底；并跳过整屏淡入（淡入会让绿幕整体透明一帧）
+  if (nextChroma) stage.style.background = chromaCol;
+  else stage.style.background = '';
   stage.innerHTML = '';
   stage.classList.add('out-stage');
   stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank', 'is-bible');
+  if (nextChroma) stage.classList.remove('is-fading');
+  else triggerStageFade(stage);
 
   if (kind === 'black') {
     stage.classList.add('is-black');
@@ -315,6 +393,8 @@ export function renderOutput(stage, payload, opts = {}) {
 
   if (kind === 'lyricshow') {
     renderLyricShowInto(stage, payload, opts);
+    if (nextChroma) stage.style.background = chromaCol;
+    else stage.style.background = '';
     setKind(stage, 'lyricshow');
     return;
   }
@@ -330,6 +410,13 @@ export function renderOutput(stage, payload, opts = {}) {
     stage.classList.add('is-bible');
     renderBibleInto(stage, payload);
     setKind(stage, 'bible');
+    return;
+  }
+
+  if (kind === 'countdown') {
+    stage.classList.add('is-countdown');
+    renderCountdownInto(stage, payload);
+    setKind(stage, 'countdown');
     return;
   }
 
@@ -381,7 +468,13 @@ export function renderOutput(stage, payload, opts = {}) {
         : (wrap.dataset.countingText || '距离开始还有');
     };
     tick();
-    lobbyTimer = setInterval(tick, 250);
+    stage._lobbyTimer = setInterval(() => {
+      if (!wrap.isConnected) {
+        stopLobbyTimer(stage);
+        return;
+      }
+      tick();
+    }, 250);
     stage.appendChild(wrap);
     setKind(stage, 'lobby');
     return;
@@ -396,26 +489,56 @@ export function renderOutput(stage, payload, opts = {}) {
   }
 
   if (kind === 'pdf' || kind === 'image') {
+    const wrap = document.createElement('div');
+    wrap.className = 'out-page-stage';
     const img = document.createElement('img');
     img.className = 'out-fit';
     img.src = payload.dataUrl || payload.src || '';
     img.draggable = false;
-    stage.appendChild(img);
+    wrap.appendChild(img);
+    stage.appendChild(wrap);
+    syncPageOverlay(wrap, payload);
     setKind(stage, kind);
     return;
   }
 
   if (kind === 'video' && opts.videoPoster) {
+    // 低配流畅模式：主控预览不创建第二路 <video> 解码器，仅展示轻量化视频状态卡与实时倒计时
+    if (document.documentElement.hasAttribute('data-low-spec')) {
+      const ph = document.createElement('div');
+      ph.className = 'out-video-poster is-low-spec';
+      const card = document.createElement('div');
+      card.className = 'out-video-lite-card';
+      const title = String(payload.title || payload.path || '视频输出中').replace(/^.*[\\/]/, '');
+      card.innerHTML = '<div class="out-video-lite-ic">▶</div><div class="out-video-lite-name"></div><div class="out-video-lite-tip">低配模式 · 仅大屏解码播放</div>';
+      card.querySelector('.out-video-lite-name').textContent = title;
+      const badge = document.createElement('span');
+      badge.className = 'out-video-time';
+      badge.textContent = '▶ 输出中';
+      const rem = document.createElement('span');
+      rem.className = 'out-video-remain';
+      rem.textContent = '剩余 --:--:--';
+      ph.append(card, badge, rem);
+      stage.appendChild(ph);
+      setKind(stage, 'video');
+      return;
+    }
     // 右侧输出预览：静音跟播（小窗），进度/剩余由输出窗口回报刷新
     const ph = document.createElement('div');
     ph.className = 'out-video-poster';
     const v = document.createElement('video');
     v.className = 'out-fit out-preview-video';
     v.muted = true;
+    v.loop = !!payload.loop;
     v.playsInline = true;
     v.preload = 'auto';
     v.dataset.path = payload.path || '';
     v.src = payload.src || convertFileSrc(payload.path);
+    v.addEventListener('ended', () => {
+      if (v.loop) {
+        try { v.currentTime = 0; v.play().catch(() => {}); } catch { /* ignore */ }
+      }
+    });
     if (payload.startAt > 0) {
       v.addEventListener('loadedmetadata', () => {
         try { v.currentTime = payload.startAt; } catch { /* ignore */ }
@@ -476,12 +599,8 @@ export function renderOutput(stage, payload, opts = {}) {
     return;
   }
 
-  // clear / 待机
+  // clear / 待机：纯黑底，不显示任何水印文字
   stage.classList.add('is-idle');
-  const idle = document.createElement('div');
-  idle.className = 'out-idle';
-  idle.textContent = 'StagePlayer 演出播放器';
-  stage.appendChild(idle);
   setKind(stage, 'clear');
 }
 
@@ -581,8 +700,17 @@ function buildVideoEl(payload, opts = {}) {
   v.src = payload.src || convertFileSrc(payload.path);
   v.dataset.path = payload.path; // 同 path 重推走原地更新
   v.autoplay = payload.autoplay !== false;
+  v.loop = !!payload.loop;
   v.muted = !!opts.muted;
   v.playsInline = true;
+  v.addEventListener('ended', () => {
+    if (v.loop) {
+      try {
+        v.currentTime = 0;
+        v.play().catch(() => {});
+      } catch { /* ignore */ }
+    }
+  });
   if (typeof payload.volume === 'number') v.volume = payload.volume;
   if (payload.startAt > 0) {
     v.addEventListener('loadedmetadata', () => {
@@ -591,22 +719,29 @@ function buildVideoEl(payload, opts = {}) {
   }
   v.addEventListener('loadeddata', () => {
     if (payload.autoplay !== false) v.play().catch(() => {});
-  });
+  }, { once: true });
   return v;
 }
 
 /** 换片无缝切换：旧片暂停定格当背景，新片（隐藏）缓冲 ready 后替换。
  *  返回 false 表示条件不满足（调用方落回全量重建） */
-function switchVideoLater(stage, payload, opts) {
-  const old = stage.querySelector('video.out-fit');
+function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
+  const old = oldEl || stage.querySelector('video.out-fit');
   if (!old) return false;
+  // 清掉上一次未完成换片遗留的隐藏 video，防止快速连切解码器堆积或旧回调覆盖新画面
+  stage.querySelectorAll('video.out-fit').forEach((v) => {
+    if (v !== old) unloadVideoEl(v);
+  });
   old.pause(); // 定格当前帧
   const nv = buildVideoEl(payload, opts);
   nv.style.opacity = '0';
   stage.appendChild(nv);
   const swap = () => {
-    try { old.removeAttribute('src'); old.load(); } catch { /* ignore */ }
-    old.remove();
+    if (seq !== videoSwitchSeq || !stage.isConnected) {
+      unloadVideoEl(nv);
+      return;
+    }
+    unloadVideoEl(old);
     nv.style.opacity = '';
     activeVideo = nv;
     if (opts.send) reportVideoTime(stage, payload.path, opts.send);
@@ -614,8 +749,9 @@ function switchVideoLater(stage, payload, opts) {
   if (nv.readyState >= 2) swap();
   else nv.addEventListener('loadeddata', swap, { once: true });
   nv.addEventListener('error', () => {
+    unloadVideoEl(nv);
+    if (seq !== videoSwitchSeq) return;
     // 新片打不开：撤掉隐藏的新元素，保留旧画面可播
-    nv.remove();
     activeVideo = old;
     if (opts.send) {
       opts.send({
@@ -678,6 +814,14 @@ export function controlVideo(action, value) {
       break;
     case 'volume':
       if (activeVideo && typeof value === 'number') activeVideo.volume = value;
+      break;
+    case 'loop':
+      if (activeVideo) {
+        activeVideo.loop = !!value;
+        if (activeVideo.loop && activeVideo.ended) {
+          try { activeVideo.currentTime = 0; activeVideo.play().catch(() => {}); } catch { /* ignore */ }
+        }
+      }
       break;
     case 'stop':
       stopActiveVideo();

@@ -26,11 +26,26 @@ fn import_blocking(app: &tauri::AppHandle, path: &str) -> Result<PectImport, Str
     let file = fs::File::open(path).map_err(|e| format!("打不开文件：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|_| "不是有效的 .pect 文件".to_string())?;
 
+    const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
     let mut index = String::new();
-    zip.by_name("index")
-        .map_err(|_| "不是有效的 .pect 文件（缺少 index）".to_string())?
-        .read_to_string(&mut index)
-        .map_err(|e| format!("读取 index 失败：{e}"))?;
+    {
+        let idx_entry = zip
+            .by_name("index")
+            .map_err(|_| "不是有效的 .pect 文件（缺少 index）".to_string())?;
+        if idx_entry.size() > MAX_INDEX_BYTES {
+            return Err("index 文件过大".into());
+        }
+        idx_entry
+            .take(MAX_INDEX_BYTES + 1)
+            .read_to_string(&mut index)
+            .map_err(|e| format!("读取 index 失败：{e}"))?;
+        if index.len() as u64 > MAX_INDEX_BYTES {
+            return Err("index 文件过大".into());
+        }
+    }
 
     // 同一个文件重复导入时解压到同一目录，已解压过的素材不再重写
     let id: String = serde_json::from_str::<serde_json::Value>(&index)
@@ -48,9 +63,10 @@ fn import_blocking(app: &tauri::AppHandle, path: &str) -> Result<PectImport, Str
         .join(if id.is_empty() { "unknown" } else { id.as_str() });
     fs::create_dir_all(&dir).map_err(|e| format!("创建素材目录失败：{e}"))?;
 
+    let mut total_extracted = 0u64;
     let mut files = HashMap::new();
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
         if entry.is_dir() {
             continue;
         }
@@ -64,11 +80,24 @@ fn import_blocking(app: &tauri::AppHandle, path: &str) -> Result<PectImport, Str
         if name == "index" {
             continue;
         }
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("素材 {name} 过大（超过 256MB）"));
+        }
         let out = dir.join(&name);
         let same = out.metadata().map(|m| m.len() == entry.size()).unwrap_or(false);
         if !same {
             let mut w = fs::File::create(&out).map_err(|e| format!("写入 {name} 失败：{e}"))?;
-            std::io::copy(&mut entry, &mut w).map_err(|e| format!("解压 {name} 失败：{e}"))?;
+            let mut limited = entry.take(MAX_ENTRY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut w)
+                .map_err(|e| format!("解压 {name} 失败：{e}"))?;
+            if copied > MAX_ENTRY_BYTES {
+                let _ = fs::remove_file(&out);
+                return Err(format!("素材 {name} 解压超限"));
+            }
+            total_extracted = total_extracted.saturating_add(copied);
+            if total_extracted > MAX_TOTAL_BYTES {
+                return Err(".pect 解压总大小超过 1GB 限制".into());
+            }
         }
         files.insert(name, out.to_string_lossy().into_owned());
     }

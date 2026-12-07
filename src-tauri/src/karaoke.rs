@@ -3,11 +3,11 @@
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rodio::Source;
-use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
+use crate::audio_decode::SymFileSource;
 use crate::fileio::ApprovedSavePaths;
 
 /// 导出取消标志（Drop 自复位，防上一次取消污染下一次导出）
@@ -52,9 +52,7 @@ fn run_export(
     duration: f64,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("无法打开音频: {e}"))?;
-    let reader = BufReader::new(file);
-    let decoder = rodio::Decoder::new(reader).map_err(|e| format!("无法解码该音频格式: {e}"))?;
+    let decoder = SymFileSource::open(path).map_err(|e| format!("无法解码该音频格式: {e}"))?;
 
     let channels = decoder.channels() as usize;
     let sr = decoder.sample_rate();
@@ -102,6 +100,7 @@ fn run_export(
         let q = (v * 32767.0) as i16;
         writer.write_sample(q).map_err(|e| e.to_string())?;
         writer.write_sample(q).map_err(|e| e.to_string())?;
+        frames += 1;
 
         if total_frames > 0 && frames % (sr as u64) == 0 {
             let pct = ((frames as f64 / total_frames as f64) * 100.0) as i64;

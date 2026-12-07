@@ -74,4 +74,12 @@ export function initCaptions() {
   }).catch(() => {});
 
   document.getElementById('btn-captions')?.addEventListener('click', () => setOn(!on));
+
+  // 解冻输出或新开/重开输出窗口时同步字幕状态（含冻结期间关闭或更新的字幕）
+  const resync = () => {
+    if (isOutputFrozen()) return;
+    emit('output:captions', payload()).catch(() => {});
+  };
+  document.addEventListener('sp:output-unfrozen', resync);
+  listen('output:ready', resync).catch(() => {});
 }

@@ -1,6 +1,7 @@
 //! 大模型总结设置与调用（DeepSeek / 千问 / ChatGPT，可切换）。
 //! API Key 只保存在本机配置目录（ai.json），不进 localStorage / 导出文件，也不回传前端明文。
-//! 总结走 OpenAI 兼容的 chat/completions（流式 SSE），只发送文字，不发送音频（转写始终在本地）。
+//! 总结 / 找词等文本任务跟 Stored.provider（设置 → AI 当前服务）。
+//! 歌谱看图识词仍走 ChatGPT 视觉（需 vision）；简谱第二遍已停用以加速。
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
@@ -717,11 +718,35 @@ fn chat_stream(
   }
   let mut full = String::new();
   let mut truncated = false;
-  for line in BufReader::new(resp).lines() {
+  // 把 blocking lines 放到读线程里，主循环按 200ms 轮询 cancel，用户点取消时立刻中断。
+  let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+  std::thread::spawn(move || {
+    for line in BufReader::new(resp).lines() {
+      let msg = line.map_err(|e| format!("读取响应中断：{e}"));
+      if tx.send(msg).is_err() {
+        break;
+      }
+    }
+  });
+  let mut last_rx = Instant::now();
+  loop {
     if cancel.load(Ordering::SeqCst) {
       return Err("已取消".into());
     }
-    let line = line.map_err(|e| format!("读取响应中断：{e}"))?;
+    let line = match rx.recv_timeout(Duration::from_millis(200)) {
+      Ok(Ok(l)) => {
+        last_rx = Instant::now();
+        l
+      }
+      Ok(Err(e)) => return Err(e),
+      Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        if last_rx.elapsed() > Duration::from_secs(60) {
+          return Err("读取响应超时（长时间未收到数据）".into());
+        }
+        continue;
+      }
+      Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+    };
     let Some(data) = line.trim().strip_prefix("data:") else {
       continue;
     };
@@ -990,8 +1015,25 @@ fn distill_once(
       }
     }
   }
-  let (full, _) = chat_stream(client, v, key, model, user, cancel, &mut |_: &str| {})?;
-  Ok(full)
+  for attempt in 0..2 {
+    if cancel.load(Ordering::SeqCst) {
+      return Err("已取消".into());
+    }
+    match chat_stream(client, v, key, model, user, cancel, &mut |_: &str| {}) {
+      Ok((full, _)) => return Ok(full),
+      Err(e) => {
+        let non_retryable = e == "已取消"
+          || ["HTTP 400", "HTTP 401", "HTTP 402", "HTTP 403", "HTTP 404", "HTTP 422"]
+            .iter()
+            .any(|code| e.contains(code));
+        if non_retryable || attempt == 1 {
+          return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(600));
+      }
+    }
+  }
+  unreachable!()
 }
 
 fn run_summary(
@@ -1326,6 +1368,1222 @@ pub async fn ai_refine(
 #[tauri::command]
 pub fn ai_cancel(state: State<'_, SummaryState>) {
   state.cancel.store(true, Ordering::SeqCst);
+}
+
+const SCORE_VISION_SYSTEM: &str = "\
+你是教会诗歌助手。从歌谱图提取可直接用于敬拜歌词投屏的唱词（本步只要歌词，不要简谱）。\n\
+\n\
+段落标签必须用编曲专业词（方括号）：\n\
+封面=首页 · Intro=前奏 · V=主歌 · C=副歌 · Inter=间奏 · E=尾奏 · L=link（衔接）\n\
+\n\
+输出格式（不要解释、不要 Markdown 代码块、不要开场白）：\n\
+标题：赞美之泉\n\
+作词：某某\n\
+原唱：赞美之泉\n\
+所属：赞美之泉敬拜专辑\n\
+\n\
+[V]\n\
+从天父而来的爱和恩典，\n\
+把我们冰冷的心溶解，\n\
+\n\
+[V]\n\
+让我们献出每个音符，\n\
+把它化为赞美之泉。\n\
+\n\
+版式硬性规则（对齐会众投影字幕）：\n\
+1. 每一「页」正好 2 行短句；页与页之间空一行，并再次写段标签（如 [V] / [C]）。\n\
+2. 一行只写一个逗号/句号前的短句，大约 8～16 个汉字；不要把两句粘在同一行。\n\
+3. 禁止按谱面折行断字：「让我」+「们」必须写成「让我们」，禁止单字行。\n\
+4. 能判断副歌用 [C]，前奏 [Intro]，间奏 [Inter]，尾奏 [E]，衔接 [L]；否则用 [V]。\n\
+5. 尽量填写「作词」「原唱」；诗本/团队可写「所属」。看不清可留空。\n\
+6. 不要输出 @简谱行，不要手写 [封面]（系统会自动生成首页）。\n\
+7. 保留中文标点；看不清用 □。";
+
+#[allow(dead_code)]
+const JIANPU_ALIGN_SYSTEM: &str = "\
+你是简谱抄谱员。任务：对着歌谱图，为给定的每一句中文歌词抄出对齐的简谱。\n\
+\n\
+硬性规则：\n\
+1. 只输出「编号: 简谱」行，不要歌词、不要解释、不要 Markdown。\n\
+2. 必须从图上逐音抄写；禁止编造；禁止把某一句的谱复制到另一句。\n\
+3. 每个音之间必须有空格，禁止 355555 连写。正确示例：3 5 5 | 5 5 5 | 6 5 3 | 2 3 - |\n\
+4. 记号：1-7 音高，0 休止，- 延音，| 小节，_ 八分，__ 十六分，. 附点，' 高八度，, 低八度，# 升，b 降。\n\
+5. 一字一音为主：去掉标点后，简谱「音/休止」数量应等于该句汉字数；一字多音时该字对应多个音。\n\
+6. 看不清用 ?。";
+
+#[derive(Clone, Debug, Default)]
+pub struct ScoreVisionResult {
+  pub title: Option<String>,
+  pub artist: Option<String>,
+  pub lyricist: Option<String>,
+  pub singer: Option<String>,
+  pub text: String,
+}
+
+/// 供歌谱模块同步调用：ChatGPT 视觉看图抽歌词（固定 chatgpt / 已保存模型，默认 gpt-6-luna）
+pub fn extract_score_lyrics_vision(
+  app: &AppHandle,
+  image_data_url: &str,
+  title: &str,
+  hymnal: &str,
+) -> Result<ScoreVisionResult, String> {
+  let url = image_data_url.trim();
+  if url.is_empty() || !url.starts_with("data:image/") {
+    return Err("缺少歌谱图片数据".into());
+  }
+  // 粗略限制：过大 base64 容易超时/拒收
+  if url.len() > 12 * 1024 * 1024 {
+    return Err("歌谱图过大，请换较小图片或降低分辨率".into());
+  }
+  // 识谱看图目前只有 ChatGPT 中转支持 vision；文本任务可走 DeepSeek
+  let (v, key, model) = active_creds(app, Some("chatgpt"))?;
+  let client = http_client(90)?;
+  let title = title.trim();
+  let hymnal = hymnal.trim();
+  let mut ask = String::from(
+    "请从这张歌谱图提取歌词（只要唱词，不要简谱）。先写「标题/作词/原唱/所属」，再写正文；每页 2 行短句，页间空行并重复编曲标签 [V]/[C]/[Intro]/[Inter]/[E]/[L]。",
+  );
+  if !title.is_empty() {
+    ask.push_str(&format!("\n已知歌名参考：{title}（若图上歌名不同以图为准）"));
+  }
+  if !hymnal.is_empty() {
+    ask.push_str(&format!("\n已知诗本/版本参考：{hymnal}"));
+  }
+  ask.push_str(
+    "\n\n不要照抄谱面折行。逗号处优先换行。目标形态：\n\
+标题：赞美之泉\n作词：某某\n原唱：赞美之泉\n\n\
+[V]\n从天父而来的爱和恩典，\n把我们冰冷的心溶解，\n\n[V]\n让我们献出每个音符，\n把它化为赞美之泉。",
+  );
+
+  let body = json!({
+    "model": model,
+    "messages": [
+      { "role": "system", "content": SCORE_VISION_SYSTEM },
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": ask },
+          { "type": "image_url", "image_url": { "url": url } }
+        ]
+      }
+    ],
+    "temperature": 0.15,
+    "max_tokens": 2800,
+  });
+
+  let resp = client
+    .post(v.url())
+    .bearer_auth(&key)
+    .header("Content-Type", "application/json")
+    .body(body.to_string())
+    .send()
+    .map_err(|e| format!("连接{}失败：{e}（可到「设置 → AI」改用 DeepSeek 做文本任务，或检查 ChatGPT 网络）", v.label()))?;
+  let status = resp.status();
+  let txt = resp.text().unwrap_or_default();
+  if !status.is_success() {
+    return Err(api_error(v, status.as_u16(), &txt));
+  }
+  let parsed: Value =
+    serde_json::from_str(&txt).map_err(|e| format!("解析识谱结果失败：{e}"))?;
+  let mut out = message_text(&parsed);
+  if out.is_empty() {
+    // 部分网关把多段 content 做成数组
+    if let Some(arr) = parsed
+      .pointer("/choices/0/message/content")
+      .and_then(|c| c.as_array())
+    {
+      let mut buf = String::new();
+      for part in arr {
+        if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+          buf.push_str(t);
+        } else if let Some(t) = part.as_str() {
+          buf.push_str(t);
+        }
+      }
+      out = buf.trim().to_string();
+    }
+  }
+  let result = normalize_score_vision_output(&out);
+  if result
+    .text
+    .chars()
+    .filter(|c| !c.is_whitespace())
+    .count()
+    < 2
+  {
+    return Err("模型未返回可用歌词，请对照原谱手改或重试".into());
+  }
+  Ok(result)
+}
+
+#[allow(dead_code)]
+fn lyric_char_count(s: &str) -> usize {
+  s.chars()
+    .filter(|c| {
+      !c.is_whitespace()
+        && !matches!(
+          *c,
+          '，' | '。' | '！' | '？' | '、' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':' | '…' | '—' | '～' | '~'
+            | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』' | '（' | '）' | '(' | ')'
+        )
+    })
+    .count()
+}
+
+#[allow(dead_code)]
+fn jianpu_sound_count(raw: &str) -> usize {
+  let core = raw.trim().trim_start_matches('@');
+  let spaced = space_jianpu_core(core);
+  spaced
+    .split_whitespace()
+    .filter(|t| *t != "|" && *t != "-" && *t != "–" && *t != "—")
+    .count()
+}
+
+#[allow(dead_code)]
+fn is_cover_or_credit_line(s: &str) -> bool {
+  take_meta_value(s, &["作词：", "作词:", "作曲：", "作曲:", "原唱：", "原唱:", "演唱：", "演唱:", "所属：", "所属:"]).is_some()
+}
+
+/// 可抄简谱的唱词行（跳过封面段、段标、空行）
+#[allow(dead_code)]
+fn collect_singable_lyrics(text: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut in_cover = false;
+  for line in text.lines() {
+    let s = line.trim();
+    if s.is_empty() {
+      continue;
+    }
+    if is_section_header_line(s) {
+      let name = s
+        .trim_start_matches(['[', '【', '('])
+        .trim_end_matches([']', '】', ')'])
+        .trim();
+      let tag = normalize_section_tag(name);
+      in_cover = tag == "[封面]";
+      continue;
+    }
+    if in_cover || is_cover_or_credit_line(s) {
+      continue;
+    }
+    if s.starts_with('@') || is_jianpu_content_line(s) {
+      continue;
+    }
+    out.push(s.to_string());
+  }
+  out
+}
+
+#[allow(dead_code)]
+fn inject_jianpu_ordered(text: &str, jps: &[String]) -> String {
+  let mut out = Vec::new();
+  let mut in_cover = false;
+  let mut ji = 0usize;
+  for line in text.lines() {
+    let raw = line.to_string();
+    let s = raw.trim();
+    if s.is_empty() {
+      out.push(String::new());
+      continue;
+    }
+    if is_section_header_line(s) {
+      let name = s
+        .trim_start_matches(['[', '【', '('])
+        .trim_end_matches([']', '】', ')'])
+        .trim();
+      let tag = normalize_section_tag(name);
+      in_cover = tag == "[封面]";
+      out.push(if tag.is_empty() { s.to_string() } else { tag });
+      continue;
+    }
+    if s.starts_with('@') || is_jianpu_content_line(s) {
+      // 旧简谱丢掉，后面按新顺序注入
+      continue;
+    }
+    if !in_cover && !is_cover_or_credit_line(s) {
+      if let Some(jp) = jps.get(ji) {
+        let spaced = space_jianpu_core(jp.trim().trim_start_matches('@'));
+        if !spaced.is_empty() {
+          out.push(format!("@{spaced}"));
+        }
+        ji += 1;
+      } else {
+        ji += 1;
+      }
+    }
+    out.push(s.to_string());
+  }
+  while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+    out.pop();
+  }
+  out.join("\n")
+}
+
+#[allow(dead_code)]
+fn parse_numbered_jianpu_map(raw: &str, n: usize) -> Vec<Option<String>> {
+  let mut map = vec![None; n];
+  for line in raw.lines() {
+    let s = line.trim();
+    if s.is_empty() {
+      continue;
+    }
+    // 1: ...  / 1：... / 1. ...（使用 split_once 避免全角冒号 3 字节切片 panic）
+    let (idx_part, rest) = if let Some((a, b)) = s.split_once(':').or_else(|| s.split_once('：')) {
+      (a, b.trim())
+    } else if let Some((a, b)) = s.split_once('.') {
+      let head = a.trim();
+      if head.chars().all(|c| c.is_ascii_digit()) {
+        (head, b.trim())
+      } else {
+        continue;
+      }
+    } else {
+      continue;
+    };
+    let Ok(num) = idx_part.trim().parse::<usize>() else {
+      continue;
+    };
+    if num == 0 || num > n {
+      continue;
+    }
+    let jp = rest.trim().trim_start_matches('@').trim();
+    if jp.is_empty() {
+      continue;
+    }
+    map[num - 1] = Some(space_jianpu_core(jp));
+  }
+  map
+}
+
+#[allow(dead_code)]
+fn vision_chat_text(
+  app: &AppHandle,
+  image_data_url: &str,
+  system: &str,
+  user: &str,
+  temperature: f32,
+) -> Result<String, String> {
+  let url = image_data_url.trim();
+  if url.is_empty() || !url.starts_with("data:image/") {
+    return Err("缺少歌谱图片数据".into());
+  }
+  let (v, key, model) = active_creds(app, Some("chatgpt"))?;
+  let client = http_client(180)?;
+  let body = json!({
+    "model": model,
+    "messages": [
+      { "role": "system", "content": system },
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": user },
+          { "type": "image_url", "image_url": { "url": url } }
+        ]
+      }
+    ],
+    "temperature": temperature,
+    "max_tokens": 4096,
+  });
+  let resp = client
+    .post(v.url())
+    .bearer_auth(&key)
+    .header("Content-Type", "application/json")
+    .body(body.to_string())
+    .send()
+    .map_err(|e| format!("连接{}失败：{e}", v.label()))?;
+  let status = resp.status();
+  let txt = resp.text().unwrap_or_default();
+  if !status.is_success() {
+    return Err(api_error(v, status.as_u16(), &txt));
+  }
+  let parsed: Value =
+    serde_json::from_str(&txt).map_err(|e| format!("解析简谱结果失败：{e}"))?;
+  let mut out = message_text(&parsed);
+  if out.is_empty() {
+    if let Some(arr) = parsed
+      .pointer("/choices/0/message/content")
+      .and_then(|c| c.as_array())
+    {
+      let mut buf = String::new();
+      for part in arr {
+        if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+          buf.push_str(t);
+        } else if let Some(t) = part.as_str() {
+          buf.push_str(t);
+        }
+      }
+      out = buf.trim().to_string();
+    }
+  }
+  Ok(out)
+}
+
+/// 第二遍：对着原谱，为已排好的歌词逐句抄简谱；音数不符会自动重抄一次
+#[allow(dead_code)]
+pub fn align_score_jianpu_vision(
+  app: &AppHandle,
+  image_data_url: &str,
+  lyric_text: &str,
+) -> Result<(String, Option<String>), String> {
+  let lyrics = collect_singable_lyrics(lyric_text);
+  if lyrics.is_empty() {
+    return Ok((lyric_text.to_string(), None));
+  }
+  let n = lyrics.len();
+  let mut list = String::from("请为下列每一句从图上抄简谱（编号对应）。\n");
+  for (i, line) in lyrics.iter().enumerate() {
+    let chars = lyric_char_count(line);
+    list.push_str(&format!(
+      "{}. （约 {chars} 字）{line}\n",
+      i + 1
+    ));
+  }
+  list.push_str(
+    "\n输出示例：\n1: 3 5 5 | 5 5 5 | 6 5 3 | 2 3 - |\n2: 2 1 6 | 5 - - | 5 6 1 | 6 5 - |\n\
+注意：音数（不含 | 与单独的 - 延音可灵活）应贴近汉字数；数字必须空格分隔。",
+  );
+
+  let raw = vision_chat_text(app, image_data_url, JIANPU_ALIGN_SYSTEM, &list, 0.05)?;
+  let mut map = parse_numbered_jianpu_map(&raw, n);
+
+  // 校验：音数与字数差太多 → 收集重抄
+  let mut retry_idx: Vec<usize> = Vec::new();
+  for (i, line) in lyrics.iter().enumerate() {
+    let chars = lyric_char_count(line);
+    let Some(jp) = map[i].as_ref() else {
+      retry_idx.push(i);
+      continue;
+    };
+    let sounds = jianpu_sound_count(jp);
+    // 延音 - 不计入 sound；允许一字多音，所以 sounds >= chars*0.7 且不宜超过 chars*2.2
+    let min_ok = ((chars as f32) * 0.7).ceil() as usize;
+    let max_ok = ((chars as f32) * 2.2).ceil() as usize + 2;
+    if chars > 0 && (sounds < min_ok.max(1) || sounds > max_ok.max(chars + 4)) {
+      retry_idx.push(i);
+    }
+  }
+
+  if !retry_idx.is_empty() && retry_idx.len() <= n {
+    let mut ask = String::from(
+      "下列句子的简谱音数与歌词字数明显不符，请重新只抄这些编号（仍只输出「编号: 简谱」）：\n",
+    );
+    for &i in &retry_idx {
+      let line = &lyrics[i];
+      let chars = lyric_char_count(line);
+      let prev = map[i].as_deref().unwrap_or("（缺）");
+      let sounds = jianpu_sound_count(prev);
+      ask.push_str(&format!(
+        "{}. 歌词「{line}」有 {chars} 字；你上次给了「{prev}」（约 {sounds} 音）。请按谱面重抄，音数贴近 {chars}。\n",
+        i + 1
+      ));
+    }
+    if let Ok(raw2) = vision_chat_text(app, image_data_url, JIANPU_ALIGN_SYSTEM, &ask, 0.0) {
+      let map2 = parse_numbered_jianpu_map(&raw2, n);
+      for &i in &retry_idx {
+        if let Some(jp) = map2[i].clone() {
+          map[i] = Some(jp);
+        }
+      }
+    }
+  }
+
+  let mut jps = Vec::with_capacity(n);
+  let mut miss = 0usize;
+  for (i, _) in lyrics.iter().enumerate() {
+    match &map[i] {
+      Some(jp) if !jp.is_empty() => jps.push(jp.clone()),
+      _ => {
+        miss += 1;
+        jps.push(String::new());
+      }
+    }
+  }
+  let merged = inject_jianpu_ordered(lyric_text, &jps);
+  let warn = if miss > 0 {
+    Some(format!("有 {miss} 句简谱未抄全，请对照原谱补 @ 行"))
+  } else {
+    // 仍有偏差则弱提醒
+    let bad = lyrics.iter().enumerate().filter(|(i, line)| {
+      let chars = lyric_char_count(line);
+      let sounds = jianpu_sound_count(jps.get(*i).map(|s| s.as_str()).unwrap_or(""));
+      chars > 0 && sounds > 0 && ((sounds as i32) - (chars as i32)).abs() > (chars as i32 / 3).max(2)
+    }).count();
+    if bad > 0 {
+      Some(format!("有 {bad} 句简谱音数仍可能偏差，建议对照左侧原谱微调"))
+    } else {
+      None
+    }
+  };
+  Ok((merged, warn))
+}
+
+fn sanitize_score_lyrics_output(s: &str) -> String {
+  let mut t = s.trim().to_string();
+  // 去掉偶发的 ``` 包裹
+  if t.starts_with("```") {
+    if let Some(rest) = t.strip_prefix("```") {
+      let rest = rest
+        .trim_start()
+        .trim_start_matches("text")
+        .trim_start_matches("markdown")
+        .trim_start();
+      t = rest
+        .strip_suffix("```")
+        .unwrap_or(rest)
+        .trim()
+        .to_string();
+    }
+  }
+  // 统一换行
+  t.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// 统一成编曲标签：[封面]/[V]/[C]/[Intro]/[Inter]/[E]/[L]
+fn normalize_section_tag(raw: &str) -> String {
+  let core = raw
+    .trim()
+    .trim_end_matches(|c: char| c.is_ascii_digit())
+    .trim();
+  let lower = core.to_ascii_lowercase();
+  let tag = match lower.as_str() {
+    "t" | "title" | "cover" => "封面",
+    "v" | "verse" => "V",
+    "c" | "chorus" => "C",
+    "intro" => "Intro",
+    "inter" | "interlude" => "Inter",
+    "e" | "ending" | "outro" | "tag" => "E",
+    "l" | "link" => "L",
+    "b" | "bridge" => "B",
+    "pc" | "p" => "PC",
+    _ => {
+      if core == "封面" || core == "首页" || core == "题页" {
+        "封面"
+      } else if core == "主歌" {
+        "V"
+      } else if core == "副歌" {
+        "C"
+      } else if core == "前奏" {
+        "Intro"
+      } else if core == "间奏" {
+        "Inter"
+      } else if core == "尾奏" || core == "尾声" || core == "结尾" {
+        "E"
+      } else if core == "衔接" {
+        "L"
+      } else if core == "桥段" {
+        "B"
+      } else if core == "预副歌" || core == "导歌" {
+        "PC"
+      } else if core.starts_with("主歌") {
+        "V"
+      } else if core.starts_with("副歌") {
+        "C"
+      } else {
+        "V"
+      }
+    }
+  };
+  // 保留数字后缀：V2 / C1
+  let num: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+  if num.is_empty() {
+    format!("[{tag}]")
+  } else {
+    format!("[{tag}{num}]")
+  }
+}
+
+fn is_section_header_line(line: &str) -> bool {
+  let t = line.trim();
+  let inner = t
+    .trim_start_matches(['[', '【', '('])
+    .trim_end_matches([']', '】', ')'])
+    .trim();
+  let core = inner
+    .trim_end_matches(|c: char| c.is_ascii_digit())
+    .trim();
+  let lower = core.to_ascii_lowercase();
+  matches!(
+    lower.as_str(),
+    "t" | "title" | "cover"
+      | "v" | "verse"
+      | "c" | "chorus"
+      | "intro"
+      | "inter" | "interlude"
+      | "e" | "ending" | "outro"
+      | "l" | "link"
+      | "b" | "bridge"
+      | "pc" | "p"
+  ) || matches!(
+    core,
+    "封面"
+      | "首页"
+      | "题页"
+      | "主歌"
+      | "副歌"
+      | "桥段"
+      | "尾声"
+      | "尾奏"
+      | "前奏"
+      | "间奏"
+      | "衔接"
+      | "预副歌"
+      | "导歌"
+  ) || core.starts_with("主歌")
+    || core.starts_with("副歌")
+    || (core.starts_with('第') && core.contains('段'))
+}
+
+fn take_meta_value<'a>(s: &'a str, keys: &[&str]) -> Option<&'a str> {
+  for k in keys {
+    if let Some(rest) = s.strip_prefix(k) {
+      let v = rest.trim();
+      if !v.is_empty() {
+        return Some(v);
+      }
+    }
+  }
+  None
+}
+
+fn is_jianpu_content_line(line: &str) -> bool {
+  let t = line.trim();
+  if t.is_empty() {
+    return false;
+  }
+  let core = t.trim_start_matches('@').trim();
+  if core.is_empty() {
+    return false;
+  }
+  if core.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+    return false;
+  }
+  let compact: String = core.chars().filter(|c| !c.is_whitespace()).collect();
+  if compact.is_empty() {
+    return false;
+  }
+  let leftover: String = compact
+    .chars()
+    .filter(|c| {
+      !matches!(
+        *c,
+        '0'..='7'
+          | '#'
+          | 'b'
+          | '.'
+          | '_'
+          | '\''
+          | ','
+          | '-'
+          | '–'
+          | '—'
+          | '|'
+          | '｜'
+          | '?'
+      )
+    })
+    .collect();
+  leftover.is_empty() && compact.chars().any(|c| c.is_ascii_digit() || c == '?' )
+}
+
+/// 把 @355555|23-| 拆成 @3 5 5 5 5 5 | 2 3 - |
+fn space_jianpu_core(core: &str) -> String {
+  let compact: String = core.chars().filter(|c| !c.is_whitespace()).collect();
+  let mut out = String::new();
+  let chars: Vec<char> = compact.chars().collect();
+  let mut i = 0;
+  while i < chars.len() {
+    let c = chars[i];
+    if c == '|' || c == '｜' {
+      if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+      }
+      out.push('|');
+      i += 1;
+      if i < chars.len() {
+        out.push(' ');
+      }
+      continue;
+    }
+    if c == '-' || c == '–' || c == '—' {
+      if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+      }
+      out.push('-');
+      i += 1;
+      if i < chars.len() && chars[i] != '|' && chars[i] != '｜' {
+        out.push(' ');
+      }
+      continue;
+    }
+    // #5_.' 或 b3,, 等
+    let mut j = i;
+    if chars[j] == '#' || chars[j] == 'b' {
+      j += 1;
+    }
+    if j >= chars.len() || !(chars[j].is_ascii_digit() || chars[j] == '?') {
+      // 无法识别，原样跳过
+      out.push(c);
+      i += 1;
+      continue;
+    }
+    j += 1; // digit
+    while j < chars.len() && matches!(chars[j], '.' | '_' | '\'' | ',') {
+      j += 1;
+    }
+    if !out.is_empty() && !out.ends_with(' ') {
+      out.push(' ');
+    }
+    for ch in &chars[i..j] {
+      out.push(*ch);
+    }
+    i = j;
+  }
+  out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_cover_block(title: &str, lyricist: &str, singer: &str) -> String {
+  let mut lines = vec!["[封面]".to_string()];
+  let t = title.trim();
+  lines.push(if t.is_empty() { "未命名".into() } else { t.into() });
+  // 没填就不写行，首页只留歌名
+  let ly = lyricist.trim();
+  let sg = singer.trim();
+  if !ly.is_empty() {
+    lines.push(format!("作词：{ly}"));
+  }
+  if !sg.is_empty() {
+    lines.push(format!("原唱：{sg}"));
+  }
+  lines.join("\n")
+}
+
+fn strip_leading_cover(text: &str) -> String {
+  let t = text.trim();
+  if t.is_empty() {
+    return String::new();
+  }
+  let mut lines = t.lines().peekable();
+  let first = lines.peek().map(|s| s.trim()).unwrap_or("");
+  let is_cover = first.eq_ignore_ascii_case("[封面]")
+    || first.eq_ignore_ascii_case("[首页]")
+    || first.eq_ignore_ascii_case("[Title]")
+    || first.eq_ignore_ascii_case("[Cover]")
+    || first.eq_ignore_ascii_case("[T]");
+  if !is_cover {
+    return t.to_string();
+  }
+  lines.next();
+  while let Some(line) = lines.peek() {
+    let s = line.trim();
+    if s.is_empty() {
+      lines.next();
+      continue;
+    }
+    if is_section_header_line(s) {
+      break;
+    }
+    lines.next();
+  }
+  lines
+    .map(|l| l.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+    .trim()
+    .to_string()
+}
+
+/// 解析「标题/作词/原唱/所属」元信息，并把唱词整理成可投屏结构；文首自动加封面首页
+fn normalize_score_vision_output(raw: &str) -> ScoreVisionResult {
+  let t = sanitize_score_lyrics_output(raw);
+  let mut title: Option<String> = None;
+  let mut artist: Option<String> = None;
+  let mut lyricist: Option<String> = None;
+  let mut singer: Option<String> = None;
+  let mut body_lines: Vec<String> = Vec::new();
+  let mut skipping_cover = false;
+
+  for line in t.lines() {
+    let s = line.trim();
+    if s.is_empty() {
+      if skipping_cover {
+        continue;
+      }
+      if body_lines
+        .last()
+        .map(|l| !l.is_empty())
+        .unwrap_or(false)
+      {
+        body_lines.push(String::new());
+      }
+      continue;
+    }
+    if let Some(v) = take_meta_value(s, &["标题：", "标题:", "歌名：", "歌名:"]) {
+      title = Some(v.to_string());
+      continue;
+    }
+    if let Some(v) = take_meta_value(s, &["作词：", "作词:", "词：", "词:"]) {
+      lyricist = Some(v.to_string());
+      continue;
+    }
+    if let Some(v) = take_meta_value(s, &["原唱：", "原唱:", "演唱：", "演唱:"]) {
+      singer = Some(v.to_string());
+      continue;
+    }
+    if let Some(v) = take_meta_value(s, &["所属：", "所属:", "诗本：", "诗本:", "歌手：", "歌手:"]) {
+      artist = Some(v.to_string());
+      continue;
+    }
+    if take_meta_value(s, &["作曲：", "作曲:", "调号：", "调号:", "拍号：", "拍号:"]).is_some() {
+      continue;
+    }
+    // 简谱行：统一加 @ 前缀，并拆开连写数字，避免被歌词清洗吃掉
+    if is_jianpu_content_line(s) {
+      if skipping_cover {
+        continue;
+      }
+      let core = s.trim().trim_start_matches('@').trim();
+      let spaced = space_jianpu_core(core);
+      if !spaced.is_empty() {
+        body_lines.push(format!("@{spaced}"));
+      }
+      continue;
+    }
+    if is_section_header_line(s) {
+      let name = s
+        .trim_start_matches(['[', '【', '('])
+        .trim_end_matches([']', '】', ')'])
+        .trim();
+      // 模型手写的封面段先整段跳过，后面统一生成
+      let tag = normalize_section_tag(name);
+      if tag == "[封面]" {
+        skipping_cover = true;
+        continue;
+      }
+      skipping_cover = false;
+      if body_lines
+        .last()
+        .map(|l| !l.is_empty())
+        .unwrap_or(false)
+      {
+        body_lines.push(String::new());
+      }
+      body_lines.push(tag);
+      continue;
+    }
+    if skipping_cover {
+      // 封面正文：若还没有标题，把第一行当歌名
+      if title.as_ref().map(|t| t.trim().is_empty()).unwrap_or(true) {
+        title = Some(s.to_string());
+      }
+      continue;
+    }
+    body_lines.push(s.to_string());
+  }
+
+  while body_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+    body_lines.pop();
+  }
+
+  let has_header = body_lines.iter().any(|l| is_section_header_line(l));
+  if !has_header && !body_lines.is_empty() {
+    body_lines.insert(0, "[V]".into());
+  }
+
+  // 第一遍只要歌词：丢掉模型偶发写出的 @简谱，统一走投影重排；简谱由第二遍专抄
+  let body_lines: Vec<String> = body_lines
+    .into_iter()
+    .filter(|l| !l.trim().starts_with('@') && !is_jianpu_content_line(l))
+    .collect();
+  let body_lines = reflow_projection_pages(&body_lines);
+  let body = strip_leading_cover(&body_lines.join("\n"));
+  let cover = build_cover_block(
+    title.as_deref().unwrap_or(""),
+    lyricist.as_deref().unwrap_or(""),
+    singer.as_deref().unwrap_or(""),
+  );
+  let text = if body.is_empty() {
+    cover
+  } else {
+    format!("{cover}\n\n{body}")
+  };
+
+  ScoreVisionResult {
+    title,
+    artist,
+    lyricist,
+    singer,
+    text,
+  }
+}
+
+fn cjk_len(s: &str) -> usize {
+  s.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+fn ends_lyric_punct(s: &str) -> bool {
+  s.chars()
+    .last()
+    .map(|c| matches!(c, '，' | '。' | '！' | '？' | '；' | '、' | ',' | '!' | '?' | ';'))
+    .unwrap_or(false)
+}
+
+/// 把谱面折行粘回连续正文（「让我」+「们」→「让我们」）
+fn glue_staff_wrap_lines(lines: &[String]) -> String {
+  let mut acc = String::new();
+  for line in lines {
+    let t = line.trim();
+    if t.is_empty() {
+      continue;
+    }
+    if acc.is_empty() {
+      acc.push_str(t);
+      continue;
+    }
+    let prev_open = !ends_lyric_punct(&acc);
+    let next_short = cjk_len(t) <= 4;
+    // 上一行没标点收束，或下一行很短（断字残留）→ 直接粘
+    if prev_open || next_short {
+      acc.push_str(t);
+    } else {
+      // 两行都像完整短句：中间不插空格，后面按标点再切
+      acc.push_str(t);
+    }
+  }
+  acc
+}
+
+fn split_lyric_sentences(s: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut buf = String::new();
+  for c in s.chars() {
+    buf.push(c);
+    if matches!(c, '。' | '！' | '？' | ';' | '；') {
+      let t = buf.trim().to_string();
+      if !t.is_empty() {
+        out.push(t);
+      }
+      buf.clear();
+    } else if c == '，' || c == ',' {
+      // 逗号尽量换行：会众字幕一行一句
+      let n = cjk_len(&buf);
+      if n >= 6 {
+        let t = buf.trim().to_string();
+        out.push(t);
+        buf.clear();
+      }
+    }
+  }
+  let t = buf.trim().to_string();
+  if !t.is_empty() {
+    out.push(t);
+  }
+  // 过长且无切点：约 12 字硬切
+  let mut refined = Vec::new();
+  for line in out {
+    if cjk_len(&line) <= 18 {
+      refined.push(line);
+      continue;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+      let mut end = (i + 12).min(chars.len());
+      if end < chars.len() {
+        if let Some(rel) = chars[i..end].iter().rposition(|c| *c == '，' || *c == ',') {
+          if rel >= 5 {
+            end = i + rel + 1;
+          }
+        }
+      }
+      refined.push(chars[i..end].iter().collect());
+      i = end;
+    }
+  }
+  refined
+}
+
+/// 会众投影：每页 2 行短句；页间空行并重复段标记，便于歌词投屏翻页
+fn reflow_projection_pages(lines: &[String]) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  let mut section_lines: Vec<String> = Vec::new();
+  let mut current_header: Option<String> = None;
+
+  let flush = |header: &Option<String>,
+               section_lines: &mut Vec<String>,
+               out: &mut Vec<String>| {
+    if section_lines.is_empty() && header.is_none() {
+      return;
+    }
+    let tag = header
+      .clone()
+      .unwrap_or_else(|| "[V]".to_string());
+    let glued = glue_staff_wrap_lines(section_lines);
+    let phrases = split_lyric_sentences(&glued);
+    if phrases.is_empty() {
+      section_lines.clear();
+      return;
+    }
+    const PAGE_SIZE: usize = 2;
+    for (i, chunk) in phrases.chunks(PAGE_SIZE).enumerate() {
+      if !out.is_empty() {
+        out.push(String::new());
+      }
+      // 每一页都带段标记，parseLyricSheet 才会分成多页
+      out.push(tag.clone());
+      out.extend(chunk.iter().cloned());
+      let _ = i;
+    }
+    section_lines.clear();
+  };
+
+  for line in lines {
+    if is_section_header_line(line) {
+      // 模型可能已按页重复 [主歌]：先把上一页收掉
+      if !section_lines.is_empty() {
+        flush(&current_header, &mut section_lines, &mut out);
+      } else if current_header.is_some() && out.is_empty() {
+        // 连续两个 header，保留最新
+      }
+      current_header = Some(line.clone());
+      continue;
+    }
+    if line.is_empty() {
+      // 空行视为潜在分页：若已有内容则冲洗一页
+      if !section_lines.is_empty() {
+        flush(&current_header, &mut section_lines, &mut out);
+      }
+      continue;
+    }
+    section_lines.push(line.clone());
+  }
+  flush(&current_header, &mut section_lines, &mut out);
+
+  while out.last().is_some_and(|l| l.is_empty()) {
+    out.pop();
+  }
+  out
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiScoreLyricsView {
+  pub title: Option<String>,
+  pub artist: Option<String>,
+  pub lyricist: Option<String>,
+  pub singer: Option<String>,
+  pub text: String,
+}
+
+/// 前端也可直接试调：传入 data URL
+#[tauri::command]
+pub async fn ai_score_lyrics(
+  app: AppHandle,
+  image_data_url: String,
+  title: Option<String>,
+  hymnal: Option<String>,
+) -> Result<AiScoreLyricsView, String> {
+  let title = title.unwrap_or_default();
+  let hymnal = hymnal.unwrap_or_default();
+  tauri::async_runtime::spawn_blocking(move || {
+    let r = extract_score_lyrics_vision(&app, &image_data_url, &title, &hymnal)?;
+    Ok(AiScoreLyricsView {
+      title: r.title,
+      artist: r.artist,
+      lyricist: r.lyricist,
+      singer: r.singer,
+      text: r.text,
+    })
+  })
+  .await
+  .map_err(|e| e.to_string())?
+}
+
+/// 搜歌谱接口无结果时：用当前 AI 服务商（DeepSeek / 千问 / ChatGPT）按歌名整理投影歌词
+#[tauri::command]
+pub async fn ai_recall_lyrics(
+  app: AppHandle,
+  title: String,
+) -> Result<AiScoreLyricsView, String> {
+  let title = title.trim().to_string();
+  if title.is_empty() {
+    return Err("请先输入歌名".into());
+  }
+  tauri::async_runtime::spawn_blocking(move || {
+    // 跟「设置 → AI」当前服务商走；GPT 网不好时可切 DeepSeek
+    let (v, key, model) = active_creds(&app, None)?;
+    let client = http_client(90)?;
+    let user = format!(
+      "请根据歌名「{title}」输出适合会众投影的中文歌词（若有多版本，取最常见赞美诗/敬拜版）。\n\
+要求：\n\
+1. 先写元信息：标题：… / 作词：… / 原唱：…（不确定可留空）。\n\
+2. 正文使用编曲标签：[V] 主歌、[C] 副歌、[Intro] 前奏、[Inter] 间奏、[E] 尾奏、[L] 衔接。\n\
+3. 每一「页」正好 2 行短句；页与页之间空一行，并再次写段标签。\n\
+4. 一行约 8～16 个汉字；保留中文标点。\n\
+5. 不确定的字用 □，不要编造离谱内容；若完全不认识这首歌，只返回一行：UNKNOWN\n\
+只输出歌词文本，不要解释。"
+    );
+    let body = json!({
+      "model": model,
+      "messages": [
+        { "role": "system", "content": SCORE_VISION_SYSTEM },
+        { "role": "user", "content": user },
+      ],
+      "temperature": 0.35,
+      "max_tokens": 4096,
+    });
+    let resp = client
+      .post(v.url())
+      .bearer_auth(&key)
+      .header("Content-Type", "application/json")
+      .body(body.to_string())
+      .send()
+      .map_err(|e| format!("连接{}失败：{e}", v.label()))?;
+    let status = resp.status();
+    let txt = resp.text().unwrap_or_default();
+    if !status.is_success() {
+      return Err(api_error(v, status.as_u16(), &txt));
+    }
+    let parsed: Value =
+      serde_json::from_str(&txt).map_err(|e| format!("解析 AI 找词结果失败：{e}"))?;
+    let out = message_text(&parsed);
+    if out.trim().eq_ignore_ascii_case("UNKNOWN")
+      || out.chars().filter(|c| !c.is_whitespace()).count() < 4
+    {
+      return Err("AI 也不确定这首歌的歌词，请换歌名或手粘贴".into());
+    }
+    let result = normalize_score_vision_output(&out);
+    if result
+      .text
+      .chars()
+      .filter(|c| !c.is_whitespace())
+      .count()
+      < 4
+    {
+      return Err("AI 返回的歌词不可用，请重试或手粘贴".into());
+    }
+    Ok(AiScoreLyricsView {
+      title: result.title.or(Some(title)),
+      artist: result.artist,
+      lyricist: result.lyricist,
+      singer: result.singer,
+      text: result.text,
+    })
+  })
+  .await
+  .map_err(|e| e.to_string())?
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiBgImageResult {
+  pub path: String,
+  pub prompt: String,
+}
+
+/// 用 ChatGPT 图像接口生成歌词背景图，保存到 media/image/
+#[tauri::command]
+pub async fn ai_generate_bg_image(
+  app: AppHandle,
+  prompt: String,
+) -> Result<AiBgImageResult, String> {
+  let prompt = prompt.trim().to_string();
+  if prompt.chars().count() < 2 {
+    return Err("请先描述想要的背景（如：深蓝星空、柔和金光）".into());
+  }
+  if prompt.chars().count() > 500 {
+    return Err("描述太长，请控制在 500 字内".into());
+  }
+  tauri::async_runtime::spawn_blocking(move || {
+    let (v, key, _chat_model) = active_creds(&app, Some("chatgpt"))?;
+    if v != Vendor::Chatgpt {
+      return Err("生成背景需使用 ChatGPT 接口".into());
+    }
+    let client = http_client(180)?;
+    // 兼容中转：/v1/chat/completions → /v1/images/generations
+    let img_url = CHATGPT_URL.replace("/chat/completions", "/images/generations");
+    let full_prompt = format!(
+      "Abstract worship stage background for lyric projection, no text, no logos, no people faces, \
+soft cinematic lighting, high resolution wallpaper. Style/mood: {prompt}"
+    );
+    let body = json!({
+      "model": "dall-e-3",
+      "prompt": full_prompt,
+      "n": 1,
+      "size": "1792x1024",
+      "response_format": "b64_json",
+      "quality": "standard",
+    });
+    let resp = client
+      .post(&img_url)
+      .bearer_auth(&key)
+      .header("Content-Type", "application/json")
+      .body(body.to_string())
+      .send()
+      .map_err(|e| format!("连接图像接口失败：{e}"))?;
+    let status = resp.status();
+    let txt = resp.text().unwrap_or_default();
+    if !status.is_success() {
+      return Err(api_error(v, status.as_u16(), &txt));
+    }
+    let parsed: Value =
+      serde_json::from_str(&txt).map_err(|e| format!("解析生图结果失败：{e}"))?;
+    let b64 = parsed
+      .pointer("/data/0/b64_json")
+      .and_then(|x| x.as_str())
+      .or_else(|| {
+        // 有的网关只回 URL
+        None
+      })
+      .map(|s| s.to_string());
+    let bytes = if let Some(b64) = b64 {
+      use base64::Engine;
+      base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("解码生图失败：{e}"))?
+    } else if let Some(url) = parsed
+      .pointer("/data/0/url")
+      .and_then(|x| x.as_str())
+    {
+      let img = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("下载生图失败：{e}"))?;
+      if !img.status().is_success() {
+        return Err(format!("下载生图 HTTP {}", img.status()));
+      }
+      img.bytes().map_err(|e| format!("读取生图失败：{e}"))?.to_vec()
+    } else {
+      return Err("生图接口未返回图片数据".into());
+    };
+    if bytes.len() < 256 {
+      return Err("生图数据异常".into());
+    }
+    // 与 PerfectCast 一致：写到程序根 data/image
+    let dir = crate::fileio::portable_data_dir(&app)?.join("image");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建素材目录失败：{e}"))?;
+    let stamp = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_secs())
+      .unwrap_or(0);
+    let safe: String = prompt
+      .chars()
+      .take(18)
+      .map(|c| match c {
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | ' ' => '_',
+        c if c.is_control() => '_',
+        c => c,
+      })
+      .collect();
+    let path = dir.join(format!("ai_{stamp}_{safe}.png"));
+    fs::write(&path, &bytes).map_err(|e| format!("保存背景图失败：{e}"))?;
+    Ok(AiBgImageResult {
+      path: path.to_string_lossy().into_owned(),
+      prompt,
+    })
+  })
+  .await
+  .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

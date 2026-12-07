@@ -1,6 +1,7 @@
 // 声压：A/C/Z 并行、RTA 频谱、曲线快照
 
 import { invoke, listen, lsGet, lsSet, toast } from './util.js';
+import { uiConfirm } from './ui-dialog.js';
 
 const $ = (id) => document.getElementById(id);
 const CFG_KEY = 'sp.spl.config';
@@ -14,7 +15,7 @@ let snapshots = [];
 let hiddenSnapIds = new Set();
 
 function defaultCfg() {
-  return { deviceIndex: null, channel: 0, response: 'Fast', calOffset: 114 };
+  return { deviceIndex: null, deviceName: null, channel: 0, response: 'Fast', calOffset: 114 };
 }
 
 function loadCfg() {
@@ -217,7 +218,7 @@ function renderSnapList() {
     .map((s, i) => {
       const color = SNAP_COLORS[i % SNAP_COLORS.length];
       const on = !hiddenSnapIds.has(s.id);
-      return `<div class="spl-snap-item${on ? '' : ' off'}" data-id="${s.id}">
+      return `<div class="spl-snap-item${on ? '' : ' off'}" data-id="${escapeHtml(s.id)}">
         <button type="button" class="spl-snap-swatch" data-act="toggle" style="background:${color}" title="显示/隐藏"></button>
         <div class="spl-snap-meta">
           <div class="spl-snap-name">${escapeHtml(s.name)}</div>
@@ -292,10 +293,13 @@ async function refreshDevices() {
     sel.innerHTML = list
       .map(
         (d) =>
-          `<option value="${d.index}" data-ch="${d.maxChannels || d.max_channels || 1}">${escapeHtml(d.name)}${d.isDefault || d.is_default ? '（默认）' : ''}</option>`
+          `<option value="${d.index}" data-ch="${d.maxChannels || d.max_channels || 1}" data-name="${escapeHtml(d.name)}">${escapeHtml(d.name)}${d.isDefault || d.is_default ? '（默认）' : ''}</option>`
       )
       .join('');
-    if (cfg.deviceIndex != null && list.some((d) => d.index === cfg.deviceIndex)) {
+    const byName = cfg.deviceName ? list.find((d) => d.name === cfg.deviceName) : null;
+    if (byName) {
+      sel.value = String(byName.index);
+    } else if (cfg.deviceIndex != null && list.some((d) => d.index === cfg.deviceIndex)) {
       sel.value = String(cfg.deviceIndex);
     } else {
       const def = list.find((d) => d.isDefault || d.is_default);
@@ -325,9 +329,11 @@ function escapeHtml(s) {
 }
 
 async function startMeasure() {
-  const deviceIndex = $('spl-device').value === '' ? null : parseInt($('spl-device').value, 10);
+  const devSel = $('spl-device');
+  const deviceIndex = devSel.value === '' ? null : parseInt(devSel.value, 10);
+  const deviceName = devSel.selectedOptions?.[0]?.dataset?.name || null;
   const channel = parseInt($('spl-channel').value, 10) || 0;
-  saveCfg({ deviceIndex, channel });
+  saveCfg({ deviceIndex, deviceName, channel });
   try {
     await invoke('audio_pause');
   } catch {
@@ -413,9 +419,9 @@ function saveSnapshot() {
   toast('已保存曲线快照');
 }
 
-function clearSnapshots() {
+async function clearSnapshots() {
   if (!snapshots.length) return;
-  if (!window.confirm('清空全部曲线快照？')) return;
+  if (!(await uiConfirm('清空全部曲线快照？', { title: '清空曲线快照', okText: '清空', danger: true }))) return;
   snapshots = [];
   hiddenSnapIds.clear();
   persistSnaps();

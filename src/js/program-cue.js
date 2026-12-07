@@ -1,6 +1,6 @@
 // 节目单 · 定时开播：设定开播时刻、列表倒计时、到点自动播放
 
-import { toast } from './util.js';
+import { toast, esc } from './util.js';
 import { isOutputFrozen } from './output-main.js';
 
 // 由 program.js 注入的宿主回调（避免与 program.js 循环引用）
@@ -46,16 +46,72 @@ function fmtCueClock(sec) {
   return `${m}:${pad2(s)}`;
 }
 
+/** 时间选择器弹窗（含快捷延后芯片 + 清除） */
+function openCueTimeDialog(initialVal, itemName) {
+  return new Promise((resolve) => {
+    const mask = document.createElement('div');
+    mask.className = 'sp-modal-mask';
+    const defTime = initialVal || (() => {
+      const d = new Date(Date.now() + 3 * 60 * 1000);
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    })();
+    mask.innerHTML = `
+      <div class="sp-modal-card" style="width:min(380px,92vw)">
+        <div class="sp-modal-title">⏰ 设定开播定时</div>
+        <div class="sp-modal-msg">节目「${esc(itemName || '未命名')}」将在设定时刻自动开播（到点前 15 秒会弹出预警条，可随时延后或取消）。</div>
+        <div class="cue-picker-row">
+          <input type="time" id="cue-time-inp" value="${esc(defTime.slice(0, 5))}" step="60" />
+        </div>
+        <div class="cue-chip-row">
+          <button type="button" class="mini-btn" data-add="1">+1 分</button>
+          <button type="button" class="mini-btn" data-add="3">+3 分</button>
+          <button type="button" class="mini-btn" data-add="5">+5 分</button>
+          <button type="button" class="mini-btn" data-add="10">+10 分</button>
+        </div>
+        <div class="sp-modal-actions">
+          ${initialVal ? '<button type="button" class="btn danger" data-role="clear" style="margin-right:auto">清除定时</button>' : ''}
+          <button type="button" class="btn" data-role="cancel">取消</button>
+          <button type="button" class="btn primary" data-role="ok">确定</button>
+        </div>
+      </div>`;
+
+    const inp = mask.querySelector('#cue-time-inp');
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener('keydown', onKey, true);
+      mask.remove();
+      resolve(v);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); finish(null); }
+      if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); finish(inp.value || ''); }
+    };
+    mask.querySelectorAll('[data-add]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const mins = Number(b.dataset.add) || 1;
+        const d = new Date(Date.now() + mins * 60 * 1000);
+        inp.value = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      });
+    });
+    mask.querySelector('[data-role="clear"]')?.addEventListener('click', () => finish(''));
+    mask.querySelector('[data-role="cancel"]').addEventListener('click', () => finish(null));
+    mask.querySelector('[data-role="ok"]').addEventListener('click', () => finish(inp.value || ''));
+    mask.addEventListener('click', (e) => { if (e.target === mask) finish(null); });
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(mask);
+    setTimeout(() => inp?.focus(), 0);
+  });
+}
+
 /** 设定本条节目的开播时刻（到点自动播放 + 倒计时） */
-export function editItemCue(item) {
+export async function editItemCue(item) {
   if (!item) return;
   const display = item.cueTime
     ? (item.cueTime.length >= 8 && item.cueTime.endsWith(':00') ? item.cueTime.slice(0, 5) : item.cueTime)
     : '';
-  const v = window.prompt(
-    '开播时间（今天 HH:mm，如 09:35）\n到点后自动播放本条；留空清除定时',
-    display,
-  );
+  const v = await openCueTimeDialog(display, item.name);
   if (v === null) return;
   const t = v.trim();
   if (!t) {
@@ -95,8 +151,80 @@ export function editItemCue(item) {
   syncCueCountdowns();
 }
 
+let cueWarnBar = null;
+let cueWarnItemId = null;
+
+function ensureCueWarnBar() {
+  if (cueWarnBar && document.body.contains(cueWarnBar)) return cueWarnBar;
+  const bar = document.createElement('div');
+  bar.id = 'cue-warn-bar';
+  bar.className = 'cue-warn-bar hidden';
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = `
+    <span class="cue-warn-text"></span>
+    <button type="button" class="mini-btn" data-act="delay">+1 分钟</button>
+    <button type="button" class="mini-btn danger" data-act="cancel">取消本次</button>`;
+  bar.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn || !cueWarnItemId) return;
+    const ev = curEvent();
+    const item = ev?.items?.find((i) => i.id === cueWarnItemId);
+    if (!item) { bar.classList.add('hidden'); return; }
+    if (btn.dataset.act === 'delay') {
+      const nextMs = Math.max(Date.now(), cueStartAtMs(item)) + 60 * 1000;
+      const d = new Date(nextMs);
+      item.cueDate = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      item.cueTime = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+      item.cueFired = false;
+      save({ soft: true });
+      renderItems({ soft: true });
+      bar.classList.add('hidden');
+      toast(`已延后 1 分钟至 ${item.cueTime.slice(0, 5)}`);
+    } else if (btn.dataset.act === 'cancel') {
+      item.cueTime = '';
+      item.cueDate = '';
+      item.cueFired = false;
+      save({ soft: true });
+      renderItems({ soft: true });
+      bar.classList.add('hidden');
+      toast(`已取消「${item.name || '本条'}」定时开播`);
+    }
+  });
+  document.body.appendChild(bar);
+  cueWarnBar = bar;
+  return bar;
+}
+
+function syncCueWarnBar(ev) {
+  const items = ev?.items || [];
+  let soon = null;
+  let soonSec = Infinity;
+  const now = Date.now();
+  for (const it of items) {
+    if (!it.cueTime || it.cueFired) continue;
+    const at = cueStartAtMs(it);
+    if (!at) continue;
+    const sec = Math.ceil((at - now) / 1000);
+    if (sec >= 1 && sec <= 15 && sec < soonSec) {
+      soon = it;
+      soonSec = sec;
+    }
+  }
+  if (!soon) {
+    if (cueWarnBar && !cueWarnBar.classList.contains('hidden')) cueWarnBar.classList.add('hidden');
+    cueWarnItemId = null;
+    return;
+  }
+  const bar = ensureCueWarnBar();
+  cueWarnItemId = soon.id;
+  const txt = bar.querySelector('.cue-warn-text');
+  if (txt) txt.textContent = `⏰ ${soonSec} 秒后自动开播「${soon.name || '未命名'}」`;
+  bar.classList.remove('hidden');
+}
+
 export function syncCueCountdowns() {
   const ev = curEvent();
+  syncCueWarnBar(ev);
   const nodes = document.querySelectorAll('.pg-cue');
   if (!nodes.length) return;
   const byId = new Map((ev?.items || []).map((i) => [i.id, i]));

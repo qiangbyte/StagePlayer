@@ -8,10 +8,12 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../lib/pdfjs/pdf.worker.min.mj
 /** 文字层字数少于此值，视为扫描页，走 OCR */
 const TEXT_LAYER_MIN = 28;
 
+let extractToken = 0;
 let cancelFlag = false;
 
 export function cancelPdfExtract() {
   cancelFlag = true;
+  extractToken += 1;
 }
 
 function releasePage(page) {
@@ -35,6 +37,12 @@ function itemsToText(items) {
 }
 
 async function loadPdfDoc(path) {
+  const streamUrl = await invoke('media_url', { path }).catch(() => null);
+  if (streamUrl) {
+    try {
+      return await pdfjsLib.getDocument({ url: streamUrl, rangeChunkSize: 65536 }).promise;
+    } catch { /* fallback below */ }
+  }
   const resp = await fetch(convertFileSrc(path));
   if (!resp.ok) throw new Error(`无法读取 PDF（HTTP ${resp.status}）`);
   const data = new Uint8Array(await resp.arrayBuffer());
@@ -44,6 +52,23 @@ async function loadPdfDoc(path) {
 async function pageTextLayer(page) {
   const tc = await page.getTextContent({ includeMarkedContent: false });
   return itemsToText(tc?.items);
+}
+
+/** 单页抽字（编辑本页用；不做 OCR，扫描页可能为空） */
+export async function extractPdfPageText(path, pageIndex = 0) {
+  const pdf = await loadPdfDoc(path);
+  try {
+    const n = Math.max(0, Number(pageIndex) || 0) + 1;
+    if (n < 1 || n > (pdf.numPages || 0)) return '';
+    const page = await pdf.getPage(n);
+    try {
+      return await pageTextLayer(page);
+    } finally {
+      releasePage(page);
+    }
+  } finally {
+    try { await pdf.destroy(); } catch { /* ignore */ }
+  }
 }
 
 async function pageToPngBytes(page) {
@@ -59,7 +84,7 @@ async function pageToPngBytes(page) {
     canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('渲图失败'))), 'image/png');
   });
   const buf = await blob.arrayBuffer();
-  return Array.from(new Uint8Array(buf));
+  return new Uint8Array(buf);
 }
 
 /**
@@ -69,110 +94,113 @@ async function pageToPngBytes(page) {
  */
 export async function extractPdfText(path, { onProgress } = {}) {
   cancelFlag = false;
+  const myToken = ++extractToken;
+  const isCancelled = () => cancelFlag || myToken !== extractToken;
   const emit = (p) => {
     try { onProgress?.(p); } catch { /* ignore */ }
   };
 
   emit({ phase: 'prepare', percent: 0, message: '正在打开 PDF…' });
   const pdf = await loadPdfDoc(path);
-  const total = pdf.numPages || 0;
-  if (!total) {
-    await pdf.destroy().catch(() => {});
-    throw new Error('PDF 没有页面');
-  }
-
-  let ocrReady = null;
-  const ensureOcr = async () => {
-    if (ocrReady != null) return ocrReady;
-    try {
-      const st = await invoke('ocr_status');
-      ocrReady = !!st?.ready;
-      if (!ocrReady) {
-        emit({
-          phase: 'progress',
-          percent: 0,
-          message: st?.message || '系统 OCR 未就绪，扫描页将跳过',
-        });
-      }
-    } catch (err) {
-      ocrReady = false;
-      emit({ phase: 'progress', percent: 0, message: `OCR 不可用：${err?.message || err}` });
+  try {
+    const total = pdf.numPages || 0;
+    if (!total) {
+      throw new Error('PDF 没有页面');
     }
-    return ocrReady;
-  };
 
-  const paragraphs = [];
-  let textPages = 0;
-  let ocrPages = 0;
-
-  for (let i = 0; i < total; i++) {
-    if (cancelFlag) {
-      await pdf.destroy().catch(() => {});
-      const err = new Error('已取消');
-      err.code = 'cancelled';
-      throw err;
-    }
-    const pageNo = i + 1;
-    const percent = Math.round((i / total) * 100);
-    emit({
-      phase: 'progress',
-      percent,
-      message: `第 ${pageNo}/${total} 页：抽取文字…`,
-      page: pageNo,
-      total,
-    });
-
-    const page = await pdf.getPage(pageNo);
-    let text = '';
-    let source = 'text';
-    try {
-      text = await pageTextLayer(page);
-      if ((text || '').replace(/\s/g, '').length >= TEXT_LAYER_MIN) {
-        textPages += 1;
-      } else {
-        // 扫描页 / 空页 → OCR
-        if (await ensureOcr()) {
+    let ocrReady = null;
+    const ensureOcr = async () => {
+      if (ocrReady != null) return ocrReady;
+      try {
+        const st = await invoke('ocr_status');
+        ocrReady = !!st?.ready;
+        if (!ocrReady) {
           emit({
             phase: 'progress',
-            percent,
-            message: `第 ${pageNo}/${total} 页：本地 OCR…`,
-            page: pageNo,
-            total,
+            percent: 0,
+            message: st?.message || '系统 OCR 未就绪，扫描页将跳过',
           });
-          const bytes = await pageToPngBytes(page);
-          text = await invoke('ocr_image', { bytes });
-          source = 'ocr';
-          if ((text || '').trim()) ocrPages += 1;
-        } else {
-          source = 'skip';
-          text = '';
         }
+      } catch (err) {
+        ocrReady = false;
+        emit({ phase: 'progress', percent: 0, message: `OCR 不可用：${err?.message || err}` });
       }
-    } finally {
-      releasePage(page);
-    }
+      return ocrReady;
+    };
 
-    const body = String(text || '').trim();
-    if (body) {
-      paragraphs.push({ start: pageNo, text: body, source });
+    const paragraphs = [];
+    let textPages = 0;
+    let ocrPages = 0;
+
+    for (let i = 0; i < total; i++) {
+      if (isCancelled()) {
+        const err = new Error('已取消');
+        err.code = 'cancelled';
+        throw err;
+      }
+      const pageNo = i + 1;
+      const percent = Math.round((i / total) * 100);
       emit({
-        phase: 'para',
-        percent: Math.round(((i + 1) / total) * 100),
-        message: `第 ${pageNo}/${total} 页完成`,
+        phase: 'progress',
+        percent,
+        message: `第 ${pageNo}/${total} 页：抽取文字…`,
         page: pageNo,
         total,
-        start: pageNo,
-        text: body,
-        source,
       });
-    }
-  }
 
-  await pdf.destroy().catch(() => {});
-  emit({
-    phase: 'done',
-    percent: 100,
-    message: `完成：文字层 ${textPages} 页，OCR ${ocrPages} 页`,
-  });
-  return { paragraphs, pages: total, ocrPages, textPages };
+      const page = await pdf.getPage(pageNo);
+      let text = '';
+      let source = 'text';
+      try {
+        text = await pageTextLayer(page);
+        if ((text || '').replace(/\s/g, '').length >= TEXT_LAYER_MIN) {
+          textPages += 1;
+        } else {
+          // 扫描页 / 空页 → OCR
+          if (await ensureOcr()) {
+            emit({
+              phase: 'progress',
+              percent,
+              message: `第 ${pageNo}/${total} 页：本地 OCR…`,
+              page: pageNo,
+              total,
+            });
+            const bytes = await pageToPngBytes(page);
+            text = await invoke('ocr_image', { bytes });
+            source = 'ocr';
+            if ((text || '').trim()) ocrPages += 1;
+          } else {
+            source = 'skip';
+            text = '';
+          }
+        }
+      } finally {
+        releasePage(page);
+      }
+
+      const body = String(text || '').trim();
+      if (body) {
+        paragraphs.push({ start: pageNo, text: body, source });
+        emit({
+          phase: 'para',
+          percent: Math.round(((i + 1) / total) * 100),
+          message: `第 ${pageNo}/${total} 页完成`,
+          page: pageNo,
+          total,
+          start: pageNo,
+          text: body,
+          source,
+        });
+      }
+    }
+
+    emit({
+      phase: 'done',
+      percent: 100,
+      message: `完成：文字层 ${textPages} 页，OCR ${ocrPages} 页`,
+    });
+    return { paragraphs, pages: total, ocrPages, textPages };
+  } finally {
+    await pdf.destroy().catch(() => {});
+  }
 }

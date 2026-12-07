@@ -19,11 +19,58 @@ function savePresets(list) {
   lsSet(LS_PRESETS, list);
 }
 
+/** 提取显示器稳定特征，避免插拔副屏后序号漂移导致投错屏 */
+export function monitorSigOf(m) {
+  if (!m) return null;
+  return {
+    name: String(m.name || ''),
+    width: Number(m.width) || 0,
+    height: Number(m.height) || 0,
+    isPrimary: !!m.is_primary,
+  };
+}
+
+/** 解析投屏目标：显式指定 → 按特征匹配上次/方案显示器 → 旧序号回退 → 第一块扩展屏 → 主屏 */
+export function resolveTargetMonitor(monitors, preferred = undefined) {
+  if (!Array.isArray(monitors) || !monitors.length) return null;
+  if (preferred !== undefined && preferred !== null) {
+    if (monitors.some((m) => m.index === preferred)) return preferred;
+  }
+  const sig = lsGet('sp.output.monitorSig', null);
+  if (sig && typeof sig === 'object') {
+    const exact = monitors.find((m) =>
+      (sig.name || '') === (m.name || '')
+      && Number(sig.width) === Number(m.width)
+      && Number(sig.height) === Number(m.height)
+      && !!sig.isPrimary === !!m.is_primary
+    );
+    if (exact) return exact.index;
+    if (sig.name) {
+      const byName = monitors.find((m) => m.name === sig.name);
+      if (byName) return byName.index;
+    }
+    if (sig.width && sig.height) {
+      const bySize = monitors.find((m) =>
+        Number(m.width) === Number(sig.width)
+        && Number(sig.height) === Number(sig.height)
+        && !!m.is_primary === !!sig.isPrimary
+      );
+      if (bySize) return bySize.index;
+    }
+  }
+  const leg = lsGet('sp.output.monitor', null);
+  if (leg !== null && monitors.some((m) => m.index === leg)) return leg;
+  const ext = monitors.find((m) => !m.is_primary);
+  if (ext) return ext.index;
+  return monitors[0].index;
+}
+
 /** 从当前各设置键抓一份快照 */
 function snapshotCurrent(name) {
   return {
     name: String(name || '').trim() || `场地 ${loadPresets().length + 1}`,
     monitor: lsGet('sp.output.monitor', null),
+    monitorSig: lsGet('sp.output.monitorSig', null),
     fit: lsGet('sp.output.fit', 'contain'),
     aspect: Number(lsGet('sp.output.aspect', 0)) || 0,
     topmost: !!lsGet('sp.output.topmost', false),
@@ -36,7 +83,15 @@ function snapshotCurrent(name) {
  *  输出窗口不自动开——投屏仍用「投屏到所选显示器并全屏」按钮 */
 async function applyPreset(p) {
   if (!p) return;
+  if (p.monitorSig && typeof p.monitorSig === 'object') lsSet('sp.output.monitorSig', p.monitorSig);
   if (p.monitor != null) lsSet('sp.output.monitor', p.monitor);
+  if (p.monitorSig && typeof p.monitorSig === 'object') {
+    try {
+      const monitors = await invoke('list_monitors');
+      const matched = resolveTargetMonitor(monitors);
+      if (matched !== null) lsSet('sp.output.monitor', matched);
+    } catch { /* ignore */ }
+  }
   lsSet('sp.output.fit', p.fit || 'contain');
   lsSet('sp.output.topmost', !!p.topmost);
   lsSet('sp.audio.deviceName', p.deviceName || null);

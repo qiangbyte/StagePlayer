@@ -27,7 +27,7 @@ export function hideCtxMenu() {
 
 /**
  * @param {MouseEvent} e
- * @param {{ label: string, action?: () => void, danger?: boolean, disabled?: boolean }[]} items
+ * @param {{ label?: string, action?: () => void, danger?: boolean, disabled?: boolean, sep?: boolean }[]} items
  */
 export function showCtxMenu(e, items) {
   e.preventDefault();
@@ -37,7 +37,9 @@ export function showCtxMenu(e, items) {
   if (!list.length) return;
   const menu = ensure();
   menu.innerHTML = list.map((it, i) => (
-    `<button type="button" class="sp-ctx-item${it.danger ? ' is-danger' : ''}" data-i="${i}" ${it.disabled ? 'disabled' : ''} role="menuitem">${esc(it.label)}</button>`
+    it.sep
+      ? `<div class="sp-ctx-sep" role="separator"></div>`
+      : `<button type="button" class="sp-ctx-item${it.danger ? ' is-danger' : ''}" data-i="${i}" ${it.disabled ? 'disabled' : ''} role="menuitem">${esc(it.label || '')}</button>`
   )).join('');
   menu.classList.remove('hidden');
   const pad = 8;

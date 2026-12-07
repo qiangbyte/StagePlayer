@@ -2,9 +2,11 @@
 
 import { esc, lsGet, lsSet, toast, invoke, listen } from './util.js';
 import { listMicInputs } from './spl.js';
+import { uiConfirm } from './ui-dialog.js';
 
 const KEY = 'sp.talk.notes';
 const LS_MIC = 'sp.talk.micDevice';
+const LS_MIC_NAME = 'sp.talk.micDeviceName';
 const LS_MIC_CH = 'sp.talk.micChannel';
 const $ = (id) => document.getElementById(id);
 
@@ -204,11 +206,11 @@ function saveCurrent({ toastOn = true } = {}) {
   return true;
 }
 
-function deleteCurrent() {
+async function deleteCurrent() {
   const r = cur();
   if (!r) return toast('没有可删的记录');
   if (recording) return toast('请先停止识别');
-  if (!window.confirm(`删除「${r.topic || r.date}」？`)) return;
+  if (!(await uiConfirm(`删除「${r.topic || r.date}」？`, { title: '删除讲话记录', okText: '删除', danger: true }))) return;
   records = records.filter((x) => x.id !== r.id);
   curId = records[0]?.id || null;
   persist();
@@ -255,17 +257,25 @@ async function refreshDevices() {
   try {
     const list = await listMicInputs();
     const saved = lsGet(LS_MIC, null);
-    const cur = sel.value;
-    sel.innerHTML = '<option value="" data-ch="1">系统默认输入</option>' + (list || []).map((d) => {
+    const savedName = lsGet(LS_MIC_NAME, null);
+    const curVal = sel.value;
+    const curName = sel.selectedOptions?.[0]?.dataset?.name || '';
+    sel.innerHTML = '<option value="" data-ch="1" data-name="">系统默认输入</option>' + (list || []).map((d) => {
       const ch = d.maxChannels || d.max_channels || 1;
-      return `<option value="${d.index}" data-ch="${ch}">${esc(d.name)}${d.isDefault ? '（默认）' : ''} · ${ch}ch</option>`;
+      return `<option value="${d.index}" data-ch="${ch}" data-name="${esc(d.name)}">${esc(d.name)}${d.isDefault ? '（默认）' : ''} · ${ch}ch</option>`;
     }).join('');
-    const prefer = cur !== '' ? cur : (saved != null ? String(saved) : '');
-    if (prefer !== '' && [...sel.options].some((o) => o.value === prefer)) sel.value = prefer;
-    else sel.value = '';
+    const wantName = curName || savedName;
+    const byName = wantName ? (list || []).find((d) => d.name === wantName) : null;
+    if (byName) {
+      sel.value = String(byName.index);
+    } else {
+      const prefer = curVal !== '' ? curVal : (saved != null ? String(saved) : '');
+      if (prefer !== '' && [...sel.options].some((o) => o.value === prefer)) sel.value = prefer;
+      else sel.value = '';
+    }
     fillChannels(sel.selectedOptions[0]?.dataset?.ch || 1);
   } catch {
-    sel.innerHTML = '<option value="" data-ch="1">系统默认输入</option>';
+    sel.innerHTML = '<option value="" data-ch="1" data-name="">系统默认输入</option>';
     fillChannels(1);
   }
 }
@@ -371,6 +381,7 @@ function applyRefined(text, message, opts = {}) {
 async function polishCurrentText() {
   const r = cur();
   if (!r) return toast('没有可润色的记录');
+  const targetId = r.id;
   // 录音中也可以润色「已落句」正文，不中断听写
   readMetaInto(r);
   const liveCommitted = (committed || '').trim();
@@ -379,18 +390,36 @@ async function polishCurrentText() {
   const keepRec = recording;
   setStatus(keepRec ? '润色中（继续听写）…' : '润色中…', true);
   try {
-    const out = await invoke('dictation_polish_text', { text: src });
-    if (!keepRec) {
+    const out = (await invoke('dictation_polish_text', { text: src })) || src;
+    if (curId !== targetId) {
+      // 润色期间用户切到了别的记录：只回写原记录，不覆盖当前编辑器
+      const targetRec = records.find((x) => x.id === targetId);
+      if (targetRec) {
+        targetRec.content = out.trim();
+        targetRec.updatedAt = Date.now();
+        persist();
+        paintList();
+      }
+      toast('原记录已润色保存');
+      return;
+    }
+    let merged = out.trim();
+    // 录音期间润色耗时数秒：若 committed 期间新增了后续落句，保留尾部新句不丢
+    if (recording && committed && committed.startsWith(src) && committed.length > src.length) {
+      const tail = committed.slice(src.length).trim();
+      if (tail) merged = `${merged}\n${tail}`;
+    }
+    if (!recording) {
       sessionBase = '';
       preRefineSnapshot = '';
     }
-    applyRefined(out || src, keepRec ? '已润色落句文本（识别未停）' : '全文已润色（标点+热词）', {
+    applyRefined(merged, recording ? '已润色落句文本（保留新增内容）' : '全文已润色（标点+热词）', {
       mode: 'all',
     });
-    setStatus(keepRec ? '识别中…' : '已润色', keepRec);
+    setStatus(recording ? '识别中…' : '已润色', recording);
   } catch (err) {
     toast('润色失败：' + (err?.message || err));
-    setStatus(keepRec ? '识别中…' : '润色失败', keepRec);
+    setStatus(recording ? '识别中…' : '润色失败', recording);
   }
 }
 
@@ -644,9 +673,12 @@ export function initTalkNotes() {
   });
 
   $('talk-mic-dev')?.addEventListener('change', () => {
-    const v = $('talk-mic-dev')?.value;
+    const sel = $('talk-mic-dev');
+    const v = sel?.value;
+    const name = sel?.selectedOptions?.[0]?.dataset?.name || null;
     lsSet(LS_MIC, v === '' ? null : parseInt(v, 10));
-    fillChannels($('talk-mic-dev')?.selectedOptions?.[0]?.dataset?.ch || 1);
+    lsSet(LS_MIC_NAME, name || null);
+    fillChannels(sel?.selectedOptions?.[0]?.dataset?.ch || 1);
   });
   $('talk-mic-ch')?.addEventListener('change', () => {
     lsSet(LS_MIC_CH, selectedChannel());

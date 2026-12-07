@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "stage-player"
-version = "0.1.32"
+version = "0.1.60"
 description = "演出播放器：音频 / 视频 / PPT / PDF 一体化演出播放"
 authors = ["you"]
 edition = "2021"
@@ -43,8 +43,11 @@ rodio = { version = "0.20", features = [
 cpal = "0.15"
 # 转写模块直接用 symphonia 解码：rodio 的 ReadSeekSource 没有 byte_len，
 # 打不开 moov 在文件末尾的 m4a（微信/下载站常见）；这里改用 File 作为 MediaSource
+# alac/aiff/caf/mp1/mp2：覆盖苹果无损 m4a、AIFF、CAF、广播级 mp2 等常见格式
+#（m4a/aac 还需 isomp4；播放侧用 audio_decode 自带 byte_len，避免 moov 在尾打不开）
 symphonia = { version = "0.5", default-features = false, features = [
-  "aac", "isomp4", "mp3", "flac", "wav", "ogg", "vorbis", "pcm", "adpcm", "mkv",
+  "aac", "alac", "isomp4", "mp1", "mp2", "mp3", "flac", "wav", "aiff", "caf",
+  "ogg", "vorbis", "pcm", "adpcm", "mkv",
 ] }
 rustfft = "6"
 realfft = "3"
@@ -72,6 +75,9 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
   "Win32_System_Com",

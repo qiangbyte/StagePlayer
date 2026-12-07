@@ -2,26 +2,162 @@
 // 渲染两种视图：scroll（当前行居中、上下渐隐滚动）/ stanza（整段显示、当前行高亮）
 
 import { convertFileSrc } from './util.js';
+import {
+  looksLikeJianpuLine,
+  stripJianpuPrefix,
+  renderJianpuLyricLine,
+} from './jianpu.js';
 
 // ---------- 解析 ----------
 
+// 编曲专业标签：封面首页 + Intro=前奏 V=主歌 C=副歌 Inter=间奏 E=尾奏 L=link
 const SEC_TYPES = [
-  { type: 'pre', label: '预副歌', re: /^(预副歌|导歌|pre[- ]?chorus|pc|p)$/i },
-  { type: 'chorus', label: '副歌', re: /^(副歌|chorus|c)$/i },
-  { type: 'bridge', label: '桥段', re: /^(桥段|bridge|b)$/i },
-  { type: 'ending', label: '尾声', re: /^(尾声|结尾|ending|outro|tag|e)$/i },
-  { type: 'intro', label: '间奏', re: /^(前奏|间奏|intro|interlude|i)$/i },
-  { type: 'verse', label: '主歌', re: /^(主歌|verse|v)$/i },
+  { type: 'cover', label: 'T', title: '封面', re: /^(t|title|cover|封面|首页|题页)$/i },
+  { type: 'bible', label: '经文', title: '', re: /^(s|scripture|bible|经文|圣经|读经|经)$/i },
+  { type: 'intro', label: 'Intro', title: '前奏', re: /^(intro|前奏)$/i },
+  { type: 'verse', label: 'V', title: '主歌', re: /^(v|verse|主歌)$/i },
+  { type: 'chorus', label: 'C', title: '副歌', re: /^(c|chorus|副歌)$/i },
+  { type: 'inter', label: 'Inter', title: '间奏', re: /^(inter|interlude|间奏)$/i },
+  { type: 'ending', label: 'E', title: '尾奏', re: /^(e|ending|outro|尾奏|尾声|结尾|tag)$/i },
+  { type: 'link', label: 'L', title: '衔接', re: /^(l|link|衔接)$/i },
+  { type: 'bridge', label: 'B', title: '桥段', re: /^(b|bridge|桥段)$/i },
+  { type: 'pre', label: 'PC', title: '预副歌', re: /^(预副歌|导歌|pre[- ]?chorus|pc|p)$/i },
 ];
+
+const CREDIT_LINE_RE = /^(作词|作曲|原唱|演唱|所属|歌手|词|曲)\s*[:：]/;
+const EMPTY_CREDIT_RE = /^(作词|作曲|原唱|演唱|词|曲)\s*[:：]\s*$/;
+const EMPTY_CREDITS_COMBO_RE = /^作词\s*[:：]\s*(作曲\s*[:：]\s*)?原唱\s*[:：]\s*$/;
+
+export function isCoverCreditLine(line) {
+  return CREDIT_LINE_RE.test(String(line || '').trim());
+}
+
+/** 署名行是否有实际内容（「作词：」后面有字） */
+export function creditLineHasValue(line) {
+  const s = String(line || '').trim();
+  if (!CREDIT_LINE_RE.test(s)) return false;
+  const val = s.replace(CREDIT_LINE_RE, '').trim();
+  return !!val;
+}
+
+/** 清掉空署名行；没内容就不要占位 */
+export function scrubEmptyCredits(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .filter((line) => {
+      const s = line.trim();
+      if (!s) return true;
+      if (EMPTY_CREDIT_RE.test(s) || EMPTY_CREDITS_COMBO_RE.test(s)) return false;
+      if (CREDIT_LINE_RE.test(s) && !creditLineHasValue(s)) return false;
+      // 「作词：  原唱：」挤在一行且都没值
+      if (/^(作词|作曲|原唱|演唱|词|曲)\s*[:：]/.test(s)) {
+        const parts = s.split(/(?=作词|作曲|原唱|演唱)/).map((p) => p.trim()).filter(Boolean);
+        if (parts.length > 1 && parts.every((p) => CREDIT_LINE_RE.test(p) && !creditLineHasValue(p))) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .join('\n');
+}
+
+/** 封面段只保留歌名 + 有值的署名 */
+export function normalizeCoverSectionText(text) {
+  const raw = scrubEmptyCredits(text);
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  const head = (lines[i] || '').trim();
+  if (!/^[[【(（]\s*(封面|首页|题页|title|cover|t)\s*[\]】)）]$/i.test(head)) {
+    return raw.trim();
+  }
+  const out = [head];
+  i += 1;
+  let title = '';
+  const credits = [];
+  while (i < lines.length) {
+    const s = lines[i].trim();
+    i += 1;
+    if (!s) continue;
+    if (/^[[【(（].*[\]】)）]$/.test(s)) {
+      i -= 1;
+      break;
+    }
+    if (isCoverCreditLine(s)) {
+      if (creditLineHasValue(s)) credits.push(s);
+      continue;
+    }
+    if (!title) title = s;
+  }
+  out.push(title || '未命名');
+  out.push(...credits);
+  const rest = lines.slice(i).join('\n').trim();
+  const cover = out.join('\n');
+  return rest ? `${cover}\n\n${rest}` : cover;
+}
+
+/** 生成投屏首页：歌名大字 + 作词/作曲/原唱（一段一页时作为第一页） */
+export function buildCoverPage({ title = '', lyricist = '', singer = '', composer = '' } = {}) {
+  const lines = ['[封面]'];
+  const name = String(title || '').trim() || '未命名';
+  lines.push(name);
+  const ly = String(lyricist || '').trim();
+  const sg = String(singer || '').trim();
+  const cp = String(composer || '').trim();
+  if (ly) lines.push(`作词：${ly}`);
+  if (cp) lines.push(`作曲：${cp}`);
+  if (sg) lines.push(`原唱：${sg}`);
+  return lines.join('\n');
+}
+
+/** 去掉文首 [封面] 段，保留唱词正文 */
+export function stripCoverPage(text) {
+  const raw = String(text || '').replace(/^\uFEFF/, '');
+  const lines = raw.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  const head = (lines[i] || '').trim();
+  if (!/^[[【(（]\s*(封面|首页|题页|title|cover|t)\s*[\]】)）]$/i.test(head)) {
+    return raw.trim();
+  }
+  i += 1;
+  while (i < lines.length) {
+    const s = lines[i].trim();
+    if (!s) { i += 1; continue; }
+    if (/^[[【(（].*[\]】)）]$/.test(s)) break;
+    i += 1;
+  }
+  return lines.slice(i).join('\n').trim();
+}
+
+/**
+ * 保证文首有封面首页。
+ * - 默认：已有封面则保留
+ * - meta.refresh === true：用 meta 重写封面（搜歌谱入库 / 写首页）
+ */
+export function ensureCoverPage(text, meta = {}) {
+  const refresh = !!meta.refresh;
+  let body = refresh ? stripCoverPage(text) : String(text || '').replace(/^\uFEFF/, '').trim();
+  body = scrubEmptyCredits(body).replace(/\n{3,}/g, '\n\n').trim();
+  if (!refresh && /^\s*[[【(（]\s*(封面|首页|题页|title|cover|t)\s*[\]】)）]/im.test(body)) {
+    return normalizeCoverSectionText(body);
+  }
+  const cover = buildCoverPage(meta);
+  return body ? `${cover}\n\n${body}` : cover;
+}
 const CN_NUM = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 
-/** 段落标记行：[副歌] 【主歌2】 Chorus: V1 (桥段) … 返回 { type, name } 或 null */
+/** 段落标记行：[C] 【V2】 [Intro] Chorus: … 返回 { type, name } 或 null */
 export function parseSectionHeader(line) {
   const s = line.trim();
-  if (!s || s.length > 24) return null;
-  const bracketed = /^[[【(（].*[\]】)）]$/.test(s);
+  if (!s || s.length > 40) return null;
+  // 支持 `[V1]` / `[V] · 1/2` / `主歌：` —— 括号内为标签，后面页码注释可忽略
+  const wrapped = s.match(/^[[【(（]\s*([^\]】)）]+?)\s*[\]】)）](?:\s*[·.•\-–—]?\s*[0-9]+(?:\s*\/\s*[0-9]+)?)?\s*$/);
   const colon = /[:：]$/.test(s);
-  const core = s.replace(/^[[【(（]\s*|\s*[\]】)）]$/g, '').replace(/\s*[:：]$/, '').trim();
+  const bracketed = !!wrapped || /^[[【(（].*[\]】)）]$/.test(s);
+  const core = wrapped
+    ? wrapped[1].trim()
+    : s.replace(/^[[【(（]\s*|\s*[\]】)）]$/g, '').replace(/\s*[:：]$/, '').trim();
   const m = core.match(/^(.*?)\s*([0-9]+|[一二三四五六七八九])?$/);
   if (!m) return null;
   const word = m[1].trim();
@@ -30,7 +166,11 @@ export function parseSectionHeader(line) {
   if (!def) return null;
   // 单字母（C / V1）必须带括号、冒号或数字，避免误判歌词
   if (word.length === 1 && !bracketed && !colon && !num) return null;
-  return { type: def.type, name: def.label + (num ? num : '') };
+  // 编辑页显示：V 主歌 / C2 副歌 / 经文 / 经文 1
+  const name = def.title
+    ? `${def.label}${num ? num : ''} ${def.title}`.trim()
+    : `${def.label}${num ? ` ${num}` : ''}`.trim();
+  return { type: def.type, name };
 }
 
 const LRC_TAG = /\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
@@ -52,17 +192,23 @@ function parseLrcTimeSec(raw) {
 }
 
 /**
- * 歌词文本 → { lines, times, secOf, sections }
- * times[i]：该行 LRC 时间（秒），无时间轴则为 null
- * 有段落标记按标记分段；没有标记时按空行分段，重复出现的段落自动认作副歌
+ * 歌词文本 → { lines, times, secOf, sections, jianpu }
+ * jianpu[i]：与 lines[i] 对齐的简谱行（无则 null）
+ * 简谱写法：上一行以 @ 开头，或纯简谱记号行
  */
 export function parseLyricSheet(text) {
   const rows = String(text || '').replace(/^﻿/, '').split(/\r?\n/);
-  const hasHeaders = rows.some((r) => parseSectionHeader(r));
+  const hasHeaders = rows.some((r) => {
+    const t = r.trim();
+    if (t.startsWith('@') || looksLikeJianpuLine(t)) return false;
+    return !!parseSectionHeader(t);
+  });
   const sections = [];
   const lines = [];
   const times = [];
+  const jianpu = [];
   let cur = null;
+  let pendingJp = null;
   const open = (name, type) => {
     cur = { name, type, start: lines.length, end: lines.length, auto: !name };
     sections.push(cur);
@@ -72,21 +218,31 @@ export function parseLyricSheet(text) {
     const tSec = parseLrcTimeSec(raw);
     LRC_TAG.lastIndex = 0;
     const row = raw.replace(LRC_TAG, '').trim();
-    const head = parseSectionHeader(row);
-    if (head) { open(head.name, head.type); continue; }
     if (!row) {
       if (!hasHeaders && cur && cur.end > cur.start) cur = null;
+      continue;
+    }
+    // 简谱行：挂到下一句歌词
+    if (row.startsWith('@') || looksLikeJianpuLine(row)) {
+      pendingJp = stripJianpuPrefix(row);
+      continue;
+    }
+    const head = parseSectionHeader(row);
+    if (head) {
+      pendingJp = null;
+      open(head.name, head.type);
       continue;
     }
     if (!cur) open(hasHeaders ? '开头' : '', 'verse');
     lines.push(row);
     times.push(tSec);
+    jianpu.push(pendingJp);
+    pendingJp = null;
     cur.end = lines.length;
   }
   const secs = sections.filter((s) => s.end > s.start);
 
   if (!hasHeaders) {
-    // 无标记：重复段落 → 副歌（内容不同的重复段依次叫 副歌 / 副歌2 …），其余依次「第N段」
     const sig = (s) => lines.slice(s.start, s.end).join('\n');
     const count = new Map();
     for (const s of secs) count.set(sig(s), (count.get(sig(s)) || 0) + 1);
@@ -107,9 +263,14 @@ export function parseLyricSheet(text) {
   return {
     lines,
     times,
+    jianpu,
     secOf,
     sections: secs.map(({ name, type, start, end }) => ({ name, type, start, end })),
   };
+}
+
+export function sheetHasJianpu(sheet) {
+  return !!(sheet?.jianpu || []).some((x) => x && String(x).trim());
 }
 
 // ---------- 配色 ----------
@@ -163,34 +324,47 @@ export function defaultLshowBg() {
 
 // ---------- 渲染 ----------
 
-/** 影响整体结构的签名：变了才全量重建（换行只走就地更新） */
+/** 影响整体结构的签名：变了才全量重建（换行与字号/颜色/字体/字距/行距/灰底框/动画/压暗均走就地无闪更新） */
 function layoutSig(p) {
   const bg = p.bg || {};
   const st = p.style || {};
+  const jp = (p.jianpu || []).map((x) => x || '').join('~').length;
   return [
     p.songId, p.lines?.length, (p.lines || []).join('\n').length, p.view,
-    bg.mode, bg.color, bg.anim, bg.speed, bg.dim, bg.image, bg.video,
-    st.scale, st.showLabel, st.showTitle, st.font, st.anim, p.title,
+    bg.mode, bg.color, bg.anim, bg.speed, bg.image, bg.video,
+    st.showLabel, st.showTitle, p.title,
+    st.showJianpu ? 1 : 0, jp,
   ].join('|');
 }
 
+function chromaKeyColor(bg) {
+  return /^#[0-9a-fA-F]{6}$/.test(String(bg?.color || '')) ? bg.color : '#00b140';
+}
+
 function bgHtml(bg, opts) {
+  // 直播绿幕（Chroma Key）：纯色直接打在 .lshow-bg 上（勿再套一层空 div）
+  // 外屏 WebView 上「黑底容器 + 子级绿块」曾出现只剩黑底、文字仍按绿幕排版的情况
+  if (bg.mode === 'chroma') {
+    const keyColor = chromaKeyColor(bg);
+    return `<div class="lshow-chroma-fill" style="background:${keyColor}"></div>`;
+  }
   const pal = paletteFromColor(bg.color);
   const [c1, c2, c3] = pal.colors;
   const speed = Math.max(6, +bg.speed || 24);
-  const flow = bg.anim !== false && !(bg.mode === 'image' && bg.image) && !(bg.mode === 'video' && bg.video && !opts.videoPoster) ? ' is-anim' : '';
+  const lowSpec = document.documentElement.hasAttribute('data-low-spec');
+  const flow = !lowSpec && bg.anim !== false && !(bg.mode === 'image' && bg.image) && !(bg.mode === 'video' && bg.video && !opts.videoPoster) ? ' is-anim' : '';
   // 背景用一张低分辨率 canvas 绘制后拉伸：渐变本身很柔，放大无损；
   // 不再用 CSS 大图层 + transform 动画（扩展屏上会颤 / 边角闪）
   const lite = opts.videoPoster ? ' is-lite' : '';
   const grad = `<canvas class="lshow-canvas${flow}${lite}" style="position:absolute;inset:0;width:100%;height:100%;display:block" data-c1="${c1}" data-c2="${c2}" data-c3="${c3}" data-glow="${pal.glow}" data-spd="${speed}"></canvas>`;
   const dim = `<div class="lshow-dim" style="--dim:${Math.min(0.9, Math.max(0, +bg.dim || 0))}"></div>`;
   if (bg.mode === 'image' && bg.image) {
-    return `${grad}<img class="lshow-media" src="${convertFileSrc(bg.image)}" draggable="false" alt="">${dim}`;
+    return `${grad}<img class="lshow-media" src="${esc(convertFileSrc(bg.image))}" draggable="false" alt="">${dim}`;
   }
   if (bg.mode === 'video' && bg.video) {
     // 主控预览不解码背景视频（与视频模块同理），只显示渐变 + 标注
     if (opts.videoPoster) return `${grad}${dim}<span class="lshow-badge">视频背景</span>`;
-    return `${grad}<video class="lshow-media" src="${convertFileSrc(bg.video)}" autoplay loop muted playsinline></video>${dim}`;
+    return `${grad}<video class="lshow-media" src="${esc(convertFileSrc(bg.video))}" autoplay loop muted playsinline></video>${dim}`;
   }
   return grad;
 }
@@ -226,13 +400,21 @@ function buildTrack(wrap, p) {
     track.innerHTML = '';
     return;
   }
+  const showJp = !!(p.style?.showJianpu);
+  track.classList.toggle('is-jianpu', showJp);
   track.innerHTML = p.lines.map((t, i) => {
     const gap = i > 0 && p.secOf[i] !== p.secOf[i - 1] ? ' sec-start' : '';
+    if (showJp && (p.jianpu || [])[i]) {
+      return renderJianpuLyricLine(t, p.jianpu[i], {
+        index: i,
+        className: `lshow-line${gap}`,
+      });
+    }
     return `<div class="lshow-line${gap}" data-i="${i}" data-t="${esc(t)}">${esc(t)}</div>`;
   }).join('');
 }
 
-function paintScroll(wrap, p) {
+function paintScroll(wrap, p, instant = false) {
   const lit = litLines(p);
   const view = wrap.querySelector('.lshow-viewport');
   const track = wrap.querySelector('.lshow-track');
@@ -251,7 +433,7 @@ function paintScroll(wrap, p) {
   const mid = (a.offsetTop + b.offsetTop + b.offsetHeight) / 2;
   // 宽屏（如 2048×896）高度紧张：当前行放正中；16:9 略偏上更符合视线
   const center = wrap.classList.contains('is-wide') ? 0.5 : 0.46;
-  scrollTrackTo(track, view.clientHeight * center - mid);
+  scrollTrackTo(track, view.clientHeight * center - mid, instant);
 }
 
 /**
@@ -297,16 +479,46 @@ function paintStanza(wrap, p, force) {
   const sec = p.sections[si];
   if (!sec) { box.innerHTML = ''; return; }
   const n = sec.end - sec.start;
-  // 宽屏且段落较长：两栏排布，避免挤成一长列
-  const cols = wrap.classList.contains('is-wide') && n > 4;
-  const layoutKey = `${si}|${cols}`;
+  const showJp = !!(p.style?.showJianpu) && sec.type !== 'cover';
+  // 宽屏且段落较长：两栏排布；简谱模式不拆栏，谱词对齐更稳
+  const cols = wrap.classList.contains('is-wide') && n > 4 && !showJp;
+  const layoutKey = `${si}|${cols}|${sec.type || ''}|jp${showJp ? 1 : 0}`;
   if (force || box.dataset.sec !== layoutKey) {
     box.dataset.sec = layoutKey;
-    box.classList.toggle('cols-2', cols);
+    box.classList.toggle('cols-2', cols && sec.type !== 'cover');
+    box.classList.toggle('is-cover', sec.type === 'cover');
+    box.classList.toggle('is-jianpu', showJp);
     box.style.setProperty('--rows', String(Math.ceil(n / 2)));
-    box.innerHTML = p.lines.slice(sec.start, sec.end)
-      .map((t, k) => `<div class="lshow-sline" data-i="${sec.start + k}" data-t="${esc(t)}" style="--k:${k}">${esc(t)}</div>`).join('');
-    fitStanza(box);
+    if (sec.type === 'cover') {
+      const chunk = p.lines.slice(sec.start, sec.end);
+      let titleDone = false;
+      let gapAdded = false;
+      const parts = [];
+      chunk.forEach((t, k) => {
+        const credit = isCoverCreditLine(t);
+        if (credit && !creditLineHasValue(t)) return;
+        const role = credit || titleDone ? 'is-cover-meta' : 'is-cover-title';
+        if (!credit) titleDone = true;
+        if (credit && !gapAdded) {
+          parts.push('<div class="lshow-cover-gap" aria-hidden="true"></div>');
+          gapAdded = true;
+        }
+        parts.push(`<div class="lshow-sline ${role}" data-i="${sec.start + k}" data-t="${esc(t)}" style="--k:${k}">${esc(t)}</div>`);
+      });
+      box.innerHTML = parts.join('');
+      fitStanza(box, 0.72);
+    } else if (showJp) {
+      box.innerHTML = p.lines.slice(sec.start, sec.end)
+        .map((t, k) => renderJianpuLyricLine(t, (p.jianpu || [])[sec.start + k], {
+          index: sec.start + k,
+          k,
+        })).join('');
+      fitStanza(box, 0.42);
+    } else {
+      box.innerHTML = p.lines.slice(sec.start, sec.end)
+        .map((t, k) => `<div class="lshow-sline" data-i="${sec.start + k}" data-t="${esc(t)}" style="--k:${k}">${esc(t)}</div>`).join('');
+      fitStanza(box);
+    }
     box.classList.remove('is-in');
     void box.offsetWidth;
     box.classList.add('is-in');
@@ -322,9 +534,9 @@ function paintStanza(wrap, p, force) {
 }
 
 /** 段落行数多时整体缩小字号，保证一整段放得下（不出框、不被裁） */
-function fitStanza(box) {
+function fitStanza(box, minFit = 0.4) {
   box.style.setProperty('--sfit', '1');
-  const kids = box.children;
+  const kids = [...box.children].filter((el) => !el.classList.contains('lshow-cover-gap'));
   if (!kids.length || !(box.clientHeight > 0)) return;
   // 用布局位置（offset*）而不是屏幕矩形：切换动画中的位移 / 缩放不影响测量
   let top = Infinity, bottom = -Infinity;
@@ -333,34 +545,37 @@ function fitStanza(box) {
     bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
   }
   const k = Math.min(1, box.clientHeight / Math.max(1, bottom - top));
-  if (k < 1) box.style.setProperty('--sfit', String(Math.max(0.4, Math.floor(k * 0.97 * 100) / 100)));
+  if (k < 1) box.style.setProperty('--sfit', String(Math.max(minFit, Math.floor(k * 0.97 * 100) / 100)));
 }
 
 function refitStanza(wrap) {
   const box = wrap.querySelector('.lshow-stanza');
-  if (box && wrap.classList.contains('view-stanza')) fitStanza(box);
+  if (box && wrap.classList.contains('view-stanza')) {
+    fitStanza(box, box.classList.contains('is-cover') ? 0.42 : 0.4);
+  }
 }
 
 function paintLabel(wrap, p) {
   const el = wrap.querySelector('.lshow-label');
   if (!el) return;
   const sec = p.sections[p.secOf[p.active | 0] | 0];
-  const name = sec?.name || '';
+  // 封面页不显示「T 封面」角标，避免压住大歌名
+  const name = sec?.type === 'cover' ? '' : (sec?.name || '');
   if (el.textContent === name) return;
   el.textContent = name;
   el.classList.remove('is-in');
   void el.offsetWidth;
-  el.classList.add('is-in');
+  if (name) el.classList.add('is-in');
 }
 
 /** 宽高比 ≥ 1.9（如 2048×896 的长条屏）走宽屏排版 */
 const WIDE_RATIO = 1.9;
 
-function paint(wrap, p, force = false) {
+function paint(wrap, p, force = false, instantScroll = false) {
   const w = wrap.clientWidth, h = wrap.clientHeight;
   if (h > 0) wrap.classList.toggle('is-wide', w / h >= WIDE_RATIO);
   if (isStanzaView(p)) paintStanza(wrap, p, force);
-  else paintScroll(wrap, p);
+  else paintScroll(wrap, p, instantScroll);
   paintLabel(wrap, p);
   wrap._lshow = p;
 }
@@ -472,11 +687,120 @@ function redrawStaticBg(wrap) {
   if (cv && !cv.classList.contains('is-anim') && sizeBgCanvas(cv)) drawBg(cv, 0);
 }
 
-/** 同一首歌、同样式时只换高亮行（不重建，不打断背景动画）。成功返回 true */
+const ANIM_CLASSES = ['anim-fade', 'anim-rise', 'anim-zoom', 'anim-blur', 'anim-stagger', 'anim-none'];
+
+/** 原地更新纯样式 CSS 变量与类名（颜色/字号/字体/字距/行距/绿幕灰底框/动画/压暗），不拆 DOM、不重播入场动画，彻底消除闪动 */
+function applyLiveStyle(wrap, p) {
+  const st = p.style || {};
+  const isChroma = (p.bg?.mode || '') === 'chroma';
+  const nextScale = String(Math.min(2, Math.max(0.5, +st.scale || 1)));
+  const nextColor = /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff';
+  const nextFont = LSHOW_FONTS[st.font] || LSHOW_FONTS.fzchs;
+  const nextLetter = `${Math.min(0.4, Math.max(0, +st.letterSpacing || 0))}em`;
+  const nextLine = String(Math.min(2.4, Math.max(1, +st.lineHeight || 1.35)));
+  const nextBottom = `${Math.min(30, Math.max(0, Number.isFinite(+st.chromaBottom) ? +st.chromaBottom : 4.5))}cqh`;
+  const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
+
+  const metricsChanged =
+    wrap.style.getPropertyValue('--lscale') !== nextScale ||
+    wrap.style.getPropertyValue('--lfont') !== nextFont ||
+    wrap.style.getPropertyValue('--lletter') !== nextLetter ||
+    wrap.style.getPropertyValue('--lline') !== nextLine;
+
+  wrap.style.setProperty('--lscale', nextScale);
+  wrap.style.setProperty('--lcolor', nextColor);
+  wrap.style.setProperty('--lfont', nextFont);
+  wrap.style.setProperty('--lletter', nextLetter);
+  wrap.style.setProperty('--lline', nextLine);
+  wrap.style.setProperty('--lbottom', nextBottom);
+  wrap.classList.toggle('has-chroma-box', isChroma && !!st.chromaBox);
+
+  const animCls = `anim-${anim}`;
+  if (!wrap.classList.contains(animCls)) {
+    wrap.classList.remove(...ANIM_CLASSES);
+    wrap.classList.add(animCls);
+  }
+
+  const dimEl = wrap.querySelector('.lshow-dim');
+  if (dimEl && p.bg) {
+    dimEl.style.setProperty('--dim', String(Math.min(0.9, Math.max(0, +p.bg.dim || 0))));
+  }
+  return metricsChanged;
+}
+
+/** 同一首歌时原地更新高亮行与字号/颜色/字体/样式（不重建 DOM、不打断背景动画、不闪动）。成功返回 true */
 export function updateLyricShowInPlace(stage, p) {
   const wrap = stage.querySelector('.out-lshow');
   if (!wrap || wrap.dataset.sig !== layoutSig(p)) return false;
-  paint(wrap, p);
+  const metricsChanged = applyLiveStyle(wrap, p);
+  if (metricsChanged && isStanzaView(p)) {
+    refitStanza(wrap);
+  }
+  paint(wrap, p, false, metricsChanged);
+  return true;
+}
+
+/**
+ * 绿幕换歌软切换：保留 .lshow-bg 绿底不拆 DOM，只换歌词内容。
+ * 避免「清空舞台 → 黑底/淡入」导致导播台抠像闪一下。
+ */
+export function rebuildLyricShowKeepChroma(stage, p) {
+  const wrap = stage.querySelector('.out-lshow');
+  if (!wrap?.classList.contains('is-chroma')) return false;
+  const bg = p.bg || defaultLshowBg();
+  if (bg.mode !== 'chroma') return false;
+
+  const st = p.style || {};
+  const chromaCol = chromaKeyColor(bg);
+  const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
+  const hasChromaBox = !!st.chromaBox;
+
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''} anim-${anim}`;
+  wrap.dataset.sig = layoutSig(p);
+  wrap.style.setProperty('--lscale', String(Math.min(2, Math.max(0.5, +st.scale || 1))));
+  wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
+  wrap.style.setProperty('--chroma', chromaCol);
+  wrap.style.setProperty('--glow', 'none');
+  wrap.style.background = chromaCol;
+  wrap.style.setProperty('--lfont', LSHOW_FONTS[st.font] || LSHOW_FONTS.fzchs);
+  wrap.style.setProperty('--lletter', `${Math.min(0.4, Math.max(0, +st.letterSpacing || 0))}em`);
+  wrap.style.setProperty('--lline', String(Math.min(2.4, Math.max(1, +st.lineHeight || 1.35))));
+  wrap.style.setProperty('--lbottom', `${Math.min(30, Math.max(0, Number.isFinite(+st.chromaBottom) ? +st.chromaBottom : 4.5))}cqh`);
+
+  // 背景层不动；标题/标签在绿幕模式不显示
+  wrap.querySelector('.lshow-title')?.remove();
+  wrap.querySelector('.lshow-label')?.remove();
+  const bgEl = wrap.querySelector('.lshow-bg');
+  if (bgEl) {
+    bgEl.style.background = chromaCol;
+    const fill = bgEl.querySelector('.lshow-chroma-fill');
+    if (fill) fill.style.background = chromaCol;
+  }
+
+  let viewport = wrap.querySelector('.lshow-viewport');
+  if (!viewport) {
+    viewport = document.createElement('div');
+    viewport.className = 'lshow-viewport';
+    viewport.innerHTML = '<div class="lshow-track"></div>';
+    wrap.appendChild(viewport);
+  }
+  let stanza = wrap.querySelector('.lshow-stanza');
+  if (!stanza) {
+    stanza = document.createElement('div');
+    stanza.className = 'lshow-stanza';
+    wrap.appendChild(stanza);
+  }
+
+  buildTrack(wrap, p);
+  const track = wrap.querySelector('.lshow-track');
+  if (track) track.dataset.instant = '1';
+  // 换歌时段落入场动画会让字淡入，绿底保持；强制重画段落
+  if (stanza) delete stanza.dataset.sec;
+  paint(wrap, p, true);
+  requestAnimationFrame(() => {
+    paint(wrap, wrap._lshow, false);
+    if (track) requestAnimationFrame(() => { delete track.dataset.instant; });
+  });
   return true;
 }
 
@@ -488,15 +812,28 @@ export function renderLyricShowInto(stage, p, opts = {}) {
   const st = p.style || {};
   const wrap = document.createElement('div');
   const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
-  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} anim-${anim}`;
+  const isChroma = bg.mode === 'chroma';
+  const hasChromaBox = isChroma && !!st.chromaBox;
+  const chromaCol = isChroma ? chromaKeyColor(bg) : '';
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
   wrap.style.setProperty('--lscale', String(Math.min(2, Math.max(0.5, +st.scale || 1))));
-  wrap.style.setProperty('--glow', paletteFromColor(bg.color).glow);
+  wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
+  wrap.style.setProperty('--chroma', chromaCol || '#00b140');
+  wrap.style.setProperty('--glow', isChroma ? 'none' : paletteFromColor(bg.color).glow);
+  if (isChroma) {
+    wrap.style.background = chromaCol;
+  }
   wrap.style.setProperty('--lfont', LSHOW_FONTS[st.font] || LSHOW_FONTS.fzchs);
+  const letter = Math.min(0.4, Math.max(0, +st.letterSpacing || 0));
+  const lineH = Math.min(2.4, Math.max(1, +st.lineHeight || 1.35));
+  wrap.style.setProperty('--lletter', `${letter}em`);
+  wrap.style.setProperty('--lline', String(lineH));
+  wrap.style.setProperty('--lbottom', `${Math.min(30, Math.max(0, Number.isFinite(+st.chromaBottom) ? +st.chromaBottom : 4.5))}cqh`);
   wrap.innerHTML = `
     <div class="lshow-bg">${bgHtml(bg, opts)}</div>
-    ${st.showTitle ? `<div class="lshow-title">${esc(p.title)}</div>` : ''}
-    ${st.showLabel !== false ? '<div class="lshow-label"></div>' : ''}
+    ${st.showTitle && !isChroma ? `<div class="lshow-title">${esc(p.title)}</div>` : ''}
+    ${st.showLabel !== false && !isChroma ? '<div class="lshow-label"></div>' : ''}
     <div class="lshow-viewport"><div class="lshow-track"></div></div>
     <div class="lshow-stanza"></div>`;
   stage.appendChild(wrap);
@@ -530,4 +867,95 @@ export function renderLyricShowInto(stage, p, opts = {}) {
   activeLshowRO = ro;
   // 字体加载完字宽会变，整段排版重新量一次
   document.fonts?.ready.then(() => { if (wrap.isConnected) refitStanza(wrap); });
+}
+
+/** 节目单缩略：抽第一段可见歌词（跳过空封面署名） */
+export function lyricPreviewSnippet(text, { maxLines = 3, maxChars = 72 } = {}) {
+  const sheet = parseLyricSheet(text || '');
+  if (!sheet.lines.length) return '';
+  let sec = sheet.sections.find((s) => s.type !== 'cover' && s.end > s.start)
+    || sheet.sections[0]
+    || null;
+  const lines = sec
+    ? sheet.lines.slice(sec.start, sec.end)
+    : sheet.lines;
+  const picked = [];
+  for (const ln of lines) {
+    const t = String(ln || '').trim();
+    if (!t) continue;
+    if (isCoverCreditLine(t) && !creditLineHasValue(t)) continue;
+    picked.push(t);
+    if (picked.length >= maxLines) break;
+  }
+  let out = picked.join('　');
+  if (out.length > maxChars) out = `${out.slice(0, maxChars - 1)}…`;
+  return out;
+}
+
+/**
+ * 节目单网格：16:9 歌词预览（同现场大屏风格，缩略静态）
+ * item: { name/title, text, bg }
+ */
+export function mountLyricsPreview(el, item) {
+  if (!el || !item) return false;
+  const keep = [...el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
+  el.innerHTML = '';
+  const stage = document.createElement('div');
+  stage.className = 'pg-lyrics-thumb';
+
+  const title = String(item.name || item.title || '歌词').trim() || '歌词';
+  const sheet = parseLyricSheet(item.text || '');
+  const bg = { ...defaultLshowBg(), ...(item.bg || {}) };
+  const pal = paletteFromColor(bg.color || '#c8902e');
+  const [c1, c2, c3] = pal.colors;
+
+  // 优先展示第一段唱词；没有则展示封面歌名
+  let sec = sheet.sections.find((s) => s.type !== 'cover' && s.end > s.start) || null;
+  let bodyLines = [];
+  let isCover = false;
+  if (sec) {
+    bodyLines = sheet.lines.slice(sec.start, sec.end)
+      .map((t) => String(t || '').trim())
+      .filter(Boolean)
+      .slice(0, 4);
+  } else {
+    const cover = sheet.sections.find((s) => s.type === 'cover');
+    if (cover) {
+      isCover = true;
+      bodyLines = sheet.lines.slice(cover.start, cover.end)
+        .map((t) => String(t || '').trim())
+        .filter((t) => t && !(isCoverCreditLine(t) && !creditLineHasValue(t)))
+        .slice(0, 3);
+    } else {
+      bodyLines = sheet.lines.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 4);
+    }
+  }
+  if (!bodyLines.length) bodyLines = [title];
+
+  const secLabel = isCover
+    ? ''
+    : (sec?.name || (sheet.sections.length > 1 ? `共 ${sheet.sections.length} 段` : ''));
+
+  const isChroma = bg.mode === 'chroma';
+  const chromaCol = /^#[0-9a-fA-F]{6}$/.test(String(bg.color || '')) ? bg.color : '#00b140';
+  let bgLayer = isChroma
+    ? `<div class="pg-lyrics-thumb-grad" style="background:${chromaCol}"></div>`
+    : `<div class="pg-lyrics-thumb-grad" style="background:linear-gradient(135deg,${c1},${c2},${c3})"></div>`;
+  if (!isChroma && bg.mode === 'image' && bg.image) {
+    bgLayer += `<img class="pg-lyrics-thumb-media" src="${esc(convertFileSrc(bg.image))}" alt="" draggable="false">`;
+  }
+  const dim = isChroma ? 0 : Math.min(0.85, Math.max(0.25, +bg.dim || 0.45));
+
+  stage.innerHTML = `
+    ${bgLayer}
+    ${dim > 0 ? `<div class="pg-lyrics-thumb-dim" style="--dim:${dim}"></div>` : ''}
+    <div class="pg-lyrics-thumb-frame${isCover ? ' is-cover' : ''}${isChroma ? ' is-chroma' : ''}">
+      ${isChroma ? '<div class="pg-lyrics-thumb-label">🟢 直播绿幕</div>' : (secLabel ? `<div class="pg-lyrics-thumb-label">${esc(secLabel)}</div>` : '')}
+      <div class="pg-lyrics-thumb-title">${esc(title)}</div>
+      <div class="pg-lyrics-thumb-body">${bodyLines.map((t) => `<div>${esc(t)}</div>`).join('')}</div>
+    </div>`;
+
+  el.appendChild(stage);
+  for (const node of keep) el.appendChild(node);
+  return true;
 }

@@ -76,7 +76,7 @@ fn unix_now() -> u64 {
 }
 
 fn sanitize_file_name(name: &str) -> String {
-  let mut s: String = name
+  let clean: String = name
     .chars()
     .map(|c| match c {
       '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
@@ -84,13 +84,23 @@ fn sanitize_file_name(name: &str) -> String {
       c => c,
     })
     .collect();
-  if s.is_empty() {
-    s = "audio".into();
+  if clean.is_empty() {
+    return "audio".into();
   }
-  if s.len() > 120 {
-    s = s.chars().take(120).collect();
+  // 截断超长文件名时保留扩展名，避免导入后失去音频格式后缀
+  if clean.chars().count() <= 100 {
+    return clean;
   }
-  s
+  if let Some(dot) = clean.rfind('.') {
+    let ext = &clean[dot..];
+    if ext.len() <= 16 && !ext.contains(' ') {
+      let stem: String = clean[..dot].chars().take(84).collect();
+      if !stem.is_empty() {
+        return format!("{stem}{ext}");
+      }
+    }
+  }
+  clean.chars().take(100).collect()
 }
 
 fn stem_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -156,7 +166,27 @@ fn lyrics_candidates(audio: &Path) -> Vec<PathBuf> {
 /// 这些扩展名直接 Stored，导出速度接近磁盘拷贝
 fn already_compressed(name: &str) -> bool {
   let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-  matches!(ext.as_str(), "mp3" | "aac" | "m4a" | "ogg" | "opus" | "wma" | "flac" | "jpg" | "jpeg" | "png")
+  matches!(
+    ext.as_str(),
+    "mp3"
+      | "mp2"
+      | "mp1"
+      | "aac"
+      | "m4a"
+      | "m4b"
+      | "ogg"
+      | "opus"
+      | "wma"
+      | "flac"
+      | "aiff"
+      | "aif"
+      | "caf"
+      | "ac3"
+      | "amr"
+      | "jpg"
+      | "jpeg"
+      | "png"
+  )
 }
 
 fn zip_write_file(zip: &mut ZipWriter<File>, name: &str, path: &Path) -> Result<(), String> {
@@ -224,95 +254,109 @@ fn export_blocking(
   }
   let tmp = dest_path.with_extension("spaudio.partial");
   let _ = fs::remove_file(&tmp);
-  let file = File::create(&tmp).map_err(|e| format!("无法创建打包文件: {e}"))?;
-  let mut zip = ZipWriter::new(file);
+  let write_res = (|| -> Result<(u32, u32), String> {
+    let file = File::create(&tmp).map_err(|e| format!("无法创建打包文件: {e}"))?;
+    let mut zip = ZipWriter::new(file);
 
-  let mut out_items: Vec<Value> = Vec::new();
-  let mut missing = 0u32;
-  let mut packed = 0u32;
+    let mut out_items: Vec<Value> = Vec::new();
+    let mut missing = 0u32;
+    let mut packed = 0u32;
 
-  for (i, raw) in library.iter().enumerate() {
-    let path = raw
-      .get("path")
-      .and_then(|x| x.as_str())
-      .unwrap_or("")
-      .to_string();
-    emit_prog(
-      app,
-      "export",
-      &format!("打包 {}/{}…", i + 1, total.max(1)),
-      i as u32,
-      total.max(1),
-    );
-    if path.is_empty() || !Path::new(&path).is_file() {
-      missing += 1;
-      continue;
-    }
-    let src = Path::new(&path);
-    let fname = src
-      .file_name()
-      .map(|n| n.to_string_lossy().into_owned())
-      .unwrap_or_else(|| format!("track{i}.bin"));
-    let media_name = format!("media/{:04}_{}", i + 1, sanitize_file_name(&fname));
-    zip_write_file(&mut zip, &media_name, src)?;
-
-    let mut lyrics_rel: Option<String> = None;
-    if let Some(lp) = lyrics_candidates(src).into_iter().next() {
-      let ext = lp
-        .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "lrc".into());
-      let lname = format!("lyrics/{:04}.{}", i + 1, ext.to_lowercase());
-      if zip_write_file(&mut zip, &lname, &lp).is_ok() {
-        lyrics_rel = Some(lname);
+    for (i, raw) in library.iter().enumerate() {
+      let path = raw
+        .get("path")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+      emit_prog(
+        app,
+        "export",
+        &format!("打包 {}/{}…", i + 1, total.max(1)),
+        i as u32,
+        total.max(1),
+      );
+      if path.is_empty() || !Path::new(&path).is_file() {
+        missing += 1;
+        continue;
       }
-    }
+      let src = Path::new(&path);
+      let fname = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("track{i}.bin"));
+      let media_name = format!("media/{:04}_{}", i + 1, sanitize_file_name(&fname));
+      zip_write_file(&mut zip, &media_name, src)?;
 
-    let mut stem_rel: Option<String> = None;
-    if include_stems {
-      if let Some(sp) = find_stem(app, &path) {
-        let sname = format!("stems/{:04}.instrumental.wav", i + 1);
-        if zip_write_file(&mut zip, &sname, &sp).is_ok() {
-          stem_rel = Some(sname);
+      let mut lyrics_rel: Option<String> = None;
+      if let Some(lp) = lyrics_candidates(src).into_iter().next() {
+        let ext = lp
+          .extension()
+          .map(|e| e.to_string_lossy().into_owned())
+          .unwrap_or_else(|| "lrc".into());
+        let lname = format!("lyrics/{:04}.{}", i + 1, ext.to_lowercase());
+        if zip_write_file(&mut zip, &lname, &lp).is_ok() {
+          lyrics_rel = Some(lname);
         }
       }
+
+      let mut stem_rel: Option<String> = None;
+      if include_stems {
+        if let Some(sp) = find_stem(app, &path) {
+          let sname = format!("stems/{:04}.instrumental.wav", i + 1);
+          if zip_write_file(&mut zip, &sname, &sp).is_ok() {
+            stem_rel = Some(sname);
+          }
+        }
+      }
+
+      let mut item = raw.clone();
+      if let Some(obj) = item.as_object_mut() {
+        obj.insert("file".into(), json!(media_name));
+        // 保留原机绝对路径，导入时用于 labels/notes/目录 assign 重映射
+        if !path.is_empty() {
+          obj.insert("sourcePath".into(), json!(path));
+        }
+        obj.remove("path");
+        if let Some(l) = lyrics_rel {
+          obj.insert("lyricsFile".into(), json!(l));
+        }
+        if let Some(s) = stem_rel {
+          obj.insert("stemFile".into(), json!(s));
+        }
+      }
+      out_items.push(item);
+      packed += 1;
     }
 
-    let mut item = raw.clone();
-    if let Some(obj) = item.as_object_mut() {
-      obj.insert("file".into(), json!(media_name));
-      // 保留原机绝对路径，导入时用于 labels/notes/目录 assign 重映射
-      if !path.is_empty() {
-        obj.insert("sourcePath".into(), json!(path));
-      }
-      obj.remove("path");
-      if let Some(l) = lyrics_rel {
-        obj.insert("lyricsFile".into(), json!(l));
-      }
-      if let Some(s) = stem_rel {
-        obj.insert("stemFile".into(), json!(s));
-      }
-    }
-    out_items.push(item);
-    packed += 1;
-  }
+    let manifest = json!({
+      "format": FORMAT,
+      "version": VERSION,
+      "exportedAt": unix_now(),
+      "settings": settings,
+      "items": out_items,
+      "stats": { "packed": packed, "missing": missing },
+    });
+    let manifest_s = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    zip_write_bytes(&mut zip, "manifest.json", manifest_s.as_bytes())?;
+    zip
+      .finish()
+      .map_err(|e| format!("完成 zip 失败: {e}"))?;
+    Ok((packed, missing))
+  })();
 
-  let manifest = json!({
-    "format": FORMAT,
-    "version": VERSION,
-    "exportedAt": unix_now(),
-    "settings": settings,
-    "items": out_items,
-    "stats": { "packed": packed, "missing": missing },
-  });
-  let manifest_s = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-  zip_write_bytes(&mut zip, "manifest.json", manifest_s.as_bytes())?;
-  zip
-    .finish()
-    .map_err(|e| format!("完成 zip 失败: {e}"))?;
+  let (packed, missing) = match write_res {
+    Ok(v) => v,
+    Err(e) => {
+      let _ = fs::remove_file(&tmp);
+      return Err(e);
+    }
+  };
 
   let _ = fs::remove_file(dest);
-  fs::rename(&tmp, dest).map_err(|e| format!("保存失败: {e}"))?;
+  fs::rename(&tmp, dest).map_err(|e| {
+    let _ = fs::remove_file(&tmp);
+    format!("保存失败: {e}")
+  })?;
   emit_prog(app, "done", "打包完成", total.max(1), total.max(1));
   Ok(format!("已打包 {packed} 首（缺文件 {missing}）"))
 }
@@ -365,10 +409,13 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
   fs::create_dir_all(root.join("media")).map_err(|e| e.to_string())?;
   fs::create_dir_all(root.join("lyrics")).map_err(|e| e.to_string())?;
 
+  const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+  const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+  let mut total_extracted = 0u64;
   let total = zip.len() as u32;
   for i in 0..zip.len() {
     emit_prog(app, "import", &format!("解压 {}/{}…", i + 1, total), i as u32, total.max(1));
-    let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+    let entry = zip.by_index(i).map_err(|e| e.to_string())?;
     if entry.is_dir() {
       continue;
     }
@@ -385,12 +432,24 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
     {
       continue;
     }
+    if entry.size() > MAX_ENTRY_BYTES {
+      return Err(format!("打包内单个文件过大（超过 512MB）：{rel_s}"));
+    }
     let out = root.join(&rel);
     if let Some(parent) = out.parent() {
       fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut w = File::create(&out).map_err(|e| format!("写入失败: {e}"))?;
-    std::io::copy(&mut entry, &mut w).map_err(|e| format!("解压失败: {e}"))?;
+    let mut limited = entry.take(MAX_ENTRY_BYTES + 1);
+    let copied = std::io::copy(&mut limited, &mut w).map_err(|e| format!("解压失败: {e}"))?;
+    if copied > MAX_ENTRY_BYTES {
+      let _ = fs::remove_file(&out);
+      return Err(format!("打包内文件解压超限：{rel_s}"));
+    }
+    total_extracted = total_extracted.saturating_add(copied);
+    if total_extracted > MAX_TOTAL_BYTES {
+      return Err("音频打包总解压体积超过 4GB 限制".into());
+    }
   }
 
   let settings = manifest

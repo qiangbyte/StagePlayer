@@ -209,8 +209,8 @@ async function addBibleToProgram({ play = false } = {}) {
   }
   try {
     await ensureBible();
-    const accent = $('pg-bible-accent')?.value || '#e8c56a';
-    const items = await buildBibleItems({ ...range, accent });
+    const theme = $('pg-bible-theme')?.value || 'ink';
+    const items = await buildBibleItems({ ...range, theme });
     ev.items.push(...items);
     save();
     renderItems({ soft: false });

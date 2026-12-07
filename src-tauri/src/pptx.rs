@@ -88,10 +88,30 @@ fn read_zip_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
 ) -> Option<Vec<u8>> {
-    let mut f = archive.by_name(name).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    // OOXML 规范要求用 `/`；少数 Windows 工具会写成 `\`，两边都试
+    let candidates = [name, &name.replace('/', "\\")];
+    for cand in candidates {
+        if let Ok(mut f) = archive.by_name(cand) {
+            let mut buf = Vec::new();
+            if f.read_to_end(&mut buf).is_ok() {
+                return Some(buf);
+            }
+        }
+    }
+    // 再按规范化名字扫一遍（兼容混用分隔符 / 前导 ./）
+    let want = name.replace('\\', "/").trim_start_matches("./").to_string();
+    for i in 0..archive.len() {
+        let Ok(mut f) = archive.by_index(i) else { continue };
+        let entry = f.name().replace('\\', "/").trim_start_matches("./").to_string();
+        if entry != want {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_ok() {
+            return Some(buf);
+        }
+    }
+    None
 }
 
 /// 媒体缓存保留的文稿版本数（每个文稿+修改时间一份目录）
@@ -187,6 +207,25 @@ fn parse_rels(xml: &str) -> HashMap<String, String> {
     map
 }
 
+#[derive(Clone, Copy)]
+struct RectPct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl RectPct {
+    fn full() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        }
+    }
+}
+
 fn emu_percent(v: i64, total: i64) -> f64 {
     if total == 0 {
         0.0
@@ -208,6 +247,47 @@ fn read_xfrm(xfrm: Node, cx: i64, cy: i64) -> Option<(f64, f64, f64, f64)> {
         emu_percent(y, cy),
         emu_percent(w.max(1), cx),
         emu_percent(h.max(1), cy),
+    ))
+}
+
+/// 读取组合形状 <p:grpSpPr><a:xfrm> 的外框与子坐标系映射
+fn read_grp_xfrm(grp: Node, parent: RectPct, cx: i64, cy: i64) -> Option<(RectPct, i64, i64, i64, i64)> {
+    let grp_pr = grp.children().find(|n| n.tag_name().name() == "grpSpPr")?;
+    let xfrm = grp_pr.children().find(|n| n.tag_name().name() == "xfrm")?;
+    let off = xfrm.children().find(|n| n.tag_name().name() == "off")?;
+    let ext = xfrm.children().find(|n| n.tag_name().name() == "ext")?;
+    let x = off.attribute("x")?.parse::<i64>().ok()?;
+    let y = off.attribute("y")?.parse::<i64>().ok()?;
+    let w = ext.attribute("cx")?.parse::<i64>().ok()?.max(1);
+    let h = ext.attribute("cy")?.parse::<i64>().ok()?.max(1);
+    let ch_off = xfrm.children().find(|n| n.tag_name().name() == "chOff");
+    let ch_ext = xfrm.children().find(|n| n.tag_name().name() == "chExt");
+    let ch_x = ch_off.and_then(|n| n.attribute("x")?.parse::<i64>().ok()).unwrap_or(x);
+    let ch_y = ch_off.and_then(|n| n.attribute("y")?.parse::<i64>().ok()).unwrap_or(y);
+    let ch_w = ch_ext.and_then(|n| n.attribute("cx")?.parse::<i64>().ok()).unwrap_or(w).max(1);
+    let ch_h = ch_ext.and_then(|n| n.attribute("cy")?.parse::<i64>().ok()).unwrap_or(h).max(1);
+    // 将组的外框映射到父百分比坐标系
+    let gx = parent.x + emu_percent(x, cx) * (parent.w / 100.0);
+    let gy = parent.y + emu_percent(y, cy) * (parent.h / 100.0);
+    let gw = emu_percent(w, cx) * (parent.w / 100.0);
+    let gh = emu_percent(h, cy) * (parent.h / 100.0);
+    Some((RectPct { x: gx, y: gy, w: gw, h: gh }, ch_x, ch_y, ch_w, ch_h))
+}
+
+fn map_child_xfrm(xfrm: Node, frame: RectPct, ref_x: i64, ref_y: i64, ref_w: i64, ref_h: i64) -> Option<(f64, f64, f64, f64)> {
+    let off = xfrm.children().find(|n| n.tag_name().name() == "off")?;
+    let ext = xfrm.children().find(|n| n.tag_name().name() == "ext")?;
+    let x = off.attribute("x")?.parse::<i64>().ok()?;
+    let y = off.attribute("y")?.parse::<i64>().ok()?;
+    let w = ext.attribute("cx")?.parse::<i64>().ok()?.max(1);
+    let h = ext.attribute("cy")?.parse::<i64>().ok()?.max(1);
+    let rw = ref_w.max(1) as f64;
+    let rh = ref_h.max(1) as f64;
+    Some((
+        frame.x + ((x - ref_x) as f64 / rw) * frame.w,
+        frame.y + ((y - ref_y) as f64 / rh) * frame.h,
+        (w as f64 / rw) * frame.w,
+        (h as f64 / rh) * frame.h,
     ))
 }
 
@@ -421,11 +501,19 @@ fn font_size_from(node: Node) -> Option<f64> {
         .map(|v| v / 100.0)
 }
 
-/// 解析一个形状（文本框）
-fn parse_text_box(sp: Node, cx: i64, cy: i64) -> Option<TextBox> {
+/// 解析一个形状（文本框），支持组合形状坐标系映射
+fn parse_text_box_mapped(
+    sp: Node,
+    frame: RectPct,
+    ref_x: i64,
+    ref_y: i64,
+    ref_w: i64,
+    ref_h: i64,
+    cy: i64,
+) -> Option<TextBox> {
     let sp_pr = sp.children().find(|n| n.tag_name().name() == "spPr")?;
     let xfrm = sp_pr.children().find(|n| n.tag_name().name() == "xfrm")?;
-    let (x, y, w, h) = read_xfrm(xfrm, cx, cy)?;
+    let (x, y, w, h) = map_child_xfrm(xfrm, frame, ref_x, ref_y, ref_w, ref_h)?;
 
     let tx_body = sp.children().find(|n| n.tag_name().name() == "txBody")?;
     let mut lines = Vec::new();
@@ -485,17 +573,20 @@ fn parse_text_box(sp: Node, cx: i64, cy: i64) -> Option<TextBox> {
     }
 }
 
-/// 解析一个图片
-fn parse_picture(
+/// 解析一个图片，支持组合形状坐标系映射
+fn parse_picture_mapped(
     pic: Node,
-    cx: i64,
-    cy: i64,
+    frame: RectPct,
+    ref_x: i64,
+    ref_y: i64,
+    ref_w: i64,
+    ref_h: i64,
     rels: &HashMap<String, String>,
     media: &HashMap<String, String>,
 ) -> Option<Picture> {
     let sp_pr = pic.children().find(|n| n.tag_name().name() == "spPr")?;
     let xfrm = sp_pr.children().find(|n| n.tag_name().name() == "xfrm")?;
-    let (x, y, w, h) = read_xfrm(xfrm, cx, cy)?;
+    let (x, y, w, h) = map_child_xfrm(xfrm, frame, ref_x, ref_y, ref_w, ref_h)?;
 
     let blip = pic
         .descendants()
@@ -505,6 +596,44 @@ fn parse_picture(
     let media_name = target.rsplit('/').next()?;
     let src = media.get(media_name)?.clone();
     Some(Picture { x, y, w, h, src })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_sp_tree(
+    node: Node,
+    frame: RectPct,
+    ref_x: i64,
+    ref_y: i64,
+    ref_w: i64,
+    ref_h: i64,
+    cx: i64,
+    cy: i64,
+    rels: &HashMap<String, String>,
+    media: &HashMap<String, String>,
+    slide: &mut Slide,
+) {
+    for child in node.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "pic" => {
+                if let Some(p) = parse_picture_mapped(child, frame, ref_x, ref_y, ref_w, ref_h, rels, media) {
+                    slide.pictures.push(p);
+                }
+            }
+            "sp" => {
+                if let Some(tb) = parse_text_box_mapped(child, frame, ref_x, ref_y, ref_w, ref_h, cy) {
+                    slide.text_boxes.push(tb);
+                }
+            }
+            "grpSp" => {
+                if let Some((gf, gx, gy, gw, gh)) = read_grp_xfrm(child, frame, cx, cy) {
+                    collect_sp_tree(child, gf, gx, gy, gw, gh, cx, cy, rels, media, slide);
+                } else {
+                    collect_sp_tree(child, frame, ref_x, ref_y, ref_w, ref_h, cx, cy, rels, media, slide);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_slide_xml(
@@ -535,17 +664,19 @@ fn parse_slide_xml(
     slide.background = bg_img.or(fallback_bg.0);
     slide.bg_color = bg_color.or(fallback_bg.1).or_else(|| Some("#FFFFFF".into()));
 
-    // 图片（含组合形状内的）
-    for pic in root.descendants().filter(|n| n.tag_name().name() == "pic") {
-        if let Some(p) = parse_picture(pic, cx, cy, rels, media) {
-            slide.pictures.push(p);
+    if let Some(sp_tree) = root.descendants().find(|n| n.tag_name().name() == "spTree") {
+        collect_sp_tree(sp_tree, RectPct::full(), 0, 0, cx, cy, cx, cy, rels, media, &mut slide);
+    } else {
+        // 兜底：无 spTree 时走扁平扫描
+        for pic in root.descendants().filter(|n| n.tag_name().name() == "pic") {
+            if let Some(p) = parse_picture_mapped(pic, RectPct::full(), 0, 0, cx, cy, rels, media) {
+                slide.pictures.push(p);
+            }
         }
-    }
-
-    // 文本框
-    for sp in root.descendants().filter(|n| n.tag_name().name() == "sp") {
-        if let Some(tb) = parse_text_box(sp, cx, cy) {
-            slide.text_boxes.push(tb);
+        for sp in root.descendants().filter(|n| n.tag_name().name() == "sp") {
+            if let Some(tb) = parse_text_box_mapped(sp, RectPct::full(), 0, 0, cx, cy, cy) {
+                slide.text_boxes.push(tb);
+            }
         }
     }
 
@@ -831,9 +962,31 @@ fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slide
         }
         return;
     }
+    // 若同一份文件之前导出失败过，记录 .skip 避免每次启动反复拉起 PowerPoint/WPS
+    let skip_marker = raster_dir.join(".skip");
+    let src_sig = fs::metadata(canon)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{mt}", m.len())
+        })
+        .unwrap_or_default();
+    if !src_sig.is_empty() {
+        if let Ok(prev) = fs::read_to_string(&skip_marker) {
+            if prev.trim() == src_sig {
+                return;
+            }
+        }
+    }
     let office_src = path_for_office(canon);
     match export_slides_with_powerpoint(&office_src, &raster_dir, n, cx, cy) {
         Ok(paths) => {
+            let _ = fs::remove_file(&skip_marker);
             for (i, p) in paths.into_iter().enumerate() {
                 if let Some(s) = slides.get_mut(i) {
                     s.raster = Some(p);
@@ -841,6 +994,10 @@ fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slide
             }
         }
         Err(e) => {
+            if !src_sig.is_empty() {
+                let _ = fs::create_dir_all(&raster_dir);
+                let _ = fs::write(&skip_marker, &src_sig);
+            }
             eprintln!("[pptx] 整页导出跳过（将用近似 HTML 渲染）：{e}");
         }
     }
@@ -875,6 +1032,24 @@ fn spawn_hidden_powershell(
         .map_err(|e| format!("无法启动 PowerShell：{e}"))
 }
 
+/// 超时杀掉 PowerShell 时，一并清理脚本自身拉起的孤儿 PowerPoint/WPS 进程（不碰用户原本开着的实例）
+#[cfg(windows)]
+fn cleanup_com_pid(pid_file: &Path) {
+    if let Ok(raw) = fs::read_to_string(pid_file) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 0 {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+        }
+    }
+    let _ = fs::remove_file(pid_file);
+}
+
 /// 用本机 PowerPoint（或 WPS）把每页导出为 PNG，保留原稿视觉样式
 #[cfg(windows)]
 fn export_slides_with_powerpoint(
@@ -901,13 +1076,16 @@ fn export_slides_with_powerpoint(
     };
 
     let script_path = out_dir.join("_export_slides.ps1");
+    let pid_file = out_dir.join("_com.pid");
+    let _ = fs::remove_file(&pid_file);
     // 脚本里不写中文路径：中文 Windows 下 .ps1 默认按系统 ANSI 读，UTF-8 路径会乱码导致 Open 失败。
     // 路径一律走环境变量（Unicode），脚本本身保持纯 ASCII。
-    // 尽量不弹窗：优先 Microsoft PowerPoint；WPS 可 Visible=0；Open 的 WithWindow=$false。
+    // 注意：若用户本机已打开 PowerPoint/WPS，不调用 $ppt.Quit()、不强改 Visible，避免误关讲员演示文稿！
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
 $src = $env:SP_PPT_SRC
 $dir = $env:SP_PPT_DIR
+$pidFile = $env:SP_PPT_PID
 $w = {w}
 $h = {h}
 $expected = {expected}
@@ -915,6 +1093,7 @@ if ([string]::IsNullOrWhiteSpace($src)) {{ throw 'SP_PPT_SRC empty' }}
 if ([string]::IsNullOrWhiteSpace($dir)) {{ throw 'SP_PPT_DIR empty' }}
 if (-not (Test-Path -LiteralPath $src)) {{ throw ("missing pptx: " + $src) }}
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$beforePids = @(Get-Process -Name POWERPNT,wpp,kwpp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $kind = 'ppt'
 $ppt = $null
 try {{ $ppt = New-Object -ComObject PowerPoint.Application; $kind = 'ppt' }} catch {{
@@ -922,13 +1101,23 @@ try {{ $ppt = New-Object -ComObject PowerPoint.Application; $kind = 'ppt' }} cat
     throw 'PowerPoint/WPS not installed'
   }}
 }}
+$hadExisting = $false
+try {{ if ($ppt.Presentations.Count -gt 0) {{ $hadExisting = $true }} }} catch {{ }}
+$afterPids = @(Get-Process -Name POWERPNT,wpp,kwpp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$ownPid = $afterPids | Where-Object {{ $beforePids -notcontains $_ }} | Select-Object -First 1
+if ($ownPid -and $pidFile) {{
+  try {{ Set-Content -LiteralPath $pidFile -Value $ownPid -Encoding ASCII }} catch {{ }}
+}}
 try {{
-  try {{ $ppt.DisplayAlerts = 1 }} catch {{ }}  # ppAlertsNone
-  if ($kind -eq 'wps') {{
-    try {{ $ppt.Visible = $false }} catch {{ try {{ $ppt.Visible = 0 }} catch {{ }} }}
-  }} else {{
-    # MS PowerPoint 常禁止完全隐藏，尽量不抢焦点；文稿窗 WithWindow=false
-    try {{ $ppt.Visible = 0 }} catch {{ try {{ $ppt.Visible = $false }} catch {{ try {{ $ppt.Visible = 1 }} catch {{ }} }} }}
+  if (-not $hadExisting) {{
+    try {{ $ppt.DisplayAlerts = 1 }} catch {{ }}
+    if ($kind -eq 'wps') {{
+      try {{ $ppt.Visible = $false }} catch {{ try {{ $ppt.Visible = 0 }} catch {{ }} }}
+    }} else {{
+      # PowerPoint COM 新建实例默认在后台隐藏；切勿在 catch 里设为 Visible = 1，否则会闪现 PPT 窗口
+      # 直接用 Presentations.Open(..., WithWindow=$false) 静默导出
+      try {{ $ppt.WindowState = 2 }} catch {{ }}
+    }}
   }}
   $pres = $ppt.Presentations.Open($src, $true, $false, $false)
   try {{
@@ -953,7 +1142,9 @@ try {{
     [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres)
   }}
 }} finally {{
-  try {{ $ppt.Quit() }} catch {{ }}
+  if (-not $hadExisting) {{
+    try {{ $ppt.Quit() }} catch {{ }}
+  }}
   [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt)
   [GC]::Collect()
 }}
@@ -966,6 +1157,7 @@ try {{
         &[
             ("SP_PPT_SRC", src.as_os_str()),
             ("SP_PPT_DIR", out_dir.as_os_str()),
+            ("SP_PPT_PID", pid_file.as_os_str()),
         ],
     )?;
     let drain_out = spawn_pipe_drain(child.stdout.take());
@@ -979,6 +1171,7 @@ try {{
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                cleanup_com_pid(&pid_file);
                 break Ok(None);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
@@ -989,10 +1182,12 @@ try {{
         Ok(Some(st)) => st,
         Ok(None) => {
             let _ = fs::remove_file(&script_path);
+            let _ = fs::remove_file(&pid_file);
             return Err("幻灯片导出超时（PowerPoint 可能弹窗占用）".into());
         }
         Err(e) => {
             let _ = fs::remove_file(&script_path);
+            let _ = fs::remove_file(&pid_file);
             return Err(format!("等待导出失败：{e}"));
         }
     };
@@ -1002,6 +1197,7 @@ try {{
         stderr: drain_err.join().unwrap_or_default(),
     };
     let _ = fs::remove_file(&script_path);
+    let _ = fs::remove_file(&pid_file);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1091,10 +1287,14 @@ fn convert_ppt_with_powerpoint(src: &Path, dst: &Path) -> Result<(), String> {
   use std::time::{Duration, Instant};
   // 路径走环境变量，避免中文乱码；powershell 无窗口启动
   let script_path = dst.with_extension("ps1");
+  let pid_file = dst.with_extension("com.pid");
+  let _ = fs::remove_file(&pid_file);
   let script = r#"$ErrorActionPreference = 'Stop'
 $src = $env:SP_PPT_SRC
 $dst = $env:SP_PPT_DST
+$pidFile = $env:SP_PPT_PID
 if (-not (Test-Path -LiteralPath $src)) { throw ("missing: " + $src) }
+$beforePids = @(Get-Process -Name POWERPNT,wpp,kwpp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $ppt = $null
 $kind = 'ppt'
 try { $ppt = New-Object -ComObject PowerPoint.Application; $kind = 'ppt' } catch {
@@ -1102,12 +1302,22 @@ try { $ppt = New-Object -ComObject PowerPoint.Application; $kind = 'ppt' } catch
     throw 'PowerPoint/WPS not installed'
   }
 }
+$hadExisting = $false
+try { if ($ppt.Presentations.Count -gt 0) { $hadExisting = $true } } catch { }
+$afterPids = @(Get-Process -Name POWERPNT,wpp,kwpp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$ownPid = $afterPids | Where-Object { $beforePids -notcontains $_ } | Select-Object -First 1
+if ($ownPid -and $pidFile) {
+  try { Set-Content -LiteralPath $pidFile -Value $ownPid -Encoding ASCII } catch { }
+}
 try {
-  try { $ppt.DisplayAlerts = 1 } catch { }
-  if ($kind -eq 'wps') {
-    try { $ppt.Visible = $false } catch { try { $ppt.Visible = 0 } catch { } }
-  } else {
-    try { $ppt.Visible = 0 } catch { try { $ppt.Visible = $false } catch { try { $ppt.Visible = 1 } catch { } } }
+  if (-not $hadExisting) {
+    try { $ppt.DisplayAlerts = 1 } catch { }
+    if ($kind -eq 'wps') {
+      try { $ppt.Visible = $false } catch { try { $ppt.Visible = 0 } catch { } }
+    } else {
+      # PowerPoint COM 新建实例默认后台隐藏，切勿设 Visible = 1 避免闪现窗口
+      try { $ppt.WindowState = 2 } catch { }
+    }
   }
   $pres = $ppt.Presentations.Open($src, $true, $false, $false)
   try {
@@ -1118,7 +1328,9 @@ try {
     [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres)
   }
 } finally {
-  try { $ppt.Quit() } catch { }
+  if (-not $hadExisting) {
+    try { $ppt.Quit() } catch { }
+  }
   [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt)
   [GC]::Collect()
 }
@@ -1131,6 +1343,7 @@ if (-not (Test-Path -LiteralPath $dst)) { throw 'convert produced no pptx' }
     &[
       ("SP_PPT_SRC", office_src.as_os_str()),
       ("SP_PPT_DST", dst.as_os_str()),
+      ("SP_PPT_PID", pid_file.as_os_str()),
     ],
   )?;
   // 输出独立排空：子进程写满管道缓冲区会把自己卡死，等进程退出后再收集
@@ -1145,6 +1358,7 @@ if (-not (Test-Path -LiteralPath $dst)) { throw 'convert produced no pptx' }
       Ok(None) if Instant::now() >= deadline => {
         let _ = child.kill();
         let _ = child.wait();
+        cleanup_com_pid(&pid_file);
         break Ok(None);
       }
       Ok(None) => std::thread::sleep(Duration::from_millis(200)),
@@ -1155,10 +1369,12 @@ if (-not (Test-Path -LiteralPath $dst)) { throw 'convert produced no pptx' }
     Ok(Some(st)) => st,
     Ok(None) => {
       let _ = fs::remove_file(&script_path);
+      let _ = fs::remove_file(&pid_file);
       return Err("旧版 .ppt 转换超时（PowerPoint 可能弹出了对话框占住了转换，请处理后重试）".into());
     }
     Err(e) => {
       let _ = fs::remove_file(&script_path);
+      let _ = fs::remove_file(&pid_file);
       return Err(format!("等待 PowerPoint 转换失败：{e}"));
     }
   };
@@ -1168,6 +1384,7 @@ if (-not (Test-Path -LiteralPath $dst)) { throw 'convert produced no pptx' }
     stderr: drain_err.join().unwrap_or_default(),
   };
   let _ = fs::remove_file(&script_path);
+  let _ = fs::remove_file(&pid_file);
   if !out.status.success() {
     let err = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);

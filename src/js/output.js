@@ -1,7 +1,7 @@
 // 输出窗口入口
 
 import {
-  OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode,
+  OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode, applyTransitionMode,
 } from './output-core.js';
 import { listen, emit, invoke, lsGet, esc } from './util.js';
 
@@ -28,6 +28,8 @@ window.addEventListener('unhandledrejection', (e) => reportError('异步错误',
 
 window.addEventListener('DOMContentLoaded', async () => {
   try {
+    document.documentElement.toggleAttribute('data-low-spec', !!lsGet('sp.ui.lowSpec', false));
+    applyTransitionMode(stage(), lsGet('sp.output.transition', 'fast'));
     renderOutput(stage(), { kind: 'clear' });
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
   } catch (err) { reportError('初始化渲染', err); }
@@ -53,6 +55,24 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   await reg('output:config', (e) => {
     if (e.payload?.fitMode) applyFitMode(stage(), e.payload.fitMode);
+    if (e.payload?.transition) applyTransitionMode(stage(), e.payload.transition);
+    if (typeof e.payload?.lowSpec === 'boolean') {
+      document.documentElement.toggleAttribute('data-low-spec', e.payload.lowSpec);
+    }
+  });
+  await reg('output:black', (e) => {
+    const on = !!e.payload?.black;
+    document.getElementById('output-black-curtain')?.classList.toggle('show', on);
+  });
+  await reg('output:notice', (e) => {
+    const p = e.payload || {};
+    const bar = document.getElementById('output-notice');
+    const txt = document.getElementById('output-notice-text');
+    if (!bar || !txt) return;
+    bar.classList.toggle('hidden', !p.on);
+    if (!p.on) return;
+    txt.textContent = String(p.text || '');
+    bar.classList.toggle('is-scroll', p.scroll !== false);
   });
   await reg('output:freeze', (e) => {
     frozen = !!e.payload?.frozen;

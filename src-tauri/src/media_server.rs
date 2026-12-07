@@ -6,7 +6,7 @@
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -15,7 +15,10 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
@@ -25,14 +28,86 @@ struct MediaSrv {
     token: String,
 }
 
-static SERVER: Mutex<Option<MediaSrv>> = Mutex::new(None);
+#[derive(Clone)]
+struct MediaState {
+    token: String,
+    blocked_dirs: Vec<PathBuf>,
+}
 
-/// 返回可直接用于 <video>/<audio> 的地址：http://127.0.0.1:{port}/m/{token}?p={base64url(path)}
+static SERVER: Mutex<Option<MediaSrv>> = Mutex::new(None);
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn normalize_path_key(p: &std::path::Path) -> String {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut s = canon.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    #[cfg(windows)]
+    {
+        s = s.replace('/', "\\").to_ascii_lowercase();
+    }
+    s
+}
+
+fn is_sensitive_config_file(path: &std::path::Path, blocked_dirs: &[PathBuf]) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower != "ai.json" && lower != "store.json" {
+        return false;
+    }
+    let key = normalize_path_key(path);
+    blocked_dirs.iter().any(|dir| {
+        let dk = normalize_path_key(dir);
+        !dk.is_empty() && key.starts_with(&dk)
+    })
+}
+
+fn cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, HEAD, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Range, Content-Type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Accept-Ranges, Content-Range, Content-Length"),
+    );
+}
+
+async fn serve_options() -> Response {
+    let mut headers = HeaderMap::new();
+    cors_headers(&mut headers);
+    (StatusCode::NO_CONTENT, headers).into_response()
+}
+
+/// 返回可直接用于 <video>/<audio>/PDF.js 的地址：http://127.0.0.1:{port}/m/{token}?p={base64url(path)}
 #[tauri::command]
-pub async fn media_url(path: String) -> Result<String, String> {
+pub async fn media_url(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let mut blocked = Vec::new();
+    if let Ok(d) = app.path().app_data_dir() {
+        blocked.push(d);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            blocked.push(parent.join("data"));
+        }
+    }
+    if is_sensitive_config_file(std::path::Path::new(&path), &blocked) {
+        return Err("不允许通过媒体服务访问配置文件".into());
+    }
     // 初始化不跨 await 持锁（并发首调时后到者让位，避免起两个服务）
     if SERVER.lock().is_none() {
-        let srv = start_server().await?;
+        let srv = start_server(blocked).await?;
         let mut guard = SERVER.lock();
         if guard.is_none() {
             *guard = Some(srv);
@@ -43,7 +118,7 @@ pub async fn media_url(path: String) -> Result<String, String> {
     Ok(format!("http://127.0.0.1:{}/m/{}?p={}", srv.port, srv.token, enc))
 }
 
-async fn start_server() -> Result<MediaSrv, String> {
+async fn start_server(blocked_dirs: Vec<PathBuf>) -> Result<MediaSrv, String> {
     // tokio 直接绑定（std 监听器转 tokio 需手动 non-blocking，漏了会卡死 accept）
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -54,16 +129,24 @@ async fn start_server() -> Result<MediaSrv, String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ptr = (&port as *const u16) as usize;
         let mut h = Sha256::new();
         h.update(nanos.to_le_bytes());
         h.update(std::process::id().to_le_bytes());
+        h.update(port.to_le_bytes());
+        h.update(seq.to_le_bytes());
+        h.update(ptr.to_le_bytes());
         let d = h.finalize();
-        d[..8].iter().map(|b| format!("{b:02x}")).collect()
+        d[..16].iter().map(|b| format!("{b:02x}")).collect()
     };
 
-    let state = Arc::new(token.clone());
+    let state = Arc::new(MediaState {
+        token: token.clone(),
+        blocked_dirs,
+    });
     let routes = Router::new()
-        .route("/m/{token}", get(serve_media))
+        .route("/m/{token}", get(serve_media).options(serve_options))
         .with_state(state);
     tauri::async_runtime::spawn(async move {
         let _ = axum::serve(listener, routes).await;
@@ -79,27 +162,39 @@ struct MediaQuery {
 fn mime_by_ext(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "mp4" | "m4v" => "video/mp4",
+        "mp4" | "m4v" | "f4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mkv" => "video/x-matroska",
-        "avi" => "video/x-msvideo",
-        "mp3" => "audio/mpeg",
+        "avi" | "divx" | "xvid" => "video/x-msvideo",
+        "wmv" | "asf" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "mpg" | "mpeg" | "mpe" | "vob" => "video/mpeg",
+        "3gp" | "3g2" => "video/3gpp",
+        "rm" | "rmvb" => "application/vnd.rn-realmedia",
+        "mp3" | "mp2" | "mp1" => "audio/mpeg",
         "wav" => "audio/wav",
         "ogg" | "opus" => "audio/ogg",
         "flac" => "audio/flac",
-        "m4a" | "aac" => "audio/mp4",
+        "m4a" | "m4b" | "aac" => "audio/mp4",
+        "aiff" | "aif" | "aifc" => "audio/aiff",
+        "caf" => "audio/x-caf",
+        "ac3" => "audio/ac3",
+        "amr" => "audio/amr",
+        "wma" => "audio/x-ms-wma",
+        "pdf" => "application/pdf",
         _ => "application/octet-stream",
     }
 }
 
 async fn serve_media(
-    State(token): State<Arc<String>>,
+    State(st): State<Arc<MediaState>>,
     Path(route_token): Path<String>,
     headers: HeaderMap,
     Query(q): Query<MediaQuery>,
 ) -> Response {
-    if route_token != *token {
+    if route_token != st.token {
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = String::from_utf8(
@@ -108,6 +203,9 @@ async fn serve_media(
             .unwrap_or_default(),
     )
     .unwrap_or_default();
+    if is_sensitive_config_file(std::path::Path::new(&path), &st.blocked_dirs) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Ok(meta) = std::fs::metadata(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -116,28 +214,77 @@ async fn serve_media(
     }
     let total = meta.len();
     let mime = mime_by_ext(&path);
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
-    // Range 解析：bytes=start- / bytes=start-end；不支持多段
-    let (status, start, end_cap) = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+    if total == 0 {
+        if range_hdr.is_some() {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, "bytes */0")],
+            )
+                .into_response();
+        }
+        let mut headers_out = HeaderMap::new();
+        cors_headers(&mut headers_out);
+        headers_out.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+        headers_out.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        headers_out.insert(header::CONTENT_LENGTH, "0".parse().unwrap());
+        return (StatusCode::OK, headers_out, Body::empty()).into_response();
+    }
+
+    // Range 解析：bytes=start- / bytes=start-end / bytes=-N；不支持多段
+    let (status, start, end) = match range_hdr {
         Some(v) if v.starts_with("bytes=") => {
-            let spec = &v["bytes=".len()..];
-            let mut it = spec.splitn(2, '-');
-            let start_s = it.next().unwrap_or("").trim();
-            let end_s = it.next().unwrap_or("").trim();
+            let spec = v["bytes=".len()..].trim();
+            let Some((start_s, end_s)) = spec.split_once('-') else {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                )
+                    .into_response();
+            };
+            let start_s = start_s.trim();
+            let end_s = end_s.trim();
             let (s, e) = if start_s.is_empty() {
                 // bytes=-N：最后 N 字节
-                let n: u64 = end_s.parse().unwrap_or(0);
-                (total.saturating_sub(n), total.saturating_sub(1))
-            } else {
-                let s: u64 = start_s.parse().unwrap_or(0);
-                let e: u64 = if end_s.is_empty() {
-                    total.saturating_sub(1)
-                } else {
-                    end_s.parse().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
+                let Ok(n) = end_s.parse::<u64>() else {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                    )
+                        .into_response();
                 };
-                (s.min(total.saturating_sub(1)), e)
+                if n == 0 {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                    )
+                        .into_response();
+                }
+                (total.saturating_sub(n), total - 1)
+            } else {
+                let Ok(s) = start_s.parse::<u64>() else {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                    )
+                        .into_response();
+                };
+                let e = if end_s.is_empty() {
+                    total - 1
+                } else {
+                    let Ok(parsed_end) = end_s.parse::<u64>() else {
+                        return (
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                        )
+                            .into_response();
+                    };
+                    parsed_end.min(total - 1)
+                };
+                (s, e)
             };
-            if s > total.saturating_sub(1) {
+            if s >= total || s > e {
                 return (
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     [(header::CONTENT_RANGE, format!("bytes */{total}"))],
@@ -146,18 +293,20 @@ async fn serve_media(
             }
             (StatusCode::PARTIAL_CONTENT, s, e)
         }
-        _ => (StatusCode::OK, 0, total.saturating_sub(1)),
+        _ => (StatusCode::OK, 0, total - 1),
     };
-    let end = end_cap.min(total.saturating_sub(1));
     let len = end - start + 1;
 
     let mut headers_out = HeaderMap::new();
+    cors_headers(&mut headers_out);
     headers_out.insert(header::CONTENT_TYPE, mime.parse().unwrap());
     headers_out.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-    headers_out.insert(
-        header::CONTENT_RANGE,
-        format!("bytes {start}-{end}/{total}").parse().unwrap(),
-    );
+    if status == StatusCode::PARTIAL_CONTENT {
+        headers_out.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}").parse().unwrap(),
+        );
+    }
     headers_out.insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
 
     let file = match tokio::fs::File::open(&path).await {
@@ -181,7 +330,7 @@ pub fn warm_file_sync(path: &str, bytes: u64) {
             let n = left.min(buf.len() as u64) as usize;
             match std::io::Read::read(&mut f, &mut buf[..n]) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => left -= n as u64,
+                Ok(read_n) => left -= read_n as u64,
             }
         }
     }

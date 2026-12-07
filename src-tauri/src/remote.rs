@@ -5,32 +5,55 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State as WsState,
+        Path as AxumPath, Query, State as WsState,
     },
+    http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
     Router,
 };
+use base64::Engine as _;
 use fast_qr::convert::svg::SvgBuilder;
 use fast_qr::QRBuilder;
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Listener, Manager, State};
+use tauri::{AppHandle, Emitter, EventId, Listener, Manager, State};
 
 const REMOTE_HTML: &str = include_str!("remote.html");
 const DEFAULT_PORT: u16 = 8787;
 /// 这些键在主控会触发 window.confirm / 关窗流程，大屏前没人能点，一律屏蔽
 const BLOCKED_KEYS: &[&str] = &["escape", "x", "X", "f5"];
-/// 动作白名单（remote-main.js 直调的演出动作）
+/// 动作白名单（remote-main.js 直调的演出动作，含 Pad 触控导播台指令）
 const ALLOWED_ACTIONS: &[&str] = &[
-    "toggleBlack", "clearOutput", "prev", "next", "play", "switchModule",
+    "toggleBlack",
+    "toggleFreeze",
+    "clearOutput",
+    "prev",
+    "next",
+    "play",
+    "switchModule",
+    "jumpProgram",
+    "jumpLyricLine",
+    "jumpLyricSection",
+    "jumpPage",
+    "playMedia",
+    "setVolume",
+    "nudgeVolume",
+    "seekMedia",
+    "selectEvent",
+    "selectLyricSong",
+    "selectPptDoc",
+    "selectPdfDoc",
+    "addStageNote",
 ];
-const ALLOWED_MODULES: &[&str] = &["audio", "video", "program"];
+const ALLOWED_MODULES: &[&str] = &["program", "lyrics", "audio", "video", "ppt", "pdf"];
+const MAX_CLIENTS: usize = 12;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,27 +63,33 @@ pub struct RemoteStatus {
     pub code: String,
     pub qr_svg: String,
     pub client_connected: bool,
+    pub client_count: usize,
     pub ip_candidates: Vec<String>,
 }
 
 struct Shared {
+    id: u64,
     code: String,
     addr: Mutex<String>,
-    client: AtomicBool,
     fail_count: AtomicU32,
     locked_until: AtomicI64,
-    /// 状态回推通道（主控 sp-remote-state → 手机）
-    out_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    next_client_id: AtomicU64,
+    /// 多设备状态广播通道（iPad + 手机可同时连，最多 MAX_CLIENTS 台）
+    clients: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Pad 缩略图白名单：key → 磁盘图片路径（PPT 原稿位图 / 图片文件）
+    thumb_files: Mutex<HashMap<String, PathBuf>>,
+    /// Pad 缩略图内存缓存：key → (mime, bytes)（PDF / 视频截帧）
+    thumb_data: Mutex<HashMap<String, (String, Vec<u8>)>>,
 }
 
 impl Shared {
-    fn status_payload(&self, client_connected: bool) -> serde_json::Value {
-        serde_json::json!({
-            "running": true,
-            "addr": *self.addr.lock(),
-            "code": self.code,
-            "clientConnected": client_connected,
-        })
+    fn client_count(&self) -> usize {
+        self.clients.lock().len()
+    }
+
+    fn broadcast(&self, msg: &str) {
+        let mut map = self.clients.lock();
+        map.retain(|_, tx| tx.send(msg.to_string()).is_ok());
     }
 }
 
@@ -68,6 +97,8 @@ pub struct RemoteState {
     shared: Arc<Mutex<Option<Arc<Shared>>>>,
     shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     server: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    listener_id: Mutex<Option<EventId>>,
+    next_id: AtomicU64,
     running: AtomicBool,
 }
 
@@ -77,6 +108,8 @@ impl RemoteState {
             shared: Arc::new(Mutex::new(None)),
             shutdown_tx: Mutex::new(None),
             server: Mutex::new(None),
+            listener_id: Mutex::new(None),
+            next_id: AtomicU64::new(1),
             running: AtomicBool::new(false),
         }
     }
@@ -88,6 +121,7 @@ impl RemoteState {
             code: String::new(),
             qr_svg: String::new(),
             client_connected: false,
+            client_count: 0,
             ip_candidates: ip_candidates(),
         }
     }
@@ -107,12 +141,145 @@ fn gen_code() -> String {
 }
 
 /// 主候选 = 默认路由的本机地址（UDP connect 不发数据）；附带本机回环供同机测试
-fn ip_candidates() -> Vec<String> {
+/// Clash / Surge 等透明代理常用的 Fake-IP 段，不能拿来给手机扫码连局域网。
+fn is_fake_or_unusable_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
+        return true;
+    }
+    // 169.254/16 APIPA
+    if o[0] == 169 && o[1] == 254 {
+        return true;
+    }
+    // 198.18.0.0/15（RFC 2544 / Clash Fake-IP 默认池）
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return true;
+    }
+    false
+}
+
+fn prefer_lan_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private() && !is_fake_or_unusable_v4(ip)
+}
+
+fn push_ip(out: &mut Vec<String>, ip: IpAddr) {
+    let IpAddr::V4(v4) = ip else { return };
+    if is_fake_or_unusable_v4(v4) {
+        return;
+    }
+    let s = v4.to_string();
+    if !out.iter().any(|x| x == &s) {
+        out.push(s);
+    }
+}
+
+/// 枚举本机网卡 IPv4（跳过虚拟/假 IP），失败时再退回 UDP 探测。
+#[cfg(windows)]
+fn list_adapter_ipv4() -> Vec<Ipv4Addr> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
+
+    // ERROR_BUFFER_OVERFLOW = 111，第一次调用来拿缓冲大小
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const ERROR_SUCCESS: u32 = 0;
+
+    unsafe {
+        let mut size: u32 = 0;
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let family = AF_UNSPEC.0 as u32;
+        let first = GetAdaptersAddresses(family, flags, None, None, &mut size);
+        if first != ERROR_BUFFER_OVERFLOW || size == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let head = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+        if GetAdaptersAddresses(family, flags, None, Some(head), &mut size) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let adapter = &*cur;
+            // 跳过 Hyper-V / WSL / 虚拟机网卡，避免二维码扫到主机虚拟交换机地址
+            let desc = wide_to_string(adapter.Description);
+            let friendly = wide_to_string(adapter.FriendlyName);
+            let blob = format!("{desc} {friendly}").to_ascii_lowercase();
+            let virtual_nic = ["hyper-v", "vethernet", "wsl", "virtualbox", "vmware", "tailscale", "bluetooth", "loopback"]
+                .iter()
+                .any(|k| blob.contains(k));
+            if virtual_nic {
+                cur = adapter.Next;
+                continue;
+            }
+            let mut uni = adapter.FirstUnicastAddress;
+            while !uni.is_null() {
+                let ua = &*uni;
+                if !ua.Address.lpSockaddr.is_null() {
+                    let sa = ua.Address.lpSockaddr;
+                    if (*sa).sa_family == AF_INET {
+                        let sin = *(sa as *const SOCKADDR_IN);
+                        // Windows IN_ADDR.S_addr 是网络字节序
+                        let raw = sin.sin_addr.S_un.S_addr;
+                        let addr = Ipv4Addr::from(u32::from_be(raw));
+                        if prefer_lan_v4(addr) || !is_fake_or_unusable_v4(addr) {
+                            out.push(addr);
+                        }
+                    }
+                }
+                uni = ua.Next;
+            }
+            cur = adapter.Next;
+        }
+        // 常见家用/公司局域网优先于其他私网段
+        out.sort_by_key(|ip| {
+            let o = ip.octets();
+            if o[0] == 192 && o[1] == 168 {
+                0u8
+            } else if o[0] == 10 {
+                1
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                2
+            } else if ip.is_private() {
+                3
+            } else {
+                4
+            }
+        });
+        out.dedup();
+        out
+    }
+}
+
+#[cfg(windows)]
+fn wide_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { ptr.to_string().unwrap_or_default() }
+}
+
+#[cfg(not(windows))]
+fn list_adapter_ipv4() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+pub(crate) fn ip_candidates() -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-        if s.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = s.local_addr() {
-                out.push(addr.ip().to_string());
+    for ip in list_adapter_ipv4() {
+        push_ip(&mut out, IpAddr::V4(ip));
+    }
+    // UDP 探测兜底（无网卡枚举或结果为空时）；过滤 Fake-IP
+    if out.is_empty() {
+        for dest in ["192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80", "8.8.8.8:80"] {
+            if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+                if s.connect(dest).is_ok() {
+                    if let Ok(addr) = s.local_addr() {
+                        push_ip(&mut out, addr.ip());
+                    }
+                }
             }
         }
     }
@@ -137,40 +304,47 @@ fn now_ms() -> i64 {
 #[tauri::command]
 pub async fn remote_start(app: AppHandle, st: State<'_, RemoteState>) -> Result<RemoteStatus, String> {
     if st.running.load(Ordering::SeqCst) {
-        let (addr, code, connected) = {
+        let (addr, code, count) = {
             let g = st.shared.lock();
             match g.as_ref() {
-                Some(s) => (s.addr.lock().clone(), s.code.clone(), s.client.load(Ordering::SeqCst)),
-                None => (String::new(), String::new(), false),
+                Some(s) => (s.addr.lock().clone(), s.code.clone(), s.client_count()),
+                None => (String::new(), String::new(), 0),
             }
         };
-        return Ok(status_snapshot(&addr, &code, connected));
+        return Ok(status_snapshot(&addr, &code, count));
     }
     let code = gen_code();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let session_id = st.next_id.fetch_add(1, Ordering::SeqCst);
     let shared = Arc::new(Shared {
+        id: session_id,
         code: code.clone(),
         addr: Mutex::new(String::new()),
-        client: AtomicBool::new(false),
         fail_count: AtomicU32::new(0),
         locked_until: AtomicI64::new(0),
-        out_tx: Mutex::new(None),
+        next_client_id: AtomicU64::new(1),
+        clients: Mutex::new(HashMap::new()),
+        thumb_files: Mutex::new(HashMap::new()),
+        thumb_data: Mutex::new(HashMap::new()),
     });
 
     let server_app = app.clone();
     let server_shared = Arc::clone(&shared);
+    let server_shutdown = shutdown_rx.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        run_server(server_app, server_shared, shutdown_rx).await;
+        run_server(server_app, server_shared, server_shutdown).await;
     });
 
-    // 主控状态回推：sp-remote-state（JSON 字符串）→ 原样转发给手机
+    // 主控状态回推：sp-remote-state（JSON 字符串）→ 广播给所有已连手机/Pad
+    if let Some(old_id) = st.listener_id.lock().take() {
+        app.unlisten(old_id);
+    }
     let listen_shared = Arc::clone(&shared);
-    app.listen("sp-remote-state", move |ev| {
-        if let Some(tx) = listen_shared.out_tx.lock().as_ref() {
-            let _ = tx.send(ev.payload().to_string());
-        }
+    let lid = app.listen("sp-remote-state", move |ev| {
+        listen_shared.broadcast(ev.payload());
     });
 
+    *st.listener_id.lock() = Some(lid);
     *st.shutdown_tx.lock() = Some(shutdown_tx);
     *st.server.lock() = Some(handle);
     *st.shared.lock() = Some(Arc::clone(&shared));
@@ -184,13 +358,21 @@ pub async fn remote_start(app: AppHandle, st: State<'_, RemoteState>) -> Result<
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let addr = shared.addr.lock().clone();
-    Ok(status_snapshot(&addr, &code, shared.client.load(Ordering::SeqCst)))
+    Ok(status_snapshot(&addr, &code, shared.client_count()))
 }
 
 #[tauri::command]
-pub fn remote_stop(st: State<'_, RemoteState>) -> Result<(), String> {
+pub fn remote_stop(app: AppHandle, st: State<'_, RemoteState>) -> Result<(), String> {
     if !st.running.swap(false, Ordering::SeqCst) {
         return Ok(());
+    }
+    if let Some(id) = st.listener_id.lock().take() {
+        app.unlisten(id);
+    }
+    if let Some(shared) = st.shared.lock().take() {
+        shared.clients.lock().clear();
+        shared.thumb_files.lock().clear();
+        shared.thumb_data.lock().clear();
     }
     if let Some(tx) = st.shutdown_tx.lock().take() {
         let _ = tx.send(true);
@@ -198,7 +380,10 @@ pub fn remote_stop(st: State<'_, RemoteState>) -> Result<(), String> {
     if let Some(h) = st.server.lock().take() {
         h.abort();
     }
-    st.shared.lock().take();
+    let _ = app.emit(
+        "sp-remote-status",
+        serde_json::json!({ "running": false, "clientConnected": false, "clientCount": 0 }),
+    );
     Ok(())
 }
 
@@ -211,12 +396,111 @@ pub fn remote_status(st: State<'_, RemoteState>) -> RemoteStatus {
     let Some(shared) = guard.as_ref() else { return st.idle_status() };
     let addr = shared.addr.lock().clone();
     let code = shared.code.clone();
-    let connected = shared.client.load(Ordering::SeqCst);
+    let count = shared.client_count();
     drop(guard);
-    status_snapshot(&addr, &code, connected)
+    status_snapshot(&addr, &code, count)
 }
 
-fn status_snapshot(addr: &str, code: &str, connected: bool) -> RemoteStatus {
+#[tauri::command]
+pub fn remote_register_thumb_files(
+    st: State<'_, RemoteState>,
+    entries: Vec<(String, String)>,
+) -> Result<(), String> {
+    let guard = st.shared.lock();
+    let Some(shared) = guard.as_ref() else { return Ok(()) };
+    let mut map = shared.thumb_files.lock();
+    for (key, path) in entries {
+        if key.is_empty() || path.is_empty() {
+            continue;
+        }
+        if map.len() > 2000 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, PathBuf::from(path));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remote_register_thumb_data(
+    st: State<'_, RemoteState>,
+    entries: Vec<(String, String)>,
+) -> Result<(), String> {
+    let guard = st.shared.lock();
+    let Some(shared) = guard.as_ref() else { return Ok(()) };
+    let mut map = shared.thumb_data.lock();
+    for (key, data_url) in entries {
+        if key.is_empty() || !data_url.starts_with("data:") {
+            continue;
+        }
+        let Some((head, b64)) = data_url.split_once(";base64,") else { continue };
+        let mime = head.trim_start_matches("data:").trim();
+        if !mime.starts_with("image/") {
+            continue;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
+        if bytes.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        if map.len() >= 400 && !map.contains_key(&key) {
+            // 超出内存上限时清空一批旧缩略图，避免长演出涨内存
+            map.clear();
+        }
+        map.insert(key, (mime.to_string(), bytes));
+    }
+    Ok(())
+}
+
+fn mime_from_path(p: &std::path::Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_thumb(
+    AxumPath(key): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    WsState(st): WsState<AppState>,
+) -> Response {
+    let code = params.get("code").map(|s| s.as_str()).unwrap_or("");
+    if code != st.shared.code {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if let Some((mime, bytes)) = st.shared.thumb_data.lock().get(&key).cloned() {
+        return (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    let path = st.shared.thumb_files.lock().get(&key).cloned();
+    let Some(path) = path else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, "read failed").into_response();
+    };
+    let mime = mime_from_path(&path).to_string();
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn status_snapshot(addr: &str, code: &str, client_count: usize) -> RemoteStatus {
     let full = if addr.is_empty() { String::new() } else { format!("http://{addr}/") };
     let qr = if full.is_empty() { String::new() } else { qr_svg(&full) };
     RemoteStatus {
@@ -224,12 +508,13 @@ fn status_snapshot(addr: &str, code: &str, connected: bool) -> RemoteStatus {
         addr: full,
         code: code.to_string(),
         qr_svg: qr,
-        client_connected: connected,
+        client_connected: client_count > 0,
+        client_count,
         ip_candidates: ip_candidates(),
     }
 }
 
-async fn run_server(app: AppHandle, shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+async fn run_server(app: AppHandle, shared: Arc<Shared>, shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     // 端口被占自动 +1 重试
     let mut listener = None;
     let mut port = DEFAULT_PORT;
@@ -252,14 +537,20 @@ async fn run_server(app: AppHandle, shared: Arc<Shared>, mut shutdown_rx: tokio:
     };
     *shared.addr.lock() = addr;
 
-    let st = AppState { shared, app };
+    let st = AppState {
+        shared,
+        app,
+        shutdown_rx: shutdown_rx.clone(),
+    };
     let routes = Router::new()
         .route("/", get(control_page))
         .route("/ws", get(ws_upgrade))
+        .route("/thumb/{key}", get(serve_thumb))
         .with_state(st);
+    let mut stop_rx = shutdown_rx;
     let _ = axum::serve(listener, routes)
         .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.wait_for(|v| *v).await;
+            let _ = stop_rx.wait_for(|v| *v).await;
         })
         .await;
 }
@@ -268,6 +559,7 @@ async fn run_server(app: AppHandle, shared: Arc<Shared>, mut shutdown_rx: tokio:
 struct AppState {
     shared: Arc<Shared>,
     app: AppHandle,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 async fn control_page() -> Html<&'static str> {
@@ -293,25 +585,47 @@ async fn ws_upgrade(
         return (axum::http::StatusCode::UNAUTHORIZED, "配对码不正确").into_response();
     }
     st.shared.fail_count.store(0, Ordering::SeqCst);
-    // 单客户端：占位失败说明已有连接
-    if st.shared.client.swap(true, Ordering::SeqCst) {
-        return (axum::http::StatusCode::CONFLICT, "已有设备连接，请先断开旧设备").into_response();
+    {
+        let mut map = st.shared.clients.lock();
+        map.retain(|_, tx| !tx.is_closed());
+        if map.len() >= MAX_CLIENTS {
+            return (axum::http::StatusCode::CONFLICT, "连接设备数已达上限（最多 12 台）").into_response();
+        }
     }
     ws.on_upgrade(move |socket| ws_loop(socket, st))
 }
 
-async fn ws_loop(mut socket: WebSocket, st: AppState) {
+async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
+    let cid = st.shared.next_client_id.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    *st.shared.out_tx.lock() = Some(tx);
-    let _ = st.app.emit("sp-remote-status", serde_json::json!({ "clientConnected": true }));
+    let count = {
+        let mut map = st.shared.clients.lock();
+        map.insert(cid, tx.clone());
+        map.len()
+    };
+    let _ = st.app.emit(
+        "sp-remote-status",
+        serde_json::json!({ "running": true, "clientConnected": count > 0, "clientCount": count }),
+    );
+
+    // 手机/Pad 每 5s 发一次 ping；超过 20s 没收到任何消息则判定半开断线
+    const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+    let mut last_rx = tokio::time::Instant::now();
+    let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(5));
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             msg = socket.recv() => {
                 match msg {
-                    Some(Ok(Message::Text(txt))) => handle_msg(&st.app, st.shared.as_ref(), &txt),
+                    Some(Ok(Message::Text(txt))) => {
+                        last_rx = tokio::time::Instant::now();
+                        handle_msg(&st.app, &tx, &txt);
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_rx = tokio::time::Instant::now();
+                    }
                     Some(Err(_)) => break,
                 }
             }
@@ -320,15 +634,40 @@ async fn ws_loop(mut socket: WebSocket, st: AppState) {
                     break;
                 }
             }
-            else => break,
+            _ = watchdog.tick() => {
+                if last_rx.elapsed() >= HEARTBEAT_TIMEOUT {
+                    break;
+                }
+            }
+            changed = st.shutdown_rx.changed() => {
+                if changed.is_err() || *st.shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
         }
     }
-    *st.shared.out_tx.lock() = None;
-    st.shared.client.store(false, Ordering::SeqCst);
-    let _ = st.app.emit("sp-remote-status", serde_json::json!({ "clientConnected": false }));
+    let remaining = {
+        let mut map = st.shared.clients.lock();
+        map.remove(&cid);
+        map.len()
+    };
+    // 只有当前会话仍是活跃会话时才广播断线，防止旧会话覆写新会话状态
+    let rs = st.app.state::<RemoteState>();
+    let still_mine = rs
+        .shared
+        .lock()
+        .as_ref()
+        .is_some_and(|cur| cur.id == st.shared.id);
+    if still_mine {
+        let _ = st.app.emit(
+            "sp-remote-status",
+            serde_json::json!({ "running": true, "clientConnected": remaining > 0, "clientCount": remaining }),
+        );
+    }
 }
 
-fn handle_msg(app: &AppHandle, shared: &Shared, raw: &str) {
+fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::UnboundedSender<String>, raw: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
     match v.get("type").and_then(|x| x.as_str()) {
         Some("key") => {
@@ -354,13 +693,57 @@ fn handle_msg(app: &AppHandle, shared: &Shared, raw: &str) {
                     return;
                 }
                 payload["module"] = serde_json::json!(m);
+            } else if name == "jumpProgram" {
+                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                    payload["id"] = serde_json::json!(id);
+                } else if let Some(idx) = v.get("index").and_then(|x| x.as_u64()) {
+                    payload["index"] = serde_json::json!(idx);
+                } else {
+                    return;
+                }
+            } else if name == "jumpLyricLine" || name == "jumpLyricSection" || name == "jumpPage" {
+                let Some(idx) = v.get("index").and_then(|x| x.as_u64()) else { return };
+                payload["index"] = serde_json::json!(idx);
+            } else if name == "playMedia" {
+                let Some(path) = v.get("path").and_then(|x| x.as_str()) else { return };
+                let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("audio");
+                if kind != "audio" && kind != "video" {
+                    return;
+                }
+                payload["path"] = serde_json::json!(path);
+                payload["kind"] = serde_json::json!(kind);
+            } else if name == "setVolume" || name == "seekMedia" {
+                let Some(val) = v.get("value").and_then(|x| x.as_f64()) else { return };
+                if !val.is_finite() {
+                    return;
+                }
+                payload["value"] = serde_json::json!(val);
+            } else if name == "nudgeVolume" {
+                let Some(delta) = v.get("delta").and_then(|x| x.as_f64()) else { return };
+                if !delta.is_finite() {
+                    return;
+                }
+                payload["delta"] = serde_json::json!(delta);
+            } else if name == "selectEvent" || name == "selectLyricSong" {
+                let Some(id) = v.get("id").and_then(|x| x.as_str()) else { return };
+                payload["id"] = serde_json::json!(id);
+            } else if name == "selectPptDoc" || name == "selectPdfDoc" {
+                let Some(idx) = v.get("index").and_then(|x| x.as_u64()) else { return };
+                payload["index"] = serde_json::json!(idx);
+            } else if name == "addStageNote" {
+                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if text.is_empty() || text.chars().count() > 200 {
+                    return;
+                }
+                payload["text"] = serde_json::json!(text);
+                if let Some(color) = v.get("color").and_then(|x| x.as_str()) {
+                    payload["color"] = serde_json::json!(color);
+                }
             }
             let _ = app.emit("remote:cmd", payload);
         }
         Some("ping") => {
-            if let Some(tx) = shared.out_tx.lock().as_ref() {
-                let _ = tx.send(r#"{"type":"pong"}"#.to_string());
-            }
+            let _ = tx.send(r#"{"type":"pong"}"#.to_string());
         }
         _ => {}
     }

@@ -126,8 +126,17 @@ export function lsApproxBytes() {
   return n * 2; // UTF-16
 }
 
-export const AUDIO_EXT = ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'wma', 'opus'];
-export const VIDEO_EXT = ['mp4', 'webm', 'm4v', 'mov', 'mkv', 'avi'];
+// 音频：常见消费级 + 广播/苹果格式；后端 Symphonia 解码（m4a 含 moov 在尾）
+export const AUDIO_EXT = [
+  'mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'wma', 'opus',
+  'm4b', 'aiff', 'aif', 'aifc', 'caf', 'mp2', 'mp1', 'ac3', 'amr',
+];
+// 视频：WebView 原生 mp4/webm/mov；其余容器在本机有 ffmpeg 时自动转封装/转码为 mp4 缓存
+export const VIDEO_EXT = [
+  'mp4', 'webm', 'm4v', 'mov', 'mkv', 'avi',
+  'wmv', 'flv', 'f4v', 'ts', 'm2ts', 'mts', 'mpg', 'mpeg', 'mpe', '3gp', '3g2',
+  'asf', 'vob', 'divx', 'xvid', 'rm', 'rmvb',
+];
 export const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'];
 export const PPT_EXT = ['pptx'];
 export const PDF_EXT = ['pdf'];

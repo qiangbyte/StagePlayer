@@ -3,7 +3,6 @@
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { bindCardDrag } from './list-drag.js';
-import { uncatLabelOf } from './media-library.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
@@ -16,11 +15,13 @@ import {
 } from './audio-stem-ui.js';
 import { pushToOutput, clearOutput, getCurrentOutput, currentOutputSeq } from './output-main.js';
 import { loadLyricsFor, activeLyricIndex } from './lyrics.js';
+import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import {
-  renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
+  renderDirList, filterByFolder, folderTitle,
   assignPath, listFolders, getSelectedFolder, getLib, folderOfPath, saveLib, FOLDER_ALL, FOLDER_UNCAT,
   getDisplayName, setDisplayName, promptRenameMedia, bindViewZoom, getViewSize, setViewSize,
-  getMediaNote, setMediaNote,
+  getMediaNote, setMediaNote, uncatLabelOf,
+  promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 
 let pendingOutputSeq = null;
@@ -36,6 +37,9 @@ let playPath = null;
 /** 源路径 → AI 伴奏缓存路径 */
 const instrumentalBySource = Object.create(null);
 let playing = false;
+/** 播放态 IPC 抖动计数：连续报停才采纳，避免单曲播放时卡片闪一下 */
+let playFalseStreak = 0;
+let loadGen = 0;
 /** 声卡按名称选（旧设置只有序号时兼容传序号）；找不到时后端回落系统默认 */
 function deviceArgs() {
   const name = lsGet(LS_DEVICE_NAME, null);
@@ -44,7 +48,20 @@ function deviceArgs() {
   return { deviceName: null, deviceIndex: idx == null ? null : +idx };
 }
 const LS_LOOP = 'sp.audio.loopMode';
+const LS_AUDIO_BG_ONLY = 'sp.audio.bgOnly';
 let loopMode = ['all', 'one', 'none'].includes(lsGet(LS_LOOP, 'all')) ? lsGet(LS_LOOP, 'all') : 'all';
+let audioBgOnly = !!lsGet(LS_AUDIO_BG_ONLY, false);
+
+export function isAudioBgOnly() {
+  return audioBgOnly;
+}
+
+function paintAudioBgOnlyBtn() {
+  const btn = $('audio-bg-only');
+  if (!btn) return;
+  btn.classList.toggle('accent', audioBgOnly);
+  btn.textContent = audioBgOnly ? '🎵 音画分离：开' : '🎵 音画分离';
+}
 /** 文件已不在磁盘上的歌（卡片标红；自动续播时跳过） */
 const missingPaths = new Set();
 /** 当前曲的频谱用单声道数据：长期缓存不存它，单独留一份，重播 / 单曲循环时电平表不至于不动 */
@@ -131,7 +148,12 @@ function scheduleDurProbe(paths) {
     const path = need[i++];
     const a = new Audio();
     a.preload = 'metadata';
+    let settled = false;
+    let timer = null;
     const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       try {
         const d = a.duration;
         if (Number.isFinite(d) && d > 0) {
@@ -144,6 +166,7 @@ function scheduleDurProbe(paths) {
       const ric = window.requestIdleCallback || ((cb) => setTimeout(cb, 16));
       ric(() => next());
     };
+    timer = setTimeout(finish, 5000);
     a.addEventListener('loadedmetadata', finish, { once: true });
     a.addEventListener('error', finish, { once: true });
     try { a.src = convertSrc(path); } catch { finish(); }
@@ -329,9 +352,9 @@ function resolveItemName(path) {
   return it?.name || getDisplayName(path, fileName(path).replace(/\.[^.]+$/, ''));
 }
 
-function renameAudioItem(path) {
+async function renameAudioItem(path) {
   if (!path) return;
-  const n = promptRenameMedia(path, resolveItemName(path));
+  const n = await promptRenameMedia(path, resolveItemName(path));
   if (n == null) return;
   if (n === false) return toast('名称不能为空');
   updateItem(path, (item) => {
@@ -409,8 +432,8 @@ function collectAudioPackSettings() {
 async function exportAudioPack() {
   const items = libraryRaw();
   if (!items.length) return toast('曲库是空的，先导入几首歌');
-  if (!window.confirm(`打包导出当前音乐库（${items.length} 首）及设置？\n换电脑后可用「打包导入」恢复。`)) return;
-  const withStems = window.confirm('是否一并打包已缓存的「仅伴奏」音轨？\n（体积更大，换机可免再分离）');
+  if (!(await uiConfirm(`打包导出当前音乐库（${items.length} 首）及设置？\n换电脑后可用「打包导入」恢复。`, { title: '打包导出音乐库', okText: '继续' }))) return;
+  const withStems = await uiConfirm('是否一并打包已缓存的「仅伴奏」音轨？\n（体积更大，换机可免再分离）', { title: '包含伴奏缓存', okText: '包含伴奏', cancelText: '仅原曲' });
 
   const dest = await invoke('pick_save_path', {
     defaultName: `演出音频库_${new Date().toISOString().slice(0, 10)}.spaudio`,
@@ -450,9 +473,10 @@ async function importAudioPack() {
   );
   if (!files?.length) return;
   const src = files[0];
-  if (!window.confirm('导入音频打包？\n将恢复曲库、目录、备注、起播/渐变等设置。')) return;
-  const replace = window.confirm(
-    '是否清空当前音乐库再导入？\n\n确定 = 清空后替换\n取消 = 合并进现有曲库'
+  if (!(await uiConfirm('导入音频打包？\n将恢复曲库、目录、备注、起播/渐变等设置。', { title: '导入音频打包', okText: '继续' }))) return;
+  const replace = await uiConfirm(
+    '是否清空当前音乐库再导入？\n\n「清空并替换」= 用包内曲库替换当前曲库\n「合并导入」= 保留现有曲库并合并',
+    { title: '选择导入方式', okText: '清空并替换', cancelText: '合并导入', danger: true },
   );
 
   toast('正在导入…');
@@ -555,10 +579,14 @@ function applyAudioPackSettings(settings, items, opts = {}) {
       const fid = it.folderId;
       if (fid && folders.some((f) => f.id === fid)) assign[it.path] = fid;
     }
+    const uncatLabel = replace
+      ? (libIn.uncatLabel || undefined)
+      : (libIn.uncatLabel || cur.uncatLabel || undefined);
     saveLib('audio', {
       folders,
       assign,
       selected: replace ? (libIn.selected || FOLDER_ALL) : (cur.selected || FOLDER_ALL),
+      ...(uncatLabel ? { uncatLabel } : {}),
     });
   } else {
     for (const it of items) {
@@ -1083,8 +1111,10 @@ function saveCueFromBar() {
 }
 
 async function startPlayback(startAt = 0, opts = {}) {
-  if (!currentPath) return;
-  const cue = getItemCue(currentPath);
+  const targetPath = currentPath;
+  if (!targetPath) return;
+  const gen = opts.gen ?? loadGen;
+  const cue = getItemCue(targetPath);
   // forceAt：按传入秒数起播（含 0）；否则 >0 用传入值，否则用本曲起播点
   const at = opts.forceAt
     ? (Number.isFinite(startAt) ? Math.max(0, startAt) : 0)
@@ -1095,19 +1125,21 @@ async function startPlayback(startAt = 0, opts = {}) {
   playPath = null;
 
   // 仅伴奏：若已缓存则播 AI 伴奏；未缓存则先原曲（可再点按钮触发分离）
-  if (getItemVocalCancel(currentPath) && !instrumentalBySource[currentPath]) {
+  if (getItemVocalCancel(targetPath) && !instrumentalBySource[targetPath]) {
     try {
-      const info = await invoke('stem_get_instrumental', { path: currentPath });
+      const info = await invoke('stem_get_instrumental', { path: targetPath });
+      if (gen !== loadGen || currentPath !== targetPath) return;
       if (info?.ready && info.instrumentalPath) {
-        instrumentalBySource[currentPath] = info.instrumentalPath;
+        instrumentalBySource[targetPath] = info.instrumentalPath;
       }
     } catch { /* ignore */ }
   }
-  playPath = effectivePlayPath(currentPath);
+  if (gen !== loadGen || currentPath !== targetPath) return;
+  playPath = effectivePlayPath(targetPath);
   if (
-    getItemVocalCancel(currentPath)
-    && playPath === currentPath
-    && !instrumentalBySource[currentPath]
+    getItemVocalCancel(targetPath)
+    && playPath === targetPath
+    && !instrumentalBySource[targetPath]
   ) {
     const tip = $('audio-cue-tip');
     if (tip) tip.textContent = '仅伴奏未就绪 · 先播原唱，可点卡片「仅伴奏」生成';
@@ -1116,7 +1148,7 @@ async function startPlayback(startAt = 0, opts = {}) {
   // audio_play 本身会换曲，无需先 stop（少一次 IPC）；起播音量随命令一起给，
   // 渐起时从 0 开始，不会先按旧音量响一下
   // 有本曲预设用预设；否则用全局默认（切歌时恢复，避免上一首预设粘住）
-  applySongVolumeToFader(currentPath, { writeEngine: false });
+  applySongVolumeToFader(targetPath, { writeEngine: false });
   const target = cue.volume != null ? cue.volume : globalDefaultVolume();
   const withFade = cue.fadeIn > 0 && !opts.noFade;
   await invoke('audio_play', {
@@ -1127,7 +1159,8 @@ async function startPlayback(startAt = 0, opts = {}) {
     volume: withFade ? 0 : target,
     paused: !!opts.paused,
   });
-  missingPaths.delete(currentPath);
+  if (gen !== loadGen || currentPath !== targetPath) return;
+  missingPaths.delete(targetPath);
   pos = at;
   if (withFade) {
     engineVol = 0;
@@ -1139,19 +1172,24 @@ async function startPlayback(startAt = 0, opts = {}) {
   }
   playing = !opts.paused;
   updatePlayBtn();
-  fillCueBar(currentPath);
+  fillCueBar(targetPath);
   // 起播路径默认不整表重渲，只刷高亮
   if (opts.skipList === false && currentModule() === 'audio') renderList();
   else paintSongActive();
 }
 
+let ctlGen = 0;
+
 async function play() {
   if (!currentPath) return;
+  const myCtl = ++ctlGen;
   try {
     const st = await invoke('audio_state');
+    if (myCtl !== ctlGen) return;
     // 仅当后端当前曲目就是本曲且已加载时才 resume，否则重新播放
     if (st.exists && isEnginePath(st.path) && st.paused) {
       await invoke('audio_resume');
+      if (myCtl !== ctlGen) return;
       playing = true;
       // 续播不重做渐起，但保证音量回到目标
       if (!fadeTimer) setEngineVol(volume());
@@ -1175,11 +1213,14 @@ export async function toggleAudio() {
     toast('请先导入音频');
     return;
   }
+  const myCtl = ++ctlGen;
   try {
     if (playing) {
       cancelFade();
       await invoke('audio_pause');
+      if (myCtl !== ctlGen) return;
       playing = false;
+      playFalseStreak = 0;
     } else {
       await play();
       return;
@@ -1191,7 +1232,7 @@ export async function toggleAudio() {
   }
 }
 
-/** 从头（或本曲起播点）重新播放；G 连按两次用 */
+/** 从头（或本曲起播点）重新播放；G 连按两次用（强制打断进行中的暂停/切换，确保 100% 重头） */
 export async function restartAudio() {
   if (!currentPath) {
     const first = eventAudioItems()[0];
@@ -1199,11 +1240,16 @@ export async function restartAudio() {
     toast('请先导入音频');
     return;
   }
+  const myCtl = ++ctlGen;
+  const gen = ++loadGen;
   const cue = getItemCue(currentPath);
   const at = cue.startAt || 0;
   try {
-    await startPlayback(at, { skipList: true, forceAt: true });
-    toast(at > 0 ? `已从 ${Math.floor(at / 60)}:${String(Math.floor(at % 60)).padStart(2, '0')} 重新播放` : '已重新播放');
+    cancelFade();
+    await invoke('audio_stop').catch(() => {});
+    if (myCtl !== ctlGen || gen !== loadGen) return;
+    await startPlayback(at, { skipList: true, forceAt: true, noFade: true, gen });
+    toast(at > 0 ? `已从 ${Math.floor(at / 60)}:${String(Math.floor(at % 60)).padStart(2, '0')} 重新播放` : '已从头重新播放');
   } catch (err) {
     toast('重新播放失败：' + (err?.message || err));
   }
@@ -1211,7 +1257,8 @@ export async function restartAudio() {
 
 function updatePlayBtn() {
   const btn = $('audio-play');
-  if (btn) btn.textContent = playing ? '⏸' : '▶';
+  const next = playing ? '⏸' : '▶';
+  if (btn && btn.textContent !== next) btn.textContent = next;
   document.dispatchEvent(new CustomEvent('sp:audio-state', {
     detail: { playing, path: currentPath, pos, duration: waveDur },
   }));
@@ -1223,10 +1270,11 @@ function updatePlayBtn() {
  * @param {{ stay?: boolean, skipList?: boolean, pushOutput?: boolean }} [opts]
  */
 function loadFile(path, autoplay = true, opts = {}) {
+  const myGen = ++loadGen;
   const stay = !!opts.stay;
   const skipList = opts.skipList ?? stay;
-  // stay（节目单叠播）默认不推音频卡，避免盖掉 PPT/经文画面
-  const pushOutput = opts.pushOutput ?? (!stay && !!$('audio-auto-push')?.checked);
+  // stay（节目单叠播）或音频库开启「音画分离」时，默认只出背景声、绝不推标题卡盖掉大屏画面
+  const pushOutput = opts.pushOutput ?? (!stay && !audioBgOnly && !!$('audio-auto-push')?.checked);
   // 按下播放那一刻的输出世代：出声要等 IPC，期间按了黑屏/切走则标题卡不再推送。
   // 用完立即清零：残留的旧世代会让之后手动点歌的推送全部被世代校验静默丢弃
   // （症状：放了歌、大屏没有标题卡也没有歌词滚动）
@@ -1249,18 +1297,21 @@ function loadFile(path, autoplay = true, opts = {}) {
   if (autoplay) {
     // ① 最先发 IPC 出声（含起播点 / 渐起），UI/波形全部让路
     playing = true;
-    const playP = startPlayback(0, { skipList: true });
+    const playP = startPlayback(0, { skipList: true, gen: myGen });
     updatePlayBtn();
     paintSongActive();
     // ② 出声后再刷波形缓存与 meta（避免抢主线程）
     queueMicrotask(() => {
-      if (currentPath === path) applyWaveCache(path);
+      if (myGen === loadGen && currentPath === path) applyWaveCache(path);
     });
-    setTimeout(() => bindAudioMeta(path), 160);
+    setTimeout(() => {
+      if (myGen === loadGen && currentPath === path) bindAudioMeta(path);
+    }, 160);
     scheduleBuildWave(path);
     // 把播放结果返回给节目单 activate，避免 cue 误标「已开播」
     return playP
       .then(() => {
+        if (myGen !== loadGen) return;
         if (pushOutput) pushCard(outSeq).catch(() => {});
         paintSongActive();
       })
@@ -1270,6 +1321,7 @@ function loadFile(path, autoplay = true, opts = {}) {
           missingPaths.add(path);
           paintMissing();
         }
+        if (myGen !== loadGen) throw err;
         const restored = await restoreAfterFailedLoad(path, prev);
         if (!restored && currentPath === path) {
           playing = false;
@@ -1766,24 +1818,29 @@ function paintSongActive() {
     if (!path) return;
     const on = path === currentPath;
     const sel = path === selectedSongPath || on;
+    const isPlaying = on && playing;
+    const kb = path === selectedSongPath && !on;
     row.classList.toggle('active', sel);
-    row.classList.toggle('keyboard-selected', path === selectedSongPath && !on);
+    row.classList.toggle('keyboard-selected', kb);
     // current=已加载本曲（暂停也保留高亮）；playing=正在出声
     row.classList.toggle('current', on);
-    row.classList.toggle('playing', on && playing);
+    row.classList.toggle('playing', isPlaying);
     const volInfo = cardVolLabel(path);
     row.classList.toggle('has-vol-preset', volInfo.preset);
     let stateBadge = row.querySelector('.audio-card-paused-badge, .audio-card-playing-badge');
     if (on) {
       const cls = playing ? 'audio-card-playing-badge' : 'audio-card-paused-badge';
       const text = playing ? '播放中' : '已暂停';
-      if (!stateBadge || !stateBadge.classList.contains(cls)) {
-        stateBadge?.remove();
+      if (!stateBadge) {
         stateBadge = document.createElement('div');
         stateBadge.className = cls;
         stateBadge.textContent = text;
         row.querySelector('.audio-card-body')?.appendChild(stateBadge);
-      } else {
+      } else if (!stateBadge.classList.contains(cls)) {
+        // 只换 class/文案，不删节点，减少布局闪一下
+        stateBadge.className = cls;
+        stateBadge.textContent = text;
+      } else if (stateBadge.textContent !== text) {
         stateBadge.textContent = text;
       }
     } else if (stateBadge) {
@@ -1791,16 +1848,16 @@ function paintSongActive() {
     }
     const volEl = row.querySelector('.audio-card-vol');
     if (volEl) {
-      volEl.textContent = volInfo.text;
-      volEl.title = volInfo.title;
+      if (volEl.textContent !== volInfo.text) volEl.textContent = volInfo.text;
+      if (volEl.title !== volInfo.title) volEl.title = volInfo.title;
       volEl.classList.toggle('is-preset', volInfo.preset);
     }
     const loopBtn = row.querySelector('[data-act="loop"]');
     if (loopBtn) {
       const mode = getItemLoopMode(path);
       const m = loopBtnMeta(mode);
-      loopBtn.textContent = m.icon;
-      loopBtn.title = m.title;
+      if (loopBtn.textContent !== m.icon) loopBtn.textContent = m.icon;
+      if (loopBtn.title !== m.title) loopBtn.title = m.title;
       loopBtn.classList.toggle('is-one', mode === 'one');
       loopBtn.classList.toggle('is-stop', mode === 'stop');
       loopBtn.classList.toggle('is-next', mode === 'next');
@@ -1809,18 +1866,20 @@ function paintSongActive() {
     }
     const vocalBtn = row.querySelector('[data-act="vocal"]');
     if (vocalBtn) {
-      const on = getItemVocalCancel(path);
-      const m = vocalBtnMeta(on);
-      vocalBtn.textContent = m.icon;
-      vocalBtn.title = m.title;
-      vocalBtn.classList.toggle('is-on', on);
-      row.classList.toggle('vocal-on', on);
+      const vocalOn = getItemVocalCancel(path);
+      const m = vocalBtnMeta(vocalOn);
+      if (vocalBtn.textContent !== m.icon) vocalBtn.textContent = m.icon;
+      if (vocalBtn.title !== m.title) vocalBtn.title = m.title;
+      vocalBtn.classList.toggle('is-on', vocalOn);
+      row.classList.toggle('vocal-on', vocalOn);
     }
   });
   const title = $('audio-folder-title');
-  if (title) title.textContent = folderTitle('audio');
+  const folder = folderTitle('audio');
+  if (title && title.textContent !== folder) title.textContent = folder;
   const count = $('audio-card-count');
-  if (count) count.textContent = `[${visibleAudioItems().length}]`;
+  const n = `[${visibleAudioItems().length}]`;
+  if (count && count.textContent !== n) count.textContent = n;
 }
 
 function renderList() {
@@ -1907,20 +1966,26 @@ export function initAudio() {
   renderList();
   draw();
 
-  // 底栏：本曲设置 / 监视器 可折叠，避免挡住波形与控件
+  // 底栏：本曲设置 / 监视器 / 备注 可折叠，小屏腾出更多歌曲卡片空间
   const LS_EXTRA = 'sp.audio.dock.extra';
   const LS_MONITOR = 'sp.audio.dock.monitor';
+  const LS_NOTE = 'sp.audio.dock.note';
   const extra = $('audio-extra');
   const monitor = $('audio-monitor');
+  const noteBar = $('audio-note-bar');
   const btnExtra = $('audio-extra-toggle');
   const btnMon = $('audio-monitor-toggle');
+  const btnNote = $('audio-note-toggle');
   function applyDockToggles() {
     const showExtra = !!lsGet(LS_EXTRA, false);
     const showMon = lsGet(LS_MONITOR, true) !== false;
+    const showNote = !!lsGet(LS_NOTE, false);
     extra?.classList.toggle('hidden', !showExtra);
     monitor?.classList.toggle('is-collapsed', !showMon);
+    noteBar?.classList.toggle('hidden', !showNote);
     btnExtra?.classList.toggle('is-on', showExtra);
     btnMon?.classList.toggle('is-on', showMon);
+    btnNote?.classList.toggle('is-on', showNote);
     btnExtra && (btnExtra.textContent = showExtra ? '收起设置' : '本曲设置');
     btnMon && (btnMon.textContent = showMon ? '监视器' : '显示监视器');
     // 折叠变化后重绘波形尺寸
@@ -1934,6 +1999,16 @@ export function initAudio() {
     const cur = lsGet(LS_MONITOR, true) !== false;
     lsSet(LS_MONITOR, !cur);
     applyDockToggles();
+  });
+  btnNote?.addEventListener('click', () => {
+    lsSet(LS_NOTE, !lsGet(LS_NOTE, false));
+    applyDockToggles();
+  });
+  document.addEventListener('sp:low-spec-change', (e) => {
+    if (e.detail) {
+      lsSet(LS_MONITOR, false);
+      applyDockToggles();
+    }
   });
   applyDockToggles();
 
@@ -1949,6 +2024,7 @@ export function initAudio() {
     const endedPath = e?.payload?.path;
     if (endedPath && endedPath !== playPath) return;
     playing = false;
+    playFalseStreak = 0;
     updatePlayBtn();
     const fromProgram = playSource === 'program';
     // 节目单：交给走台（更新高亮 / 不跳过中间非音频 / 默认不推屏）
@@ -2003,8 +2079,10 @@ export function initAudio() {
       return;
     }
     const next = items[ni % items.length];
-    loadFile(next.path, true, { source: 'library', skipList: true, quietError: true }).catch((err) => {
-      if (currentPath !== next.path) return; // 期间已手动换歌
+    const p = loadFile(next.path, true, { source: 'library', skipList: true, quietError: true });
+    const advGen = loadGen;
+    p.catch((err) => {
+      if (loadGen !== advGen) return; // 期间已手动换歌
       toast(`「${cardLabel(next)}」无法播放（${errText(err)}），已跳过`, 6000);
       autoAdvance(items, ni % items.length, tries + 1);
     });
@@ -2024,37 +2102,13 @@ export function initAudio() {
     searchTimer = setTimeout(renderList, 120);
   });
   $('audio-dir-add')?.addEventListener('click', () => {
-    const name = window.prompt('新建目录名称', '敬拜诗歌');
-    if (name == null) return;
-    if (addFolder('audio', name)) {
-      renderList();
-      toast('已创建目录');
-    } else toast('目录名无效或已存在');
+    promptAddFolder('audio', { defaultName: '敬拜诗歌', onDone: () => renderList() });
   });
   $('audio-dir-rename')?.addEventListener('click', () => {
-    const id = getSelectedFolder('audio');
-    if (id === FOLDER_ALL) {
-      toast('「全部」不是目录，无法改名');
-      return;
-    }
-    const defName = id === FOLDER_UNCAT ? uncatLabelOf('audio') : listFolders('audio').find((f) => f.id === id)?.name || '';
-    const name = window.prompt('重命名目录（含「未分类」）', defName);
-    if (name == null) return;
-    if (renameFolder('audio', id, name)) {
-      renderList();
-      toast('已重命名');
-    }
+    promptRenameFolder('audio', getSelectedFolder('audio'), { onDone: () => renderList() });
   });
   $('audio-dir-del')?.addEventListener('click', () => {
-    const id = getSelectedFolder('audio');
-    if (id === FOLDER_ALL || id === FOLDER_UNCAT) {
-      toast('请先选中一个自定义目录');
-      return;
-    }
-    if (!window.confirm('删除此目录？歌曲会回到「未分类」，不会删除文件')) return;
-    removeFolder('audio', id);
-    renderList();
-    toast('目录已删除');
+    promptRemoveFolder('audio', getSelectedFolder('audio'), { onDone: () => renderList() });
   });
   $('audio-move-folder')?.addEventListener('change', (e) => {
     const fid = e.target.value;
@@ -2140,27 +2194,45 @@ export function initAudio() {
 
   let lastReportedPlaying = null;
   let pollTick = 0;
+  let statePolling = false;
   setInterval(async () => {
     pollTick++;
     // 没加载任何歌且音频页不可见时这拍没有可更新的内容（节目单浮条也只跟音频活动走）
     if (!currentPath && currentModule() !== 'audio') return;
-    // 暂停时进度不走：每 500ms 同步一次即可，减少 IPC
-    if (currentPath && (playing || pollTick % 5 === 0)) {
+    // 暂停时进度不走：每 500ms 同步一次即可，减少 IPC；同时避免上一轮 IPC 未回重叠并发
+    if (currentPath && !statePolling && (playing || pollTick % 5 === 0)) {
+      statePolling = true;
+      const pollGen = loadGen;
+      const pollPath = currentPath;
       try {
         const st = await invoke('audio_state');
-        if (st.exists && isEnginePath(st.path)) {
-          playing = st.playing;
-          if (Date.now() >= seekGuardUntil) pos = st.position;
-        } else if (!st.exists && playing) {
-          // 后端已结束，等 ended 事件
+        if (pollGen === loadGen && currentPath === pollPath) {
+          if (st.exists && isEnginePath(st.path)) {
+            if (st.playing) {
+              playFalseStreak = 0;
+              playing = true;
+            } else if (!playing) {
+              playFalseStreak = 0;
+            } else {
+              // 本地认为还在播：要连续 3 拍（约 300ms）都报停才采纳，过滤抖动
+              playFalseStreak += 1;
+              if (playFalseStreak >= 3) playing = false;
+            }
+            if (Date.now() >= seekGuardUntil) pos = st.position;
+          } else if (!st.exists && playing) {
+            // 后端已结束，等 ended 事件；不在这里把 playing 打成 false（防闪）
+          }
         }
-      } catch { /* ignore */ }
+      } catch { /* ignore */ } finally {
+        statePolling = false;
+      }
     }
     const dur = waveDur || (meta.duration || 0);
     const el = $('audio-elapsed');
     const rem = $('audio-remain');
     if (el) el.textContent = fmtCs(pos);
     if (rem) rem.textContent = fmtCs(Math.max(0, dur - pos));
+    syncTopSeekBar(pos, dur);
     // 扩展屏滚动歌词跟播放进度
     if (playing && currentPath) syncLyricsOutput();
     // 渐弱：剩余时间进入 fadeOut 窗口时自动压音量
@@ -2186,26 +2258,20 @@ export function initAudio() {
     if (panel?.classList.contains('active')) draw();
   }, 100);
 
-  // 右键：加入当前节目单（不删曲库）
+  // 右键：加入节目单 / 移目录 / 排序 / 移除
   list?.addEventListener('contextmenu', (e) => {
     const item = e.target.closest('.audio-card, .song-row, .file-item');
     if (!item?.dataset.path) return;
     const path = item.dataset.path;
-    const curFolder = folderOfPath('audio', path);
-    const moveItems = [
-      { label: '○ 移出目录（回到未分类）', action: () => { assignPath('audio', path, null); renderList(); } },
-      ...listFolders('audio').map((f) => ({
-        label: `${curFolder === f.id ? '●' : '📁'} 移入「${f.name}」`,
-        action: () => { assignPath('audio', path, f.id); renderList(); toast(`已移入「${f.name}」`); },
-      })),
-    ];
     showCtxMenu(e, [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'audio') },
-      { label: '移入目录…', action: null, disabled: true },
-      ...moveItems,
+      { sep: true },
+      ...buildMoveFolderMenuItems('audio', path, () => renderList()),
+      { sep: true },
       { label: '上移', action: () => audioMoveBy(path, -1) },
       { label: '下移', action: () => audioMoveBy(path, 1) },
       { label: '移到最前', action: () => audioMoveTop(path) },
+      { sep: true },
       { label: '从音乐库移除', danger: true, action: () => removeAudioItem(path) },
     ]);
   });
@@ -2245,11 +2311,12 @@ export function initAudio() {
       selectedSongPath = path;
       fillCueBar(path);
       const cur = resolveItemNote(path);
-      const v = window.prompt('歌曲备注（开播提示）', cur);
-      if (v === null) return;
-      const noteEl = $('audio-note');
-      if (noteEl) noteEl.value = v.trim();
-      saveAudioNote();
+      uiPrompt('歌曲备注（开播提示）', cur, { title: '编辑歌曲备注' }).then((v) => {
+        if (v === null) return;
+        const noteEl = $('audio-note');
+        if (noteEl) noteEl.value = v.trim();
+        saveAudioNote();
+      });
       return;
     }
     if (e.target.closest('[data-act="del"]')) {
@@ -2291,6 +2358,20 @@ export function initAudio() {
   });
 
   $('audio-play').addEventListener('click', () => toggleAudio());
+  $('audio-fade-pause')?.addEventListener('click', () => fadeOutPauseAudio(2.5));
+  $('audio-duck')?.addEventListener('click', () => toggleAudioDuck());
+  $('bg-audio-duck')?.addEventListener('click', () => toggleAudioDuck());
+  $('audio-bg-only')?.addEventListener('click', () => {
+    audioBgOnly = !audioBgOnly;
+    lsSet(LS_AUDIO_BG_ONLY, audioBgOnly);
+    paintAudioBgOnlyBtn();
+    document.dispatchEvent(new CustomEvent('sp:audio-bg-only-changed', { detail: { enabled: audioBgOnly } }));
+    toast(audioBgOnly
+      ? '已开启音频库「音画分离」：只放背景音乐不盖大屏，切到其他模块可在右侧实时查看与控制'
+      : '已关闭音频库「音画分离」');
+    $('audio-bg-only')?.blur();
+  });
+  paintAudioBgOnlyBtn();
   $('audio-prev').addEventListener('click', () => step(-1));
   $('audio-next').addEventListener('click', () => step(1));
 
@@ -2313,6 +2394,101 @@ export function initAudio() {
   function setWaveHover(info) {
     waveHover = info ? { xCss: info.xCss, t: info.t } : null;
     draw();
+  }
+
+  // 网易云风格顶部通栏拖拽进度条（监视器收起时也能随时拖进度）
+  const topSeek = $('audio-top-seek');
+  const topSeekFill = $('audio-top-seek-fill');
+  const topSeekThumb = $('audio-top-seek-thumb');
+  const topSeekTip = $('audio-top-seek-tip');
+  const miniTimeEl = $('audio-mini-time');
+  let topSeekDragging = false;
+
+  function fmtShortMmSs(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+
+  function syncTopSeekBar(p, d) {
+    const dur = Math.max(0, Number(d) || 0);
+    const cur = Math.max(0, Math.min(dur || p || 0, Number(p) || 0));
+    const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+    if (!topSeekDragging) {
+      if (topSeekFill) topSeekFill.style.width = `${pct.toFixed(3)}%`;
+      if (topSeekThumb) topSeekThumb.style.left = `${pct.toFixed(3)}%`;
+    }
+    if (miniTimeEl) {
+      miniTimeEl.textContent = dur > 0 ? `${fmtShortMmSs(cur)} / ${fmtShortMmSs(dur)}` : '00:00 / 00:00';
+    }
+  }
+
+  if (topSeek) {
+    const infoFromEvt = (e) => {
+      const dur = waveDur || (meta.duration || 0);
+      if (!currentPath || !dur) return null;
+      const rect = topSeek.getBoundingClientRect();
+      if (!(rect.width > 0)) return null;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      return { ratio, t: ratio * dur, dur, width: rect.width };
+    };
+    const showTopSeekTip = (info) => {
+      if (!topSeekTip) return;
+      topSeekTip.textContent = `${fmtShortMmSs(info.t)} / ${fmtShortMmSs(info.dur)}`;
+      const pad = 48;
+      const x = Math.max(pad, Math.min(Math.max(pad, info.width - pad), info.ratio * info.width));
+      topSeekTip.style.left = `${x.toFixed(1)}px`;
+      topSeekTip.classList.remove('hidden');
+    };
+    const paintDrag = (info) => {
+      const pct = (info.ratio * 100).toFixed(3);
+      if (topSeekFill) topSeekFill.style.width = `${pct}%`;
+      if (topSeekThumb) topSeekThumb.style.left = `${pct}%`;
+      showTopSeekTip(info);
+    };
+    topSeek.addEventListener('pointermove', (e) => {
+      const info = infoFromEvt(e);
+      if (!info) return;
+      if (topSeekDragging) {
+        paintDrag(info);
+        scheduleWaveSeek(info.t);
+      } else {
+        showTopSeekTip(info);
+      }
+    });
+    topSeek.addEventListener('pointerleave', () => {
+      if (!topSeekDragging && topSeekTip) topSeekTip.classList.add('hidden');
+    });
+    topSeek.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const info = infoFromEvt(e);
+      if (!info) return;
+      e.preventDefault();
+      topSeekDragging = true;
+      topSeek.classList.add('is-dragging');
+      lastWaveSeekT = null;
+      topSeek.setPointerCapture?.(e.pointerId);
+      paintDrag(info);
+      scheduleWaveSeek(info.t);
+    });
+    const endTopDrag = (e) => {
+      if (!topSeekDragging) return;
+      topSeekDragging = false;
+      topSeek.classList.remove('is-dragging');
+      if (topSeekTip) topSeekTip.classList.add('hidden');
+      try { topSeek.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+      if (waveSeekTimer) {
+        clearTimeout(waveSeekTimer);
+        waveSeekTimer = null;
+      }
+      const info = infoFromEvt(e);
+      const finalT = info ? info.t : waveSeekPending;
+      waveSeekPending = null;
+      if (finalT != null) applyWaveSeek(finalT);
+    };
+    topSeek.addEventListener('pointerup', endTopDrag);
+    topSeek.addEventListener('pointercancel', endTopDrag);
   }
 
   let lastWaveSeekT = null;
@@ -2722,6 +2898,7 @@ export function getAudioSnapshot() {
     pos,
     duration,
     loopMode,
+    source: playSource,
   };
 }
 
@@ -2746,6 +2923,31 @@ export function getAudioNeighbors() {
     now: brief(items[idx], idx),
     next: idx < items.length - 1 ? brief(items[idx + 1], idx + 1) : null,
   };
+}
+
+/** Pad 触控导播台：可见音频曲目列表 + 当前音量 */
+export function getAudioRemoteList() {
+  const items = visibleAudioItems().map((it, i) => ({
+    index: i + 1,
+    path: it.path,
+    name: cardLabel(it),
+    note: (getMediaNote(it.path) || '').trim().slice(0, 60),
+    active: it.path === currentPath,
+    playing: it.path === currentPath && playing,
+  }));
+  return { items, volume: volume() };
+}
+
+/** Pad 触控导播台：直接设置音量（0~1） */
+export function setAudioVolume(v) {
+  const clamped = Math.round(Math.max(0, Math.min(1, Number(v) || 0)) * 100) / 100;
+  const vol = $('audio-volume');
+  if (vol) vol.value = String(clamped);
+  fadeTo(clamped, 0.08);
+  const path = currentPath || selectedSongPath;
+  if (!path || getItemVolume(path) == null) setGlobalDefaultVolume(clamped);
+  paintSongActive();
+  return clamped;
 }
 
 export async function seekAudio(t) {
@@ -2796,4 +2998,60 @@ function paintLoopMode() {
 
 export function getLoopModeLabel() {
   return { all: '列表循环', one: '单曲循环', none: '顺序播放' }[loopMode] || '顺序播放';
+}
+
+/** 现场一键平滑淡出并暂停（归零后恢复原目标音量，下次起播不静音） */
+let ducked = false;
+let duckSavedVol = null;
+
+function paintDuckBtns() {
+  for (const id of ['audio-duck', 'bg-audio-duck']) {
+    const b = $(id);
+    if (!b) continue;
+    b.classList.toggle('active', ducked);
+    b.textContent = ducked ? '🔊 恢复音量' : '🎙 压低';
+    b.title = ducked ? '恢复压低前的音量（Alt+D）' : '司仪/牧师讲话时平滑压低背景音乐到 22%（Alt+D）';
+  }
+}
+
+/** 一键说话压低（Duck）：0.7s 平滑压低至 22%，再按一次 0.8s 平滑恢复原音量 */
+export async function toggleAudioDuck() {
+  if (!ducked) {
+    const base = volume();
+    duckSavedVol = base;
+    ducked = true;
+    paintDuckBtns();
+    const target = Math.max(0.08, Math.min(base, +(base * 0.22).toFixed(2)));
+    toast('🎙 已压低背景音乐（再按 Alt+D 平滑恢复）', 2200);
+    await fadeTo(target, 0.7);
+  } else {
+    const restore = duckSavedVol != null ? duckSavedVol : volume();
+    ducked = false;
+    duckSavedVol = null;
+    paintDuckBtns();
+    toast('🔊 正在平滑恢复音量…', 1800);
+    await fadeTo(restore, 0.8);
+  }
+  return ducked;
+}
+
+export async function fadeOutPauseAudio(durationSec = 2.5) {
+  if (!currentPath || !playing) return false;
+  const savedVol = volume();
+  const genBefore = fadeGen + 1;
+  toast(`正在淡出暂停（${durationSec}s）…`, 1800);
+  await fadeTo(0, durationSec);
+  if (fadeGen !== genBefore || !playing) return false;
+  try {
+    await invoke('audio_pause');
+    playing = false;
+    setEngineVol(savedVol);
+    updatePlayBtn();
+    paintSongActive();
+    return true;
+  } catch (err) {
+    setEngineVol(savedVol);
+    toast('淡出暂停失败：' + err);
+    return false;
+  }
 }

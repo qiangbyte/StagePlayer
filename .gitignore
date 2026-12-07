@@ -9,3 +9,8 @@ diag-log.txt
 src-tauri/native/
 # 打包时由 scripts/stage-sidecar.mjs 生成的 sidecar 可执行文件
 src-tauri/binaries/
+# 发布打包产物、本地运行数据与临时测试文件
+release-upload/
+src-tauri/data/
+.tmp-sample-*
+.zcode/

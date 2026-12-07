@@ -1,17 +1,21 @@
 // PDF 播放模块：pdf.js 渲染缩略图 + 输出高清页
 
 import * as pdfjsLib from '../lib/pdfjs/pdf.min.mjs';
-import { pickFiles, esc, fileName, fileExt, convertFileSrc, lsGet, lsSet, toast } from './util.js';
+import { pickFiles, esc, fileName, fileExt, convertFileSrc, invoke, lsGet, lsSet, toast } from './util.js';
 import { pushToOutput, clearOutput, currentOutputSeq } from './output-main.js';
 import {
-  renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
-  assignPath, listFolders, getSelectedFolder, FOLDER_ALL, FOLDER_UNCAT,
+  renderDirList, filterByFolder, folderTitle,
+  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, setDisplayName, getViewSize, bindViewZoom,
+  uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
+import { overlayFromOverride, getOverride, mediaPageKey, applyOverlayToContainer } from './page-overrides.js';
+import { openPageEditor } from './page-edit.js';
+import { extractPdfPageText } from './pdf-text.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../lib/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 
@@ -21,8 +25,11 @@ let docs = [];          // [{ name, path, pdfDoc, numPages, thumbs, ratios }]
 let currentDoc = -1;
 let currentPage = -1;
 let showSeq = 0;
+let selectDocToken = 0;
 /** path#page → dataUrl，节目单连翻时避免每页重渲 */
 const pageCache = new Map();
+/** path#page → Promise，并发/预热去重，避免重复渲染同一页 */
+const pageRendering = new Map();
 /** path → 正在加载的 Promise，避免并发重复解析同一本 PDF（旧实例会泄漏） */
 const loading = new Map();
 
@@ -111,7 +118,7 @@ function renderDocs() {
   const move = $('pdf-move-folder');
   if (move) {
     move.innerHTML = `<option value="">移入目录…</option>`
-      + `<option value="${FOLDER_UNCAT}">未分类</option>`
+      + `<option value="${FOLDER_UNCAT}">${esc(uncatLabelOf('pdf'))}</option>`
       + listFolders('pdf').map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('');
   }
 
@@ -146,6 +153,7 @@ function renderGrid(d) {
     const cell = document.createElement('div');
     cell.className = 'thumb-cell' + (i === currentPage ? ' active' : '');
     cell.dataset.i = i;
+    cell.title = '单击投屏 · 双击编辑本页文字';
     const img = document.createElement('img');
     if (src) img.src = src;
     else {
@@ -154,10 +162,17 @@ function renderGrid(d) {
       img.style.minHeight = '80px';
     }
     img.draggable = false;
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'thumb-edit-btn';
+    editBtn.textContent = '✎';
+    editBtn.title = '编辑本页文字';
     const num = document.createElement('div');
     num.className = 'thumb-num';
     num.textContent = i + 1;
     cell.appendChild(img);
+    if (d.path) applyOverlayToContainer(cell, mediaPageKey(d.path, i));
+    cell.appendChild(editBtn);
     cell.appendChild(num);
     grid.appendChild(cell);
   }
@@ -174,6 +189,8 @@ function thumbTargetWidth() {
 
 async function selectDoc(i) {
   if (i < 0 || i >= docs.length) return;
+  const token = ++selectDocToken;
+  const targetPath = docs[i].path;
   // 换文档时释放上一份的缩略图 dataURL：每页几百 KB，十几本大 PDF 点开一圈
   // 会累积到数百 MB。缩略图可由 renderThumbsLazy 按需重渲，切回来自动补上
   docs.forEach((d, di) => {
@@ -183,13 +200,18 @@ async function selectDoc(i) {
   currentPage = -1;
   renderDocs();
   try {
-    await openPdf(docs[i].path);
+    await openPdf(targetPath);
   } catch (err) {
-    toast(`打开失败：${fileName(docs[i].path)} — ${err}`, 6000);
+    if (token !== selectDocToken || docs[currentDoc]?.path !== targetPath) return;
+    toast(`打开失败：${fileName(targetPath)} — ${err}`, 6000);
     $('pdf-grid').innerHTML = '<div class="empty-tip big">无法打开该 PDF</div>';
     return;
   }
-  const d = docs[i];
+  if (token !== selectDocToken) return;
+  const idx = docs.findIndex((x) => x.path === targetPath);
+  if (idx < 0) return;
+  currentDoc = idx;
+  const d = docs[idx];
   renderDocs();
   // 先出空格子，缩略图按需渲染，避免启动/切文档卡死
   if (!d.thumbs) {
@@ -254,21 +276,39 @@ function highlightPdfPage(i) {
 }
 
 async function renderPageDataUrl(d, pageIndex) {
-  const cached = pageCache.get(pageCacheKey(d.path, pageIndex));
+  const key = pageCacheKey(d.path, pageIndex);
+  const cached = pageCache.get(key);
   if (cached) return cached;
-  const page = await d.pdfDoc.getPage(pageIndex + 1);
-  const base = page.getViewport({ scale: 1 });
-  // 输出足够清晰，比原先 1920×3 轻量，切换更顺
-  const scale = Math.min(1600 / base.width, 2.4);
-  const vp = page.getViewport({ scale });
-  const canvas = document.createElement('canvas');
-  canvas.width = vp.width;
-  canvas.height = vp.height;
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-  releasePage(page);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-  rememberPage(d.path, pageIndex, dataUrl);
-  return dataUrl;
+  const inflight = pageRendering.get(key);
+  if (inflight) return inflight;
+  const job = (async () => {
+    const page = await d.pdfDoc.getPage(pageIndex + 1);
+    const base = page.getViewport({ scale: 1 });
+    // 输出足够清晰，比原先 1920×3 轻量，切换更顺
+    const scale = Math.min(1600 / base.width, 2.4);
+    const vp = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = vp.width;
+    canvas.height = vp.height;
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+    releasePage(page);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    rememberPage(d.path, pageIndex, dataUrl);
+    return dataUrl;
+  })().finally(() => {
+    pageRendering.delete(key);
+  });
+  pageRendering.set(key, job);
+  return job;
+}
+
+/** 串行预热相邻页，避免并发渲染和主页面抢资源 */
+async function warmAdjacentPages(d, pages) {
+  for (const p of pages) {
+    if (docs[currentDoc] !== d) return;
+    if (pageCache.has(pageCacheKey(d.path, p))) continue;
+    await renderPageDataUrl(d, p).catch(() => {});
+  }
 }
 
 /** opts.stay：节目单连翻，不重建 PDF 页缩略图网格 */
@@ -289,13 +329,20 @@ async function showPage(i, opts = {}) {
     } else if (currentModule() === 'pdf' && d.thumbs?.length) {
       highlightPdfPage(i);
     }
-    const ok = pushToOutput({ kind: 'pdf', dataUrl, index: i, total: d.numPages }, outSeq);
+    const overlay = overlayFromOverride(getOverride(mediaPageKey(d.path, i)));
+    const ok = pushToOutput({
+      kind: 'pdf',
+      dataUrl,
+      index: i,
+      total: d.numPages,
+      path: d.path,
+      page: i,
+      overlay: overlay || undefined,
+    }, outSeq);
     if (ok === false) return false;
     // 预热相邻页，连按 Enter 更顺
     const warm = [i + 1, i - 1].filter((p) => p >= 0 && p < d.numPages && !pageCache.has(pageCacheKey(d.path, p)));
-    for (const p of warm) {
-      renderPageDataUrl(d, p).catch(() => {});
-    }
+    if (warm.length) warmAdjacentPages(d, warm).catch(() => {});
     return true;
   } catch {
     return false;
@@ -344,16 +391,40 @@ function defaultDocName(path) {
   return getDisplayName(path, fileName(path).replace(/\.pdf$/i, ''));
 }
 
-function renameCurrentDoc() {
+async function renameCurrentDoc() {
   if (currentDoc < 0) return toast('请先选择文档');
   const d = docs[currentDoc];
-  const n = promptRenameMedia(d.path, d.name);
+  const n = await promptRenameMedia(d.path, d.name);
   if (n == null) return;
   if (n === false) return toast('名称不能为空');
   d.name = n;
   persistPaths();
   renderDocs();
   toast('已重命名');
+}
+
+async function editCurrentPage() {
+  if (currentDoc < 0) return toast('请先选择文档');
+  const d = docs[currentDoc];
+  const page = currentPage >= 0 ? currentPage : 0;
+  if (!d?.pdfDoc || page < 0 || page >= d.numPages) return toast('请先点选一页');
+  await openPageEditor({
+    kind: 'pdf',
+    path: d.path,
+    page,
+    loadText: async () => {
+      const ov = getOverride(mediaPageKey(d.path, page));
+      if (ov?.pageText != null) return String(ov.pageText);
+      try {
+        return await extractPdfPageText(d.path, page);
+      } catch {
+        return '';
+      }
+    },
+    onSaved: () => {
+      showPage(page, { stay: true }).catch(() => {});
+    },
+  });
 }
 
 function registerStub(path, name) {
@@ -383,10 +454,21 @@ function openPdf(path) {
 }
 
 async function loadPdf(path) {
-  const resp = await fetch(convertFileSrc(path));
-  if (!resp.ok) throw new Error('无法读取文件');
-  const data = new Uint8Array(await resp.arrayBuffer());
-  const pdfDoc = await pdfjsLib.getDocument({ data }).promise;
+  let pdfDoc = null;
+  const streamUrl = await invoke('media_url', { path }).catch(() => null);
+  if (streamUrl) {
+    try {
+      pdfDoc = await pdfjsLib.getDocument({ url: streamUrl, rangeChunkSize: 65536 }).promise;
+    } catch {
+      pdfDoc = null;
+    }
+  }
+  if (!pdfDoc) {
+    const resp = await fetch(convertFileSrc(path));
+    if (!resp.ok) throw new Error('无法读取文件');
+    const data = new Uint8Array(await resp.arrayBuffer());
+    pdfDoc = await pdfjsLib.getDocument({ data }).promise;
+  }
   const existing = docs.findIndex((d) => d.path === path);
   const keepName = existing >= 0 ? docs[existing].name : defaultDocName(path);
   const entry = {
@@ -427,6 +509,9 @@ export function initPdf() {
     if (!d?.path) return;
     showCtxMenu(e, [
       { label: '加入节目单（按页展开）', action: () => requestAddToProgram([d.path], 'pdf') },
+      { sep: true },
+      ...buildMoveFolderMenuItems('pdf', d.path, () => renderDocs()),
+      { sep: true },
       { label: '从列表移除', danger: true, action: () => removeDoc(i) },
     ]);
   });
@@ -435,25 +520,13 @@ export function initPdf() {
     if (Number.isFinite(i) && i >= 0) selectDoc(i).catch(() => {});
   });
   $('pdf-dir-add')?.addEventListener('click', () => {
-    const name = window.prompt('新建目录名称', '查经讲义');
-    if (name == null) return;
-    if (addFolder('pdf', name)) { renderDocs(); toast('已创建目录'); }
-    else toast('目录名无效或已存在');
+    promptAddFolder('pdf', { defaultName: '查经讲义', onDone: () => renderDocs() });
   });
   $('pdf-dir-rename')?.addEventListener('click', () => {
-    const id = getSelectedFolder('pdf');
-    if (id === FOLDER_ALL || id === FOLDER_UNCAT) return toast('请先选中自定义目录');
-    const cur = listFolders('pdf').find((f) => f.id === id);
-    const name = window.prompt('重命名目录', cur?.name || '');
-    if (name == null) return;
-    if (renameFolder('pdf', id, name)) renderDocs();
+    promptRenameFolder('pdf', getSelectedFolder('pdf'), { onDone: () => renderDocs() });
   });
   $('pdf-dir-del')?.addEventListener('click', () => {
-    const id = getSelectedFolder('pdf');
-    if (id === FOLDER_ALL || id === FOLDER_UNCAT) return toast('请先选中自定义目录');
-    if (!window.confirm('删除此目录？文档会回到未分类')) return;
-    removeFolder('pdf', id);
-    renderDocs();
+    promptRemoveFolder('pdf', getSelectedFolder('pdf'), { onDone: () => renderDocs() });
   });
   $('pdf-move-folder')?.addEventListener('change', (e) => {
     const fid = e.target.value;
@@ -464,11 +537,40 @@ export function initPdf() {
     toast('已移动到目录');
   });
   $('pdf-rename-doc')?.addEventListener('click', () => renameCurrentDoc());
+  $('pdf-edit-page')?.addEventListener('click', () => editCurrentPage());
   bindViewZoom('pdf', { def: 180, onChange: () => refreshPdfThumbsForZoom() });
 
   grid.addEventListener('click', (e) => {
+    const editBtn = e.target.closest('.thumb-edit-btn');
     const cell = e.target.closest('.thumb-cell');
-    if (cell) showPage(+cell.dataset.i);
+    if (!cell) return;
+    if (editBtn) {
+      e.stopPropagation();
+      showPage(+cell.dataset.i).then(() => editCurrentPage());
+      return;
+    }
+    showPage(+cell.dataset.i);
+  });
+  grid.addEventListener('dblclick', (e) => {
+    const cell = e.target.closest('.thumb-cell');
+    if (!cell) return;
+    e.preventDefault();
+    showPage(+cell.dataset.i).then(() => editCurrentPage());
+  });
+  grid.addEventListener('contextmenu', (e) => {
+    const cell = e.target.closest('.thumb-cell');
+    if (!cell || currentDoc < 0) return;
+    const i = +cell.dataset.i;
+    showCtxMenu(e, [
+      { label: '编辑本页文字', action: () => { showPage(i).then(() => editCurrentPage()); } },
+      { label: '播放本页', action: () => showPage(i) },
+    ]);
+  });
+
+  document.addEventListener('sp:page-override-changed', () => {
+    if (document.querySelector('.tab.active')?.dataset.module !== 'pdf') return;
+    if (currentDoc < 0 || currentPage < 0) return;
+    showPage(currentPage, { stay: true }).catch(() => {});
   });
 
   async function importPdfPaths(paths) {
@@ -488,7 +590,9 @@ export function initPdf() {
     }
     persistPaths();
     renderDocs();
-    if (currentDoc < 0 && docs.length) {
+    if (added > 0 && (currentDoc < 0 || added === 1)) {
+      selectDoc(docs.length - 1);
+    } else if (currentDoc < 0 && docs.length) {
       const grid = $('pdf-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文档列表打开预览</div>';
     }
@@ -568,6 +672,38 @@ export function pdfNavigate(delta) {
   return navigate(delta);
 }
 
+/** Pad 触控导播台：当前 PDF 页数、页码、文档列表与已渲染缩略图 */
+export function getPdfRemoteState() {
+  const docList = docs.map((d, i) => ({ index: i, name: d.name || '未命名文档' }));
+  if (currentDoc < 0 || !docs[currentDoc]) return { docIndex: -1, name: '', page: -1, total: 0, docs: docList, thumbs: [] };
+  const d = docs[currentDoc];
+  const total = d.numPages || 0;
+  const thumbs = [];
+  for (let i = 0; i < total; i++) {
+    thumbs.push({ index: i, dataUrl: d.thumbs?.[i] || pageCache.get(pageCacheKey(d.path, i)) || '' });
+  }
+  return { docIndex: currentDoc, path: d.path || '', name: d.name || '', page: currentPage, total, docs: docList, thumbs };
+}
+
+/** 供节目单 Pad 缩略图复用已渲染的 PDF 页缩略图 */
+export function getPdfThumbDataUrl(path, pageIndex = 0) {
+  const d = docs.find((x) => x.path === path);
+  return d?.thumbs?.[pageIndex || 0] || pageCache.get(pageCacheKey(path, pageIndex || 0)) || '';
+}
+
+export function pdfSelectDoc(idx) {
+  const i = Number(idx);
+  if (!Number.isInteger(i) || i < 0 || i >= docs.length) return false;
+  selectDoc(i);
+  return true;
+}
+
+export function pdfJumpPage(idx) {
+  if (currentDoc < 0) return false;
+  showPage(Number(idx) || 0);
+  return true;
+}
+
 /** 返回 PDF 页数（节目单按页展开用） */
 export async function getPageCount(path) {
   const di = await openPdf(path);
@@ -590,11 +726,17 @@ export async function mountPdfPreview(container, path, pageIndex = 0) {
   await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
   // 仅释放该页的渲染资源；不 cleanup 整本文档（会导致下一条节目整本重解析：内存抖动 + 并发竞态）
   releasePage(page);
+  const keep = [...container.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
   container.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'pg-page-stage';
   canvas.className = 'pg-thumb-canvas';
   canvas.style.width = '100%';
-  canvas.style.height = 'auto';
-  container.appendChild(canvas);
+  canvas.style.height = '100%';
+  wrap.appendChild(canvas);
+  container.appendChild(wrap);
+  applyOverlayToContainer(wrap, path, pageIndex);
+  for (const node of keep) container.appendChild(node);
   return true;
 }
 

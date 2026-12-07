@@ -13,6 +13,7 @@ pub struct SystemVolume {
 #[cfg(windows)]
 mod imp {
     use super::SystemVolume;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{
@@ -20,24 +21,30 @@ mod imp {
     };
 
     /// Every successful COM initialization must be paired on the same thread.
-    /// Volume polling happens continuously, so leaving COM initialized leaks its
-    /// per-thread reference count over the lifetime of the app.
-    struct ComApartment;
+    /// If the thread already uses STA (e.g. Shell thumbnail COM), RPC_E_CHANGED_MODE
+    /// means COM is already active on this thread, so we must NOT call CoUninitialize.
+    struct ComApartment {
+        need_uninit: bool,
+    }
 
     impl ComApartment {
         fn initialize() -> Result<Self, String> {
-            unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED)
-                    .ok()
-                    .map_err(|e| format!("无法初始化系统音量接口: {e}"))?;
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_ok() {
+                return Ok(Self { need_uninit: true });
             }
-            Ok(Self)
+            if hr == RPC_E_CHANGED_MODE {
+                return Ok(Self { need_uninit: false });
+            }
+            Err(format!("无法初始化系统音量接口: {hr:?}"))
         }
     }
 
     impl Drop for ComApartment {
         fn drop(&mut self) {
-            unsafe { CoUninitialize() };
+            if self.need_uninit {
+                unsafe { CoUninitialize() };
+            }
         }
     }
 

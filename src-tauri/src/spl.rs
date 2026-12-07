@@ -2,11 +2,12 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat, StreamConfig};
-use realfft::RealFftPlanner;
+use realfft::num_complex::Complex;
+use realfft::{RealFftPlanner, RealToComplex};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -80,33 +81,79 @@ impl Biquad {
         self.z2 = self.b2 * x - self.a2 * y;
         y
     }
+
+    /// 单位圆上频率 f 处的复响应幅值平方 |H(e^{jw})|^2
+    fn mag_sq_at(&self, w: f64) -> f64 {
+        let cw = w.cos();
+        let sw = w.sin();
+        let c2w = (2.0 * w).cos();
+        let s2w = (2.0 * w).sin();
+        let nr = self.b0 + self.b1 * cw + self.b2 * c2w;
+        let ni = -self.b1 * sw - self.b2 * s2w;
+        let dr = 1.0 + self.a1 * cw + self.a2 * c2w;
+        let di = -self.a1 * sw - self.a2 * s2w;
+        (nr * nr + ni * ni) / (dr * dr + di * di).max(1e-30)
+    }
 }
 
-fn a_weight_48k() -> Vec<Biquad> {
-    vec![
-        Biquad::new(
-            0.23430179229951352,
-            -0.46860358459902704,
-            0.23430179229951352,
-            -1.3433307489821639,
-            0.4590265494657808,
-        ),
-        Biquad::new(1.0, -2.0, 1.0, -1.8586466886599748, 0.8644429529265023),
-        Biquad::new(1.0, 2.0, 1.0, -0.18997680829803036, 0.004362462283557427),
-    ]
-}
+/// IEC 61672 双线性变换动态生成任意采样率的 A / C 计权二阶节并在 1kHz 归一到 0dB
+fn design_ac_weights(sr: f64) -> (Vec<Biquad>, Vec<Biquad>) {
+    let fs = sr.max(8000.0);
+    let c = 2.0 * fs;
+    let w1 = 2.0 * PI * 20.598997;
+    let w2 = 2.0 * PI * 107.65265;
+    let w3 = 2.0 * PI * 737.86223;
+    let w4 = 2.0 * PI * 12194.217;
 
-fn c_weight_48k() -> Vec<Biquad> {
-    vec![
-        Biquad::new(
-            0.9469696863165571,
-            -1.8939393726331141,
-            0.9469696863165571,
-            -1.8890330793945284,
-            0.8948743446168466,
-        ),
-        Biquad::new(1.0, 2.0, 1.0, -0.18997680829803036, 0.004362462283557427),
-    ]
+    // 1) s^2 / (s + w1)^2
+    let d1 = (c + w1).powi(2);
+    let hp_w1 = Biquad::new(
+        (c * c) / d1,
+        (-2.0 * c * c) / d1,
+        (c * c) / d1,
+        (2.0 * (w1 * w1 - c * c)) / d1,
+        ((c - w1).powi(2)) / d1,
+    );
+
+    // 2) s^2 / ((s + w2)(s + w3))
+    let d2 = (c + w2) * (c + w3);
+    let mid_w23 = Biquad::new(
+        (c * c) / d2,
+        (-2.0 * c * c) / d2,
+        (c * c) / d2,
+        (2.0 * (w2 * w3 - c * c)) / d2,
+        ((c - w2) * (c - w3)) / d2,
+    );
+
+    // 3) w4^2 / (s + w4)^2
+    let d3 = (c + w4).powi(2);
+    let lp_w4 = Biquad::new(
+        (w4 * w4) / d3,
+        (2.0 * w4 * w4) / d3,
+        (w4 * w4) / d3,
+        (2.0 * (w4 * w4 - c * c)) / d3,
+        ((c - w4).powi(2)) / d3,
+    );
+
+    let w_1k = 2.0 * PI * 1000.0 / fs;
+
+    let mut filt_a = vec![
+        Biquad::new(hp_w1.b0, hp_w1.b1, hp_w1.b2, hp_w1.a1, hp_w1.a2),
+        mid_w23,
+        Biquad::new(lp_w4.b0, lp_w4.b1, lp_w4.b2, lp_w4.a1, lp_w4.a2),
+    ];
+    let gain_a = filt_a.iter().map(|b| b.mag_sq_at(w_1k)).product::<f64>().sqrt().max(1e-12);
+    filt_a[0].b0 /= gain_a;
+    filt_a[0].b1 /= gain_a;
+    filt_a[0].b2 /= gain_a;
+
+    let mut filt_c = vec![hp_w1, lp_w4];
+    let gain_c = filt_c.iter().map(|b| b.mag_sq_at(w_1k)).product::<f64>().sqrt().max(1e-12);
+    filt_c[0].b0 /= gain_c;
+    filt_c[0].b1 /= gain_c;
+    filt_c[0].b2 /= gain_c;
+
+    (filt_a, filt_c)
 }
 
 fn log_freqs(sr: f32) -> Vec<f32> {
@@ -122,6 +169,7 @@ fn log_freqs(sr: f32) -> Vec<f32> {
 
 struct SharedMeter {
     running: AtomicBool,
+    session_gen: AtomicU64,
     dbfs_a: AtomicU32,
     dbfs_c: AtomicU32,
     dbfs_z: AtomicU32,
@@ -140,6 +188,7 @@ impl SharedMeter {
         let n = freqs.len();
         Self {
             running: AtomicBool::new(false),
+            session_gen: AtomicU64::new(0),
             dbfs_a: AtomicU32::new(f32::to_bits(-120.0)),
             dbfs_c: AtomicU32::new(f32::to_bits(-120.0)),
             dbfs_z: AtomicU32::new(f32::to_bits(-120.0)),
@@ -330,11 +379,12 @@ fn engine_loop(
                     let ch = (channel as usize).min(channels.saturating_sub(1) as usize);
                     let sr = stream_config.sample_rate.0;
                     shared.sample_rate.store(sr, Ordering::Relaxed);
+                    shared.session_gen.fetch_add(1, Ordering::SeqCst);
                     if let Ok(mut f) = shared.freqs.lock() {
                         *f = log_freqs(sr as f32);
                     }
                     if let Ok(mut s) = shared.spectrum.lock() {
-                        *s = vec![-120.0; SPEC_BINS];
+                        s.fill(-120.0);
                     }
 
                     let shared_cb = Arc::clone(&shared);
@@ -355,9 +405,7 @@ fn engine_loop(
                             .build_input_stream(
                                 &stream_config,
                                 move |data: &[i16], _| {
-                                    let buf: Vec<f32> =
-                                        data.iter().map(|s| (*s).to_sample::<f32>()).collect();
-                                    process_interleaved(&buf, channels as usize, ch, &shared_cb)
+                                    process_interleaved_i16(data, channels as usize, ch, &shared_cb)
                                 },
                                 err_fn,
                                 None,
@@ -367,9 +415,7 @@ fn engine_loop(
                             .build_input_stream(
                                 &stream_config,
                                 move |data: &[u16], _| {
-                                    let buf: Vec<f32> =
-                                        data.iter().map(|s| (*s).to_sample::<f32>()).collect();
-                                    process_interleaved(&buf, channels as usize, ch, &shared_cb)
+                                    process_interleaved_u16(data, channels as usize, ch, &shared_cb)
                                 },
                                 err_fn,
                                 None,
@@ -398,6 +444,8 @@ fn engine_loop(
 }
 
 struct ProcState {
+    session_gen: u64,
+    sample_rate: u32,
     filt_a: Vec<Biquad>,
     filt_c: Vec<Biquad>,
     mean_a: f64,
@@ -407,8 +455,13 @@ struct ProcState {
     response: u8,
     fft_buf: VecDeque<f32>,
     hann: Vec<f32>,
-    planner: RealFftPlanner<f32>,
+    r2c: Arc<dyn RealToComplex<f32>>,
+    mono_buf: Vec<f32>,
+    fft_out: Vec<Complex<f32>>,
+    band_buf: Vec<f32>,
+    freqs: Vec<f32>,
     spectrum_smooth: Vec<f32>,
+    f32_scratch: Vec<f32>,
 }
 
 impl ProcState {
@@ -417,9 +470,15 @@ impl ProcState {
         for (i, h) in hann.iter_mut().enumerate() {
             *h = (0.5 * (1.0 - (2.0 * PI * i as f64 / (FFT_SIZE - 1) as f64).cos())) as f32;
         }
+        let (filt_a, filt_c) = design_ac_weights(48000.0);
+        let mut planner = RealFftPlanner::<f32>::new();
+        let r2c = planner.plan_fft_forward(FFT_SIZE);
+        let fft_out = r2c.make_output_vec();
         Self {
-            filt_a: a_weight_48k(),
-            filt_c: c_weight_48k(),
+            session_gen: 0,
+            sample_rate: 48000,
+            filt_a,
+            filt_c,
             mean_a: 0.0,
             mean_c: 0.0,
             mean_z: 0.0,
@@ -427,9 +486,29 @@ impl ProcState {
             response: 0,
             fft_buf: VecDeque::with_capacity(FFT_SIZE * 2),
             hann,
-            planner: RealFftPlanner::<f32>::new(),
+            r2c,
+            mono_buf: vec![0.0f32; FFT_SIZE],
+            fft_out,
+            band_buf: vec![-120.0f32; SPEC_BINS],
+            freqs: log_freqs(48000.0),
             spectrum_smooth: vec![-120.0; SPEC_BINS],
+            f32_scratch: Vec::with_capacity(4096),
         }
+    }
+
+    fn reset_for_session(&mut self, gen: u64, sr: u32) {
+        self.session_gen = gen;
+        self.sample_rate = sr;
+        let (fa, fc) = design_ac_weights(sr as f64);
+        self.filt_a = fa;
+        self.filt_c = fc;
+        self.mean_a = 0.0;
+        self.mean_c = 0.0;
+        self.mean_z = 0.0;
+        self.peak = 0.0;
+        self.fft_buf.clear();
+        self.freqs = log_freqs(sr as f32);
+        self.spectrum_smooth.fill(-120.0);
     }
 }
 
@@ -437,132 +516,172 @@ thread_local! {
     static PROC: std::cell::RefCell<ProcState> = std::cell::RefCell::new(ProcState::new());
 }
 
+fn process_interleaved_i16(data: &[i16], channels: usize, channel: usize, shared: &SharedMeter) {
+    if channels == 0 || data.is_empty() {
+        return;
+    }
+    PROC.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.f32_scratch.clear();
+        st.f32_scratch.extend(data.iter().map(|s| (*s).to_sample::<f32>()));
+        let mut buf = std::mem::take(&mut st.f32_scratch);
+        process_with_state(&mut st, &buf, channels, channel, shared);
+        buf.clear();
+        st.f32_scratch = buf;
+    });
+}
+
+fn process_interleaved_u16(data: &[u16], channels: usize, channel: usize, shared: &SharedMeter) {
+    if channels == 0 || data.is_empty() {
+        return;
+    }
+    PROC.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.f32_scratch.clear();
+        st.f32_scratch.extend(data.iter().map(|s| (*s).to_sample::<f32>()));
+        let mut buf = std::mem::take(&mut st.f32_scratch);
+        process_with_state(&mut st, &buf, channels, channel, shared);
+        buf.clear();
+        st.f32_scratch = buf;
+    });
+}
+
 fn process_interleaved(data: &[f32], channels: usize, channel: usize, shared: &SharedMeter) {
     if channels == 0 || data.is_empty() {
         return;
     }
+    PROC.with(|cell| {
+        let mut st = cell.borrow_mut();
+        process_with_state(&mut st, data, channels, channel, shared);
+    });
+}
+
+fn process_with_state(
+    st: &mut ProcState,
+    data: &[f32],
+    channels: usize,
+    channel: usize,
+    shared: &SharedMeter,
+) {
     let resp = shared.response.load(Ordering::Relaxed);
-    let sr = shared.sample_rate.load(Ordering::Relaxed).max(1) as f64;
+    let sr_u32 = shared.sample_rate.load(Ordering::Relaxed).max(1);
+    let gen = shared.session_gen.load(Ordering::Relaxed);
+    if st.session_gen != gen || st.sample_rate != sr_u32 {
+        st.reset_for_session(gen, sr_u32);
+    }
+    let sr = sr_u32 as f64;
     let tau = if resp == 1 { 1.0 } else { 0.125 };
     let alpha = 1.0 - (-1.0 / (tau * sr)).exp();
 
-    PROC.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if st.response != resp {
-            st.response = resp;
+    if st.response != resp {
+        st.response = resp;
+    }
+
+    let mut peak = st.peak * 0.995;
+    let mut overload = false;
+    let frames = data.len() / channels;
+    for i in 0..frames {
+        let z = data[i * channels + channel] as f64;
+        if z.abs() > 0.99 {
+            overload = true;
+        }
+        let a_abs = z.abs();
+        if a_abs > peak {
+            peak = a_abs;
         }
 
-        let mut peak = st.peak * 0.995;
-        let mut overload = false;
-        let frames = data.len() / channels;
-        for i in 0..frames {
-            let z = data[i * channels + channel] as f64;
-            if z.abs() > 0.99 {
-                overload = true;
-            }
-            let a_abs = z.abs();
-            if a_abs > peak {
-                peak = a_abs;
-            }
+        let mut xa = z;
+        for f in st.filt_a.iter_mut() {
+            xa = f.process(xa);
+        }
+        let mut xc = z;
+        for f in st.filt_c.iter_mut() {
+            xc = f.process(xc);
+        }
 
-            let mut xa = z;
-            for f in st.filt_a.iter_mut() {
-                xa = f.process(xa);
-            }
-            let mut xc = z;
-            for f in st.filt_c.iter_mut() {
-                xc = f.process(xc);
-            }
+        st.mean_a += alpha * (xa * xa - st.mean_a);
+        st.mean_c += alpha * (xc * xc - st.mean_c);
+        st.mean_z += alpha * (z * z - st.mean_z);
 
-            st.mean_a += alpha * (xa * xa - st.mean_a);
-            st.mean_c += alpha * (xc * xc - st.mean_c);
-            st.mean_z += alpha * (z * z - st.mean_z);
+        st.fft_buf.push_back(z as f32);
+        if st.fft_buf.len() > FFT_SIZE * 2 {
+            st.fft_buf.pop_front();
+        }
+    }
+    st.peak = peak;
 
-            st.fft_buf.push_back(z as f32);
-            if st.fft_buf.len() > FFT_SIZE * 2 {
-                st.fft_buf.pop_front();
+    let to_db = |ms: f64| (10.0 * ms.max(1e-20).log10()) as f32;
+    SharedMeter::set_f32(&shared.dbfs_a, to_db(st.mean_a).clamp(-120.0, 6.0));
+    SharedMeter::set_f32(&shared.dbfs_c, to_db(st.mean_c).clamp(-120.0, 6.0));
+    SharedMeter::set_f32(&shared.dbfs_z, to_db(st.mean_z).clamp(-120.0, 6.0));
+    SharedMeter::set_f32(
+        &shared.peak_bits,
+        (20.0 * peak.max(1e-20).log10()) as f32,
+    );
+    shared.overload.store(overload, Ordering::Relaxed);
+
+    // 攒满一帧做 FFT → 对数频带（全程零堆分配、不阻塞 Mutex）
+    if st.fft_buf.len() >= FFT_SIZE {
+        let start = st.fft_buf.len() - FFT_SIZE;
+        for (i, sample) in st.fft_buf.iter().skip(start).take(FFT_SIZE).enumerate() {
+            st.mono_buf[i] = sample * st.hann[i];
+        }
+        for _ in 0..(FFT_SIZE / 2) {
+            st.fft_buf.pop_front();
+        }
+
+        if st.r2c.process(&mut st.mono_buf, &mut st.fft_out).is_ok() {
+            let n_bins = st.fft_out.len();
+            for (bi, &fc) in st.freqs.iter().enumerate() {
+                let k = ((fc as f64) * FFT_SIZE as f64 / sr).round() as usize;
+                let k = k.min(n_bins.saturating_sub(1)).max(1);
+                let lo = k.saturating_sub(1);
+                let hi = (k + 1).min(n_bins - 1);
+                let mut acc = 0.0f64;
+                let mut cnt = 0usize;
+                for j in lo..=hi {
+                    let c = st.fft_out[j];
+                    acc += (c.re as f64).hypot(c.im as f64);
+                    cnt += 1;
+                }
+                let mag = (acc / cnt.max(1) as f64) / (FFT_SIZE as f64);
+                st.band_buf[bi] = (20.0 * mag.max(1e-12).log10()) as f32;
+            }
+            for i in 0..SPEC_BINS {
+                st.spectrum_smooth[i] =
+                    st.spectrum_smooth[i] * 0.65 + st.band_buf[i] * 0.35;
+            }
+            if let Ok(mut out) = shared.spectrum.try_lock() {
+                out.copy_from_slice(&st.spectrum_smooth);
             }
         }
-        st.peak = peak;
-
-        let to_db = |ms: f64| (10.0 * ms.max(1e-20).log10()) as f32;
-        SharedMeter::set_f32(&shared.dbfs_a, to_db(st.mean_a).clamp(-120.0, 6.0));
-        SharedMeter::set_f32(&shared.dbfs_c, to_db(st.mean_c).clamp(-120.0, 6.0));
-        SharedMeter::set_f32(&shared.dbfs_z, to_db(st.mean_z).clamp(-120.0, 6.0));
-        SharedMeter::set_f32(
-            &shared.peak_bits,
-            (20.0 * peak.max(1e-20).log10() as f64) as f32,
-        );
-        shared.overload.store(overload, Ordering::Relaxed);
-
-        // 攒满一帧做 FFT → 对数频带
-        if st.fft_buf.len() >= FFT_SIZE {
-            let mut mono = vec![0.0f32; FFT_SIZE];
-            let start = st.fft_buf.len() - FFT_SIZE;
-            for (i, sample) in st.fft_buf.iter().skip(start).take(FFT_SIZE).enumerate() {
-                mono[i] = sample * st.hann[i];
-            }
-            // 半重叠推进
-            for _ in 0..(FFT_SIZE / 2) {
-                st.fft_buf.pop_front();
-            }
-
-            let r2c = st.planner.plan_fft_forward(FFT_SIZE);
-            let mut spectrum = r2c.make_output_vec();
-            if r2c.process(&mut mono, &mut spectrum).is_ok() {
-                let freqs = shared.freqs.lock().ok();
-                let Some(freqs) = freqs else { return };
-                let n_bins = spectrum.len();
-                let mut band = vec![-120.0f32; SPEC_BINS];
-                for (bi, &fc) in freqs.iter().enumerate() {
-                    let k = ((fc as f64) * FFT_SIZE as f64 / sr).round() as usize;
-                    let k = k.min(n_bins.saturating_sub(1)).max(1);
-                    // 邻域平均
-                    let lo = k.saturating_sub(1);
-                    let hi = (k + 1).min(n_bins - 1);
-                    let mut acc = 0.0f64;
-                    let mut cnt = 0usize;
-                    for j in lo..=hi {
-                        let c = spectrum[j];
-                        acc += (c.re as f64).hypot(c.im as f64);
-                        cnt += 1;
-                    }
-                    let mag = (acc / cnt.max(1) as f64) / (FFT_SIZE as f64);
-                    band[bi] = (20.0 * mag.max(1e-12).log10()) as f32;
-                }
-                // 轻微平滑
-                for i in 0..SPEC_BINS {
-                    st.spectrum_smooth[i] =
-                        st.spectrum_smooth[i] * 0.65 + band[i] * 0.35;
-                }
-                if let Ok(mut out) = shared.spectrum.lock() {
-                    *out = st.spectrum_smooth.clone();
-                }
-            }
-        }
-    });
+    }
 }
 
 #[tauri::command]
 pub async fn spl_list_inputs() -> Result<Vec<SplInputDevice>, String> {
-    let host = cpal::default_host();
-    let default_name = host.default_input_device().and_then(|d| d.name().ok());
-    let mut out = Vec::new();
-    for (i, d) in input_devices(&host)?.into_iter().enumerate() {
-        let name = d.name().unwrap_or_else(|_| format!("输入 {i}"));
-        let max_channels = d
-            .default_input_config()
-            .map(|c| c.channels())
-            .unwrap_or(1);
-        let is_default = default_name.as_ref() == Some(&name);
-        out.push(SplInputDevice {
-            index: i,
-            name,
-            is_default,
-            max_channels,
-        });
-    }
-    Ok(out)
+    tauri::async_runtime::spawn_blocking(|| {
+        let host = cpal::default_host();
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
+        let mut out = Vec::new();
+        for (i, d) in input_devices(&host)?.into_iter().enumerate() {
+            let name = d.name().unwrap_or_else(|_| format!("输入 {i}"));
+            let max_channels = d
+                .default_input_config()
+                .map(|c| c.channels())
+                .unwrap_or(1);
+            let is_default = default_name.as_ref() == Some(&name);
+            out.push(SplInputDevice {
+                index: i,
+                name,
+                is_default,
+                max_channels,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

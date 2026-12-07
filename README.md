@@ -206,8 +206,8 @@ npm run dev        # 编译语音识别辅助进程 sidecar，并启动开发版
 
 ## 支持格式
 
-- **音频**：mp3、wav、ogg、flac、m4a、aac、wma、opus（转写支持 m4a、mp3、wav、flac、ogg 等）
-- **视频**：mp4、webm、mov；mkv、avi 依赖系统解码器，部分格式在 Windows 上可能无法播放
+- **音频**：mp3、wav、ogg、flac、m4a、aac、m4b、aiff、caf、mp2、opus、wma 等常见格式（Symphonia 解码；微信/网易云「moov 在尾」的 m4a 也可播。wma 等少数专有格式若本机无解码器会提示失败）
+- **视频**：mp4、webm、mov、m4v 可直接播；mkv、avi、wmv、flv、ts、mpg、3gp 等在本机安装了 ffmpeg 时会自动转封装/转码为 mp4 缓存后再播（可用环境变量 `FFMPEG_PATH` 指定路径）
 - **演示文稿**：pptx（老的 `.ppt` 请先在 PowerPoint 里另存为 `.pptx`）
 - **文档**：pdf
 - **诗歌演示**：`.pect`
@@ -317,7 +317,7 @@ npm run build      # 编译 release 版 sidecar，并打包 NSIS 安装包
 首次使用会下载约 230MB 的 SenseVoice 模型，需要网络。下载失败可以稍后重试，或按上文手动放置模型。转写本身在本机进行，时间取决于音频长度和电脑性能。
 
 **Q：视频放不出来或没有画面？**
-检查格式是否为 mp4 / webm / mov。mkv、avi 等格式依赖系统解码器，可能不支持。
+优先用 mp4 / webm / mov。mkv、avi、wmv、ts 等会在检测到本机 ffmpeg 时自动转成 mp4 缓存再播；没装 ffmpeg 时可安装并加入 PATH，或设置环境变量 `FFMPEG_PATH` 指向 `ffmpeg.exe`。HEVC/H.265 等需系统已装对应解码器或由 ffmpeg 软编码。
 
 **Q：输出窗口没有出现在扩展屏上？**
 在设置里选择「输出显示器」，然后点「投屏到所选显示器并全屏」。

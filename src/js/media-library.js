@@ -1,6 +1,9 @@
 // 媒体库目录：音频/视频/PPT/PDF 共用「左目录 · 中列表」
 
-import { lsGet, lsGetCached, lsSet, esc, fileName } from './util.js';
+import { lsGet, lsGetCached, lsSet, esc, fileName, toast } from './util.js';
+import { showCtxMenu } from './ctx-menu.js';
+import { uiConfirm, uiPrompt } from './ui-dialog.js';
+import { requestAddToProgram } from './program-bridge.js';
 
 const genId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
@@ -47,10 +50,10 @@ export function setMediaNote(path, note) {
   return lsSet(NOTES_KEY, notes);
 }
 
-/** @returns {string|null|false} 新名 / 取消 / 空名 */
-export function promptRenameMedia(path, currentName) {
+/** @returns {Promise<string|null|false>} 新名 / 取消 / 空名 */
+export async function promptRenameMedia(path, currentName) {
   const cur = currentName || getDisplayName(path);
-  const name = window.prompt('重命名（仅改显示名，不改磁盘文件）', cur);
+  const name = await uiPrompt('重命名（仅改显示名，不改磁盘文件）', cur, { title: '重命名' });
   if (name == null) return null;
   const n = String(name).trim();
   if (!n) return false;
@@ -195,15 +198,18 @@ export function addFolder(kind, name) {
 export function renameFolder(kind, folderId, name) {
   const st = load(kind);
   const n = String(name || '').trim();
-  if (!n) return false;
-  // 未分类是虚拟目录：改名即存自定义标签
+  if (!n || n === '全部') return false;
+  // 未分类是虚拟目录：改名即存自定义标签（避免与自定义目录重名）
   if (folderId === UNCAT) {
+    if (st.folders.some((x) => x.name === n)) return false;
     st.uncatLabel = n;
     save(kind, st);
     return true;
   }
   const f = st.folders.find((x) => x.id === folderId);
   if (!f) return false;
+  const uncat = (st.uncatLabel || '').trim() || '未分类';
+  if (n === uncat || st.folders.some((x) => x.id !== folderId && x.name === n)) return false;
   f.name = n;
   save(kind, st);
   return true;
@@ -246,12 +252,175 @@ export function filterByFolder(kind, items) {
   return list.filter((it) => st.assign[it.path] === sel);
 }
 
-export function countInFolder(kind, folderId, items) {
+export function itemsInFolder(kind, folderId, items) {
   const st = load(kind);
   const list = Array.isArray(items) ? items : [];
-  if (folderId === ALL) return list.length;
-  if (folderId === UNCAT) return list.filter((it) => !st.assign[it.path]).length;
-  return list.filter((it) => st.assign[it.path] === folderId).length;
+  if (folderId === ALL) return list;
+  if (folderId === UNCAT) return list.filter((it) => !st.assign[it.path]);
+  return list.filter((it) => st.assign[it.path] === folderId);
+}
+
+export function countInFolder(kind, folderId, items) {
+  return itemsInFolder(kind, folderId, items).length;
+}
+
+/** 目录显示名（含全部 / 未分类） */
+export function folderLabel(kind, folderId) {
+  if (folderId === ALL) return '全部';
+  if (folderId === UNCAT) return uncatLabelOf(kind);
+  return listFolders(kind).find((f) => f.id === folderId)?.name || '目录';
+}
+
+/** 交互：新建目录 */
+export async function promptAddFolder(kind, { defaultName = '新建目录', onDone } = {}) {
+  const name = await uiPrompt('请输入目录名称', defaultName, { title: '新建目录', placeholder: defaultName });
+  if (name == null) return null;
+  const folder = addFolder(kind, name);
+  if (!folder) {
+    toast('目录名无效或已存在');
+    return null;
+  }
+  toast(`已创建目录「${folder.name}」`);
+  onDone?.(folder);
+  return folder;
+}
+
+/** 交互：重命名目录（自定义目录或未分类） */
+export async function promptRenameFolder(kind, folderId, { onDone } = {}) {
+  if (!folderId || folderId === ALL) {
+    toast('「全部」不是目录，无法改名');
+    return false;
+  }
+  const def = folderLabel(kind, folderId);
+  const name = await uiPrompt(
+    folderId === UNCAT ? '请输入「未分类」的新显示名' : '请输入新的目录名称',
+    def,
+    { title: folderId === UNCAT ? '重命名「未分类」' : '重命名目录' },
+  );
+  if (name == null) return false;
+  if (!renameFolder(kind, folderId, name)) {
+    toast('改名失败');
+    return false;
+  }
+  toast(`已改名为「${String(name).trim()}」`);
+  onDone?.(folderId);
+  return true;
+}
+
+/** 交互：删除自定义目录 */
+export async function promptRemoveFolder(kind, folderId, { onDone } = {}) {
+  if (!folderId || folderId === ALL || folderId === UNCAT) {
+    toast('请先选中一个自定义目录');
+    return false;
+  }
+  const label = folderLabel(kind, folderId);
+  if (!(await uiConfirm(`删除目录「${label}」？\n内容会回到「${uncatLabelOf(kind)}」，不会删除文件`, { title: '删除目录', okText: '删除', danger: true }))) {
+    return false;
+  }
+  removeFolder(kind, folderId);
+  toast('目录已删除');
+  onDone?.(folderId);
+  return true;
+}
+
+/**
+ * 内容右键「移入目录」菜单项
+ * @param {string} kind
+ * @param {string} path
+ * @param {() => void} onMoved
+ */
+export function buildMoveFolderMenuItems(kind, path, onMoved) {
+  const cur = folderOfPath(kind, path);
+  const uncat = uncatLabelOf(kind);
+  return [
+    { label: '移到目录', action: null, disabled: true },
+    {
+      label: `${cur ? '○' : '●'} ${uncat}`,
+      action: () => {
+        assignPath(kind, path, null);
+        toast(`已移到「${uncat}」`);
+        onMoved?.();
+      },
+    },
+    ...listFolders(kind).map((f) => ({
+      label: `${cur === f.id ? '●' : '📁'} ${f.name}`,
+      action: () => {
+        assignPath(kind, path, f.id);
+        toast(`已移入「${f.name}」`);
+        onMoved?.();
+      },
+    })),
+    { sep: true },
+    {
+      label: '＋ 新建目录并移入…',
+      action: async () => {
+        const folder = await promptAddFolder(kind, { defaultName: '新目录' });
+        if (!folder) return;
+        assignPath(kind, path, folder.id);
+        toast(`已移入「${folder.name}」`);
+        onMoved?.();
+      },
+    },
+  ];
+}
+
+/**
+ * 左侧目录右键菜单
+ * @param {MouseEvent} e
+ * @param {string} kind
+ * @param {string} folderId
+ * @param {() => void} onChange
+ * @param {object[]|null} folderItems 当前目录内条目列表（用于整目录加入节目单）
+ */
+export function showDirCtxMenu(e, kind, folderId, onChange, folderItems = null) {
+  const id = folderId || ALL;
+  const items = [];
+  if (Array.isArray(folderItems)) {
+    const paths = folderItems.map((it) => it?.path).filter(Boolean);
+    const unit = kind === 'audio' ? '首' : kind === 'video' ? '个' : '份';
+    const suffix = (kind === 'ppt' || kind === 'pdf') ? ' · 按页展开' : '';
+    if (paths.length) {
+      items.push({
+        label: `整目录加入节目单（共 ${paths.length} ${unit}${suffix}）`,
+        action: () => requestAddToProgram(paths, kind),
+      });
+    } else {
+      items.push({
+        label: '整目录加入节目单（目录为空）',
+        action: null,
+        disabled: true,
+      });
+    }
+    items.push({ sep: true });
+  }
+  items.push({
+    label: '＋ 新建目录',
+    action: () => {
+      promptAddFolder(kind, {
+        defaultName: kind === 'audio' ? '敬拜诗歌' : kind === 'video' ? '宣教视频' : kind === 'ppt' ? '敬拜 PPT' : '资料',
+        onDone: () => onChange?.(),
+      });
+    },
+  });
+  if (id !== ALL) {
+    items.push({
+      label: id === UNCAT ? '重命名「未分类」…' : '重命名目录…',
+      action: () => promptRenameFolder(kind, id, { onDone: () => onChange?.() }),
+    });
+  }
+  if (id !== ALL && id !== UNCAT) {
+    items.push({ sep: true });
+    items.push({
+      label: '删除此目录',
+      danger: true,
+      action: () => promptRemoveFolder(kind, id, { onDone: () => onChange?.() }),
+    });
+  }
+  if (id === ALL) {
+    items.push({ sep: true });
+    items.push({ label: '提示：右键目录可整目录加入节目单 / 改名 / 删除', action: null, disabled: true });
+  }
+  showCtxMenu(e, items);
 }
 
 /**
@@ -291,17 +460,34 @@ export function renderDirList(el, kind, items, onSelect) {
   });
 
   el.innerHTML = rows.map((r) => `
-    <div class="dir-item ${r.id === sel ? 'active' : ''}" data-folder="${esc(r.id)}" title="${esc(r.label)} · ${r.count} 个文件">
+    <div class="dir-item ${r.id === sel ? 'active' : ''}" data-folder="${esc(r.id)}" title="${esc(r.label)} · ${r.count} 个文件&#10;右键：整目录加入节目单 / 改名 / 删除 / 新建">
       <span class="dir-icon">${r.icon}</span>
       <span class="dir-name">${esc(r.label)}</span>
       <span class="dir-count" title="文件数（不是页数）">${r.count}</span>
     </div>`).join('');
 
+  const refresh = () => {
+    // 目录变更后保持当前选中并重绘列表
+    onSelect?.(getSelectedFolder(kind));
+  };
+
   el.querySelectorAll('.dir-item').forEach((node) => {
+    const id = node.dataset.folder;
     node.addEventListener('click', () => {
-      const id = node.dataset.folder;
       setSelectedFolder(kind, id);
       onSelect?.(id);
+    });
+    node.addEventListener('contextmenu', (e) => {
+      setSelectedFolder(kind, id);
+      // 先切到该目录，再弹出菜单
+      onSelect?.(id);
+      showDirCtxMenu(e, kind, id, refresh, itemsInFolder(kind, id, items));
+    });
+    // 双击自定义目录 / 未分类 → 改名
+    node.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      if (id === ALL) return;
+      promptRenameFolder(kind, id, { onDone: refresh });
     });
   });
 }

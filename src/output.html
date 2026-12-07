@@ -3,13 +3,25 @@
 <head>
   <meta charset="UTF-8" />
   <title>输出画面</title>
+  <style>
+    html, body { background:#000; color-scheme:dark; margin:0; padding:0; }
+    /* 勿对 #output-stage 使用 background:!important —— 绿幕模式需要由内容层改成纯绿 */
+    #output-stage { background:#000; margin:0; padding:0; }
+  </style>
   <link rel="stylesheet" href="css/app.css" />
 </head>
 <body class="output-body">
   <div id="output-stage"></div>
   <div id="output-freeze-badge">❄ 已冻结</div>
+  <!-- 临时通知条（挪车 / 静音提醒）：浮于底部，绝不打断正在播放的 PPT / 视频 / 歌词 -->
+  <div id="output-notice" class="hidden" aria-live="polite">
+    <span class="out-notice-badge">通知</span>
+    <div class="out-notice-marquee"><span class="out-notice-text" id="output-notice-text"></span></div>
+  </div>
   <!-- 实时字幕覆盖层（讲话记录 → 大屏）：不进 output-stage，不影响主控推送的内容 -->
   <div id="output-captions" class="hidden"><div class="out-caption-lines"></div></div>
+  <!-- 独立演播黑幕层：最高优先级瞬时黑屏（<1ms），不销毁底层画面、冻结态与实时字幕下均有效 -->
+  <div id="output-black-curtain" aria-hidden="true"></div>
   <!-- 右上角热区：鼠标移到这里才出现，观众平时看不到 -->
   <div id="output-hot"></div>
   <div id="output-ctrls">

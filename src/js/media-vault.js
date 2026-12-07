@@ -27,3 +27,44 @@ export async function ensureLocalMediaMany(paths, kind = 'other', { quiet } = {}
   }
   return out;
 }
+
+function collectStringsFromValue(val, out) {
+  if (typeof val === 'string') {
+    if (val.includes('\\') || val.includes('/')) out.add(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const x of val) collectStringsFromValue(x, out);
+    return;
+  }
+  if (val && typeof val === 'object') {
+    for (const v of Object.values(val)) collectStringsFromValue(v, out);
+  }
+}
+
+/** 扫描所有 sp.* 存储数据，提取被引用的本地媒体路径（防止误删任何模块或节目单还在用的文件） */
+export function collectReferencedMediaPaths() {
+  const refs = new Set();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith('sp.') || k.startsWith('sp.__')) continue;
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      try {
+        collectStringsFromValue(JSON.parse(raw), refs);
+      } catch {
+        if (raw.includes('\\') || raw.includes('/')) refs.add(raw);
+      }
+    }
+  } catch { /* ignore */ }
+  return [...refs];
+}
+
+export async function getMediaLibraryStats() {
+  return invoke('media_library_stats', { keepPaths: collectReferencedMediaPaths() });
+}
+
+export async function cleanupMediaLibrary() {
+  return invoke('media_library_cleanup', { keepPaths: collectReferencedMediaPaths() });
+}

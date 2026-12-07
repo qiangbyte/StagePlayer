@@ -105,13 +105,12 @@ fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
 }
 
 fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    // 迁移会整份读旧 store.json 并校验，每进程只做一次
+    // 迁移会整份读旧 store.json 并校验，每进程只做一次（OnceLock::get_or_init 保证并发安全）
     static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if let Some(dir) = portable_dir() {
-        if MIGRATED.get().is_none() {
+        MIGRATED.get_or_init(|| {
             migrate_from_appdata(app, &dir);
-            let _ = MIGRATED.set(());
-        }
+        });
         return Ok(dir);
     }
     appdata_dir(app)
@@ -179,8 +178,8 @@ fn latest_backup_mtime(dir: &Path) -> Option<SystemTime> {
 fn is_valid(s: &str) -> bool {
     #[derive(serde::Deserialize)]
     struct Check<'a> {
-        #[serde(borrow)]
-        data: std::collections::HashMap<&'a str, serde::de::IgnoredAny>,
+        #[serde(rename = "data", borrow)]
+        _data: std::collections::HashMap<&'a str, serde::de::IgnoredAny>,
     }
     serde_json::from_str::<Check>(s).is_ok()
 }

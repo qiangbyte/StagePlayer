@@ -1,10 +1,11 @@
 // 节目单导出 / 导入（单场演出 → .json 文件，换电脑或备份用）
 
-import { invoke, pickFiles, toast } from './util.js';
+import { invoke, pickFiles, toast, lsGet, lsSet } from './util.js';
 import { normalizeItem } from './program-store.js';
 import { flushStore } from './store-sync.js';
 import { readPect } from './pect-import.js';
 import { addLyricSongs } from './lyrics-show.js';
+import { getAllOverrides } from './page-overrides.js';
 
 const FORMAT = 'stageplayer-show';
 const VERSION = 1;
@@ -37,6 +38,7 @@ export async function exportEvent(ev) {
     version: VERSION,
     exportedAt: new Date().toISOString(),
     event: { ...rest, items: (ev.items || []).map(cleanItem) },
+    pageOverrides: getAllOverrides(),
   };
   try {
     await invoke('write_text_file', { path, text: JSON.stringify(doc, null, 2) });
@@ -67,13 +69,90 @@ async function importPectEvent(path, genId) {
   return { id: genId(), name: pect.name, items };
 }
 
+export async function exportShowPackToPath(ev, destPath) {
+  if (!ev) throw new Error('没有可打包的演出');
+  await flushStore();
+  const { id: _id, ...rest } = ev;
+  const cleaned = {
+    ...rest,
+    items: (ev.items || []).map(cleanItem),
+    pageOverrides: getAllOverrides(),
+  };
+  return invoke('show_pack_export', { dest: destPath, event: cleaned });
+}
+
+export async function exportShowPack(ev) {
+  if (!ev) return toast('没有可打包的演出');
+  await flushStore();
+  const path = await invoke('pick_save_path', {
+    defaultName: `${safeFileName(ev.name)}.spshow`,
+    extensions: ['spshow'],
+  }).catch((err) => { toast('打开保存对话框失败：' + err); return null; });
+  if (!path) return;
+  toast(`正在打包「${ev.name}」（含全部媒体素材，请稍候）…`, 6000);
+  try {
+    const msg = await exportShowPackToPath(ev, path);
+    toast(`整场打包完成：${msg}`, 6000);
+  } catch (err) {
+    toast('打包失败：' + (err?.message || err), 6000);
+  }
+}
+
+function mergeImportedPageOverrides(bag) {
+  if (!bag || typeof bag !== 'object') return 0;
+  const cur = { ...getAllOverrides() };
+  let n = 0;
+  for (const [k, v] of Object.entries(bag)) {
+    if (!k || !v || typeof v !== 'object') continue;
+    if (!cur[k]) {
+      cur[k] = v;
+      n += 1;
+    }
+  }
+  if (n) lsSet('sp.page.overrides', cur);
+  return n;
+}
+
+export async function importShowPackFromPath(path, genId) {
+  return importShowPackEvent(path, genId);
+}
+
+async function importShowPackEvent(path, genId) {
+  toast('正在解压整场演出包（含媒体素材）…', 6000);
+  let res;
+  try {
+    res = await invoke('show_pack_import', { path });
+  } catch (err) {
+    toast('导入整场包失败：' + (err?.message || err), 7000);
+    return null;
+  }
+  const src = res?.event;
+  if (!src || !Array.isArray(src.items)) {
+    toast('演出包数据无效', 6000);
+    return null;
+  }
+  const { pageOverrides, ...rest } = src;
+  const items = (rest.items || src.items)
+    .map((it) => normalizeItem({ ...cleanItem(it), id: genId() }))
+    .filter(Boolean);
+  const ev = { ...rest, id: genId(), name: rest.name || src.name || '导入的演出', items };
+  mergeImportedPageOverrides(pageOverrides);
+  const missTip = res.missingFiles ? `（${res.missingFiles} 个素材缺失）` : '';
+  toast(`已导入整场「${ev.name}」（${items.length} 条，还原 ${res.importedFiles || 0} 个素材）${missTip}`, 6000);
+  return ev;
+}
+
 /**
  * 选择文件导入为一场新演出；返回规范化后的演出对象（失败 / 取消返回 null）
  * @param {() => string} genId
  */
 export async function importEvent(genId) {
-  const files = await pickFiles([{ name: '节目单 / 诗歌演示', extensions: ['json', 'pect'] }], '导入节目单');
+  const files = await pickFiles(
+    [{ name: '整场包 / 节目单 / 诗歌演示', extensions: ['spshow', 'json', 'pect'] }],
+    '导入演出',
+  );
   if (!files.length) return null;
+  if (/\.spshow$/i.test(files[0])) return importShowPackEvent(files[0], genId);
   if (/\.pect$/i.test(files[0])) return importPectEvent(files[0], genId);
   let doc;
   try {
@@ -91,6 +170,9 @@ export async function importEvent(genId) {
     .map((it) => normalizeItem({ ...cleanItem(it), id: genId() }))
     .filter(Boolean);
   const ev = { ...src, id: genId(), name: src.name || '导入的演出', items };
+
+  // 合并单页文字覆盖（不覆盖本机已有同键修改）
+  mergeImportedPageOverrides(doc.pageOverrides || src.pageOverrides);
 
   // 提示本机缺失的媒体（换电脑时路径常常不同）
   const paths = [...new Set(items.flatMap((it) => [it.path, it.bgImage]).filter(Boolean))];

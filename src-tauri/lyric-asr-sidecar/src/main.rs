@@ -190,12 +190,27 @@ impl FunAsrNanoEngine {
           message: None,
         });
       }
-      self.buffer.clear();
-      self.offset = 0;
-      self.speech_started = false;
+      // 保留尚未送进 VAD 的尾部采样，避免丢弃下一句开头
+      if self.offset >= self.buffer.len() {
+        self.buffer.clear();
+        self.offset = 0;
+      } else if self.offset > 0 {
+        self.buffer.drain(..self.offset);
+        self.offset = 0;
+      }
+      self.speech_started = self.vad.detected();
       self.last_text.clear();
       self.last_decode = Instant::now();
     }
+  }
+
+  fn reset(&mut self) {
+    self.vad.clear();
+    self.buffer.clear();
+    self.offset = 0;
+    self.speech_started = false;
+    self.last_text.clear();
+    self.last_decode = Instant::now();
   }
 }
 
@@ -639,15 +654,22 @@ fn main() {
             recognizer,
             stream,
             last_text,
-          })
-          | Some(Engine::Hybrid {
-            recognizer,
-            stream,
-            last_text,
-            ..
           }) => {
             recognizer.reset(stream);
             last_text.clear();
+          }
+          Some(Engine::Hybrid {
+            recognizer,
+            stream,
+            last_text,
+            fun,
+          }) => {
+            recognizer.reset(stream);
+            last_text.clear();
+            fun.reset();
+          }
+          Some(Engine::FunAsrNano(eng)) => {
+            eng.reset();
           }
           _ => {}
         }

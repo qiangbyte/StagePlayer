@@ -1,26 +1,135 @@
-// 手机远程控制的主控侧：接收 remote.rs 转发的演出动作（remote:cmd），
-// 并把「正在放什么」状态回推给手机（黑屏 / 当前节目条 / 输出内容细节）。
-// 状态推送以事件驱动为主（output:set / 走台变更），500ms 轮询只兜底音频进度。
+// 手机 & Pad 远程控制主控侧：
+// 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
+// 状态推送以事件驱动为主（output:set / 走台变更），仅在远程服务运行时启用 500ms 兜底轮询。
 
 import { emit, invoke, listen, toast } from './util.js';
-import { toggleBlack, clearOutput, getCurrentOutput } from './output-main.js';
-import { getAudioSnapshot, toggleAudio, audioStep, getAudioNeighbors } from './audio.js';
-import { toggleVideo, videoStep, getVideoNeighbors } from './video.js';
+import {
+  toggleBlack, isOutputBlack, clearOutput, getCurrentOutput, isOutputFrozen, setOutputFrozen, getLiveVideoProgress,
+} from './output-main.js';
+import {
+  getAudioSnapshot, toggleAudio, audioStep, getAudioNeighbors,
+  getAudioRemoteList, playByPath as playAudioByPath, setAudioVolume, nudgeAudioVolume, seekAudio,
+} from './audio.js';
+import {
+  toggleVideo, videoStep, getVideoNeighbors,
+  getVideoRemoteList, playByPath as playVideoByPath, setVideoVolume, nudgeVideoVolume, seekVideo,
+} from './video.js';
 import {
   programStep, programGo, programActiveType, programNowInfo, programNeighbors,
+  getProgramRemoteList, programActivateById, programSelectEvent,
 } from './program.js';
+import {
+  getLyricsRemoteState, lyricsJumpLine, lyricsJumpSection, lyricsStep, lyricsSelectSong,
+} from './lyrics-show.js';
+import { getPptRemoteState, pptNavigate, pptJumpPage, pptSelectDoc, getPptSlideRaster } from './ppt.js';
+import { getPdfRemoteState, pdfNavigate, pdfJumpPage, pdfSelectDoc, getPdfThumbDataUrl } from './pdf.js';
+import { getStageNotesSnapshot, addStageNoteFromRemote } from './stage-notes.js';
 
 const $ = (id) => document.getElementById(id);
 let lastState = '';
+/** 仅在远程控制服务运行时才同步与轮询，空闲 0 开销 */
+let remoteRunning = false;
+let pollTimer = null;
+/** 粘性主控上下文：查看声压/讲话/转写时，遥控端仍延续刚才演播模块的控制对象 */
+let stageMod = 'program';
 
 const MODULE_LABEL = {
-  audio: '音乐',
-  video: '视频',
   program: '节目单',
+  lyrics: '歌词',
+  audio: '音频',
+  video: '视频',
+  ppt: 'PPT',
+  pdf: 'PDF',
 };
 
+const regFiles = new Set();
+const regData = new Set();
+const videoThumbCache = new Map();
+const videoThumbInflight = new Set();
+
+function shortKey(prefix, raw) {
+  let h = 2166136261;
+  const s = String(raw || '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${prefix}_${(h >>> 0).toString(36)}`;
+}
+
+function queueThumbFile(path, pendingFiles) {
+  if (!path || !remoteRunning) return '';
+  const key = shortKey('f', path);
+  if (!regFiles.has(key)) {
+    regFiles.add(key);
+    pendingFiles.push([key, path]);
+  }
+  return key;
+}
+
+function queueThumbData(idSeed, dataUrl, pendingData) {
+  if (!dataUrl || !dataUrl.startsWith('data:image/') || !remoteRunning) return '';
+  const key = shortKey('d', idSeed);
+  if (!regData.has(key)) {
+    regData.add(key);
+    pendingData.push([key, dataUrl]);
+  }
+  return key;
+}
+
+function queueThumbSource(source, seed, pendingFiles, pendingData) {
+  if (!source || !remoteRunning) return '';
+  const s = String(source).trim();
+  if (!s) return '';
+  if (s.startsWith('data:image/')) {
+    return queueThumbData(seed || s.slice(0, 64), s, pendingData);
+  }
+  if (/^(https?:|asset:|blob:)/i.test(s)) return '';
+  return queueThumbFile(s, pendingFiles);
+}
+
+function requestVideoThumbAsync(path) {
+  if (!path || !remoteRunning || videoThumbCache.has(path) || videoThumbInflight.has(path)) return;
+  videoThumbInflight.add(path);
+  invoke('make_video_thumb', { path })
+    .then((res) => {
+      if (res) {
+        videoThumbCache.set(path, res);
+        lastState = '';
+        pushState();
+      } else {
+        videoThumbCache.set(path, '');
+      }
+    })
+    .catch(() => videoThumbCache.set(path, ''))
+    .finally(() => videoThumbInflight.delete(path));
+}
+
+function setRemotePolling(running) {
+  remoteRunning = !!running;
+  if (remoteRunning) {
+    if (!pollTimer) pollTimer = setInterval(pushState, 500);
+    lastState = '';
+    pushState();
+  } else {
+    regFiles.clear();
+    regData.clear();
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+}
+
 function currentModule() {
-  return document.querySelector('.tab.active')?.dataset.module || '';
+  const active = document.querySelector('.tab.active')?.dataset.module || '';
+  if (MODULE_LABEL[active]) stageMod = active;
+  return active;
+}
+
+function remoteControlModule() {
+  currentModule();
+  return stageMod;
 }
 
 function fmtPos(sec) {
@@ -32,7 +141,8 @@ function buildState() {
   const cur = getCurrentOutput();
   const snap = getAudioSnapshot();
   const now = programNowInfo();
-  const mod = currentModule();
+  const mod = remoteControlModule();
+  const frozen = isOutputFrozen();
 
   let kind = cur?.kind || '';
   let title = '';
@@ -61,7 +171,6 @@ function buildState() {
     title = cur?.title || cur?.ref || '';
   }
 
-  // 按当前主控模块给「刚才 / 下一条」，防误切
   let prev = null;
   let next = null;
   let nowName = now?.name || title || '';
@@ -84,41 +193,215 @@ function buildState() {
     next = nb.next;
   }
 
+  // 音视频实时进度与音量（供 Pad 触控进度条 / 音量推子）
+  let media = null;
+  const audioList = mod === 'audio' ? getAudioRemoteList() : null;
+  const videoList = mod === 'video' ? getVideoRemoteList() : null;
+  if (kind === 'video' || mod === 'video') {
+    const lv = getLiveVideoProgress();
+    const volEl = $('video-volume');
+    media = {
+      kind: 'video',
+      pos: lv?.t || 0,
+      duration: lv?.d || 0,
+      volume: volEl ? +volEl.value : 1,
+      playing: !!lv?.playing,
+    };
+  } else if (snap.path || mod === 'audio' || (mod === 'program' && programActiveType() === 'audio')) {
+    const volEl = $('audio-volume');
+    media = {
+      kind: 'audio',
+      pos: snap.pos || 0,
+      duration: snap.duration || 0,
+      volume: volEl ? +volEl.value : 1,
+      playing: !!snap.playing,
+    };
+  }
+
+  // 按当前模块附带 Pad 导播台列表数据 + 16:9 缩略图 key（图片走 /thumb/{key}，不进 WebSocket）
+  const pendingFiles = [];
+  const pendingData = [];
+
+  let programPad = null;
+  if (mod === 'program') {
+    const rawPg = getProgramRemoteList();
+    programPad = {
+      ...rawPg,
+      items: (rawPg.items || []).map((it) => {
+        let thumbKey = '';
+        if (it.type === 'image' && it.path) {
+          thumbKey = queueThumbSource(it.path, `img|${it.path}`, pendingFiles, pendingData);
+        } else if (it.type === 'ppt' && it.path) {
+          const hit = getPptSlideRaster(it.path, it.page);
+          if (hit?.raster) thumbKey = queueThumbSource(hit.raster, `ppt|${it.path}|${it.page}`, pendingFiles, pendingData);
+        } else if (it.type === 'pdf' && it.path) {
+          const u = getPdfThumbDataUrl(it.path, it.page);
+          if (u) thumbKey = queueThumbSource(u, `pdf|${it.path}|${it.page}`, pendingFiles, pendingData);
+        } else if (it.type === 'video' && it.path) {
+          const vt = videoThumbCache.get(it.path);
+          if (vt) thumbKey = queueThumbSource(vt, `vid|${it.path}`, pendingFiles, pendingData);
+          else requestVideoThumbAsync(it.path);
+        } else if (it.bgImage) {
+          thumbKey = queueThumbSource(it.bgImage, `bg|${it.bgImage}`, pendingFiles, pendingData);
+        }
+        return {
+          id: it.id,
+          index: it.index,
+          name: it.name,
+          type: it.type,
+          typeLabel: it.typeLabel,
+          color: it.color,
+          note: it.note,
+          page: it.page,
+          pages: it.pages,
+          previewText: it.previewText,
+          accent: it.accent,
+          thumbKey,
+          active: it.active,
+          done: it.done,
+        };
+      }),
+    };
+  }
+
+  let pptPad = null;
+  if (mod === 'ppt') {
+    const rawPpt = getPptRemoteState();
+    pptPad = {
+      docIndex: rawPpt.docIndex,
+      name: rawPpt.name,
+      page: rawPpt.page,
+      total: rawPpt.total,
+      docs: rawPpt.docs,
+      slides: (rawPpt.slides || []).map((s) => ({
+        index: s.index,
+        thumbKey: s.raster ? queueThumbSource(s.raster, `ppts|${rawPpt.docIndex}|${s.index}`, pendingFiles, pendingData) : '',
+        text: s.text || '',
+      })),
+    };
+  }
+
+  let pdfPad = null;
+  if (mod === 'pdf') {
+    const rawPdf = getPdfRemoteState();
+    pdfPad = {
+      docIndex: rawPdf.docIndex,
+      name: rawPdf.name,
+      page: rawPdf.page,
+      total: rawPdf.total,
+      docs: rawPdf.docs,
+      pages: (rawPdf.thumbs || []).map((t) => ({
+        index: t.index,
+        thumbKey: t.dataUrl ? queueThumbSource(t.dataUrl, `pdf|${rawPdf.path}|${t.index}`, pendingFiles, pendingData) : '',
+      })),
+    };
+  }
+
+  let videoPad = null;
+  if (videoList) {
+    videoPad = {
+      volume: videoList.volume,
+      items: (videoList.items || []).map((it) => {
+        let thumbKey = '';
+        const vt = videoThumbCache.get(it.path);
+        if (vt) thumbKey = queueThumbSource(vt, `vid|${it.path}`, pendingFiles, pendingData);
+        else requestVideoThumbAsync(it.path);
+        return { ...it, thumbKey };
+      }),
+    };
+  }
+
+  // 当前正在大屏输出的 16:9 画面缩略图（供 Pad 右侧监看窗）
+  let nowThumbKey = '';
+  if (kind === 'image' && cur?.path) {
+    nowThumbKey = queueThumbSource(cur.path, `img|${cur.path}`, pendingFiles, pendingData);
+  } else if (kind === 'ppt' && cur?.slide?.raster) {
+    nowThumbKey = queueThumbSource(cur.slide.raster, `outppt|${cur.index}|${cur.total}`, pendingFiles, pendingData);
+  } else if (kind === 'pdf' && cur?.dataUrl) {
+    nowThumbKey = queueThumbSource(cur.dataUrl, `outpdf|${cur.index}|${cur.total}|${cur.dataUrl.length}`, pendingFiles, pendingData);
+  } else if (kind === 'video' && cur?.path) {
+    const vt = videoThumbCache.get(cur.path);
+    if (vt) nowThumbKey = queueThumbSource(vt, `vid|${cur.path}`, pendingFiles, pendingData);
+    else requestVideoThumbAsync(cur.path);
+  }
+
+  const pad = {
+    program: programPad,
+    lyrics: mod === 'lyrics' || kind === 'lyricshow' ? getLyricsRemoteState() : null,
+    audio: audioList,
+    video: videoPad,
+    ppt: pptPad,
+    pdf: pdfPad,
+    notes: getStageNotesSnapshot(),
+  };
+
   return {
-    black: cur?.kind === 'black',
-    outKind: kind,
-    module: mod,
-    moduleLabel: MODULE_LABEL[mod] || mod,
-    programType: programActiveType() || '',
-    now: {
-      name: nowName,
-      step,
-      show: now?.show || MODULE_LABEL[mod] || '',
-      kind,
-      title,
-      detail,
-      playing: !!snap.playing || (kind === 'video' && cur?.autoplay !== false),
+    state: {
+      black: isOutputBlack(),
+      frozen,
+      outKind: kind,
+      module: mod,
+      moduleLabel: MODULE_LABEL[mod] || mod,
+      programType: programActiveType() || '',
+      now: {
+        name: nowName,
+        step,
+        show: now?.show || MODULE_LABEL[mod] || '',
+        kind,
+        title,
+        detail,
+        thumbKey: nowThumbKey,
+        playing: !!snap.playing || (kind === 'video' && cur?.autoplay !== false),
+      },
+      prev,
+      next,
+      media,
+      pad,
     },
-    prev,
-    next,
+    pendingFiles,
+    pendingData,
   };
 }
 
-function pushState() {
-  const state = buildState();
+let pushSeq = 0;
+async function pushState() {
+  if (!remoteRunning) return;
+  const seq = ++pushSeq;
+  const { state, pendingFiles, pendingData } = buildState();
   const encoded = JSON.stringify(state);
+  if (encoded === lastState && !pendingFiles.length && !pendingData.length) return;
+  // 必须先等 Rust 侧把新缩略图写进 /thumb 缓存，再把状态发给 Pad，彻底消除首帧 404 问号
+  if (pendingFiles.length || pendingData.length) {
+    const jobs = [];
+    if (pendingFiles.length) jobs.push(invoke('remote_register_thumb_files', { entries: pendingFiles }).catch(() => {}));
+    if (pendingData.length) jobs.push(invoke('remote_register_thumb_data', { entries: pendingData }).catch(() => {}));
+    await Promise.all(jobs);
+    if (!remoteRunning || seq !== pushSeq) return;
+  }
   if (encoded === lastState) return;
   lastState = encoded;
-  // 直接 emit 对象：Rust 侧 payload() 拿到的就是 JSON 对象文本，手机 parse 即得对象
   emit('sp-remote-state', state).catch(() => {});
 }
 
 function switchToModule(m) {
   if (!MODULE_LABEL[m]) return;
+  stageMod = m;
   document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: m }));
   toast(`已切换到${MODULE_LABEL[m]}`, 1800);
   lastState = '';
   pushState();
+}
+
+function toggleFreezeFromRemote() {
+  const next = !isOutputFrozen();
+  setOutputFrozen(next);
+  const btn = $('btn-freeze');
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.classList.toggle('primary', next);
+    btn.textContent = next ? '解冻' : '冻结';
+  }
+  toast(next ? '已冻结大屏输出' : '已解冻大屏输出', 1800);
 }
 
 /** 设置面板的远程块：启动 / 停止 / 地址与配对码展示 */
@@ -129,6 +412,7 @@ function initRemotePanel() {
   async function refresh() {
     const st = await invoke('remote_status').catch(() => null);
     const running = !!st?.running;
+    setRemotePolling(running);
     btnToggle.textContent = running ? '停止远程控制' : '启动远程控制';
     btnToggle.classList.toggle('danger', running);
     $('remote-info')?.classList.toggle('hidden', !running);
@@ -136,8 +420,13 @@ function initRemotePanel() {
     $('remote-addr').textContent = st.addr || '（启动中…）';
     $('remote-code').textContent = st.code || '';
     $('remote-qr').innerHTML = st.qrSvg || '';
-    $('remote-client')?.classList.toggle('hidden', !st.clientConnected);
-    if (!st.addr) setTimeout(refresh, 600); // 还没监听上：稍后再刷一次
+    const clientEl = $('remote-client');
+    if (clientEl) {
+      const cnt = Number(st.clientCount) || (st.clientConnected ? 1 : 0);
+      clientEl.classList.toggle('hidden', cnt <= 0);
+      clientEl.textContent = cnt > 1 ? `· 已连接 ${cnt} 台设备` : '· 设备已连接';
+    }
+    if (!st.addr) setTimeout(refresh, 600);
   }
 
   btnToggle.addEventListener('click', async () => {
@@ -150,7 +439,7 @@ function initRemotePanel() {
         toast('启动失败：' + (err?.message || err), 6000);
         return null;
       });
-      if (started) toast('远程控制已启动：手机连同一 Wi-Fi，扫码或输入地址，再输配对码', 6000);
+      if (started) toast('远程控制已启动：手机 / Pad 连同一 Wi-Fi，扫码或输入地址并输入配对码', 6000);
     }
     refresh();
   });
@@ -161,44 +450,106 @@ function initRemotePanel() {
 
 export function initRemote() {
   listen('remote:cmd', (e) => {
-    const name = e?.payload?.name;
-    const mod = currentModule();
+    const p = e?.payload || {};
+    const name = p.name;
+    const mod = remoteControlModule();
     switch (name) {
       case 'toggleBlack': toggleBlack(); break;
+      case 'toggleFreeze': toggleFreezeFromRemote(); break;
       case 'clearOutput': clearOutput(); break;
       case 'switchModule':
-        switchToModule(e?.payload?.module);
+        switchToModule(p.module);
         return;
       case 'prev':
         if (mod === 'audio') audioStep(-1);
         else if (mod === 'video') videoStep(-1);
+        else if (mod === 'lyrics') lyricsStep(-1);
+        else if (mod === 'ppt') pptNavigate(-1);
+        else if (mod === 'pdf') pdfNavigate(-1);
         else programStep(-1);
         break;
       case 'next':
         if (mod === 'audio') audioStep(1);
         else if (mod === 'video') videoStep(1);
+        else if (mod === 'lyrics') lyricsStep(1);
+        else if (mod === 'ppt') pptNavigate(1);
+        else if (mod === 'pdf') pdfNavigate(1);
         else programStep(1);
         break;
       case 'play':
         if (mod === 'audio') toggleAudio();
         else if (mod === 'video') toggleVideo();
+        else if (mod === 'lyrics') lyricsStep(1);
+        else if (mod === 'ppt') pptNavigate(1);
+        else if (mod === 'pdf') pdfNavigate(1);
         else programGo();
+        break;
+      case 'jumpProgram':
+        programActivateById(p.id, Number.isInteger(p.index) ? p.index : null);
+        break;
+      case 'jumpLyricLine':
+        lyricsJumpLine(p.index);
+        break;
+      case 'jumpLyricSection':
+        lyricsJumpSection(p.index);
+        break;
+      case 'jumpPage':
+        if (mod === 'ppt') pptJumpPage(p.index);
+        else if (mod === 'pdf') pdfJumpPage(p.index);
+        break;
+      case 'playMedia':
+        if (p.kind === 'video') playVideoByPath(p.path);
+        else playAudioByPath(p.path);
+        break;
+      case 'setVolume': {
+        const curKind = getCurrentOutput()?.kind;
+        if (curKind === 'video' || mod === 'video') setVideoVolume(p.value);
+        else setAudioVolume(p.value);
+        break;
+      }
+      case 'nudgeVolume': {
+        const curKind = getCurrentOutput()?.kind;
+        if (curKind === 'video' || mod === 'video') nudgeVideoVolume(p.delta);
+        else nudgeAudioVolume(p.delta);
+        break;
+      }
+      case 'seekMedia': {
+        const curKind = getCurrentOutput()?.kind;
+        if (curKind === 'video' || mod === 'video') seekVideo(p.value);
+        else seekAudio(p.value);
+        break;
+      }
+      case 'selectEvent':
+        programSelectEvent(p.id);
+        break;
+      case 'selectLyricSong':
+        lyricsSelectSong(p.id);
+        break;
+      case 'selectPptDoc':
+        pptSelectDoc(p.index);
+        break;
+      case 'selectPdfDoc':
+        pdfSelectDoc(p.index);
+        break;
+      case 'addStageNote':
+        if (addStageNoteFromRemote(p.text, p.color)) toast('Pad 已添加一条演出备忘', 2000);
         break;
       default: return;
     }
+    lastState = '';
     pushState();
   }).catch(() => {});
-  // 事件驱动：任何输出推送（换行/换页/换内容）与节目单/模块变化都立即回推手机
+
   listen('output:set', () => pushState()).catch(() => {});
   listen('sp:program-changed', () => pushState()).catch(() => {});
   document.addEventListener('sp:module-change', () => {
     lastState = '';
     pushState();
   });
-  // 兜底：音频进度走秒等不触发 output:set 的变化，500ms 一拍
-  setInterval(pushState, 500);
-  // 手机连上时立刻推当前状态
+
+  invoke('remote_status').then((st) => setRemotePolling(!!st?.running)).catch(() => {});
   listen('sp-remote-status', (e) => {
+    if (typeof e?.payload?.running === 'boolean') setRemotePolling(e.payload.running);
     if (e?.payload?.clientConnected) {
       lastState = '';
       pushState();

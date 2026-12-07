@@ -1,0 +1,117 @@
+// 自定义主题模态框：替代阻塞主线程且刺眼的原生 window.confirm / window.prompt
+// 异步 Promise，弹窗期间计时器、音频电平表与大屏时钟继续流畅走动；完全跟随 5 套主题配色。
+
+import { esc } from './util.js';
+
+let activeCloser = null;
+
+function openDialog({ title = '确认', message = '', mode = 'confirm', defaultValue = '', placeholder = '', okText = '确定', cancelText = '取消', danger = false }) {
+  // 若已有旧模态框未关闭，先取消旧的避免重叠
+  if (activeCloser) activeCloser(mode === 'prompt' ? null : false);
+
+  return new Promise((resolve) => {
+    const mask = document.createElement('div');
+    mask.className = 'sp-modal-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+
+    const linesHtml = esc(message).replace(/\n/g, '<br>');
+    const inputHtml = mode === 'prompt'
+      ? `<input type="text" class="sp-modal-input" id="sp-modal-input" value="${esc(defaultValue)}" placeholder="${esc(placeholder)}" />`
+      : '';
+
+    mask.innerHTML = `
+      <div class="sp-modal-card">
+        <div class="sp-modal-title">${esc(title)}</div>
+        ${message ? `<div class="sp-modal-msg">${linesHtml}</div>` : ''}
+        ${inputHtml}
+        <div class="sp-modal-actions">
+          <button type="button" class="btn" data-role="cancel">${esc(cancelText)}</button>
+          <button type="button" class="btn ${danger ? 'danger' : 'primary'}" data-role="ok">${esc(okText)}</button>
+        </div>
+      </div>`;
+
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      activeCloser = null;
+      document.removeEventListener('keydown', onKey, true);
+      mask.remove();
+      resolve(val);
+    };
+    activeCloser = finish;
+
+    const inputEl = mask.querySelector('#sp-modal-input');
+    const okBtn = mask.querySelector('[data-role="ok"]');
+    const cancelBtn = mask.querySelector('[data-role="cancel"]');
+
+    const submit = () => finish(mode === 'prompt' ? (inputEl?.value ?? '') : true);
+    const cancel = () => finish(mode === 'prompt' ? null : false);
+
+    okBtn?.addEventListener('click', submit);
+    cancelBtn?.addEventListener('click', cancel);
+    mask.addEventListener('click', (e) => {
+      if (e.target === mask) cancel();
+    });
+
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        cancel();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        submit();
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+
+    document.body.appendChild(mask);
+    requestAnimationFrame(() => {
+      if (inputEl) {
+        inputEl.focus();
+        inputEl.select();
+      } else {
+        okBtn?.focus();
+      }
+    });
+  });
+}
+
+/**
+ * 主题确认框（替代 window.confirm）
+ * @param {string} message
+ * @param {{ title?: string, okText?: string, cancelText?: string, danger?: boolean }} [opts]
+ * @returns {Promise<boolean>}
+ */
+export function uiConfirm(message, opts = {}) {
+  return openDialog({
+    title: opts.title || '请确认',
+    message,
+    mode: 'confirm',
+    okText: opts.okText || '确定',
+    cancelText: opts.cancelText || '取消',
+    danger: !!opts.danger,
+  });
+}
+
+/**
+ * 主题输入框（替代 window.prompt）
+ * @param {string} message
+ * @param {string} [defaultValue]
+ * @param {{ title?: string, placeholder?: string, okText?: string, cancelText?: string }} [opts]
+ * @returns {Promise<string | null>}
+ */
+export function uiPrompt(message, defaultValue = '', opts = {}) {
+  return openDialog({
+    title: opts.title || '请输入',
+    message,
+    mode: 'prompt',
+    defaultValue,
+    placeholder: opts.placeholder || '',
+    okText: opts.okText || '确定',
+    cancelText: opts.cancelText || '取消',
+  });
+}

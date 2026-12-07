@@ -39,11 +39,46 @@ pub fn ocr_status() -> OcrStatus {
   }
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrWordBox {
+  pub text: String,
+  pub x: f64,
+  pub y: f64,
+  pub w: f64,
+  pub h: f64,
+}
+
+/// 供歌谱模块同步调用：按行 OCR（不走 IPC）
+#[cfg(windows)]
+pub fn ocr_lines_for_score(bytes: &[u8]) -> Result<Vec<String>, String> {
+  win_ocr_line_list(bytes)
+}
+
+#[cfg(not(windows))]
+pub fn ocr_lines_for_score(_bytes: &[u8]) -> Result<Vec<String>, String> {
+  Err("当前平台暂不支持本地 OCR".into())
+}
+
+/// 带坐标的字框（用来把简谱数字行和歌词行按位置拆开）
+#[cfg(windows)]
+pub fn ocr_words_for_score(bytes: &[u8]) -> Result<Vec<OcrWordBox>, String> {
+  win_ocr_word_list(bytes)
+}
+
+#[cfg(not(windows))]
+pub fn ocr_words_for_score(_bytes: &[u8]) -> Result<Vec<OcrWordBox>, String> {
+  Err("当前平台暂不支持本地 OCR".into())
+}
+
 /// 对 PNG/JPEG 字节做 OCR，返回按行拼接的文本。
 #[tauri::command]
 pub async fn ocr_image(_app: AppHandle, bytes: Vec<u8>) -> Result<String, String> {
   if bytes.is_empty() {
     return Err("空图片".into());
+  }
+  if bytes.len() > 25 * 1024 * 1024 {
+    return Err("图片超过 25MB 限制".into());
   }
   #[cfg(windows)]
   {
@@ -124,10 +159,43 @@ fn make_engine() -> Result<windows::Media::Ocr::OcrEngine, String> {
 
 #[cfg(windows)]
 fn win_ocr_bytes(bytes: &[u8]) -> Result<String, String> {
+  let lines = win_ocr_line_list(bytes)?;
+  Ok(lines.join("\n").trim().to_string())
+}
+
+/// 按 OCR 行返回（歌谱清洗要用：简谱行 / 歌词行分开处理）
+#[tauri::command]
+pub async fn ocr_image_lines(_app: AppHandle, bytes: Vec<u8>) -> Result<Vec<String>, String> {
+  if bytes.is_empty() {
+    return Err("空图片".into());
+  }
+  if bytes.len() > 25 * 1024 * 1024 {
+    return Err("图片超过 25MB 限制".into());
+  }
+  #[cfg(windows)]
+  {
+    tauri::async_runtime::spawn_blocking(move || win_ocr_line_list(&bytes))
+      .await
+      .map_err(|e| e.to_string())?
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = _app;
+    Err("当前平台暂不支持本地 OCR；请使用带可选文字的 PDF".into())
+  }
+}
+
+#[cfg(windows)]
+fn win_ocr_line_list(bytes: &[u8]) -> Result<Vec<String>, String> {
+  let bitmap = win_decode_bitmap(bytes)?;
+  win_ocr_lines_from_bitmap(&bitmap)
+}
+
+#[cfg(windows)]
+fn win_decode_bitmap(bytes: &[u8]) -> Result<windows::Graphics::Imaging::SoftwareBitmap, String> {
   use windows::Graphics::Imaging::BitmapDecoder;
   use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
-  // 图片走内存流：省掉每页写盘 + 删临时文件
   let stream = InMemoryRandomAccessStream::new()
     .map_err(|e| format!("创建内存流失败：{e}"))?;
   let writer = DataWriter::CreateDataWriter(&stream)
@@ -150,20 +218,126 @@ fn win_ocr_bytes(bytes: &[u8]) -> Result<String, String> {
     .map_err(|e| format!("创建解码器：{e}"))?
     .join()
     .map_err(|e| format!("解码失败：{e}"))?;
-  let bitmap = decoder
+  decoder
     .GetSoftwareBitmapAsync()
     .map_err(|e| format!("GetSoftwareBitmap：{e}"))?
     .join()
-    .map_err(|e| format!("读取位图失败：{e}"))?;
+    .map_err(|e| format!("读取位图失败：{e}"))
+}
+
+#[cfg(windows)]
+fn win_ocr_lines_from_bitmap(
+  bitmap: &windows::Graphics::Imaging::SoftwareBitmap,
+) -> Result<Vec<String>, String> {
   let engine = make_engine()?;
   let ocr = engine
-    .RecognizeAsync(&bitmap)
+    .RecognizeAsync(bitmap)
     .map_err(|e| format!("RecognizeAsync：{e}"))?
     .join()
     .map_err(|e| format!("识别失败：{e}"))?;
-  let text = ocr
-    .Text()
-    .map_err(|e| format!("读取结果失败：{e}"))?
-    .to_string();
-  Ok(text.trim().to_string())
+  let lines = ocr.Lines().map_err(|e| format!("读取行失败：{e}"))?;
+  let mut out = Vec::new();
+  let n = lines.Size().map_err(|e| format!("行数：{e}"))?;
+  for i in 0..n {
+    let line = lines.GetAt(i).map_err(|e| format!("取行 {i}：{e}"))?;
+    let text = line
+      .Text()
+      .map_err(|e| format!("行文字：{e}"))?
+      .to_string();
+    let t = text.trim().to_string();
+    if !t.is_empty() {
+      out.push(t);
+    }
+  }
+  if out.is_empty() {
+    let text = ocr
+      .Text()
+      .map_err(|e| format!("读取结果失败：{e}"))?
+      .to_string();
+    for row in text.lines() {
+      let t = row.trim();
+      if !t.is_empty() {
+        out.push(t.to_string());
+      }
+    }
+  }
+  Ok(out)
+}
+
+#[cfg(windows)]
+fn win_ocr_word_list(bytes: &[u8]) -> Result<Vec<OcrWordBox>, String> {
+  let bitmap = win_decode_bitmap(bytes)?;
+  win_ocr_words_from_bitmap(&bitmap)
+}
+
+#[cfg(windows)]
+fn win_ocr_words_from_bitmap(
+  bitmap: &windows::Graphics::Imaging::SoftwareBitmap,
+) -> Result<Vec<OcrWordBox>, String> {
+  let engine = make_engine()?;
+  let ocr = engine
+    .RecognizeAsync(bitmap)
+    .map_err(|e| format!("RecognizeAsync：{e}"))?
+    .join()
+    .map_err(|e| format!("识别失败：{e}"))?;
+  let lines = ocr.Lines().map_err(|e| format!("读取行失败：{e}"))?;
+  let mut out = Vec::new();
+  let n = lines.Size().map_err(|e| format!("行数：{e}"))?;
+  for i in 0..n {
+    let line = lines.GetAt(i).map_err(|e| format!("取行 {i}：{e}"))?;
+    let words = match line.Words() {
+      Ok(w) => w,
+      Err(_) => {
+        // 无 Words 时退回整行，坐标用 0
+        let text = line.Text().map_err(|e| format!("行文字：{e}"))?.to_string();
+        let t = text.trim().to_string();
+        if !t.is_empty() {
+          out.push(OcrWordBox {
+            text: t,
+            x: 0.0,
+            y: i as f64 * 20.0,
+            w: 100.0,
+            h: 18.0,
+          });
+        }
+        continue;
+      }
+    };
+    let wn = words.Size().map_err(|e| format!("字数：{e}"))?;
+    for j in 0..wn {
+      let word = words.GetAt(j).map_err(|e| format!("取字 {j}：{e}"))?;
+      let text = word.Text().map_err(|e| format!("字文字：{e}"))?.to_string();
+      let t = text.trim().to_string();
+      if t.is_empty() {
+        continue;
+      }
+      let rect = word.BoundingRect().map_err(|e| format!("字框：{e}"))?;
+      out.push(OcrWordBox {
+        text: t,
+        x: rect.X as f64,
+        y: rect.Y as f64,
+        w: rect.Width as f64,
+        h: rect.Height as f64,
+      });
+    }
+  }
+  if out.is_empty() {
+    let text = ocr
+      .Text()
+      .map_err(|e| format!("读取结果失败：{e}"))?
+      .to_string();
+    for (i, row) in text.lines().enumerate() {
+      let t = row.trim();
+      if !t.is_empty() {
+        out.push(OcrWordBox {
+          text: t.to_string(),
+          x: 0.0,
+          y: i as f64 * 20.0,
+          w: 100.0,
+          h: 18.0,
+        });
+      }
+    }
+  }
+  Ok(out)
 }

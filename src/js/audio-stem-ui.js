@@ -1,6 +1,6 @@
 // AI 伴奏分离进度：浮层面板 + 折叠后的角标
 
-import { listen } from './util.js';
+import { invoke, listen, toast } from './util.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -63,6 +63,20 @@ export function showStemProgressPanel(p = {}) {
   const fill = $('stem-progress-fill');
   const pctEl = $('stem-progress-pct');
   const detail = $('stem-progress-detail');
+  const cancelBtn = $('stem-progress-cancel');
+  if (cancelBtn) {
+    const finished = p.phase === 'done' || p.phase === 'error';
+    cancelBtn.classList.toggle('hidden', finished);
+    if (!finished && !cancelBtn.dataset.cancelling) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = '取消';
+    }
+    if (finished) {
+      delete cancelBtn.dataset.cancelling;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = '取消';
+    }
+  }
   if (phaseEl) {
     phaseEl.textContent =
       p.phase === 'download' ? '模型下载' :
@@ -103,6 +117,25 @@ export function hideStemProgressPanel(delayMs = 0, { collapse = false } = {}) {
 
 /** 绑定面板按钮与后端进度事件（initAudio 调用一次） */
 export function initStemProgressUi() {
+  $('stem-progress-cancel')?.addEventListener('click', async () => {
+    const btn = $('stem-progress-cancel');
+    if (btn) {
+      btn.dataset.cancelling = '1';
+      btn.disabled = true;
+      btn.textContent = '取消中…';
+    }
+    try {
+      await invoke('stem_cancel');
+      toast('已发送取消请求，当前阶段完成后停止');
+    } catch (err) {
+      if (btn) {
+        delete btn.dataset.cancelling;
+        btn.disabled = false;
+        btn.textContent = '取消';
+      }
+      toast('取消失败：' + (err?.message || err));
+    }
+  });
   $('stem-progress-hide')?.addEventListener('click', () => {
     hideStemProgressPanel(0, { collapse: true });
   });

@@ -5,6 +5,8 @@ import { mountSlidePreview } from './ppt.js';
 import { mountPdfPreview } from './pdf.js';
 import { mountBlankPreview } from './blank-page.js';
 import { mountBiblePreview } from './bible-page.js';
+import { mountLyricsPreview } from './lyrics-show-render.js';
+import { mediaPageKey, overrideStamp, applyOverlayToContainer } from './page-overrides.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -34,9 +36,30 @@ function thumbCacheKey(item) {
   }
   if (item.type === 'bible') {
     return [
-      'bible', item.id, item.ref, (item.body || '').slice(0, 48), item.accent,
+      'bible', item.id, item.ref, (item.body || '').slice(0, 48),
+      item.theme || '', item.accent || '',
       item.pageIndex, item.pageTotal,
     ].join('|');
+  }
+  if (item.type === 'lyrics') {
+    const bg = item.bg || {};
+    return [
+      'lyrics', item.id, item.songId || '', item.name || '',
+      (item.text || '').slice(0, 80), (item.text || '').length,
+      bg.mode || '', bg.color || '', bg.image || '', bg.video || '', bg.dim ?? '',
+    ].join('|');
+  }
+  if (item.type === 'audio') {
+    return [
+      'audio', item.id, item.path || '', item.name || '',
+      (item.note || '').slice(0, 40),
+      item.startAt ?? '', item.fadeIn ?? '', item.fadeOut ?? '',
+      item.loop || '', item.vocalCancel ? 1 : 0, item.volume ?? '',
+    ].join('|');
+  }
+  if (item.type === 'ppt' || item.type === 'pdf') {
+    const stamp = overrideStamp(mediaPageKey(item.path, item.page ?? 0));
+    return `${item.type}|${item.path}|${item.page ?? 0}|ov:${stamp}`;
   }
   return `${item.type}|${item.path}|${item.page ?? 0}`;
 }
@@ -186,7 +209,89 @@ async function captureImageThumb(path) {
 /** 该格子已画好当前版本的缩略图（复用行无需重画） */
 function thumbReady(el, item) {
   return el.dataset.thumbKey === thumbCacheKey(item)
-    && !!el.querySelector('.pg-thumb-img, .slide-canvas, .pg-blank-thumb, .pg-bible-thumb, .pg-thumb-audio');
+    && !!el.querySelector('.pg-thumb-img, .slide-canvas, .pg-blank-thumb, .pg-bible-thumb, .pg-lyrics-thumb, .pg-audio-thumb, .pg-thumb-audio');
+}
+
+function fmtAudioHms(sec) {
+  const t = Math.max(0, Math.floor(+sec || 0));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const s = t % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function audioCueBadge(item) {
+  const bits = [];
+  const startAt = Math.max(0, Number(item?.startAt) || 0);
+  const fadeIn = Math.max(0, Number(item?.fadeIn) || 0);
+  const fadeOut = Math.max(0, Number(item?.fadeOut) || 0);
+  if (startAt > 0) {
+    const m = Math.floor(startAt / 60);
+    const s = Math.floor(startAt % 60);
+    bits.push(`${m}:${String(s).padStart(2, '0')}起`);
+  }
+  if (fadeIn > 0) bits.push(`渐起${fadeIn}s`);
+  if (fadeOut > 0) bits.push(`渐弱${fadeOut}s`);
+  if (item?.volume != null && Number.isFinite(+item.volume)) {
+    bits.push(`音量${Math.round(+item.volume * 100)}%`);
+  }
+  return bits.join(' · ');
+}
+
+/** 与音乐模块卡片同款：蓝底 + 歌名 + 时长 / 备注 / 起播信息 */
+function mountAudioPreview(el, item) {
+  if (!el || !item) return false;
+  const keep = [...el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
+  const title = String(item.name || '').trim()
+    || String(item.path || '').split(/[/\\]/).pop()?.replace(/\.[^.]+$/, '')
+    || '音频';
+  const note = String(item.note || '').trim();
+  const cue = audioCueBadge(item);
+  const vocal = !!item.vocalCancel;
+  const loop = item.loop === 'one' || item.loop === true ? 'one'
+    : item.loop === 'stop' ? 'stop' : '';
+  const vol = item.volume != null && Number.isFinite(+item.volume)
+    ? `🔊 ${Math.round(+item.volume * 100)}%`
+    : '🔊 默认';
+
+  el.innerHTML = '';
+  const stage = document.createElement('div');
+  stage.className = `pg-audio-thumb${loop === 'one' ? ' loop-one' : ''}${loop === 'stop' ? ' loop-stop' : ''}${vocal ? ' vocal-on' : ''}`;
+  stage.innerHTML = `
+    <div class="pg-audio-thumb-body">
+      <span class="pg-audio-thumb-vol">${esc(vol)}</span>
+      <div class="pg-audio-thumb-name">${esc(title)}</div>
+      ${note ? `<div class="pg-audio-thumb-note">${esc(note)}</div>` : ''}
+      ${cue ? `<div class="pg-audio-thumb-cue">${esc(cue)}</div>` : ''}
+      ${vocal ? '<div class="pg-audio-thumb-badge">仅伴奏</div>' : ''}
+      ${loop === 'stop' ? '<div class="pg-audio-thumb-badge is-stop">播完即停</div>' : ''}
+      ${loop === 'one' ? '<div class="pg-audio-thumb-badge is-loop">单曲循环</div>' : ''}
+    </div>
+    <div class="pg-audio-thumb-foot">
+      <span class="pg-audio-thumb-dur mono" data-audio-dur>--</span>
+    </div>`;
+  el.appendChild(stage);
+  for (const node of keep) el.appendChild(node);
+
+  // 异步补时长（与音乐模块一致）
+  if (item.path) {
+    const durEl = stage.querySelector('[data-audio-dur]');
+    const a = new Audio();
+    a.preload = 'metadata';
+    a.src = convertFileSrc(item.path);
+    const done = () => {
+      try {
+        const d = a.duration;
+        if (durEl && Number.isFinite(d) && d > 0) durEl.textContent = fmtAudioHms(d);
+      } catch { /* ignore */ }
+      try { a.removeAttribute('src'); a.load(); } catch { /* ignore */ }
+    };
+    a.addEventListener('loadedmetadata', done, { once: true });
+    a.addEventListener('error', () => {
+      try { a.removeAttribute('src'); a.load(); } catch { /* ignore */ }
+    }, { once: true });
+  }
+  return true;
 }
 
 async function mountItemThumb(el, item, token = thumbToken) {
@@ -250,6 +355,22 @@ async function mountItemThumb(el, item, token = thumbToken) {
     el.dataset.thumbKey = key;
     return;
   }
+  if (item.type === 'lyrics') {
+    const cached = thumbCache.get(key);
+    if (cached?.nodeType === 1) {
+      preserveThumbChrome(el, () => {
+        el.innerHTML = '';
+        el.appendChild(cached.cloneNode(true));
+      });
+      el.dataset.thumbKey = key;
+      return;
+    }
+    mountLyricsPreview(el, item);
+    const stage = el.querySelector('.pg-lyrics-thumb');
+    if (stage) rememberThumb(key, stage.cloneNode(true));
+    el.dataset.thumbKey = key;
+    return;
+  }
   // PPT：缓存克隆的 slide-canvas，避免每次重解析/重渲
   if (item.type === 'ppt') {
     const cached = thumbCache.get(key);
@@ -296,7 +417,19 @@ async function mountItemThumb(el, item, token = thumbToken) {
     }
     if (token !== thumbToken || viewMode() !== 'grid') return;
     if (url) {
-      putThumbImage(el, url, item.name || '');
+      const keep = captureThumbChrome(el);
+      el.innerHTML = '';
+      const wrap = document.createElement('div');
+      wrap.className = 'pg-page-stage';
+      const img = document.createElement('img');
+      img.className = 'pg-thumb-img';
+      img.src = url;
+      img.draggable = false;
+      img.alt = item.name || '';
+      wrap.appendChild(img);
+      el.appendChild(wrap);
+      applyOverlayToContainer(wrap, item.path, item.page ?? 0);
+      applyThumbChrome(el, keep);
       el.dataset.thumbKey = key;
       return;
     }
@@ -307,7 +440,38 @@ async function mountItemThumb(el, item, token = thumbToken) {
     el.dataset.thumbKey = key;
     return;
   }
-  // audio / fallback
+  if (item.type === 'audio') {
+    const cached = thumbCache.get(key);
+    if (cached?.nodeType === 1) {
+      preserveThumbChrome(el, () => {
+        el.innerHTML = '';
+        el.appendChild(cached.cloneNode(true));
+      });
+      el.dataset.thumbKey = key;
+      // 克隆后时长可能还是 --，再探一次
+      const durEl = el.querySelector('[data-audio-dur]');
+      if (durEl && (!durEl.textContent || durEl.textContent === '--') && item.path) {
+        const a = new Audio();
+        a.preload = 'metadata';
+        a.src = convertFileSrc(item.path);
+        a.addEventListener('loadedmetadata', () => {
+          try {
+            if (Number.isFinite(a.duration) && a.duration > 0) durEl.textContent = fmtAudioHms(a.duration);
+          } catch { /* ignore */ }
+          try { a.removeAttribute('src'); a.load(); } catch { /* ignore */ }
+        }, { once: true });
+      }
+      return;
+    }
+    mountAudioPreview(el, item);
+    const stage = el.querySelector('.pg-audio-thumb');
+    // 不缓存带 live Audio 的节点；只缓存结构，时长下次再探
+    if (stage) rememberThumb(key, stage.cloneNode(true));
+    el.dataset.thumbKey = key;
+    return;
+  }
+
+  // fallback
   const meta = TYPE_META[item.type] || { icon: '♪', label: '音乐', color: '#3dd55f' };
   preserveThumbChrome(el, () => {
     el.innerHTML = `<div class="pg-thumb-audio" style="--c:${meta.color}"><span>${meta.icon}</span><em>${esc(meta.label)}</em></div>`;

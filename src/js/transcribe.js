@@ -6,6 +6,11 @@ import { esc, lsGet, lsSet, toast, invoke, listen, pickFiles, convertFileSrc, fi
 import { renderMarkdown } from './markdown.js';
 import { extractPdfText, cancelPdfExtract } from './pdf-text.js';
 import { BUILTIN_PRESETS as PRESETS, BUILTIN_LABELS } from './prompt-templates.js';
+import { uiConfirm, uiPrompt } from './ui-dialog.js';
+import { createAiFeedback } from './transcribe-feedback.js';
+import {
+  loadAiSettings, getAiState, setAiProvider, onAiSettingsChange, openAiSettingsTab,
+} from './ai-settings.js';
 
 const KEY = 'sp.transcribe.records';      // 旧版整包数组：只用于一次性迁移
 const KEY_INDEX = 'sp.transcribe.index';  // 新版：小索引（不含正文/总结/校对状态）
@@ -14,7 +19,10 @@ const LS_LANG = 'sp.transcribe.lang';
 const LS_PRESET = 'sp.transcribe.preset';
 const LS_PROMPT = 'sp.transcribe.prompt';
 const LS_PROMPT_LIBRARY = 'sp.transcribe.promptLibrary';
-const AUDIO_PICK_EXT = ['m4a', 'mp3', 'wav', 'flac', 'aac', 'ogg', 'm4b', 'mp4', 'mka', 'webm'];
+const AUDIO_PICK_EXT = [
+  'm4a', 'mp3', 'wav', 'flac', 'aac', 'ogg', 'opus', 'm4b', 'aiff', 'aif', 'caf',
+  'mp2', 'mp4', 'mka', 'webm', 'wma', 'amr',
+];
 const PDF_PICK_EXT = ['pdf'];
 const DOC_PICK_EXT = ['txt', 'text', 'md', 'markdown', 'epub', 'mobi', 'prc', 'azw'];
 const $ = (id) => document.getElementById(id);
@@ -331,13 +339,26 @@ async function persist() {
 function schedulePersist() {
   clearTimeout(saveTimer);
   // 校对进行中每查完一块都会触发：降到 3s 一档（正文 stringify 不便宜）；
-  // 关窗 / 切后台有 flush 兜底，不丢数据
+  // 关窗 / 切后台有 flushTranscribe 兜底，不丢数据
   saveTimer = setTimeout(() => {
+    saveTimer = 0;
     const r = cur();
     if (r) readEditorInto(r);
     persist();
     paintList();
   }, isProofing() ? 3000 : 600);
+}
+
+/** 立刻将当前转写与校对草稿落盘（主窗退出及切后台时调用，等待正文文件写入完成） */
+export async function flushTranscribe() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+  if (!recordsLoaded) return;
+  const r = cur();
+  if (r) readEditorInto(r);
+  await persist();
 }
 
 let recordsLoaded = false;
@@ -375,55 +396,8 @@ function setProgress(pct, text, state = '', wait = false) {
   t.textContent = text || '';
 }
 
-// ───────── AI 流式反馈：阶段 + 用时 + 已生成字数 + 等待动画（不再是只会转圈的横条）─────────
-const fb = { timer: 0, active: false, t0: 0, waitSince: 0, stage: '', step: '', pct: 0, chars: 0, expected: 0, waiting: true };
-
-function fbRender() {
-  if (!fb.active) return;
-  const now = Date.now();
-  const parts = [fb.stage];
-  if (fb.step) parts.push(fb.step);
-  if (fb.chars) parts.push(`已生成 ${fb.chars.toLocaleString()} 字`);
-  parts.push(`用时 ${fmtTs((now - fb.t0) / 1000)}`);
-  if (fb.waiting && now - fb.waitSince >= 8000) parts.push('模型还在处理，可随时停止');
-  setProgress(fb.waiting ? Math.max(fb.pct, 6) : fb.pct, parts.join(' · '), '', fb.waiting);
-}
-
-function fbBegin(stage, expected = 0) {
-  clearInterval(fb.timer);
-  const now = Date.now();
-  Object.assign(fb, { active: true, t0: now, waitSince: now, stage, step: '', pct: 2, chars: 0, expected, waiting: true });
-  fb.timer = setInterval(fbRender, 500);
-  fbRender();
-}
-
-function fbSet(patch) {
-  if (!fb.active) return;
-  if (patch.waiting && !fb.waiting) fb.waitSince = Date.now();
-  Object.assign(fb, patch);
-  fbRender();
-}
-
-/** 收到一段增量：按“预计输出字数”估算进度，越接近越慢，不会卡在固定百分比 */
-function fbDelta(n) {
-  fbChars(fb.chars + n);
-}
-
-function fbChars(total) {
-  if (!fb.active) return;
-  fb.chars = total;
-  fb.waiting = false;
-  if (fb.expected > 0) fb.pct = Math.max(fb.pct, Math.min(95, 8 + 87 * (1 - Math.exp((-1.6 * fb.chars) / fb.expected))));
-  fbRender();
-}
-
-function fbEnd(state, text, pct) {
-  if (!fb.active) return;
-  clearInterval(fb.timer);
-  fb.active = false;
-  const used = fmtTs((Date.now() - fb.t0) / 1000);
-  setProgress(pct ?? (state === 'done' ? 100 : 0), `${text} · 用时 ${used}`, state, false);
-}
+// ───────── AI 流式反馈（已拆分至 transcribe-feedback.js）─────────
+const { fbBegin, fbSet, fbDelta, fbChars, fbEnd } = createAiFeedback({ fmtTs, setProgress });
 
 function stopAi() {
   proofCancel = true;
@@ -1240,11 +1214,11 @@ function selectRecord(id) {
   paintEditor();
 }
 
-function deleteCurrent() {
+async function deleteCurrent() {
   const r = cur();
   if (!r) return toast('没有可删的记录');
   if (running || summarizing) return toast('正在处理中，请先取消');
-  if (!window.confirm(`删除「${r.title || '这条记录'}」？（不会删除原音频文件）`)) return;
+  if (!(await uiConfirm(`删除「${r.title || '这条记录'}」？（不会删除原音频文件）`, { title: '删除转写记录', okText: '删除', danger: true }))) return;
   records = records.filter((x) => x.id !== r.id);
   curId = records[0]?.id || null;
   localStorage.removeItem(recKey(r.id)); // 索引已不含它，别留下孤儿键占配额
@@ -1593,157 +1567,54 @@ function onTranscribeEvent(p) {
 
 // ───────────────────────── DeepSeek 总结 ─────────────────────────
 
-// 服务商设置（Key 只在 Rust 侧读写，前端只拿到是否已保存 + 末尾几位）
-// 「总结服务」下拉框同时决定：总结用哪家、设置区编辑哪家的 Key / 模型
+// AI 服务：Key/模型在「设置 → AI」统一配置；这里只切换本次总结用的服务商
 let aiState = null;
-const VENDOR_MODELS = {
-  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
-  qwen: ['qwen3.8-flash', 'qwen3.8-max', 'qwen3.7-plus'],
-  chatgpt: ['gpt-6-luna', 'GPT-6-Luna', 'GPT-5.6-Terra'],
-};
 
 function curVendor() {
   return $('tr-provider')?.value || aiState?.provider || 'deepseek';
 }
 
 function paintAiLabels() {
+  aiState = getAiState() || aiState;
   if (!aiState) return;
-  const sum = aiState[aiState.provider];
+  const p = aiState.provider || 'deepseek';
+  const sum = aiState[p];
   const loc = aiState.local;
-  $('tr-sum').title = loc && loc.mode !== 'off'
-    ? `长文先本地「${loc.model}」蒸馏，再用 ${sum.label} 出终稿（短文仍直接云端）`
-    : `把左侧文字发给 ${sum.label} 总结（仅发送文字，不发送音频）`;
+  if ($('tr-sum') && sum) {
+    $('tr-sum').title = loc && loc.mode !== 'off'
+      ? `长文先本地「${loc.model}」蒸馏，再用 ${sum.label} 出终稿（短文仍直接云端）`
+      : `把左侧文字发给 ${sum.label} 总结（仅发送文字，不发送音频）`;
+  }
   const el = $('tr-key-state');
-  if (el) {
+  if (el && sum) {
     const localBit = loc && loc.mode !== 'off' ? ` · 本地${loc.modeLabel || loc.mode}` : '';
     el.textContent = `${sum.label}：${sum.hasKey ? '已保存 ' + sum.keyHint : '未设置 Key'}${localBit}`;
     el.classList.toggle('is-ok', !!sum.hasKey);
   }
-  $('tr-provider').value = aiState.provider;
-  paintLocalFields();
-  $('tr-hint').textContent =
-    '转写始终在本机离线完成；长文可先本地蒸馏再云端终稿。Key 只写入本机配置文件，不进入导出文件。';
-}
-
-function paintLocalFields() {
-  const loc = aiState?.local;
-  if (!loc) return;
-  if ($('tr-local-mode')) $('tr-local-mode').value = loc.mode || 'off';
-  if ($('tr-local-url')) $('tr-local-url').value = loc.baseUrl || loc.defaultUrl || '';
-  if ($('tr-local-model')) $('tr-local-model').value = loc.model || loc.defaultModel || '';
-  const on = (loc.mode || 'off') !== 'off';
-  $('tr-local-cfg')?.classList.toggle('is-dim', !on);
-  if ($('tr-local-hint')) {
-    $('tr-local-hint').textContent = on
-      ? `已启用：分段用本地「${loc.model}」，终稿用云端。原文分段不出本机整本上传；本地失败会自动回退云端。`
-      : '可选：安装 Ollama 后执行 ollama pull qwen2.5:3b。长文分段在本地完成，只有终稿笔记发给云端。';
+  if ($('tr-provider')) $('tr-provider').value = p;
+  if ($('tr-hint')) {
+    $('tr-hint').textContent =
+      'API Key / 模型请到「设置 → AI」配置（DeepSeek / 千问 / ChatGPT）。转写始终本机离线；总结只发文字。';
   }
 }
 
-async function saveLocalSettings() {
-  const mode = $('tr-local-mode')?.value || 'off';
-  const baseUrl = $('tr-local-url')?.value?.trim() || '';
-  const model = $('tr-local-model')?.value?.trim() || '';
-  try {
-    aiState = await invoke('ai_settings_set', {
-      input: {
-        localPreprocess: mode,
-        localBaseUrl: baseUrl || null,
-        localModel: model || null,
-      },
-    });
-    paintAiLabels();
-    toast(mode === 'off' ? '已关闭本地预处理' : `已保存：${aiState.local?.modeLabel || mode}`);
-  } catch (err) {
-    toast('保存本地设置失败：' + (err?.message || err));
-  }
-}
-
-async function probeLocal() {
-  // 先把界面上的地址/模型写入，再探测
-  await saveLocalSettings();
-  try {
-    const r = await invoke('ai_local_probe');
-    const list = Array.isArray(r?.models) ? r.models : [];
-    if (list.length) {
-      $('tr-local-model-list').innerHTML = list
-        .slice(0, 40)
-        .map((m) => `<option value="${esc(m)}"></option>`)
-        .join('');
-    }
-    const ready = r?.modelReady !== false;
-    toast(
-      ready
-        ? `本地可用：${r.baseUrl} · 模型 ${r.model}${list.length ? `（已发现 ${list.length} 个）` : ''}`
-        : `已连上 ${r.baseUrl}，但未看到模型「${r.model}」。可 ollama pull ${r.model}`,
-      7000,
-    );
-  } catch (err) {
-    toast('本地检测失败：' + (err?.message || err), 8000);
-  }
-}
-
-// 切换服务商时才刷新 Key 输入框占位、模型名、模型建议
 function paintVendorFields() {
-  if (!aiState) return;
-  const v = curVendor();
-  const vs = aiState[v];
-  if (!vs) return;
-  $('tr-key').placeholder = `${vs.label} API Key（只保存在本机）`;
-  $('tr-model').placeholder = `模型，默认 ${vs.defaultModel}`;
-  $('tr-model').value = vs.model || vs.defaultModel;
-  $('tr-model-list').innerHTML = (VENDOR_MODELS[v] || []).map((m) => `<option value="${m}"></option>`).join('');
+  /* Key/模型已迁到系统设置 */
 }
 
 async function loadKeyState() {
-  try {
-    aiState = await invoke('ai_settings_get');
-  } catch {
-    return;
-  }
+  aiState = await loadAiSettings();
   paintAiLabels();
 }
 
 async function onProviderChange() {
-  const p = $('tr-provider').value;
+  const p = $('tr-provider')?.value || 'deepseek';
   try {
-    aiState = await invoke('ai_settings_set', { input: { provider: p } });
+    aiState = await setAiProvider(p);
   } catch (err) {
     toast('保存失败：' + (err?.message || err));
   }
   paintAiLabels();
-  paintVendorFields();
-}
-
-async function saveKey() {
-  const v = curVendor();
-  const key = $('tr-key').value.trim();
-  const model = $('tr-model').value.trim();
-  try {
-    aiState = await invoke('ai_settings_set', {
-      input: { vendor: v, apiKey: key || null, model: model || null },
-    });
-    $('tr-key').value = '';
-    paintAiLabels();
-    paintVendorFields();
-    toast(key ? `${aiState[v].label} API Key 已保存到本机` : '设置已保存');
-  } catch (err) {
-    toast('保存失败：' + (err?.message || err));
-  }
-}
-
-async function clearKey() {
-  const v = curVendor();
-  const vs = aiState?.[v];
-  if (!vs?.hasKey) return toast('当前服务没有已保存的 Key');
-  if (!window.confirm(`从本机删除已保存的 ${vs.label} API Key？`)) return;
-  try {
-    aiState = await invoke('ai_settings_set', { input: { vendor: v, clearKey: true } });
-    paintAiLabels();
-    toast('已清除 Key');
-  } catch (err) {
-    toast('清除失败：' + (err?.message || err));
-  }
 }
 
 // ───────────── 总结标签（A / B / C）─────────────
@@ -1785,13 +1656,13 @@ function selectSum(i) {
   paintButtons();
 }
 
-function deleteSum(i) {
+async function deleteSum(i) {
   if (running || summarizing) return;
   const r = cur();
   const s = r?.sums[i];
   if (!s) return;
   readEditorInto(r);
-  if (s.text.trim() && !window.confirm(`删除总结 ${sumName(s, i)}？`)) return;
+  if (s.text.trim() && !(await uiConfirm(`删除总结 ${sumName(s, i)}？`, { title: '删除总结', okText: '删除', danger: true }))) return;
   r.sums.splice(i, 1);
   r.active = Math.min(r.active > i ? r.active - 1 : r.active, Math.max(0, r.sums.length - 1));
   persist();
@@ -1868,16 +1739,16 @@ function buildSrt(text, durationSec) {
 
 async function ensureKey(vendor) {
   await loadKeyState();
+  aiState = getAiState() || aiState;
   const st = aiState?.[vendor];
   if (st?.hasKey) return true;
   const label = st?.label || VENDOR_LABEL[vendor] || 'AI';
   if ($('tr-provider')) {
     $('tr-provider').value = vendor;
-    onProviderChange();
+    try { await onProviderChange(); } catch { /* ignore */ }
   }
-  $('tr-settings').open = true;
-  $('tr-key').focus();
-  toast(`请先填写并保存 ${label} API Key`);
+  openAiSettingsTab();
+  toast(`请先在「设置 → AI」填写并保存 ${label} API Key`);
   return false;
 }
 
@@ -1898,13 +1769,14 @@ async function summarize(addVendor = '') {
     const approxParts = Math.max(2, Math.ceil(text.length / 14000));
     const loc = aiState?.local;
     const localOn = loc && loc.mode && loc.mode !== 'off';
-    const okLong = window.confirm(
+    const okLong = await uiConfirm(
       `文稿约 ${Math.round(text.length / 1000)} 千字，将分约 ${approxParts} 段提炼（带前文关联），`
       + (text.length > 80000 ? '必要时再组内合并，' : '')
       + (localOn
         ? `分段走本地「${loc.model}」，终稿走 ${label}（原文不整本上传云端）。`
         : `全程调用 ${label}，费用较高；可在设置里改「长文预处理」用本地蒸馏。`)
       + `\n\n长书建议模板选「长书 / 长文」。继续？`,
+      { title: '长文分段总结确认', okText: '继续总结' },
     );
     if (!okLong) return;
   }
@@ -2163,8 +2035,8 @@ function openPromptModal(focusKey) {
   $('tr-pm-text')?.focus();
 }
 
-function closePromptModal() {
-  if (pmDirty && !window.confirm('有未保存的修改，确定关闭？')) return;
+async function closePromptModal() {
+  if (pmDirty && !(await uiConfirm('有未保存的修改，确定关闭？', { title: '放弃未保存修改', okText: '放弃并关闭', danger: true }))) return;
   $('tr-prompt-modal')?.classList.add('hidden');
   pmDirty = false;
 }
@@ -2238,7 +2110,7 @@ function savePromptLibrary(list) {
   renderPromptOptions();
 }
 
-function pmSaveCurrent({ asNew } = {}) {
+async function pmSaveCurrent({ asNew } = {}) {
   const text = $('tr-pm-text').value.trim();
   if (!text) return toast('提示词不能为空');
   let name = $('tr-pm-name').value.trim() || '自定义模板';
@@ -2257,7 +2129,7 @@ function pmSaveCurrent({ asNew } = {}) {
   }
   // 内置 / 草稿 / 另存为 → 新建自定义
   if (asNew || pmIsBuiltin() || !pmIsSaved()) {
-    const asked = window.prompt('给这套模板起个名字', name);
+    const asked = await uiPrompt('给这套模板起个名字', name, { title: '保存提示词模板' });
     if (!asked?.trim()) return null;
     name = asked.trim().slice(0, 40);
   }
@@ -2302,14 +2174,14 @@ function initPromptModal() {
   $('tr-prompt-manage')?.addEventListener('click', () => openPromptModal());
   $('tr-prompt-open')?.addEventListener('click', () => openPromptModal());
   $('tr-pm-close')?.addEventListener('click', () => closePromptModal());
-  $('tr-pm-list')?.addEventListener('click', (e) => {
+  $('tr-pm-list')?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-key]');
     if (!btn) return;
-    if (pmDirty && !window.confirm('有未保存的修改，切换将丢弃，继续？')) return;
+    if (pmDirty && !(await uiConfirm('有未保存的修改，切换将丢弃，继续？', { title: '放弃修改', okText: '继续切换', danger: true }))) return;
     loadPromptModalEntry(btn.dataset.key);
   });
-  $('tr-pm-new')?.addEventListener('click', () => {
-    if (pmDirty && !window.confirm('有未保存的修改，新建将丢弃，继续？')) return;
+  $('tr-pm-new')?.addEventListener('click', async () => {
+    if (pmDirty && !(await uiConfirm('有未保存的修改，新建将丢弃，继续？', { title: '放弃修改', okText: '继续新建', danger: true }))) return;
     pmKey = `draft:${Date.now().toString(36)}`;
     $('tr-pm-name').value = '我的模板';
     $('tr-pm-name').readOnly = false;
@@ -2324,9 +2196,9 @@ function initPromptModal() {
   $('tr-pm-save')?.addEventListener('click', () => pmSaveCurrent({ asNew: false }));
   $('tr-pm-saveas')?.addEventListener('click', () => pmSaveCurrent({ asNew: true }));
   $('tr-pm-apply')?.addEventListener('click', () => pmApplyAndClose());
-  $('tr-pm-delete')?.addEventListener('click', () => {
+  $('tr-pm-delete')?.addEventListener('click', async () => {
     if (!pmIsSaved()) return;
-    if (!window.confirm('删除这套自定义模板？')) return;
+    if (!(await uiConfirm('删除这套自定义模板？', { title: '删除模板', okText: '删除', danger: true }))) return;
     const id = pmSavedId();
     savePromptLibrary(promptLibrary().filter((p) => p.id !== id));
     if (($('tr-preset')?.value || '') === `saved:${id}`) {
@@ -2631,13 +2503,13 @@ async function proofreadTranscript() {
   let from = 0;
   if (proofResume > 0 && proofResume < text.length - 20) {
     const pct = Math.round((proofResume / text.length) * 100);
-    if (window.confirm(`上次校对在约 ${pct}% 处中断了（已标出 ${proofIssues.length} 处）。\n\n确定 = 从中断处继续\n取消 = 全部重新校对`)) from = proofResume;
+    if (await uiConfirm(`上次校对在约 ${pct}% 处中断了（已标出 ${proofIssues.length} 处）。\n\n选择“从中断处继续”保留已有进度；选择“重新校对”从头开始。`, { title: '继续上次校对', okText: '从中断处继续', cancelText: '重新校对' })) from = proofResume;
   }
-  if (!from && proofIssues.length && !window.confirm(`重新校对会清掉当前还没处理的 ${proofIssues.length} 处疑点。继续？`)) return;
+  if (!from && proofIssues.length && !(await uiConfirm(`重新校对会清掉当前还没处理的 ${proofIssues.length} 处疑点。继续？`, { title: '重新校对确认', okText: '清空并重校', danger: true }))) return;
   const chunks = splitProofChunks(text.slice(from)).map((c) => ({ start: c.start + from, end: c.end + from }));
   const total = chunks.length;
   if (!total) return toast('没有可校对的内容');
-  if (total > 60 && !window.confirm(`文稿较长，将分 ${total} 段依次调用 ${label}，耗时和费用都会增加。继续？`)) return;
+  if (total > 60 && !(await uiConfirm(`文稿较长，将分 ${total} 段依次调用 ${label}，耗时和费用都会增加。继续？`, { title: '长文校对确认', okText: '继续校对' }))) return;
 
   proofCancel = false;
   proofFollow = true;
@@ -3071,7 +2943,7 @@ async function improvePrompt() {
     const improved = (await runAuxAi(original, '请改进下面这段 AI 提示词，让任务目标、输出结构、事实边界和格式要求更清楚、可执行。保留原意，只输出改进后的完整提示词，不要解释。', vendor, (n) => fbChars(n))).trim();
     fbEnd('done', '提示词已改进');
     if (!improved) return toast('AI 没有返回改进后的提示词');
-    if (window.confirm('AI 已生成改进版。确定替换当前提示词吗？原版不会被覆盖，可先取消并另存。')) {
+    if (await uiConfirm('AI 已生成改进版。确定替换当前提示词吗？原版不会被覆盖，可先取消并另存。', { title: '应用改进版提示词', okText: '替换提示词' })) {
       $('tr-prompt').value = improved;
       $('tr-preset').value = 'custom'; lsSet(LS_PRESET, 'custom'); lsSet(LS_PROMPT, improved);
       toast('提示词已更新；需要长期保留请点“保存为提示词”');
@@ -3180,20 +3052,11 @@ export function initTranscribe() {
     const el = e.target.closest?.('.tr-manual');
     if (el) { proofDrafts.set(Number(el.dataset.id), el.value); schedulePersist(); }
   });
-  // 关闭程序前把还没落盘的改动（含校对状态）立刻存下。
-  // 正文文件走异步 IPC，卸载中未必发得出去：把正文塞回记录键兜底，
-  // 下次加载的迁移会把键里的 text 再转成文件（幂等）
+  // 关闭/切后台前把还没落盘的改动（含校对状态与正文文件）立刻存下。
+  // 不往 localStorage 回写整段正文，避免长文稿触发存储配额溢出；主窗关闭会 await flushTranscribe()。
   const flush = () => {
     if (!saveTimer) return;
-    clearTimeout(saveTimer);
-    saveTimer = 0;
-    const r = cur();
-    if (r) {
-      readEditorInto(r);
-      const text = textCache.get(r.id);
-      if (text != null) lsSet(recKey(r.id), { ...r, text });
-    }
-    persist();
+    flushTranscribe().catch(() => {});
   };
   window.addEventListener('beforeunload', flush);
   window.addEventListener('pagehide', flush);
@@ -3255,9 +3118,9 @@ export function initTranscribe() {
     input?.select();
   });
   $('tr-preset').addEventListener('change', () => applyPreset($('tr-preset').value));
-  $('tr-prompt-save').addEventListener('click', () => {
+  $('tr-prompt-save').addEventListener('click', async () => {
     const text = $('tr-prompt').value.trim(); if (!text) return toast('先填写提示词');
-    const name = window.prompt('给这套模板起个名字', '我的模板');
+    const name = await uiPrompt('给这套模板起个名字', '我的模板', { title: '保存提示词模板' });
     if (!name?.trim()) return;
     const list = promptLibrary();
     const id = genId();
@@ -3365,19 +3228,10 @@ export function initTranscribe() {
     exportTo($('tr-summary').value, `${safeName(r?.title || '转写')}${tag}.md`, 'md');
   });
 
-  $('tr-provider').addEventListener('change', () => onProviderChange());
-  $('tr-key-save').addEventListener('click', () => saveKey());
-  $('tr-key-clear').addEventListener('click', () => clearKey());
-  $('tr-local-mode')?.addEventListener('change', () => {
-    const on = ($('tr-local-mode')?.value || 'off') !== 'off';
-    $('tr-local-cfg')?.classList.toggle('is-dim', !on);
-  });
-  $('tr-local-save')?.addEventListener('click', () => saveLocalSettings());
-  $('tr-local-probe')?.addEventListener('click', () => probeLocal());
-  $('tr-key').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') saveKey();
-  });
-  $('tr-prompt').addEventListener('input', () => {
+  $('tr-provider')?.addEventListener('change', () => onProviderChange());
+  $('tr-open-ai-settings')?.addEventListener('click', () => openAiSettingsTab());
+  onAiSettingsChange(() => paintAiLabels());
+  $('tr-prompt')?.addEventListener('input', () => {
     // 改了提示词就视为自定义，下次打开仍是这份
     lsSet(LS_PROMPT, $('tr-prompt').value);
     lsSet(LS_PRESET, 'custom');
@@ -3399,5 +3253,5 @@ export function initTranscribe() {
       loadKeyState();
     }
   });
-  loadKeyState().then(() => paintVendorFields());
+  loadKeyState();
 }

@@ -3,6 +3,7 @@
 // 无位图时回退到「背景 + 图片 + 文字框」合成（文字不能丢）。
 
 import { convertFileSrc } from './util.js';
+import { buildTextOverlayEl } from './page-overrides.js';
 
 /** 后端给的是缓存文件路径（转 asset URL）；落盘失败时仍是 data url */
 const imgSrc = (s) => (!s || s.startsWith('data:') ? s : convertFileSrc(s));
@@ -11,6 +12,7 @@ const ALIGN_MAP = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist:
 
 /**
  * 将 slide 渲染进 el（el 应具有 16:9 或按幻灯片比例的容器，并带 .slide-canvas 类）
+ * slide.overlay 可选：导入后单页文字修正叠层
  */
 export function renderSlide(el, slide) {
   el.classList.add('slide-canvas');
@@ -28,12 +30,21 @@ export function renderSlide(el, slide) {
     img.onerror = () => {
       try { img.remove(); } catch { /* ignore */ }
       renderSlideComposite(el, slide);
+      appendSlideOverlay(el, slide);
     };
     el.appendChild(img);
+    appendSlideOverlay(el, slide);
     return;
   }
 
   renderSlideComposite(el, slide);
+  appendSlideOverlay(el, slide);
+}
+
+function appendSlideOverlay(el, slide) {
+  const ov = slide?.overlay;
+  if (!ov?.text) return;
+  el.appendChild(buildTextOverlayEl(ov));
 }
 
 /** HTML 近似合成：背景 + 图片 + 文字（文字必须保留） */

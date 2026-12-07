@@ -2,7 +2,6 @@
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsSet, fmtTime, fmtTimeLong, toast, invoke, VIDEO_EXT } from './util.js';
 import { showCtxMenu } from './ctx-menu.js';
-import { uncatLabelOf } from './media-library.js';
 import { bindCardDrag } from './list-drag.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
@@ -11,9 +10,10 @@ import {
   getLiveVideoProgress, noteVideoDuration,
 } from './output-main.js';
 import {
-  renderDirList, filterByFolder, folderTitle, addFolder, renameFolder, removeFolder,
-  assignPath, listFolders, getSelectedFolder, folderOfPath, FOLDER_UNCAT,
+  renderDirList, filterByFolder, folderTitle,
+  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, bindViewZoom, getMediaNote, setMediaNote,
+  uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
 
@@ -30,14 +30,34 @@ const $ = (id) => document.getElementById(id);
 const convertSrc = (p) => window.__TAURI__.core.convertFileSrc(p);
 
 /** 本地媒体服务器地址（127.0.0.1 HTTP + Range）：视频播放/预览/拖动走它，
- *  缓冲与 seek 响应远好于 asset: 自定义协议。按路径缓存 */
+ *  缓冲与 seek 响应远好于 asset: 自定义协议。按路径缓存。
+ *  非常规容器（mkv/avi/wmv/ts…）会先走 ensure_playable_video（本机有 ffmpeg 时转成 mp4 缓存）。 */
 const mediaUrls = new Map();
+const playablePaths = new Map();
+async function resolvePlayablePath(path) {
+  if (playablePaths.has(path)) return playablePaths.get(path);
+  try {
+    const p = await invoke('ensure_playable_video', { path });
+    playablePaths.set(path, p || path);
+    return playablePaths.get(path);
+  } catch {
+    playablePaths.set(path, path);
+    return path;
+  }
+}
 function mediaUrl(path) {
   if (mediaUrls.has(path)) return Promise.resolve(mediaUrls.get(path));
-  return invoke('media_url', { path }).then((u) => {
-    mediaUrls.set(path, u);
-    return u;
-  });
+  return resolvePlayablePath(path)
+    .then(async (playable) => {
+      if (playable && playable !== path && !mediaUrls.has(path)) {
+        toast('正在转换视频格式以便播放…', 2500);
+      }
+      return invoke('media_url', { path: playable });
+    })
+    .then((u) => {
+      mediaUrls.set(path, u);
+      return u;
+    });
 }
 
 /** 预热下一首（读前 2MB 进 OS 文件缓存）：走台切到它时更快起播 */
@@ -101,9 +121,9 @@ function videoMoveTop(path) {
   videoMoveBefore(path, vis[0]);
 }
 
-function renameVideoItem(path) {
+async function renameVideoItem(path) {
   if (!path) return;
-  const n = promptRenameMedia(path, nameOf(path));
+  const n = await promptRenameMedia(path, nameOf(path));
   if (n == null) return;
   if (n === false) return toast('名称不能为空');
   renderList();
@@ -155,7 +175,12 @@ function scheduleDurProbe(paths) {
     const v = document.createElement('video');
     v.preload = 'metadata';
     v.muted = true;
+    let settled = false;
+    let timer = null;
     const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       try {
         const d = v.duration;
         if (Number.isFinite(d) && d > 0) {
@@ -168,6 +193,7 @@ function scheduleDurProbe(paths) {
       const ric = window.requestIdleCallback || ((cb) => setTimeout(cb, 16));
       ric(() => next());
     };
+    timer = setTimeout(finish, 5000);
     v.addEventListener('loadedmetadata', finish, { once: true });
     v.addEventListener('error', finish, { once: true });
     try { v.src = convertSrc(path); } catch { finish(); }
@@ -410,6 +436,41 @@ export function getVideoNeighbors() {
   };
 }
 
+/** Pad 触控导播台：可见视频列表 + 当前音量 */
+export function getVideoRemoteList() {
+  const outIdx = outputVideoIndex();
+  const activePath = outIdx >= 0 ? videos[outIdx] : (current >= 0 ? videos[current] : '');
+  const items = visibleVideos().map((it, i) => ({
+    index: i + 1,
+    path: it.path,
+    name: cardLabel(it.path),
+    note: getMediaNote(it.path).trim().slice(0, 60),
+    active: it.path === activePath,
+  }));
+  const el = $('video-volume');
+  return { items, volume: el ? +el.value : 1 };
+}
+
+/** Pad 触控导播台：直接设置视频音量（0~1） */
+export function setVideoVolume(v) {
+  const clamped = Math.round(Math.max(0, Math.min(1, Number(v) || 0)) * 100) / 100;
+  const el = $('video-volume');
+  if (el) el.value = String(clamped);
+  sendVideoControl('volume', clamped);
+  paintVideoActive();
+  return clamped;
+}
+
+/** Pad 触控导播台：跳转视频进度（秒） */
+export function seekVideo(sec) {
+  const t = Math.max(0, Number(sec) || 0);
+  sendVideoControl('seek', t);
+  const preview = $('video-preview');
+  if (preview && Number.isFinite(preview.duration)) {
+    try { preview.currentTime = Math.min(t, preview.duration); } catch { /* ignore */ }
+  }
+}
+
 function syncVideoCardBadge(card, on, playing) {
   let badge = card.querySelector('.audio-card-paused-badge, .audio-card-playing-badge');
   if (!on) {
@@ -615,6 +676,43 @@ function refreshProgressFromOutput() {
   return true;
 }
 
+const LS_VIDEO_LOOP = 'sp.video.loops';
+let videoLoops = lsGet(LS_VIDEO_LOOP, {}) || {};
+
+export function isVideoLoop(path) {
+  return !!(path && videoLoops[path]);
+}
+
+export function toggleVideoLoopByPath(path) {
+  if (!path) return false;
+  const next = !videoLoops[path];
+  if (next) videoLoops[path] = true;
+  else delete videoLoops[path];
+  lsSet(LS_VIDEO_LOOP, videoLoops);
+  const preview = $('video-preview');
+  if (preview && preview.dataset.path === path) {
+    preview.loop = next;
+    if (next && preview.ended) {
+      try { preview.currentTime = 0; preview.play().catch(() => {}); } catch { /* ignore */ }
+    }
+  }
+  if (getCurrentOutput().kind === 'video' && getCurrentOutput().path === path) {
+    sendVideoControl('loop', next);
+  }
+  paintVideoLoopBtn();
+  return next;
+}
+
+function paintVideoLoopBtn() {
+  const btn = $('video-loop');
+  if (!btn) return;
+  const path = videos[current] || getCurrentOutput().path || '';
+  const on = isVideoLoop(path);
+  btn.classList.toggle('accent', on);
+  btn.textContent = on ? '↻ 循环中' : '↻ 单曲循环';
+  btn.title = on ? '当前视频已开启循环播放（点击关闭）' : '切换当前视频单曲循环（同步大屏）';
+}
+
 function loadInPreview(i, autoplay = false) {
   const preview = $('video-preview');
   if (!preview || i < 0 || i >= videos.length) return;
@@ -623,6 +721,8 @@ function loadInPreview(i, autoplay = false) {
   setPreviewTitle(path);
   fillVideoNote(path);
   preview.muted = true;
+  preview.loop = isVideoLoop(path);
+  paintVideoLoopBtn();
 
   const outIdx = outputVideoIndex();
   const sameAsOutput = outIdx === i;
@@ -784,14 +884,17 @@ function pushCurrent(outputSeq, src = null, opts = {}) {
   const startAt = opts.startAt != null
     ? opts.startAt
     : (samePreview ? (preview.currentTime || 0) : 0);
+  const loop = isVideoLoop(path);
   const ok = pushToOutput({
     kind: 'video',
     path,
     src: src || undefined, // 缺省回退 asset: 协议
     autoplay: true,
+    loop,
     volume: vol ? +vol.value : 0.9,
     startAt,
   }, outputSeq) !== false;
+  paintVideoLoopBtn();
   if (!ok) return false;
   warmNext(current);
   const btnPush = $('video-push');
@@ -903,15 +1006,13 @@ export function initVideo() {
     const path = item.dataset.path;
     showCtxMenu(e, [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'video') },
-      { label: '移入目录…', action: null, disabled: true },
-      { label: '○ ' + uncatLabelOf('video'), action: () => { assignPath('video', path, null); renderList(); } },
-      ...listFolders('video').map((f) => ({
-        label: `${folderOfPath('video', path) === f.id ? '●' : '📁'} 移入「${f.name}」`,
-        action: () => { assignPath('video', path, f.id); renderList(); toast(`已移入「${f.name}」`); },
-      })),
+      { sep: true },
+      ...buildMoveFolderMenuItems('video', path, () => renderList()),
+      { sep: true },
       { label: '上移', action: () => videoMoveBy(path, -1) },
       { label: '下移', action: () => videoMoveBy(path, 1) },
       { label: '移到最前', action: () => videoMoveTop(path) },
+      { sep: true },
       { label: '从视频库移除', danger: true, action: () => removeVideoItem(path) },
     ]);
   });
@@ -964,32 +1065,27 @@ export function initVideo() {
     if (item) loadInPreview(+item.dataset.i, false);
   });
 
+  // 双击视频卡片直接推大屏
+  list?.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button')) return;
+    const item = e.target.closest('.video-card, .song-row, .file-item');
+    if (!item) return;
+    e.preventDefault();
+    pushByIndex(+item.dataset.i);
+  });
+
   $('video-search')?.addEventListener('input', (e) => {
     videoSearch = e.target.value || '';
     renderList();
   });
   $('video-dir-add')?.addEventListener('click', () => {
-    const name = window.prompt('新建目录名称', '宣教视频');
-    if (name == null) return;
-    if (addFolder('video', name)) { renderList(); toast('已创建目录'); }
-    else toast('目录名无效或已存在');
+    promptAddFolder('video', { defaultName: '宣教视频', onDone: () => renderList() });
   });
   $('video-dir-rename')?.addEventListener('click', () => {
-    const id = getSelectedFolder('video');
-    if (id === '__all__') return toast('「全部」不是目录，无法改名');
-    const defName = id === FOLDER_UNCAT
-      ? uncatLabelOf('video')
-      : listFolders('video').find((f) => f.id === id)?.name || '';
-    const name = window.prompt('重命名目录（含「未分类」）', defName);
-    if (name == null) return;
-    if (renameFolder('video', id, name)) renderList();
+    promptRenameFolder('video', getSelectedFolder('video'), { onDone: () => renderList() });
   });
   $('video-dir-del')?.addEventListener('click', () => {
-    const id = getSelectedFolder('video');
-    if (id === '__all__' || id === FOLDER_UNCAT) return toast('请先选中自定义目录');
-    if (!window.confirm('删除此目录？视频会回到未分类')) return;
-    removeFolder('video', id);
-    renderList();
+    promptRemoveFolder('video', getSelectedFolder('video'), { onDone: () => renderList() });
   });
   $('video-move-folder')?.addEventListener('change', (e) => {
     const fid = e.target.value;
@@ -1076,32 +1172,112 @@ export function initVideo() {
     paintVideoActive();
   });
 
+  $('video-loop')?.addEventListener('click', () => {
+    const path = videos[current] || (getCurrentOutput().kind === 'video' ? getCurrentOutput().path : '');
+    if (!path) return toast('请先选择一条视频');
+    const on = toggleVideoLoopByPath(path);
+    toast(on ? '已开启本视频循环播放' : '已关闭本视频循环播放');
+    $('video-loop')?.blur();
+  });
+
+  // 视频预览原生 ended 兜底（部分微信/MP4 编码在 WebView2 下 loop 偶发停在末帧）
+  preview?.addEventListener('ended', () => {
+    const p = preview.dataset.path || videos[current] || '';
+    if (preview.loop || (p && isVideoLoop(p))) {
+      try { preview.currentTime = 0; preview.play().catch(() => {}); } catch { /* ignore */ }
+    }
+  });
+
+  // 视频备注栏默认收起，小屏留出更多视频卡片空间
+  const LS_VIDEO_NOTE = 'sp.video.dock.note';
+  const vNoteBar = $('video-note-bar');
+  const vNoteBtn = $('video-note-toggle');
+  const applyVideoNoteToggle = () => {
+    const show = !!lsGet(LS_VIDEO_NOTE, false);
+    vNoteBar?.classList.toggle('hidden', !show);
+    vNoteBtn?.classList.toggle('is-on', show);
+  };
+  vNoteBtn?.addEventListener('click', () => {
+    lsSet(LS_VIDEO_NOTE, !lsGet(LS_VIDEO_NOTE, false));
+    applyVideoNoteToggle();
+  });
+  applyVideoNoteToggle();
+
   vol.addEventListener('input', () => {
     sendVideoControl('volume', +vol.value);
     paintVideoActive();
   });
 
-  bar.addEventListener('click', (e) => {
+  // 进度条支持拖拽寻址（拖动实时预览本地画面，松手再同步大屏）+ 悬停时间气泡
+  const barTip = document.createElement('span');
+  barTip.className = 'video-bar-tip hidden';
+  bar.style.position = 'relative';
+  bar.appendChild(barTip);
+
+  const calcBarTime = (clientX) => {
     const p = readProg();
     const rep = getOutputVideoReport();
     const dur = p.d
       || (preview.duration > 0 ? preview.duration : 0)
       || (rep?.d > 0 ? rep.d : 0)
       || durationOf(videos[current]);
-    if (!dur) return;
+    if (!dur) return null;
     const r = bar.getBoundingClientRect();
-    const t = ((e.clientX - r.left) / r.width) * dur;
+    const ratio = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    return { t: ratio * dur, dur, ratio };
+  };
+
+  const applyLocalScrub = (info) => {
     userCtlAt = performance.now();
     setProg({
       path: getCurrentOutput().path || videos[current] || prog.path,
-      t,
-      d: dur,
+      t: info.t,
+      d: info.dur,
       playing: lastOutPlaying === true || (outputVideoIndex() < 0 && preview && !preview.paused),
     });
-    try { preview.currentTime = t; } catch { /* ignore */ }
+    try { preview.currentTime = info.t; } catch { /* ignore */ }
     paintFromProg();
-    if (getCurrentOutput().kind === 'video') sendVideoControl('seek', t);
+  };
+
+  let barScrubbing = false;
+  let lastScrubInfo = null;
+  bar.addEventListener('pointermove', (e) => {
+    const info = calcBarTime(e.clientX);
+    if (!info) { barTip.classList.add('hidden'); return; }
+    const mm = Math.floor(info.t / 60);
+    const ss = String(Math.floor(info.t % 60)).padStart(2, '0');
+    barTip.textContent = `${mm}:${ss}`;
+    barTip.style.left = `${(info.ratio * 100).toFixed(1)}%`;
+    barTip.classList.remove('hidden');
+    if (barScrubbing) {
+      lastScrubInfo = info;
+      applyLocalScrub(info);
+    }
   });
+  bar.addEventListener('pointerleave', () => {
+    if (!barScrubbing) barTip.classList.add('hidden');
+  });
+  bar.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const info = calcBarTime(e.clientX);
+    if (!info) return;
+    barScrubbing = true;
+    lastScrubInfo = info;
+    try { bar.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    applyLocalScrub(info);
+  });
+  const finishBarScrub = (e) => {
+    if (!barScrubbing) return;
+    barScrubbing = false;
+    try { bar.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+    const info = calcBarTime(e.clientX) || lastScrubInfo;
+    barTip.classList.add('hidden');
+    if (!info) return;
+    applyLocalScrub(info);
+    if (getCurrentOutput().kind === 'video') sendVideoControl('seek', info.t);
+  };
+  bar.addEventListener('pointerup', finishBarScrub);
+  bar.addEventListener('pointercancel', finishBarScrub);
 
   async function importVideoPaths(paths) {
     const raw = (paths || []).filter((p) => VIDEO_EXT.includes(fileExt(p)));
@@ -1164,18 +1340,22 @@ export function initVideo() {
 /** 从头重新播放当前视频；G 连按两次用。大屏在播时只控输出，避免双解码卡顿 */
 export function restartVideo() {
   const preview = $('video-preview');
-  if (current < 0 || !preview?.src) {
+  const outIdx = outputVideoIndex();
+  const idx = current >= 0 ? current : outIdx;
+  if (idx < 0 || !videos[idx]) {
     toast('请先选择视频');
     return false;
   }
-  const path = videos[current];
-  const dur = preview.duration || durationOf(path) || prog.d || 0;
+  const path = videos[idx];
+  const dur = preview?.duration || durationOf(path) || prog.d || 0;
   userCtlAt = performance.now();
   setProg({ path, t: 0, d: dur, playing: true });
   paintFromProg();
-  if (outputVideoIndex() >= 0) {
-    try { preview.currentTime = 0; } catch { /* ignore */ }
-    silently(() => preview.pause());
+  if (outIdx >= 0 && outIdx === idx) {
+    if (preview) {
+      try { preview.currentTime = 0; } catch { /* ignore */ }
+      silently(() => preview.pause());
+    }
     lastOutPlaying = true;
     lastUiPlaying = true;
     sendVideoControl('seek', 0);
@@ -1183,7 +1363,8 @@ export function restartVideo() {
     updatePlayBtn();
     paintVideoActive();
   } else {
-    try { preview.currentTime = 0; } catch { /* ignore */ }
+    if (current !== idx) loadInPreview(idx, false);
+    else if (preview) { try { preview.currentTime = 0; } catch { /* ignore */ } }
     mediaUrl(path)
       .then((src) => pushCurrent(null, src, { startAt: 0 }))
       .catch(() => pushCurrent(null, null, { startAt: 0 }));
@@ -1205,7 +1386,7 @@ export async function playByPath(path, opts = {}) {
   }
   loadInPreview(i, false);
   const src = await mediaUrl(path).catch(() => null);
-  if (pushCurrent(opts.outputSeq, src) === false) {
+  if (pushCurrent(opts.outputSeq, src, { startAt: 0 }) === false) {
     throw new Error('输出已被更新的节目取代');
   }
   warmNext(i);
