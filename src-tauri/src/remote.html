@@ -337,6 +337,21 @@
   }
   .now-card.live { border-color: rgba(34, 197, 94, .55); }
   .now-card.black { border-color: rgba(239, 68, 68, .65); background: rgba(239, 68, 68, .08); }
+  .walk-hud {
+    display: grid; grid-template-columns: 1fr 1fr 1.4fr; gap: 8px;
+    padding: 10px 12px; border-radius: 14px;
+    background: var(--card); border: 1px solid var(--border);
+  }
+  .walk-hud-cell { min-width: 0; }
+  .walk-hud-k { display:block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .walk-hud-v {
+    display:block; font-size: 14px; font-weight: 700; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .walk-hud-v.mono { font-variant-numeric: tabular-nums; letter-spacing: .04em; }
+  .walk-hud-v.is-urgent { color: #f87171; }
+  .walk-hud-v.is-frozen { color: #fbbf24; }
+  .walk-hud-v.is-black { color: #f87171; }
   .now-card.frozen { border-color: rgba(245, 158, 11, .65); background: rgba(245, 158, 11, .08); }
   .kicker {
     display: flex; align-items: center; justify-content: space-between;
@@ -497,6 +512,21 @@
           <div id="pad-monitor" class="pad-monitor">
             <span id="pad-mon-badge" class="pad-mon-badge">ON AIR</span>
             <div id="pad-mon-body" class="pad-mon-text">StagePlayer 无线监看</div>
+          </div>
+
+          <div id="walk-hud" class="walk-hud">
+            <div class="walk-hud-cell">
+              <span class="walk-hud-k">状态</span>
+              <span id="hud-status" class="walk-hud-v">待机</span>
+            </div>
+            <div class="walk-hud-cell">
+              <span class="walk-hud-k">剩余</span>
+              <span id="hud-remain" class="walk-hud-v mono">--:--</span>
+            </div>
+            <div class="walk-hud-cell walk-hud-next">
+              <span class="walk-hud-k">下一条</span>
+              <span id="hud-next" class="walk-hud-v">—</span>
+            </div>
           </div>
 
           <div id="now-card" class="now-card">
@@ -1106,6 +1136,41 @@
     $('now-step').textContent = st.now?.step ? `${st.moduleLabel} · ${st.now.step}` : (st.moduleLabel || '当前输出');
     $('now-title').textContent = st.now?.name || st.now?.title || '（待机中）';
     $('now-detail').textContent = st.now?.detail || '';
+
+    const hud = st.hud || {};
+    const hudStatus = $('hud-status');
+    const hudRemain = $('hud-remain');
+    const hudNext = $('hud-next');
+    if (hudStatus) {
+      hudStatus.classList.remove('is-frozen', 'is-black');
+      if (st.frozen) {
+        hudStatus.textContent = '已冻结';
+        hudStatus.classList.add('is-frozen');
+      } else if (st.black) {
+        hudStatus.textContent = '黑屏中';
+        hudStatus.classList.add('is-black');
+      } else if (st.now?.playing) {
+        hudStatus.textContent = '播放中';
+      } else {
+        hudStatus.textContent = '就绪';
+      }
+    }
+    if (hudRemain) {
+      const sec = Number.isFinite(+hud.remainSec) ? Math.max(0, +hud.remainSec) : (Number.isFinite(+st.now?.remainSec) ? Math.max(0, +st.now.remainSec) : null);
+      hudRemain.classList.toggle('is-urgent', sec != null && sec <= 30);
+      if (sec == null) hudRemain.textContent = '--:--';
+      else {
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        hudRemain.textContent = `${m}:${String(s).padStart(2, '0')}`;
+      }
+    }
+    if (hudNext) {
+      const n = st.next;
+      hudNext.textContent = n
+        ? `#${n.index || hud.nextIndex || ''} ${n.name || hud.nextName || ''}`.trim()
+        : (hud.nextName || '—');
+    }
 
     const nxt = st.next;
     $('next-card').classList.toggle('hidden', !nxt);

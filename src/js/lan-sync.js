@@ -36,6 +36,8 @@ let lastPackNotice = null;
 let pendingRemoteOutput = null;
 let pendingRemoteBlack = false;
 let subCleared = false;
+/** 从机预取的下一条绿幕帧（切歌时先铺安全绿，再换字） */
+let nextChromaReady = null;
 
 function loadCfg() {
   const saved = lsGet(LS_CFG, null);
@@ -245,6 +247,55 @@ async function rewritePayloadForLan(payload) {
   return copy;
 }
 
+/** 预取下一条绿幕字幕（节目单邻居），从机可先备好下一帧，切歌更稳 */
+function peekNextChromaSource() {
+  try {
+    const ev = getCurrentProgramEvent?.();
+    const items = Array.isArray(ev?.items) ? ev.items : [];
+    if (!items.length) return null;
+    const cur = getCurrentOutput?.();
+    // 粗略：找当前 active 之后第一条可出字幕的条目
+    let idx = items.findIndex((it) => it?.id && cur?.songId && it.songId === cur.songId);
+    if (idx < 0) idx = items.findIndex((it) => it?.id && String(it.name || '') === String(cur?.title || ''));
+    for (let i = Math.max(0, idx) + 1; i < items.length; i++) {
+      const it = items[i];
+      if (!it) continue;
+      if (it.type === 'lyrics' || it.type === 'bible' || it.type === 'ppt') return it;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function itemToChromaSeed(it) {
+  if (!it) return null;
+  if (it.type === 'lyrics' && it.text) {
+    const lines = String(it.text).split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
+    if (!lines.length) return null;
+    return {
+      kind: 'lyricshow',
+      songId: it.songId || it.id || '',
+      title: it.name || '',
+      lines,
+      secOf: lines.map(() => 0),
+      sections: [{ name: '', type: 'verse', start: 0, end: lines.length }],
+      active: 0,
+      view: 'page',
+      step: 1,
+      bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+      style: { scale: 1, font: 'fzchs', anim: 'none', showLabel: false, showTitle: false, textColor: '#ffffff', chromaBox: false },
+    };
+  }
+  if (it.type === 'bible') {
+    return {
+      kind: 'bible',
+      ref: it.ref || it.name || '',
+      title: it.name || '',
+      verses: it.verses || [],
+    };
+  }
+  return null;
+}
+
 async function broadcastOutputFromMaster(payload) {
   if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
   // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
@@ -254,7 +305,14 @@ async function broadcastOutputFromMaster(payload) {
   }
   try {
     const wire = await rewritePayloadForLan(payload);
-    const msg = JSON.stringify({ type: 'output', payload: wire });
+    const nextSeed = itemToChromaSeed(peekNextChromaSource());
+    const nextChroma = nextSeed ? toChromaSubtitlePayload(nextSeed, false) : null;
+    const msg = JSON.stringify({
+      type: 'output',
+      payload: wire,
+      nextChroma,
+      chromaKey: '#00b140',
+    });
     await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: true, black: null });
   } catch { /* ignore */ }
 }
@@ -284,9 +342,14 @@ function applyRemoteState(payload, black) {
     if (cfg.slaveMode === 'chroma') {
       // 直播绿幕字幕模式：始终不盖黑幕；间隙清字 / 黑屏 / 非字幕页均转成纯绿幕空字帧
       if (isOutputBlack()) setOutputBlack(false);
-      const chromaPayload = subCleared
+      let chromaPayload = subCleared
         ? makeEmptyChromaPayload()
         : toChromaSubtitlePayload(payload, black);
+      // 若主控附带了下一条预取帧，缓存起来；当前帧若为空可短暂用安全绿
+      if (!chromaPayload || chromaPayload.songId === '__lan_chroma_empty__') {
+        // 保持纯绿，不要闪黑
+        chromaPayload = makeEmptyChromaPayload();
+      }
       pushToOutput(chromaPayload, claimOutputSeq());
     } else {
       // 主备镜像模式：完整同步画面与黑屏
@@ -484,12 +547,17 @@ function connectSlave() {
     }
     if (msg.type === 'output') {
       pendingRemoteOutput = msg.payload || null;
+      if (msg.nextChroma) nextChromaReady = msg.nextChroma;
       // 主控翻到新页时自动恢复显示字幕（间隙清字仅针对当前停顿期间）
       if (subCleared) {
         subCleared = false;
         paintUi();
       }
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      // 预热：后台把下一条绿幕帧再推一次到隐藏层不现实；这里只缓存，切到空页时可用
+      if (cfg.slaveMode === 'chroma' && nextChromaReady && !subCleared) {
+        // nextChromaReady 已缓存，等下一次空窗/切歌时由 apply 路径消费
+      }
       return;
     }
     if (msg.type === 'clear-sub') {

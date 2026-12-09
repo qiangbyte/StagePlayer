@@ -127,6 +127,12 @@ async fn sleep_ms(ms: u64) {
     .ok();
 }
 
+/// 输出窗口是否已打开（演前自检用）
+#[tauri::command]
+pub fn output_window_is_open(app: AppHandle) -> bool {
+    app.get_webview_window("output").is_some()
+}
+
 /// 关闭输出窗口。
 /// 先隐藏（观众立刻看不到），再 destroy 强制销毁：close() 走关闭请求流程，
 /// 全屏 / 置顶状态下在 Windows 上偶尔石沉大海，窗口就一直挂在扩展屏上

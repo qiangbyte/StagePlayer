@@ -4,13 +4,16 @@
 
 import { esc, lsGet, lsSet, toast, invoke, listen, pickFiles, convertFileSrc, fileExt } from './util.js';
 import { renderMarkdown } from './markdown.js';
-import { extractPdfText, cancelPdfExtract } from './pdf-text.js';
+import { cancelPdfExtract } from './pdf-text.js';
 import { BUILTIN_PRESETS as PRESETS, BUILTIN_LABELS } from './prompt-templates.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { createAiFeedback } from './transcribe-feedback.js';
 import {
   loadAiSettings, getAiState, setAiProvider, onAiSettingsChange, openAiSettingsTab,
 } from './ai-settings.js';
+import {
+  bindJobsHost, startTranscribe, onTranscribeEvent,
+} from './transcribe-jobs.js';
 
 const KEY = 'sp.transcribe.records';      // 旧版整包数组：只用于一次性迁移
 const KEY_INDEX = 'sp.transcribe.index';  // 新版：小索引（不含正文/总结/校对状态）
@@ -1304,265 +1307,6 @@ async function pickPdf() {
 async function pickDoc() {
   const files = await pickFiles(DOC_PICK_EXT, '选择 TXT / EPUB / MOBI 文稿');
   assignPickedFiles(files, '文稿');
-}
-
-async function startTranscribe() {
-  if (running || summarizing) return;
-  if (queuedPaths.length) {
-    const paths = [...queuedPaths];
-    queuedPaths = [];
-    const failed = [];
-    for (let i = 0; i < paths.length; i++) {
-      const r = newRecord(paths[i]);
-      $('tr-path').value = paths[i];
-      const result = await transcribeOne(paths[i], r, `${i + 1}/${paths.length}`);
-      if (result === 'cancelled') {
-        queuedPaths = paths.slice(i + 1);
-        if (queuedPaths.length) toast(`已停止，剩余 ${queuedPaths.length} 个文件未处理；点击「开始转写」可继续`);
-        return;
-      }
-      if (result === 'failed') failed.push(baseName(paths[i]));
-    }
-    toast(failed.length
-      ? `批量转写结束：成功 ${paths.length - failed.length} 个，失败 ${failed.length} 个（${failed.slice(0, 4).join('、')}${failed.length > 4 ? '…' : ''}；失败项已保留记录）`
-      : `批量转写完成：${paths.length} 个文件`);
-    return;
-  }
-  const path = cleanPath($('tr-path').value);
-  if (!path) return toast('先选择录音 / PDF / 文稿，或粘贴文件路径');
-  $('tr-path').value = path;
-
-  let r = cur();
-  if (!r || $('tr-text').value.trim() || hasSummary(r)) {
-    if (r) {
-      readEditorInto(r);
-      persist();
-    }
-    r = newRecord(path);
-  } else {
-    r.path = path;
-    if (!r.title || r.title === '新转写') r.title = baseName(path);
-  }
-  await transcribeOne(path, r);
-}
-
-async function transcribeOne(path, r, batchProgress = '') {
-  if (isPdfPath(path)) return transcribePdfOne(path, r, batchProgress);
-  if (isDocPath(path)) return transcribeDocOne(path, r, batchProgress);
-  r.path = path;
-  r.language = $('tr-lang').value || 'auto';
-  lsSet(LS_LANG, r.language);
-  $('tr-text').value = '';
-  setSummary('');
-  recordSetText(r, '');
-  r.sums = [];
-  r.active = 0;
-  paintTabs();
-  persist();
-  paintList();
-
-  running = true;
-  paintButtons();
-  setProgress(0, batchProgress ? `批量转写 ${batchProgress}：准备中…` : '准备中…');
-  try {
-    const res = await invoke('transcribe_file', { path, language: r.language });
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      recordSetText(rec, $('tr-text').value.trim());
-      rec.durationSec = res?.durationSec || 0;
-      rec.updatedAt = Date.now();
-    }
-    persist();
-    if (!res?.paragraphs?.length) {
-      if (!batchProgress) toast('没有识别到语音内容（可能是静音或语种不对）');
-    } else {
-      if (!batchProgress) toast(`转写完成：音频 ${fmtDur(res.durationSec)}，用时 ${fmtDur(res.elapsedSec)}`, 6000);
-    }
-    return 'done';
-  } catch (err) {
-    const msg = String(err?.message || err);
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      recordSetText(rec, $('tr-text').value.trim());
-      persist();
-    }
-    if (msg !== '已取消') {
-      if (!batchProgress) toast('转写失败：' + msg, 8000);
-      return 'failed';
-    }
-    return 'cancelled';
-  } finally {
-    running = false;
-    paintButtons();
-    paintList();
-  }
-}
-
-async function transcribeDocOne(path, r, batchProgress = '') {
-  r.path = path;
-  r.language = $('tr-lang').value || 'auto';
-  lsSet(LS_LANG, r.language);
-  $('tr-text').value = '';
-  setSummary('');
-  recordSetText(r, '');
-  r.sums = [];
-  r.active = 0;
-  paintTabs();
-  persist();
-  paintList();
-
-  running = true;
-  paintButtons();
-  const kindLabel = fileExt(path).toUpperCase() || '文稿';
-  setProgress(0, batchProgress ? `批量文稿 ${batchProgress}：正在读取…` : `正在读取 ${kindLabel}…`);
-  const t0 = Date.now();
-  try {
-    const res = await invoke('extract_doc_text', { path });
-    const text = String(res?.text || '').trim();
-    const title = String(res?.title || '').trim();
-    $('tr-text').value = text;
-    if (viewerOpen) refreshViewer('text');
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      recordSetText(rec, text);
-      if (title && (!rec.title || rec.title === '新转写' || rec.title === baseName(path))) {
-        rec.title = title;
-      }
-      rec.durationSec = 0;
-      rec.updatedAt = Date.now();
-    }
-    persist();
-    paintList();
-    paintEditor();
-    setProgress(100, `已导入 ${kindLabel} · ${res?.chars || text.length} 字`, 'done');
-    const elapsed = (Date.now() - t0) / 1000;
-    if (!text) {
-      if (!batchProgress) toast('没有抽出文字');
-      return 'failed';
-    }
-    if (!batchProgress) {
-      toast(`文稿导入完成：${title || baseName(path)}（${res?.chars || text.length} 字，用时 ${fmtDur(elapsed)}）`, 6000);
-    }
-    return 'done';
-  } catch (err) {
-    const msg = String(err?.message || err);
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      recordSetText(rec, $('tr-text').value.trim());
-      persist();
-    }
-    if (!batchProgress) toast('文稿导入失败：' + msg, 8000);
-    setProgress(0, msg, 'error');
-    return 'failed';
-  } finally {
-    running = false;
-    paintButtons();
-    paintList();
-  }
-}
-
-async function transcribePdfOne(path, r, batchProgress = '') {
-  r.path = path;
-  r.language = $('tr-lang').value || 'auto';
-  lsSet(LS_LANG, r.language);
-  $('tr-text').value = '';
-  setSummary('');
-  recordSetText(r, '');
-  r.sums = [];
-  r.active = 0;
-  paintTabs();
-  persist();
-  paintList();
-
-  running = true;
-  paintButtons();
-  setProgress(0, batchProgress ? `批量 PDF ${batchProgress}：准备中…` : '正在打开 PDF…');
-  const t0 = Date.now();
-  try {
-    const res = await extractPdfText(path, {
-      onProgress: (p) => {
-        if (!running || !p) return;
-        if (p.phase === 'para' && p.text) {
-          const ta = $('tr-text');
-          ta.value += `[${fmtPage(p.start)}] ${p.text}\n\n`;
-          ta.scrollTop = ta.scrollHeight;
-          if (viewerOpen) refreshViewer('text');
-        }
-        if (p.phase === 'para' || p.phase === 'progress' || p.phase === 'prepare' || p.phase === 'done') {
-          setProgress(
-            p.percent || 0,
-            p.message || (batchProgress ? `批量 PDF ${batchProgress}` : 'PDF 转文字中…'),
-            p.phase === 'done' ? 'done' : undefined,
-          );
-        }
-      },
-    });
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      recordSetText(rec, $('tr-text').value.trim());
-      rec.durationSec = res?.pages || 0;
-      rec.updatedAt = Date.now();
-    }
-    persist();
-    const elapsed = (Date.now() - t0) / 1000;
-    if (!res?.paragraphs?.length) {
-      if (!batchProgress) toast('没有抽出文字（可能是空页，或系统 OCR 语言包未安装）', 7000);
-    } else if (!batchProgress) {
-      toast(
-        `PDF 完成：${res.pages} 页（文字层 ${res.textPages} / OCR ${res.ocrPages}），用时 ${fmtDur(elapsed)}`,
-        7000,
-      );
-    }
-    return 'done';
-  } catch (err) {
-    const msg = String(err?.message || err);
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      recordSetText(rec, $('tr-text').value.trim());
-      persist();
-    }
-    if (msg === '已取消' || err?.code === 'cancelled') {
-      setProgress(0, '已取消', 'error');
-      return 'cancelled';
-    }
-    if (!batchProgress) toast('PDF 转文字失败：' + msg, 8000);
-    return 'failed';
-  } finally {
-    running = false;
-    paintButtons();
-    paintList();
-  }
-}
-
-function onTranscribeEvent(p) {
-  if (!running || !p) return;
-  switch (p.phase) {
-    case 'para': {
-      const ta = $('tr-text');
-      ta.value += `[${fmtTs(p.start)}] ${p.text}\n\n`;
-      ta.scrollTop = ta.scrollHeight;
-      if (textMode === 'read') renderReadView();
-      if (viewerOpen) refreshViewer('text');
-      if (typeof p.percent === 'number') setProgress(p.percent, `转写中… ${Math.round(p.percent)}%`);
-      break;
-    }
-    case 'prepare':
-    case 'download':
-    case 'progress':
-      setProgress(p.percent || 0, p.message || '');
-      break;
-    case 'done':
-      setProgress(100, p.message || '完成', 'done');
-      break;
-    case 'error':
-      setProgress(0, p.message || '失败', 'error');
-      break;
-    case 'cancelled':
-      setProgress(0, '已取消', 'error');
-      break;
-    default:
-      break;
-  }
 }
 
 // ───────────────────────── DeepSeek 总结 ─────────────────────────
@@ -2959,6 +2703,38 @@ async function improvePrompt() {
 
 export function initTranscribe() {
   if (!$('panel-transcribe')) return;
+
+  bindJobsHost({
+    $,
+    isPdfPath,
+    isDocPath,
+    getRunning: () => running,
+    setRunning: (v) => { running = !!v; },
+    getSummarizing: () => summarizing,
+    getQueuedPaths: () => queuedPaths,
+    setQueuedPaths: (v) => { queuedPaths = Array.isArray(v) ? v : []; },
+    cur,
+    newRecord,
+    hasSummary,
+    readEditorInto,
+    persist,
+    recordSetText,
+    setSummary,
+    paintTabs,
+    paintList,
+    paintButtons,
+    paintEditor,
+    setProgress,
+    getRecords: () => records,
+    baseName,
+    fmtTs,
+    fmtDur,
+    fmtPage,
+    getViewerOpen: () => viewerOpen,
+    refreshViewer,
+    getTextMode: () => textMode,
+    renderReadView,
+  });
 
   $('tr-lang').value = lsGet(LS_LANG, 'auto') || 'auto';
   renderPromptOptions();

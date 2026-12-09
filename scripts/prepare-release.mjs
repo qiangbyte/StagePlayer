@@ -62,6 +62,18 @@ for (const p of sidecarCandidates) {
   }
 }
 
+const ffmpegCandidates = [
+  path.join(root, 'src-tauri', 'binaries', 'ffmpeg.exe'),
+  path.join(root, 'binaries', 'ffmpeg.exe'),
+];
+for (const p of ffmpegCandidates) {
+  if (fs.existsSync(p)) {
+    files.push(copyHashed(p, 'ffmpeg.exe'));
+    console.log('  （已附带 ffmpeg.exe，部署时请放到程序目录 binaries/）');
+    break;
+  }
+}
+
 console.log('✓ 已生成 CNB Release 上传文件：');
 console.log('  目录:', outDir);
 files.forEach((f, i) => {

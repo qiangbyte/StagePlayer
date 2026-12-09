@@ -23,6 +23,7 @@ commands.allow = [
   "ensure_pptx",
   "import_pect",
   "open_output_window",
+  "output_window_is_open",
   "set_output_fullscreen",
   "close_output_window",
   "set_output_always_on_top",

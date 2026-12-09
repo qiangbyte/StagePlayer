@@ -169,6 +169,7 @@ pub fn run() {
             pptx::ensure_pptx,
             pect::import_pect,
             output::open_output_window,
+            output::output_window_is_open,
             output::set_output_fullscreen,
             output::close_output_window,
             output::set_output_always_on_top,

@@ -29,11 +29,24 @@ fn ffmpeg_bin() -> Option<PathBuf> {
             }
         }
     }
-    // 1) 环境变量优先（便携部署可指定）
+    // 查找顺序：环境变量 → 程序旁 binaries/ → 当前目录 → PATH
     let found = std::env::var("FFMPEG_PATH")
         .ok()
         .map(PathBuf::from)
         .filter(|pb| pb.is_file())
+        .or_else(|| {
+            let mut cands: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    cands.push(dir.join("binaries").join("ffmpeg.exe"));
+                    cands.push(dir.join("ffmpeg.exe"));
+                    cands.push(dir.join("resources").join("ffmpeg.exe"));
+                }
+            }
+            cands.push(PathBuf::from("binaries").join("ffmpeg.exe"));
+            cands.push(PathBuf::from("ffmpeg.exe"));
+            cands.into_iter().find(|p| p.is_file())
+        })
         .or_else(|| which("ffmpeg"));
     if let Some(ref pb) = found {
         if let Ok(mut g) = BIN.lock() {

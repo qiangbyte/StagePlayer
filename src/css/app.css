@@ -3293,8 +3293,8 @@ body.live-locked #btn-media-clean {
   scrollbar-gutter: stable;
 }
 .lshow-side.is-empty .lshow-box { opacity: .45; pointer-events: none; }
-.lshow-side > .lshow-box { flex: 0 0 auto; }
-.lshow-side > .lshow-box[open] { flex: 0 1 auto; min-height: 0; }
+.lshow-side > .lshow-box,
+.lshow-side > .lshow-box[open] { flex: 0 0 auto; min-height: auto; overflow: hidden; }
 .lshow-title-input {
   background: transparent; border: 1px solid transparent; border-radius: 4px; color: #eee;
   font-size: 16px; font-weight: 600; padding: 2px 4px; min-width: 220px;
@@ -3502,6 +3502,7 @@ body.live-locked #btn-media-clean {
 }
 .lshow-box:not([open]) > summary::after { content: '▸'; }
 .lshow-text {
+  display: block;
   width: 100%; box-sizing: border-box; min-height: 110px; max-height: 28vh; resize: vertical;
   border: 0; border-top: 1px solid var(--c-2c2c30);
   background: var(--c-18181b); color: var(--c-e6e6ea); font-size: 14px; line-height: 1.6; padding: 8px 10px; outline: none;

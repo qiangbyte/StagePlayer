@@ -335,6 +335,15 @@ function buildState() {
     notes: getStageNotesSnapshot(),
   };
 
+  // 走台 HUD：剩余秒 / 下一条预告（手机一眼能看）
+  let remainSec = null;
+  if (kind === 'audio' && snap?.duration > 0) {
+    remainSec = Math.max(0, Math.floor(snap.duration - (snap.pos || 0)));
+  } else if (kind === 'video') {
+    const vLive = getLiveVideoProgress();
+    if (vLive?.d > 0) remainSec = Math.max(0, Math.floor(vLive.d - (vLive.t || 0)));
+  }
+
   return {
     state: {
       black: isOutputBlack(),
@@ -352,11 +361,19 @@ function buildState() {
         detail,
         thumbKey: nowThumbKey,
         playing: !!snap.playing || (kind === 'video' && cur?.autoplay !== false),
+        remainSec,
       },
       prev,
       next,
       media,
       pad,
+      hud: {
+        remainSec,
+        nextName: next?.name || '',
+        nextIndex: next?.index || null,
+        frozen,
+        black: isOutputBlack(),
+      },
     },
     pendingFiles,
     pendingData,

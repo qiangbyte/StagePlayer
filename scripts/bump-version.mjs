@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+/**
+ * 版本号单一来源：同步 package.json / src-tauri/Cargo.toml / tauri.conf.json / index.html 显示
+ *
+ * 用法：
+ *   node scripts/bump-version.mjs 0.1.57
+ *   node scripts/bump-version.mjs patch|minor|major
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = process.cwd();
+const arg = String(process.argv[2] || '').trim();
+if (!arg) {
+  console.error('用法: node scripts/bump-version.mjs <x.y.z|patch|minor|major>');
+  process.exit(1);
+}
+
+const pkgPath = path.join(root, 'package.json');
+const cargoPath = path.join(root, 'src-tauri', 'Cargo.toml');
+const tauriPath = path.join(root, 'src-tauri', 'tauri.conf.json');
+const htmlPath = path.join(root, 'src', 'index.html');
+
+const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+const cur = String(pkg.version || '0.0.0');
+const parts = cur.split('.').map((n) => parseInt(n, 10) || 0);
+while (parts.length < 3) parts.push(0);
+
+function nextVersion(spec) {
+  if (/^\d+\.\d+\.\d+$/.test(spec)) return spec;
+  const [a, b, c] = parts;
+  if (spec === 'patch') return `${a}.${b}.${c + 1}`;
+  if (spec === 'minor') return `${a}.${b + 1}.0`;
+  if (spec === 'major') return `${a + 1}.0.0`;
+  throw new Error(`无效版本参数：${spec}`);
+}
+
+const ver = nextVersion(arg);
+
+pkg.version = ver;
+fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+
+let cargo = fs.readFileSync(cargoPath, 'utf8');
+cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);
+fs.writeFileSync(cargoPath, cargo, 'utf8');
+
+const tauri = JSON.parse(fs.readFileSync(tauriPath, 'utf8'));
+tauri.version = ver;
+fs.writeFileSync(tauriPath, `${JSON.stringify(tauri, null, 2)}\n`, 'utf8');
+
+if (fs.existsSync(htmlPath)) {
+  let html = fs.readFileSync(htmlPath, 'utf8');
+  html = html.replace(
+    /(<b id="upd-cur-ver"[^>]*>)v[\d.]+(<\/b>)/,
+    `$1v${ver}$2`,
+  );
+  fs.writeFileSync(htmlPath, html, 'utf8');
+}
+
+console.log(`✓ 版本已统一为 ${ver}`);
+console.log('  - package.json');
+console.log('  - src-tauri/Cargo.toml');
+console.log('  - src-tauri/tauri.conf.json');
+console.log('  - src/index.html (upd-cur-ver)');

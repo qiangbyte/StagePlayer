@@ -32,6 +32,7 @@
 
       <div class="spacer"></div>
 
+      <button type="button" id="btn-sunday-mode" class="btn btn-ghost-top" title="一键隐藏专业演播模块，只留敬拜常用功能">礼拜日模式</button>
       <!-- 圣经快插放在正计前，远离全屏输出，减少误触 -->
       <button id="btn-bible-quick" class="btn btn-ghost-top btn-bible-quick" title="任意模块插入经文（Ctrl+J）">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h6"/></svg>
@@ -181,7 +182,7 @@
                 <div class="pop-divider"></div>
                 <div class="pop-title">功能模块开关（按需精简，隐藏不删数据）</div>
                 <div class="pop-row" style="margin-bottom:6px">
-                  <button type="button" id="feat-preset-lite" class="mini-btn" style="flex:1" title="只保留节目单、歌词、音频、PPT、圣经，适合日常敬拜">精简敬拜模式</button>
+                  <button type="button" id="feat-preset-lite" class="mini-btn" style="flex:1" title="礼拜日模式：节目单、歌词、音频、PPT、圣经、直播绿幕">礼拜日模式</button>
                   <button type="button" id="feat-preset-all" class="mini-btn primary" style="flex:1">全部开启</button>
                 </div>
                 <div id="feature-toggle-grid" class="feat-grid">
@@ -397,7 +398,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.60</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.61</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />

@@ -32,6 +32,8 @@ import { initFeatures } from './features.js';
 import { uiConfirm } from './ui-dialog.js';
 import { initAiSettingsPanel } from './ai-settings.js';
 import { initUpdater } from './updater.js';
+import { initMediaIndex } from './media-index.js';
+import { emitBus } from './sp-bus.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -108,6 +110,7 @@ function switchModule(m) {
   // 声压 / 转写等宽屏工具页自动轻收起右侧预览栏；切回演播模块自动恢复用户偏好
   applyPreviewCollapsed(AUTO_WIDE_MODULES.has(m) ? true : previewUserCollapsed);
   document.dispatchEvent(new CustomEvent('sp:module-change', { detail: m }));
+  emitBus('sp:module-change', m);
 }
 
 document.addEventListener('sp:switch-module', (e) => {
@@ -1178,6 +1181,7 @@ function boot() {
 
   // 顶栏计时 / 导入 / 清零必须最先挂上，避免后续模块抛错导致整页按钮假死
   safeInit('主题', initTheme);
+  safeInit('媒体索引', initMediaIndex);
   safeInit('功能开关', initFeatures);
   safeInit('计时器', initTimers);
   safeInit('页签', initTabs);

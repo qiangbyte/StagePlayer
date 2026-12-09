@@ -9,6 +9,10 @@ import {
   bindMetersHost, analyze, drawSpectrum, drawVU, resetMeters, resetClip, meterReadings,
 } from './audio-meters.js';
 import { decodeWaveNative, decodeWaveWeb } from './audio-wave.js';
+import {
+  bindTransportHost, getEngineVol, setEngineVolState, cancelFade, setEngineVol, fadeTo, isFading, getFadeGen,
+} from './audio-transport.js';
+import { bindWaveUiHost, drawWave } from './audio-wave-ui.js';
 import { pushUndo } from './undo.js';
 import {
   initStemProgressUi, showStemProgressPanel, hideStemProgressPanel,
@@ -67,10 +71,7 @@ const missingPaths = new Set();
 /** 当前曲的频谱用单声道数据：长期缓存不存它，单独留一份，重播 / 单曲循环时电平表不至于不动 */
 let specSlot = null; // WebAudio 兜底格式的频谱 mono（当前曲专用）
 
-/** 引擎当前音量（渐起渐弱过程中与滑条目标可能不同） */
-let engineVol = 0.9;
-let fadeGen = 0;
-let fadeTimer = null;
+/** 引擎当前音量状态在 audio-transport.js（getEngineVol / setEngineVol） */
 let fadeOutStarted = false;
 
 let peaks = null;
@@ -697,14 +698,14 @@ function paintVocalButtons(path) {
 async function switchPlaybackFile(filePath, at, wasPlaying) {
   playPath = filePath;
   seekGuardUntil = Date.now() + 800;
-  engineVol = volume();
+  setEngineVolState(volume());
   // 暂停中切换：直接以暂停状态打开，不漏出一小段声音
   await invoke('audio_play', {
     path: filePath,
     ...deviceArgs(),
     startAt: at > 0.05 ? at : null,
     vocalCancel: false,
-    volume: engineVol,
+    volume: getEngineVol(),
     paused: !wasPlaying,
   });
   syncVolReadout();
@@ -882,58 +883,6 @@ function syncMeterReadout() {
   if (peakEl) peakEl.textContent = fmtDb(m.peakHoldDb) + ' dB';
   if (clipEl) clipEl.classList.toggle('hidden', !m.clip);
   syncVolReadout();
-}
-
-function cancelFade() {
-  fadeGen += 1;
-  if (fadeTimer) {
-    clearInterval(fadeTimer);
-    fadeTimer = null;
-  }
-}
-
-function setEngineVol(v) {
-  engineVol = Math.max(0, Math.min(1, v));
-  // 演出稳定性：音量 IPC 失败不打断播放，仅静默重试一次
-  invoke('audio_set_volume', { v: engineVol }).catch(() => {
-    setTimeout(() => {
-      invoke('audio_set_volume', { v: engineVol }).catch(() => {});
-    }, 80);
-  });
-  syncVolReadout();
-}
-
-/** 音量渐变到目标；durationSec<=0 则立刻到位 */
-function fadeTo(target, durationSec) {
-  cancelFade();
-  const gen = fadeGen;
-  const to = Math.max(0, Math.min(1, target));
-  if (!(durationSec > 0)) {
-    setEngineVol(to);
-    return Promise.resolve();
-  }
-  const from = engineVol;
-  const steps = Math.max(6, Math.ceil(durationSec * 20));
-  const dt = (durationSec * 1000) / steps;
-  let i = 0;
-  return new Promise((resolve) => {
-    fadeTimer = setInterval(() => {
-      if (gen !== fadeGen) {
-        clearInterval(fadeTimer);
-        fadeTimer = null;
-        resolve();
-        return;
-      }
-      i += 1;
-      setEngineVol(from + (to - from) * (i / steps));
-      if (i >= steps) {
-        clearInterval(fadeTimer);
-        fadeTimer = null;
-        setEngineVol(to);
-        resolve();
-      }
-    }, dt);
-  });
 }
 
 /** @returns {{ startAt:number, fadeIn:number, fadeOut:number, volume:number|null }} */
@@ -1163,11 +1112,11 @@ async function startPlayback(startAt = 0, opts = {}) {
   missingPaths.delete(targetPath);
   pos = at;
   if (withFade) {
-    engineVol = 0;
+    setEngineVolState(0);
     syncVolReadout();
     fadeTo(target, cue.fadeIn);
   } else {
-    engineVol = target;
+    setEngineVolState(target);
     syncVolReadout();
   }
   playing = !opts.paused;
@@ -1192,7 +1141,7 @@ async function play() {
       if (myCtl !== ctlGen) return;
       playing = true;
       // 续播不重做渐起，但保证音量回到目标
-      if (!fadeTimer) setEngineVol(volume());
+      if (!isFading()) setEngineVol(volume());
     } else if (st.exists && isEnginePath(st.path) && st.playing) {
       playing = true;
     } else {
@@ -1642,143 +1591,8 @@ function updateTech() {
   }
 }
 
-// 波形双层：A 层（#audio-wave）画背景/网格/peaks/刻度，只在换歌与尺寸变化时重绘；
-// B 层（#audio-wave-overlay）只画进度遮罩/红线/悬停线——100ms tick 与 mousemove 每次约 4 个绘制操作
-let waveBaseKey = '';
-let wavePlayedCv = null; // 离屏：整条绿色 peaks（B 层用 drawImage 裁到已播宽度，O(1) 进度着色）
-
 function draw() {
-  drawWaveBase();
-  drawWaveOverlay();
-}
-
-function drawWaveBase() {
-  const cv = $('audio-wave');
-  if (!cv || !cv.parentElement) return;
-  const dpr = window.devicePixelRatio || 1;
-  const W = cv.parentElement.clientWidth;
-  const H = cv.parentElement.clientHeight;
-  if (W < 10 || H < 10) return;
-  const key = `${currentPath || ''}|${peaks ? peaks.length : 0}|${W}x${H}|${dpr}`;
-  if (key === waveBaseKey) return;
-  waveBaseKey = key;
-  if (cv.width !== Math.floor(W * dpr) || cv.height !== Math.floor(H * dpr)) {
-    cv.width = Math.floor(W * dpr);
-    cv.height = Math.floor(H * dpr);
-  }
-  const g = cv.getContext('2d');
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.fillStyle = '#050507';
-  g.fillRect(0, 0, W, H);
-
-  const rulerH = 20;
-  const waveH = H - rulerH;
-  const mid = waveH / 2;
-
-  g.strokeStyle = '#0e120e';
-  g.lineWidth = 1;
-  for (let x = 0; x < W; x += 48) {
-    g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, waveH); g.stroke();
-  }
-  g.beginPath(); g.moveTo(0, mid + 0.5); g.lineTo(W, mid + 0.5); g.stroke();
-
-  const meta = $('audio-meta');
-  const dur = waveDur || (meta?.duration || 0);
-  const px = dur ? Math.min(W, (pos / dur) * W) : 0;
-
-  if (peaks && peaks.length) {
-    const n = peaks.length;
-    // 未播色画在 A 层；已播的绿色版画到离屏画布，B 层按进度 drawImage 裁剪
-    wavePlayedCv = document.createElement('canvas');
-    wavePlayedCv.width = Math.floor(W * dpr);
-    wavePlayedCv.height = Math.floor(H * dpr);
-    const pg = wavePlayedCv.getContext('2d');
-    pg.setTransform(dpr, 0, 0, dpr, 0, 0);
-    for (let x = 0; x < W; x++) {
-      const v = peaks[Math.floor((x / W) * n)] * (waveH / 2 - 4);
-      g.fillStyle = '#82888f';
-      g.fillRect(x, mid - v, 1, Math.max(1, v * 2));
-      pg.fillStyle = '#3dd55f';
-      pg.fillRect(x, mid - v, 1, Math.max(1, v * 2));
-    }
-  } else {
-    g.fillStyle = '#445';
-    g.font = '13px sans-serif';
-    g.textAlign = 'center';
-    g.fillText(currentPath ? '该格式无法显示波形，播放不受影响' : '单击列表即可播放', W / 2, mid);
-  }
-
-  if (dur) {
-    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
-    const stepV = steps.find((s) => W / (dur / s) >= 48) || 900;
-    g.fillStyle = '#556';
-    g.font = '10px Consolas, monospace';
-    g.textAlign = 'left';
-    for (let t = 0; t <= dur; t += stepV) {
-      const x = (t / dur) * W;
-      g.fillRect(x, waveH, 1, 5);
-      const m = Math.floor(t / 60), s = Math.floor(t % 60);
-      g.fillText(`${m}:${String(s).padStart(2, '0')}`, x + 3, H - 6);
-    }
-  }
-}
-
-function drawWaveOverlay() {
-  const cv = $('audio-wave-overlay');
-  if (!cv || !cv.parentElement) return;
-  const dpr = window.devicePixelRatio || 1;
-  const W = cv.parentElement.clientWidth;
-  const H = cv.parentElement.clientHeight;
-  if (W < 10 || H < 10) return;
-  if (cv.width !== Math.floor(W * dpr) || cv.height !== Math.floor(H * dpr)) {
-    cv.width = Math.floor(W * dpr);
-    cv.height = Math.floor(H * dpr);
-  }
-  const g = cv.getContext('2d');
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.clearRect(0, 0, W, H);
-
-  const meta = $('audio-meta');
-  const dur = waveDur || (meta?.duration || 0);
-  if (!dur) return;
-  const rulerH = 20;
-  const waveH = H - rulerH;
-  const px = Math.min(W, (pos / dur) * W);
-
-  // 已播区域：先盖红色遮罩，再从离屏绿色 peaks 裁出已播宽度（单次 drawImage）
-  g.fillStyle = 'rgba(255,64,64,.18)';
-  g.fillRect(0, 0, px, waveH);
-  if (wavePlayedCv && wavePlayedCv.width) {
-    g.drawImage(wavePlayedCv, 0, 0, Math.max(1, px * dpr), waveH * dpr, 0, 0, Math.max(1, px), waveH);
-  }
-  g.fillStyle = '#ff4040';
-  g.fillRect(px - 1, 0, 2, waveH);
-
-  // 悬停预览：竖线 + 目标秒数
-  if (waveHover && Number.isFinite(waveHover.t)) {
-    const hx = Math.max(0, Math.min(W, waveHover.xCss));
-    g.strokeStyle = 'rgba(120, 190, 255, 0.95)';
-    g.lineWidth = 1.5;
-    g.beginPath();
-    g.moveTo(hx + 0.5, 0);
-    g.lineTo(hx + 0.5, waveH);
-    g.stroke();
-    g.fillStyle = 'rgba(120, 190, 255, 0.22)';
-    g.fillRect(hx - 1, 0, 3, waveH);
-  }
-
-  const tip = $('audio-wave-tip');
-  if (tip) {
-    if (waveHover && dur && Number.isFinite(waveHover.t)) {
-      tip.textContent = fmtCs(waveHover.t);
-      tip.classList.remove('hidden');
-      const left = Math.max(8, Math.min(W - 88, waveHover.xCss - 40));
-      tip.style.left = `${left}px`;
-      tip.style.top = '8px';
-    } else {
-      tip.classList.add('hidden');
-    }
-  }
+  drawWave();
 }
 
 function visibleAudioItems() {
@@ -1951,8 +1765,12 @@ function currentModule() {
 
 export function initAudio() {
   migrateLibrary();
+  bindTransportHost({ syncVolReadout });
+  bindWaveUiHost({
+    getState: () => ({ peaks, waveDur, pos, currentPath, waveHover, fmtCs }),
+  });
   bindMetersHost({
-    meterState: () => ({ bands, bandsSr, nWindows: bandsN, mono, monoSr, pos, playing, engineVol }),
+    meterState: () => ({ bands, bandsSr, nWindows: bandsN, mono, monoSr, pos, playing, engineVol: getEngineVol() }),
     syncMeterReadout,
   });
   const meta = $('audio-meta');
@@ -2142,13 +1960,13 @@ export function initAudio() {
       fadeOutStarted = false;
       const file = effectivePlayPath(currentPath) || currentPath;
       playPath = file;
-      engineVol = volume();
+      setEngineVolState(volume());
       await invoke('audio_play', {
         path: file,
         ...deviceArgs(),
         startAt: at > 0.05 ? at : null,
         vocalCancel: false,
-        volume: engineVol,
+        volume: getEngineVol(),
         paused: !wasPlaying,
       });
       syncVolReadout();
@@ -2175,7 +1993,7 @@ export function initAudio() {
       if (!mon?.classList.contains('is-collapsed')) {
         // 每两帧算一次（≈30fps）：28 路 Goertzel×1024 是纯主线程开销，60fps 无视觉收益
         const box = $('audio-spec')?.parentElement;
-        const key = playing ? '' : `${pos}|${engineVol}|${!!mono}|${box?.clientWidth}x${box?.clientHeight}`;
+        const key = playing ? '' : `${pos}|${getEngineVol()}|${!!mono}|${box?.clientWidth}x${box?.clientHeight}`;
         if (playing || key !== idleKey) {
           idleKey = key;
           idleFrames = 0;
@@ -2597,14 +2415,14 @@ export function initAudio() {
   meta.addEventListener('loadedmetadata', () => updateTech());
   // 推子：百分比 + dB 同步；全局默认与本曲预设分开
   if (vol) vol.value = String(globalDefaultVolume());
-  engineVol = volume();
+  setEngineVolState(volume());
   syncVolReadout();
   // 若当前已加载带预设的歌，推子显示本曲值（不改全局默认）
   if (currentPath) applySongVolumeToFader(currentPath, { writeEngine: false });
   vol?.addEventListener('input', () => {
     const v = +vol.value;
     // 点在滑条轨道上会一下跳很多：大跳变用 0.15 秒滑过去，拖动时的小步照常即时跟手
-    if (Math.abs(v - engineVol) > 0.1) fadeTo(v, 0.15);
+    if (Math.abs(v - getEngineVol()) > 0.1) fadeTo(v, 0.15);
     else {
       cancelFade();
       setEngineVol(v);
@@ -3038,10 +2856,10 @@ export async function toggleAudioDuck() {
 export async function fadeOutPauseAudio(durationSec = 2.5) {
   if (!currentPath || !playing) return false;
   const savedVol = volume();
-  const genBefore = fadeGen + 1;
+  const genBefore = getFadeGen() + 1;
   toast(`正在淡出暂停（${durationSec}s）…`, 1800);
   await fadeTo(0, durationSec);
-  if (fadeGen !== genBefore || !playing) return false;
+  if (getFadeGen() !== genBefore || !playing) return false;
   try {
     await invoke('audio_pause');
     playing = false;

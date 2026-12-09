@@ -1,7 +1,8 @@
-// 演前一键自检：演出开始前 1 秒排查缺失文件、扩展屏、声卡与本地配置容量
+// 演前一键自检：缺失文件、扩展屏、声卡、存储、ffmpeg、跟词模型、输出窗
 
 import { esc, invoke, lsApproxBytes, toast } from './util.js';
 import { getCurrentProgramEvent } from './program.js';
+import { refreshMediaExists } from './media-index.js';
 
 function badgeHtml(level) {
   if (level === 'ok') return '<span style="color:#3dd55f;font-weight:700">✓ 正常</span>';
@@ -13,7 +14,6 @@ export async function runPreShowCheck() {
   const ev = getCurrentProgramEvent();
   const items = Array.isArray(ev?.items) ? ev.items : [];
 
-  // 1. 收集当前节目单所有需要本地文件的条目
   const pathEntries = [];
   items.forEach((it, idx) => {
     const p = String(it?.path || '').trim();
@@ -22,17 +22,19 @@ export async function runPreShowCheck() {
     }
   });
 
-  const [existRes, monitorsRes, audioRes] = await Promise.allSettled([
+  const [existRes, monitorsRes, audioRes, ffmpegRes, asrRes, outWinRes] = await Promise.allSettled([
     pathEntries.length
       ? invoke('existing_files', { paths: pathEntries.map((x) => x.path) })
       : Promise.resolve([]),
     invoke('list_monitors'),
     invoke('list_audio_output_devices'),
+    invoke('ffmpeg_available'),
+    invoke('lyric_asr_status'),
+    invoke('output_window_is_open'),
   ]);
 
   const rows = [];
 
-  // 检查项 1：节目单素材文件完整性
   if (!ev || !items.length) {
     rows.push({
       level: 'warn',
@@ -42,6 +44,10 @@ export async function runPreShowCheck() {
   } else if (existRes.status === 'fulfilled') {
     const okSet = new Set((existRes.value || []).map((p) => String(p).toLowerCase()));
     const missing = pathEntries.filter((x) => !okSet.has(x.path.toLowerCase()));
+    // 写入媒体索引，供后续缺文件快速查询（不进巨型业务快照）
+    try {
+      await refreshMediaExists(pathEntries.map((x) => x.path));
+    } catch { /* ignore */ }
     if (!missing.length) {
       rows.push({
         level: 'ok',
@@ -60,7 +66,6 @@ export async function runPreShowCheck() {
     rows.push({ level: 'warn', title: '素材文件检查', detail: '文件检查未能完成' });
   }
 
-  // 检查项 2：扩展屏 / 投影输出
   if (monitorsRes.status === 'fulfilled') {
     const mons = Array.isArray(monitorsRes.value) ? monitorsRes.value : [];
     const ext = mons.filter((m) => !m.is_primary);
@@ -78,7 +83,6 @@ export async function runPreShowCheck() {
     rows.push({ level: 'warn', title: '显示器检测', detail: '无法读取显示器列表' });
   }
 
-  // 检查项 3：声卡 / 音频输出设备
   if (audioRes.status === 'fulfilled') {
     const devs = Array.isArray(audioRes.value) ? audioRes.value : [];
     if (devs.length) {
@@ -94,7 +98,56 @@ export async function runPreShowCheck() {
     rows.push({ level: 'warn', title: '音频设备检测', detail: '无法读取声卡列表' });
   }
 
-  // 检查项 4：本地配置存储健康度
+  // ffmpeg：mkv/avi 等转码依赖
+  if (ffmpegRes.status === 'fulfilled') {
+    if (ffmpegRes.value) {
+      rows.push({
+        level: 'ok',
+        title: 'ffmpeg 可用',
+        detail: '非标准视频格式可自动转码缓存后播放',
+      });
+    } else {
+      rows.push({
+        level: 'warn',
+        title: '未检测到 ffmpeg',
+        detail: 'mkv/avi/wmv 等可能无法播放。可把 ffmpeg.exe 放到程序目录 binaries/，或安装到系统 PATH',
+      });
+    }
+  } else {
+    rows.push({ level: 'warn', title: 'ffmpeg 检测', detail: '无法检测 ffmpeg' });
+  }
+
+  // 跟词模型
+  if (asrRes.status === 'fulfilled') {
+    const st = asrRes.value || {};
+    rows.push({
+      level: st.ready ? 'ok' : 'warn',
+      title: st.ready ? '歌词跟词模型已就绪' : '歌词跟词模型未下载',
+      detail: st.message || (st.ready ? st.path : '首次跟词需下载约 1GB 模型，建议上台前在歌词页预热'),
+    });
+  } else {
+    rows.push({ level: 'warn', title: '跟词模型检测', detail: '无法读取模型状态' });
+  }
+
+  // 输出窗口
+  if (outWinRes.status === 'fulfilled') {
+    if (outWinRes.value) {
+      rows.push({
+        level: 'ok',
+        title: '输出窗口已打开',
+        detail: '大屏 / 投影窗口在线，可直接走台',
+      });
+    } else {
+      rows.push({
+        level: 'warn',
+        title: '输出窗口未打开',
+        detail: '请点「全屏输出」投到扩展屏，否则观众看不到画面',
+      });
+    }
+  } else {
+    rows.push({ level: 'warn', title: '输出窗口检测', detail: '无法确认输出窗口状态' });
+  }
+
   const lsBytes = lsApproxBytes();
   const lsMb = (lsBytes / (1024 * 1024)).toFixed(2);
   rows.push({
