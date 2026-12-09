@@ -44,7 +44,7 @@ function thumbCacheKey(item) {
   if (item.type === 'lyrics') {
     const bg = item.bg || {};
     return [
-      'lyrics', item.id, item.songId || '', item.name || '',
+      'lyrics', item.id, item.songId || '', item.sectionIndex ?? '', item.name || '',
       (item.text || '').slice(0, 80), (item.text || '').length,
       bg.mode || '', bg.color || '', bg.image || '', bg.video || '', bg.dim ?? '',
     ].join('|');

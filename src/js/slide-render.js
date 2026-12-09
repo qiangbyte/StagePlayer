@@ -16,27 +16,59 @@ const ALIGN_MAP = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist:
  */
 export function renderSlide(el, slide) {
   el.classList.add('slide-canvas');
-  el.innerHTML = '';
+  const seq = (el._slideSeq = (el._slideSeq || 0) + 1);
 
-  // 整页位图：视觉与 PowerPoint 一致（字体/形状/版式不丢）
+  // 整页位图：双缓冲无缝切换（先在内存解码新页，解码完再原子替换，彻底消除翻页黑闪）
   if (slide?.raster) {
+    const nextUrl = imgSrc(slide.raster);
+    const curImg = el.querySelector(':scope > img.slide-raster');
+    if (curImg && curImg.dataset.rawSrc === nextUrl) {
+      el.querySelectorAll(':scope > .page-text-overlay').forEach((n) => n.remove());
+      appendSlideOverlay(el, slide);
+      return;
+    }
     el.style.background = '#000';
-    const img = document.createElement('img');
-    img.className = 'slide-raster';
-    img.src = imgSrc(slide.raster);
-    img.alt = '';
-    img.draggable = false;
-    // 位图加载失败时回退合成，避免只剩黑屏
-    img.onerror = () => {
-      try { img.remove(); } catch { /* ignore */ }
+    const nextImg = document.createElement('img');
+    nextImg.className = 'slide-raster';
+    nextImg.alt = '';
+    nextImg.draggable = false;
+    nextImg.dataset.rawSrc = nextUrl;
+
+    const commit = () => {
+      if (el._slideSeq !== seq) return;
+      el.replaceChildren(nextImg);
+      appendSlideOverlay(el, slide);
+    };
+    const fallback = () => {
+      if (el._slideSeq !== seq) return;
       renderSlideComposite(el, slide);
       appendSlideOverlay(el, slide);
     };
-    el.appendChild(img);
+
+    // 已有上一页画面：等新图解码完再原子替换，翻页零黑闪
+    if (curImg) {
+      nextImg.src = nextUrl;
+      if (typeof nextImg.decode === 'function') {
+        nextImg.decode().then(commit).catch(() => {
+          if (nextImg.complete && nextImg.naturalWidth > 0) commit();
+          else fallback();
+        });
+      } else {
+        nextImg.onload = commit;
+        nextImg.onerror = fallback;
+      }
+      return;
+    }
+
+    // 首屏无旧图：直接挂载
+    nextImg.onerror = fallback;
+    nextImg.src = nextUrl;
+    el.replaceChildren(nextImg);
     appendSlideOverlay(el, slide);
     return;
   }
 
+  el.innerHTML = '';
   renderSlideComposite(el, slide);
   appendSlideOverlay(el, slide);
 }

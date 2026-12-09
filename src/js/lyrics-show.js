@@ -18,7 +18,7 @@ import { bindCardDrag } from './list-drag.js';
 import { openMediaBgPicker } from './media-bg-picker.js';
 import { openLyricsExportDialog, importLyricsPackFile } from './lyrics-io.js';
 import {
-  parseLyricSheet, parseSectionHeader, paletteFromColor, hslToHex, LSHOW_SWATCHES, defaultLshowBg,
+  parseLyricSheet, parseSectionHeader, paletteFromColor, hslToHex, LSHOW_SWATCHES, defaultLshowBg, buildCoverPage,
 } from './lyrics-show-render.js';
 
 const LS_SONGS = 'sp.lyrics.songs';
@@ -740,10 +740,17 @@ export function lyricsProgramKey(e) {
 
 /** 节目单播放歌词条目：优先用歌词库里的最新版本，否则用条目里的快照 */
 export function playLyricsItem(item, seq) {
-  const s = libSong(item.songId) || {
+  const lib = libSong(item.songId);
+  const s = lib || {
     id: item.songId || item.id, title: item.name || '', text: item.text || '', bg: item.bg,
   };
-  loadSong(s, 0);
+  let startLine = 0;
+  if (Number.isInteger(item.sectionIndex) && lib) {
+    const sh = parseLyricSheet(lib.text || '');
+    const sec = sh.sections?.[item.sectionIndex];
+    if (sec) startLine = sec.start | 0;
+  }
+  loadSong(s, startLine);
   return push(seq);
 }
 
@@ -1536,7 +1543,13 @@ function removeLyricSectionAt(srcText, secIndex) {
 export function addLyricSongs(list) {
   const out = [];
   const fresh = [];
-  for (const it of list) {
+  for (const rawIt of list) {
+    const it = { ...rawIt };
+    // 导入的歌曲/PPT 若尚无单独歌名页，自动在开头补一页 [封面] 大字歌名页，方便翻页展示
+    if (it.title && it.text && !parseLyricSheet(it.text).sections.some((sec) => sec.type === 'cover')) {
+      const cover = buildCoverPage({ title: it.title, lyricist: it.lyricist || '', singer: it.singer || '' });
+      it.text = `${cover}\n\n${String(it.text).trim()}\n`;
+    }
     let s = songs.find((x) => x.title === it.title && x.text === it.text);
     if (s) {
       s.bg = it.bg || s.bg;
@@ -1712,24 +1725,53 @@ async function colorFromImage(path) {
 async function addSongsToProgram(list, label) {
   const valid = (list || []).filter((s) => s && s.id);
   if (!valid.length) return toast('没有可加入节目单的歌曲');
+  let addedCards = 0;
   const detail = {
     pickEvent: true,
     fn: (ev) => {
       for (const s of valid) {
-        ev.items.push({
-          id: genId(), type: 'lyrics', songId: s.id, name: s.title || '歌词',
-          text: s.text || '', bg: s.bg, path: '', note: '',
-        });
+        const sh = parseLyricSheet(s.text || '');
+        const secs = (sh.sections || []).filter((sec) => sec && sec.end > sec.start);
+        if (secs.length > 1) {
+          secs.forEach((sec, idx) => {
+            const secLines = sh.lines.slice(sec.start, sec.end);
+            const secLabel = sec.type === 'cover' ? '歌名' : (sec.name || `第${idx + 1}段`);
+            const secText = sec.type === 'cover'
+              ? `[封面]\n${secLines.join('\n')}`
+              : secLines.join('\n');
+            ev.items.push({
+              id: genId(),
+              type: 'lyrics',
+              songId: s.id,
+              sectionIndex: idx,
+              sectionLabel: secLabel,
+              totalSections: secs.length,
+              name: `${s.title || '歌词'} · ${secLabel}`,
+              text: secText,
+              bg: s.bg,
+              path: '',
+              note: '',
+            });
+            addedCards += 1;
+          });
+        } else {
+          ev.items.push({
+            id: genId(), type: 'lyrics', songId: s.id, name: s.title || '歌词',
+            text: s.text || '', bg: s.bg, path: '', note: '',
+          });
+          addedCards += 1;
+        }
       }
     },
   };
   document.dispatchEvent(new CustomEvent('sp:program-mutate', { detail }));
   const targetName = detail.eventName ? `「${detail.eventName}」` : '节目单';
+  const countTip = addedCards > valid.length ? `（已按段展开 ${addedCards} 页）` : '';
   if (detail.promise) {
     const ok = await detail.promise;
-    if (ok) toast(`已把${label}加入${targetName}`);
+    if (ok) toast(`已把${label}${countTip}加入${targetName}`);
   } else if (detail.ok) {
-    toast(`已把${label}加入当前节目单`);
+    toast(`已把${label}${countTip}加入当前节目单`);
   }
 }
 

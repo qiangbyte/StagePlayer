@@ -119,11 +119,68 @@ function extractPptSubtitleLines(slide) {
   return out;
 }
 
+/** 计算文本视觉宽度（中文/全角按 1，英文/数字/空格按 0.55） */
+function visualTextLen(s) {
+  let n = 0;
+  for (const ch of String(s || '')) {
+    n += ch.charCodeAt(0) > 127 ? 1 : 0.55;
+  }
+  return n;
+}
+
+/**
+ * 直播绿幕字幕横排压缩：
+ * - 'pair'（默认）：3 句及以上时两句并一行横排（4句→2+2两行，3句→2+1两行），单行总宽超过 34 字不硬拼
+ * - 'single'：短词全部并一行（总宽 ≤ 36 字），超出则自动回落到 'pair'
+ * - 'stack'：保持与主屏一致的竖排
+ */
+function compactChromaLines(rawLines, mode = 'pair') {
+  const list = (Array.isArray(rawLines) ? rawLines : [])
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+  if (list.length <= 1 || mode === 'stack') return list;
+
+  const SEP = '\u3000\u3000';
+  const NO_PAIR_RE = /^(——|--|作词|作曲|原唱|演唱|词|曲|出处|经文)[:：\s]?/;
+
+  if (mode === 'single') {
+    const canSingle = list.length <= 4
+      && list.every((l) => !NO_PAIR_RE.test(l))
+      && list.reduce((acc, l) => acc + visualTextLen(l), 0) + (list.length - 1) * 2 <= 36;
+    if (canSingle) return [list.join(SEP)];
+    // 超长则自动回落为两句一行
+  }
+
+  // 仅 2 句时，在 pair 模式下本来就只有 2 行，直接保持 2 行（高度已很低、阅读更舒展）
+  if (list.length === 2 && mode === 'pair') return list;
+
+  const out = [];
+  let i = 0;
+  while (i < list.length) {
+    const a = list[i];
+    const b = i + 1 < list.length ? list[i + 1] : null;
+    if (
+      b
+      && !NO_PAIR_RE.test(a)
+      && !NO_PAIR_RE.test(b)
+      && visualTextLen(a) + visualTextLen(b) <= 34
+    ) {
+      out.push(`${a}${SEP}${b}`);
+      i += 2;
+    } else {
+      out.push(a);
+      i += 1;
+    }
+  }
+  return out;
+}
+
 /** 把主控推送的任意载荷转换为「直播绿幕下三分之一字幕」载荷 */
 function toChromaSubtitlePayload(p, isBlack) {
   if (isBlack || !p || !p.kind) return makeEmptyChromaPayload();
   const savedStyle = lsGet('sp.lshow.style', {}) || {};
   const textColor = /^#[0-9a-fA-F]{6}$/.test(String(savedStyle.textColor || '')) ? savedStyle.textColor : '#ffffff';
+  const chromaLayout = ['pair', 'stack', 'single'].includes(savedStyle.chromaLayout) ? savedStyle.chromaLayout : 'pair';
   const baseStyle = {
     scale: Number(savedStyle.scale) || 1,
     font: savedStyle.font || 'fzchs',
@@ -135,9 +192,44 @@ function toChromaSubtitlePayload(p, isBlack) {
     textColor,
     chromaBox: !!savedStyle.chromaBox,
     chromaBottom: Number.isFinite(+savedStyle.chromaBottom) ? +savedStyle.chromaBottom : 4.5,
+    chromaLayout,
   };
 
   if (p.kind === 'lyricshow') {
+    const srcLines = Array.isArray(p.lines) ? p.lines : [];
+    const activeIdx = Math.max(0, Math.min(srcLines.length - 1, p.active | 0));
+    const si = Array.isArray(p.secOf) ? (p.secOf[activeIdx] | 0) : 0;
+    const sec = Array.isArray(p.sections) ? p.sections[si] : null;
+    const isCover = sec?.type === 'cover';
+
+    // 非封面且开启横排（pair / single）时，提取当前段歌词做 2+2 横排压缩
+    if (!isCover && chromaLayout !== 'stack' && srcLines.length) {
+      let slice;
+      if (sec && sec.end > sec.start && (p.view === 'page' || p.view === 'stanza')) {
+        slice = srcLines.slice(sec.start, sec.end);
+      } else {
+        slice = [srcLines[activeIdx]];
+        if (p.step === 2 && activeIdx + 1 < srcLines.length && p.secOf?.[activeIdx + 1] === si) {
+          slice.push(srcLines[activeIdx + 1]);
+        }
+      }
+      const lines = compactChromaLines(slice, chromaLayout);
+      if (!lines.length) return makeEmptyChromaPayload();
+      return {
+        kind: 'lyricshow',
+        songId: `__lan_live_${p.songId || ''}_${si}_${chromaLayout}__`,
+        title: p.title || '',
+        lines,
+        secOf: lines.map(() => 0),
+        sections: [{ name: sec?.name || '', type: sec?.type || 'verse', start: 0, end: lines.length }],
+        active: 0,
+        view: 'page',
+        step: 1,
+        bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+        style: { ...(p.style || {}), ...baseStyle },
+      };
+    }
+
     return {
       ...p,
       bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
@@ -146,18 +238,19 @@ function toChromaSubtitlePayload(p, isBlack) {
   }
 
   if (p.kind === 'bible') {
-    const lines = [];
+    const rawLines = [];
     const verses = Array.isArray(p.verses) ? p.verses : [];
     for (const v of verses) {
       const txt = typeof v === 'string' ? v : `${v?.num ? `${v.num} ` : ''}${v?.text || ''}`.trim();
-      if (txt) lines.push(txt);
+      if (txt) rawLines.push(txt);
     }
     const ref = String(p.ref || p.title || '').trim();
-    if (ref) lines.push(`—— ${ref}`);
+    if (ref) rawLines.push(`—— ${ref}`);
+    const lines = compactChromaLines(rawLines, chromaLayout);
     if (!lines.length) return makeEmptyChromaPayload();
     return {
       kind: 'lyricshow',
-      songId: `__lan_bible_${ref}__`,
+      songId: `__lan_bible_${ref}_${chromaLayout}__`,
       title: ref,
       lines,
       secOf: lines.map(() => 0),
@@ -171,11 +264,12 @@ function toChromaSubtitlePayload(p, isBlack) {
   }
 
   if (p.kind === 'ppt') {
-    const lines = extractPptSubtitleLines(p.slide);
+    const rawLines = extractPptSubtitleLines(p.slide);
+    const lines = compactChromaLines(rawLines, chromaLayout);
     if (!lines.length) return makeEmptyChromaPayload();
     return {
       kind: 'lyricshow',
-      songId: `__lan_ppt_${p.path || ''}_${p.page ?? p.index ?? 0}__`,
+      songId: `__lan_ppt_${p.path || ''}_${p.page ?? p.index ?? 0}_${chromaLayout}__`,
       title: '',
       lines,
       secOf: lines.map(() => 0),
@@ -745,6 +839,8 @@ export function initLanSync() {
   if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = initScale.toFixed(2);
   if ($('lan-chroma-bottom')) $('lan-chroma-bottom').value = String(initBottom);
   if ($('lan-chroma-bottom-val')) $('lan-chroma-bottom-val').textContent = `${initBottom.toFixed(1)}%`;
+  const initLayout = ['pair', 'stack', 'single'].includes(initSt.chromaLayout) ? initSt.chromaLayout : 'pair';
+  if ($('lan-chroma-layout')) $('lan-chroma-layout').value = initLayout;
 
   // B 机实时调节绿幕字幕字号、距底高度与颜色（原地更新 CSS 变量，零闪动）
   const updateChromaStyle = (patch) => {
@@ -762,6 +858,7 @@ export function initLanSync() {
       if ($('lshow-chroma-bottom-val')) $('lshow-chroma-bottom-val').textContent = `${Number(patch.chromaBottom).toFixed(1)}%`;
     }
     if (patch.textColor && $('lshow-text-color')) $('lshow-text-color').value = patch.textColor;
+    if (patch.chromaLayout && $('lan-chroma-layout')) $('lan-chroma-layout').value = patch.chromaLayout;
     if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && !slavePaused) {
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
     }
@@ -771,6 +868,9 @@ export function initLanSync() {
   });
   $('lan-chroma-bottom')?.addEventListener('input', (e) => {
     updateChromaStyle({ chromaBottom: +e.target.value });
+  });
+  $('lan-chroma-layout')?.addEventListener('change', (e) => {
+    updateChromaStyle({ chromaLayout: e.target.value || 'pair' });
   });
   $('lan-chroma-colors')?.addEventListener('click', (e) => {
     const b = e.target.closest('[data-lcolor]');

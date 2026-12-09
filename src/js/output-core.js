@@ -267,13 +267,34 @@ export function renderOutput(stage, payload, opts = {}) {
     if (img) {
       stopLobbyTimer(stage);
       const next = payload.dataUrl || payload.src || '';
-      if (img.src !== next) {
-        img.src = next;
-        triggerStageFade(stage);
+      const seq = (holder._imgSeq = (holder._imgSeq || 0) + 1);
+      if (img.dataset.rawSrc !== next && img.src !== next) {
+        // 双缓冲解码后原子替换，不触发黑底淡入，PDF/图片翻页零黑闪
+        const pre = document.createElement('img');
+        pre.className = 'out-fit';
+        pre.draggable = false;
+        pre.dataset.rawSrc = next;
+        const swap = () => {
+          if (holder._imgSeq !== seq || !holder.isConnected) return;
+          const cur = holder.querySelector('img.out-fit');
+          if (cur) cur.replaceWith(pre);
+          else holder.prepend(pre);
+          syncPageOverlay(holder, payload);
+        };
+        pre.src = next;
+        if (typeof pre.decode === 'function') {
+          pre.decode().then(swap).catch(() => {
+            if (holder._imgSeq === seq) swap();
+          });
+        } else {
+          pre.onload = swap;
+          pre.onerror = swap;
+        }
+      } else {
+        syncPageOverlay(holder, payload);
       }
-      syncPageOverlay(holder, payload);
       stage.classList.add('out-stage');
-      stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+      stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank', 'is-fading');
       setKind(stage, kind);
       return;
     }

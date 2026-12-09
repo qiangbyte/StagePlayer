@@ -1779,6 +1779,19 @@ export function initAudio() {
   const vol = $('audio-volume');
   const btnLoop = $('audio-loop');
   const btnPush = $('audio-push-card');
+  const chkAutoPush = $('audio-auto-push');
+  const LS_AUTO_PUSH = 'sp.audio.autoPush';
+  const applyAutoPushUi = (on) => {
+    if (chkAutoPush) chkAutoPush.checked = !!on;
+    btnPush?.classList.toggle('hidden', !on);
+  };
+  applyAutoPushUi(!!lsGet(LS_AUTO_PUSH, false));
+  chkAutoPush?.addEventListener('change', () => {
+    const on = !!chkAutoPush.checked;
+    lsSet(LS_AUTO_PUSH, on);
+    applyAutoPushUi(on);
+    toast(on ? '已开启音频模块投屏' : '已关闭音频模块投屏（播放音乐不覆盖大屏）');
+  });
 
   bindViewZoom('audio', { def: 176 });
   renderList();

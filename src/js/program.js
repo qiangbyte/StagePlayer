@@ -2629,6 +2629,9 @@ function itemPageBadge(it) {
     return it.blankKind === 'lyric' ? `歌词${it.lyricIndex != null ? it.lyricIndex : ''}` : '歌名';
   }
   if (it.type === 'lyrics') {
+    if (Number.isInteger(it.sectionIndex) && Number(it.totalSections) > 1) {
+      return `歌词 · ${it.sectionIndex + 1}/${it.totalSections}`;
+    }
     const secs = parseLyricSheet(it.text || '').sections || [];
     const n = secs.filter((s) => s.type !== 'cover').length || secs.length;
     return n > 1 ? `${n} 段` : '歌词';

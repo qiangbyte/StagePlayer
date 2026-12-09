@@ -905,6 +905,14 @@ function initKeyboard() {
       ) {
         active.blur();
       }
+      // 翻页笔（PageUp/PageDown）以及 PPT/PDF 页面的方向键/空格：只要不在打字，自动移出下拉框/滑块/按钮焦点，确保翻页笔随时灵敏
+      const isClickerKey = e.key === 'PageDown' || e.key === 'PageUp'
+        || ((module === 'ppt' || module === 'pdf') && (
+          e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === ' '
+        ));
+      if (isClickerKey && active && !isTyping(active) && active !== document.body) {
+        active.blur();
+      }
       active = document.activeElement;
       if (isTyping(active) || active?.tagName === 'SELECT') return;
       // Enter 聚焦按钮时只保留按钮自身点击，避免同时切歌或推进节目
@@ -1007,10 +1015,21 @@ function initKeyboard() {
       }
     }
 
-    // 音频页：方向键预选歌曲，Enter 确认播放
+    // 音频页：方向键预选歌曲，Enter 确认播放；PPT / PDF 页：Enter 也当作翻下一页（兼容翻页笔）
     if (module === 'audio' && e.key === 'Enter') {
       e.preventDefault();
       playSelectedAudio();
+      return;
+    }
+    if ((module === 'ppt' || module === 'pdf') && e.key === 'Enter') {
+      e.preventDefault();
+      navigatePages(1);
+      return;
+    }
+    // 翻页笔常用黑屏键「.」（PowerPoint 标准）
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '.' || e.key === '。')) {
+      e.preventDefault();
+      $('btn-black')?.click();
       return;
     }
     if (module === 'audio' && (e.key === 'a' || e.key === 'A' || e.key === 'd' || e.key === 'D')) {
@@ -1051,6 +1070,12 @@ function initKeyboard() {
         break;
       case 'ArrowUp':
       case 'ArrowDown': {
+        // PPT / PDF 页：↑/↓ 直接翻上/下一页（兼容主流翻页笔上下键）
+        if (module === 'ppt' || module === 'pdf') {
+          e.preventDefault();
+          navigatePages(e.key === 'ArrowUp' ? -1 : 1);
+          break;
+        }
         // 节目单在非音视频条目（如 PPT/PDF/图片/圣经）时，↑/↓ 快速翻上/下一条（配合背景音乐音画分离）
         if (module === 'program' && !['audio', 'video'].includes(programActiveType())) {
           e.preventDefault();

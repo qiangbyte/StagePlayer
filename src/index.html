@@ -361,6 +361,14 @@
                         <input type="range" id="lan-chroma-bottom" min="0.5" max="24" step="0.5" value="4.5" style="flex:1" />
                         <span id="lan-chroma-bottom-val" class="mono" style="width:36px;text-align:right;font-size:11px">4.5%</span>
                       </div>
+                      <div class="pop-row" style="margin-top:4px">
+                        <label for="lan-chroma-layout">字幕排版</label>
+                        <select id="lan-chroma-layout" style="flex:1">
+                          <option value="pair">两句一行横排（4句→2行，推荐）</option>
+                          <option value="stack">保持原样竖排（与主屏一致）</option>
+                          <option value="single">单行横排（短句优先）</option>
+                        </select>
+                      </div>
                       <div class="pop-row" style="margin-top:4px;gap:4px" id="lan-chroma-colors">
                         <span style="font-size:11px;color:var(--c-9a9aa6)">字幕色</span>
                         <button type="button" class="mini-btn" data-lcolor="#ffffff">白</button>
@@ -398,7 +406,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.61</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.62</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -667,10 +675,10 @@
                   <button class="mini-btn" id="audio-loop" title="列表策略：列表循环 / 全局单曲 / 顺序停。卡片右上角循环只改本曲">列表循环</button>
                 </div>
                 <div class="audio-ctrl-row audio-ctrl-extra">
-                  <button class="mini-btn" id="audio-push-card" title="推到扩展屏：有同名 .lrc/.txt 则滚歌词，否则标题卡">推送歌词/标题</button>
+                  <button class="mini-btn hidden" id="audio-push-card" title="推到扩展屏：有同名 .lrc/.txt 则滚歌词，否则标题卡">推送歌词/标题</button>
                   <button class="mini-btn hl" id="audio-karaoke" title="消除立体声中置人声（保留贝斯），导出 WAV 伴奏文件">消除人声导出</button>
                   <button type="button" class="mini-btn" id="audio-bg-only" title="音频库音画分离（背景播）：只放背景音乐、绝不覆盖大屏画面，切到 PPT/歌词/PDF 等模块时右侧持续显示当前在播歌曲">🎵 音画分离</button>
-                  <label class="check"><input type="checkbox" id="audio-auto-push" checked />自动推送</label>
+                  <label class="check" title="默认关闭：播放音乐不投屏、不覆盖大屏画面；需要音频标题卡/歌词投屏时可勾选开启"><input type="checkbox" id="audio-auto-push" />允许投屏</label>
                   <span class="grow"></span>
                   <span class="hint-inline">↑/↓ 调推子（Shift 微调）· 本曲音量在「本曲设置」</span>
                 </div>

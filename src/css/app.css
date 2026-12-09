@@ -7938,6 +7938,9 @@ html[data-theme="sepia"] .bg-audio-now.is-playing {
      2px  2px 0 rgba(0, 0, 0, .88),
      0 3px 8px rgba(0, 0, 0, .92);
 }
+.out-lshow.is-chroma.is-chroma-pair .lshow-sline {
+  white-space: nowrap;
+}
 .out-lshow.is-chroma .lshow-sline.is-cover-title {
   font-size: calc(6.6cqh * var(--lscale, 1) * var(--sfit, 1));
 }

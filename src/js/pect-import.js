@@ -2,7 +2,7 @@
 // 文件里每首歌是若干页（每页一段歌词），第一页通常是歌名页；背景可能是纯色、图片或视频（素材由后端解压到本机）
 
 import { invoke } from './util.js';
-import { defaultLshowBg } from './lyrics-show-render.js';
+import { buildCoverPage, defaultLshowBg } from './lyrics-show-render.js';
 
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 
@@ -34,7 +34,10 @@ export async function readPect(path) {
     if (video) Object.assign(bg, { mode: 'video', video, image: image || '', dim: 0.25 });
     else if (image) Object.assign(bg, { mode: 'image', image, dim: 0.25 });
     else if (/^#[0-9a-f]{6}$/i.test(it.bgColor || '')) bg.color = it.bgColor;
-    return { title: String(it.name || '').trim() || '未命名', text: pages.join('\n\n'), bg };
+    const title = String(it.name || '').trim() || '未命名';
+    const body = pages.join('\n\n');
+    const text = body ? `${buildCoverPage({ title })}\n\n${body}\n` : '';
+    return { title, text, bg, source: 'pect' };
   }).filter((s) => s.text);
   return { name: String(doc.name || '').trim() || '导入的诗歌', songs };
 }

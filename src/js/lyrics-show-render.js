@@ -12,7 +12,7 @@ import {
 
 // 编曲专业标签：封面首页 + Intro=前奏 V=主歌 C=副歌 Inter=间奏 E=尾奏 L=link
 const SEC_TYPES = [
-  { type: 'cover', label: 'T', title: '封面', re: /^(t|title|cover|封面|首页|题页)$/i },
+  { type: 'cover', label: 'T', title: '歌名页', re: /^(t|title|cover|封面|首页|题页|歌名|歌名页)$/i },
   { type: 'bible', label: '经文', title: '', re: /^(s|scripture|bible|经文|圣经|读经|经)$/i },
   { type: 'intro', label: 'Intro', title: '前奏', re: /^(intro|前奏)$/i },
   { type: 'verse', label: 'V', title: '主歌', re: /^(v|verse|主歌)$/i },
@@ -533,18 +533,24 @@ function paintStanza(wrap, p, force) {
   }
 }
 
-/** 段落行数多时整体缩小字号，保证一整段放得下（不出框、不被裁） */
+/** 段落行数多或单行横排较长时整体缩小字号，保证一整段放得下（不出框、不被裁） */
 function fitStanza(box, minFit = 0.4) {
   box.style.setProperty('--sfit', '1');
   const kids = [...box.children].filter((el) => !el.classList.contains('lshow-cover-gap'));
   if (!kids.length || !(box.clientHeight > 0)) return;
   // 用布局位置（offset*）而不是屏幕矩形：切换动画中的位移 / 缩放不影响测量
   let top = Infinity, bottom = -Infinity;
+  let maxChildW = 0;
   for (const el of kids) {
     top = Math.min(top, el.offsetTop);
     bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
+    maxChildW = Math.max(maxChildW, el.scrollWidth || el.offsetWidth || 0);
   }
-  const k = Math.min(1, box.clientHeight / Math.max(1, bottom - top));
+  const kh = Math.min(1, box.clientHeight / Math.max(1, bottom - top));
+  const kw = box.clientWidth > 0 && maxChildW > box.clientWidth
+    ? Math.min(1, box.clientWidth / maxChildW)
+    : 1;
+  const k = Math.min(kh, kw);
   if (k < 1) box.style.setProperty('--sfit', String(Math.max(minFit, Math.floor(k * 0.97 * 100) / 100)));
 }
 
@@ -714,6 +720,7 @@ function applyLiveStyle(wrap, p) {
   wrap.style.setProperty('--lline', nextLine);
   wrap.style.setProperty('--lbottom', nextBottom);
   wrap.classList.toggle('has-chroma-box', isChroma && !!st.chromaBox);
+  wrap.classList.toggle('is-chroma-pair', isChroma && (st.chromaLayout === 'pair' || st.chromaLayout === 'single'));
 
   const animCls = `anim-${anim}`;
   if (!wrap.classList.contains(animCls)) {
@@ -754,8 +761,9 @@ export function rebuildLyricShowKeepChroma(stage, p) {
   const chromaCol = chromaKeyColor(bg);
   const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
   const hasChromaBox = !!st.chromaBox;
+  const isChromaPair = st.chromaLayout === 'pair' || st.chromaLayout === 'single';
 
-  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''} anim-${anim}`;
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
   wrap.style.setProperty('--lscale', String(Math.min(2, Math.max(0.5, +st.scale || 1))));
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
@@ -814,8 +822,9 @@ export function renderLyricShowInto(stage, p, opts = {}) {
   const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
   const isChroma = bg.mode === 'chroma';
   const hasChromaBox = isChroma && !!st.chromaBox;
+  const isChromaPair = isChroma && (st.chromaLayout === 'pair' || st.chromaLayout === 'single');
   const chromaCol = isChroma ? chromaKeyColor(bg) : '';
-  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''} anim-${anim}`;
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
   wrap.style.setProperty('--lscale', String(Math.min(2, Math.max(0.5, +st.scale || 1))));
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
