@@ -19,7 +19,7 @@ import {
   isAudioBgOnly,
 } from './audio.js';
 import { bindCardDrag } from './list-drag.js';
-import { getMediaNote } from './media-library.js';
+import { getDisplayName, getMediaNote } from './media-library.js';
 import { isVideoLoop, toggleVideoLoopByPath } from './video.js';
 import { getPageCount as pptPages } from './ppt.js';
 import { getPageCount as pdfPages } from './pdf.js';
@@ -445,9 +445,14 @@ function pickTargetProgramEvent({ title = '选择要加入的节目单' } = {}) 
         finish(hit);
       });
     });
-    mask.querySelector('[data-role="new"]')?.addEventListener('click', () => {
-      const ev = { id: genId(), name: `演出 ${events.length + 1}`, items: [], lobby: defaultLobby(`演出 ${events.length + 1}`) };
+    mask.querySelector('[data-role="new"]')?.addEventListener('click', async () => {
+      const defName = `演出 ${events.length + 1}`;
+      const raw = await uiPrompt('新建节目单并加入', defName, '输入新节目单名称');
+      const name = (raw || '').trim();
+      if (!name) return;
+      const ev = { id: genId(), name, items: [], lobby: defaultLobby(name) };
       events.push(ev);
+      currentId = ev.id;
       save();
       renderEvents();
       finish(ev);
@@ -456,6 +461,7 @@ function pickTargetProgramEvent({ title = '选择要加入的节目单' } = {}) 
     mask.addEventListener('click', (e) => { if (e.target === mask) finish(null); });
     document.addEventListener('keydown', onKey, true);
     document.body.appendChild(mask);
+    (mask.querySelector('.pg-pick-btn.is-cur') || mask.querySelector('.pg-pick-btn'))?.focus();
   });
 }
 
@@ -977,9 +983,11 @@ export function initProgram() {
         if (!ev) { detail.ok = false; return false; }
         if (typeof detail.fn === 'function') detail.fn(ev);
         detail.eventName = ev.name || '节目单';
+        currentId = ev.id;
         save();
         renderEvents();
-        if (ev.id === currentId) renderItems();
+        renderItems();
+        updateNowBar();
         detail.ok = true;
         return true;
       }).catch((err) => {
@@ -1016,6 +1024,13 @@ export function initProgram() {
       if (!targetEv) { detail.count = 0; detail.ok = false; return 0; }
       detail.eventName = targetEv.name || '节目单';
       const n = await addFilesToProgram(detail.paths || [], detail.type || null, targetEv);
+      if (n > 0 && targetEv?.id && currentId !== targetEv.id) {
+        currentId = targetEv.id;
+        save();
+        renderEvents();
+        renderItems();
+        updateNowBar();
+      }
       detail.count = n;
       detail.ok = true;
       return n;
@@ -2290,8 +2305,11 @@ export async function addFilesToProgram(paths, forcedType = null, targetEvent = 
   insertItemsAt(ev, built, at);
   const n = built.length;
   save();
-  renderItems();
-  updateNowBar();
+  renderEvents();
+  if (ev.id === currentId) {
+    renderItems();
+    updateNowBar();
+  }
   return n;
 }
 
