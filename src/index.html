@@ -224,6 +224,23 @@
                     <option value="none">关闭（直接硬切）</option>
                   </select>
                 </div>
+                <div class="pop-row">
+                  <label for="sel-lyrics-fx">字幕质感</label>
+                  <select id="sel-lyrics-fx">
+                    <option value="depth">立体高清（锐利微描边+立体影，推荐）</option>
+                    <option value="stroke">广电黑边（强对比外描边，亮底极清）</option>
+                    <option value="band">羽化暗带（礼堂渐变衬条，复杂底推荐）</option>
+                    <option value="glow">电影微光（暗影托底+克制暖光）</option>
+                  </select>
+                </div>
+                <div class="pop-row">
+                  <label for="sel-lyrics-valign">歌词位置</label>
+                  <select id="sel-lyrics-valign">
+                    <option value="center">居中显示（默认）</option>
+                    <option value="upper">偏上显示（黄金视觉区）</option>
+                    <option value="top">靠上显示（防讲台/人像遮挡）</option>
+                  </select>
+                </div>
                 <button id="btn-apply-monitor" class="btn primary full">投屏到所选显示器并全屏</button>
                 <div class="pop-tip">有扩展屏时，「全屏输出」默认按显示器特征自动匹配原大屏</div>
                 <label class="check pop-check"><input type="checkbox" id="chk-topmost" /> 输出窗口置顶（防止被其他窗口遮挡）</label>
@@ -406,7 +423,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.65</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.66</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -940,6 +957,15 @@
                       <option value="center">居中显示（默认）</option>
                       <option value="upper">偏上显示（黄金视觉区）</option>
                       <option value="top">靠上显示（防讲台/人像遮挡）</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>字幕质感（清晰度与层次）</span>
+                    <select id="lshow-text-fx">
+                      <option value="depth">立体高清（锐利微描边+立体影，推荐）</option>
+                      <option value="stroke">广电黑边（强对比外描边，亮底极清）</option>
+                      <option value="band">羽化暗带（礼堂渐变衬条，复杂底推荐）</option>
+                      <option value="glow">电影微光（暗影托底+克制暖光）</option>
                     </select>
                   </label>
                   <label class="lshow-range"><span class="lshow-range-hd">字间距 <em class="mono" id="lshow-letter-val">0.00em</em></span><input type="range" id="lshow-letter" min="0" max="0.35" step="0.01" value="0" /></label>

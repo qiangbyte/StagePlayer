@@ -176,6 +176,7 @@ function payload() {
       textColor: style.textColor || '#ffffff',
       chromaBox: !!style.chromaBox,
       valign: ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center',
+      textFx: ['depth', 'stroke', 'band', 'glow'].includes(style.textFx) ? style.textFx : 'depth',
     },
   };
 }
@@ -989,7 +990,12 @@ function renderEditor() {
   const clampedScale = Math.min(2.2, Math.max(0.85, Number(style.scale) || 1));
   $('lshow-scale').value = String(clampedScale);
   if ($('lshow-scale-val')) $('lshow-scale-val').textContent = `${clampedScale.toFixed(2)}x`;
-  if ($('lshow-valign')) $('lshow-valign').value = ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center';
+  const curValign = ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center';
+  const curTextFx = ['depth', 'stroke', 'band', 'glow'].includes(style.textFx) ? style.textFx : 'depth';
+  if ($('lshow-valign')) $('lshow-valign').value = curValign;
+  if ($('sel-lyrics-valign')) $('sel-lyrics-valign').value = curValign;
+  if ($('lshow-text-fx')) $('lshow-text-fx').value = curTextFx;
+  if ($('sel-lyrics-fx')) $('sel-lyrics-fx').value = curTextFx;
   if ($('lshow-letter')) $('lshow-letter').value = String(style.letterSpacing ?? 0);
   if ($('lshow-line')) $('lshow-line').value = String(style.lineHeight ?? 1.35);
   if ($('lshow-letter-val')) $('lshow-letter-val').textContent = `${Number(style.letterSpacing || 0).toFixed(2)}em`;
@@ -2179,9 +2185,22 @@ export function initLyricsShow() {
   };
   $('lshow-scale')?.addEventListener('input', onScale);
   $('lshow-scale')?.addEventListener('change', onScale);
-  $('lshow-valign')?.addEventListener('change', (e) => {
-    setStyle({ valign: e.target.value || 'center' });
-  });
+  const onValignChange = (v) => {
+    const val = ['top', 'upper', 'center'].includes(v) ? v : 'center';
+    if ($('lshow-valign')) $('lshow-valign').value = val;
+    if ($('sel-lyrics-valign')) $('sel-lyrics-valign').value = val;
+    setStyle({ valign: val });
+  };
+  const onTextFxChange = (v) => {
+    const val = ['depth', 'stroke', 'band', 'glow'].includes(v) ? v : 'depth';
+    if ($('lshow-text-fx')) $('lshow-text-fx').value = val;
+    if ($('sel-lyrics-fx')) $('sel-lyrics-fx').value = val;
+    setStyle({ textFx: val });
+  };
+  $('lshow-valign')?.addEventListener('change', (e) => onValignChange(e.target.value));
+  $('sel-lyrics-valign')?.addEventListener('change', (e) => onValignChange(e.target.value));
+  $('lshow-text-fx')?.addEventListener('change', (e) => onTextFxChange(e.target.value));
+  $('sel-lyrics-fx')?.addEventListener('change', (e) => onTextFxChange(e.target.value));
   const onLetter = (e) => {
     const v = +e.target.value;
     if ($('lshow-letter-val')) $('lshow-letter-val').textContent = `${v.toFixed(2)}em`;

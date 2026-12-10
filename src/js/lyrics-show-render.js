@@ -711,6 +711,7 @@ function redrawStaticBg(wrap) {
 }
 
 const ANIM_CLASSES = ['anim-fade', 'anim-rise', 'anim-zoom', 'anim-blur', 'anim-stagger', 'anim-none'];
+const FX_CLASSES = ['fx-depth', 'fx-stroke', 'fx-band', 'fx-glow'];
 
 /** 原地更新纯样式 CSS 变量与类名（颜色/字号/字体/字距/行距/绿幕灰底框/动画/压暗），不拆 DOM、不重播入场动画，彻底消除闪动 */
 function applyLiveStyle(wrap, p) {
@@ -740,6 +741,12 @@ function applyLiveStyle(wrap, p) {
   wrap.classList.toggle('is-chroma-pair', isChroma && (st.chromaLayout === 'pair' || st.chromaLayout === 'single'));
   wrap.classList.toggle('valign-top', !isChroma && st.valign === 'top');
   wrap.classList.toggle('valign-upper', !isChroma && st.valign === 'upper');
+  const fx = ['depth', 'stroke', 'band', 'glow'].includes(st.textFx) ? st.textFx : 'depth';
+  const fxCls = `fx-${fx}`;
+  if (!wrap.classList.contains(fxCls)) {
+    wrap.classList.remove(...FX_CLASSES);
+    wrap.classList.add(fxCls);
+  }
 
   const animCls = `anim-${anim}`;
   if (!wrap.classList.contains(animCls)) {
@@ -843,8 +850,9 @@ export function renderLyricShowInto(stage, p, opts = {}) {
   const hasChromaBox = isChroma && !!st.chromaBox;
   const isChromaPair = isChroma && (st.chromaLayout === 'pair' || st.chromaLayout === 'single');
   const valignCls = !isChroma && (st.valign === 'top' || st.valign === 'upper') ? ` valign-${st.valign}` : '';
+  const fx = ['depth', 'stroke', 'band', 'glow'].includes(st.textFx) ? st.textFx : 'depth';
   const chromaCol = isChroma ? chromaKeyColor(bg) : '';
-  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''}${valignCls} anim-${anim}`;
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''}${valignCls} fx-${fx} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
   wrap.style.setProperty('--lscale', String(Math.min(2.4, Math.max(0.7, +st.scale || 1))));
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
