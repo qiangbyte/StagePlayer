@@ -5,14 +5,15 @@ import { pushToOutput, clearOutput } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
+  assignPath, folderOfPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, setDisplayName, bindViewZoom,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
 import { showCtxMenu } from './ctx-menu.js';
+import { uiConfirm } from './ui-dialog.js';
 import { requestAddToProgram } from './program-bridge.js';
-import { ensureLocalMediaMany } from './media-vault.js';
+import { ensureLocalMedia, ensureLocalMediaMany } from './media-vault.js';
 import { applySlideOverride, slideToPageText } from './page-overrides.js';
 import { openPageEditor } from './page-edit.js';
 import {
@@ -353,6 +354,106 @@ function defaultDocName(path) {
   return getDisplayName(path, fileName(path).replace(/\.(pptx|pdf)$/i, ''));
 }
 
+function cleanDocBaseName(pathOrName) {
+  const base = fileName(String(pathOrName || '')).replace(/\.(pptx|pdf)$/i, '');
+  return base.replace(/^[0-9a-f]{12,20}_/i, '').trim().toLowerCase();
+}
+
+/** 覆盖替换已有 PPT/PDF 文稿，并同步更新所有引用该文件的节目单 */
+async function replaceDocByPath(oldPath, pickedSource = null, { alreadyLocal = false } = {}) {
+  if (!oldPath) return false;
+  let source = pickedSource;
+  if (!source) {
+    const picked = await pickFiles(
+      [{ name: 'PPT / PDF 演示文稿', extensions: ['pptx', 'pdf'] }],
+      '选择新 PPT / PDF 覆盖替换旧文件',
+    );
+    if (!picked?.length) return false;
+    source = picked[0];
+  }
+  const ext = fileExt(source);
+  if (ext !== 'pptx' && ext !== 'pdf') {
+    toast('仅支持使用 .pptx 或 .pdf 文件覆盖替换');
+    return false;
+  }
+  const newType = ext === 'pdf' ? 'pdf' : 'ppt';
+  toast('正在导入新文件并同步更新节目单…');
+  let newPath = source;
+  if (!alreadyLocal) {
+    try {
+      newPath = await ensureLocalMedia(source, newType);
+    } catch (err) {
+      toast(`复制新文件失败：${err?.message || err}`, 6000);
+      return false;
+    }
+  }
+
+  if (newPath === oldPath) {
+    toast('新文件与当前文件内容完全一致，无需替换');
+    return false;
+  }
+
+  // 解析新文件页数（强制刷新解析缓存）
+  let parsedDoc = null;
+  let newPages = 0;
+  try {
+    if (newType === 'pdf') {
+      newPages = await pdfGetPageCount(newPath);
+    } else {
+      parsedDoc = await parseOnce(newPath);
+      newPages = parsedDoc?.slides?.length || 0;
+    }
+  } catch (err) {
+    toast(`解析新文件失败：${err?.message || err}`, 6000);
+    return false;
+  }
+  if (!newPages) {
+    toast('新文件没有可显示的页面，已取消替换');
+    return false;
+  }
+
+  const idx = docs.findIndex((d) => d.path === oldPath);
+  const oldFolder = folderOfPath('ppt', oldPath);
+  const keepName = idx >= 0
+    ? (docs[idx].name || defaultDocName(oldPath))
+    : defaultDocName(oldPath);
+
+  if (oldFolder) assignPath('ppt', newPath, oldFolder);
+  if (keepName) setDisplayName(newPath, keepName);
+
+  if (idx >= 0) {
+    docs[idx] = {
+      name: keepName,
+      path: newPath,
+      doc: newType === 'ppt' ? parsedDoc : null,
+      numPages: newType === 'pdf' ? newPages : undefined,
+    };
+    persistPaths();
+    renderDocs();
+    if (currentDoc === idx) {
+      currentSlide = -1;
+      await selectDoc(idx);
+    }
+  }
+
+  // 通知节目单模块同步原地更新所有场次中的该文件
+  const detail = {
+    oldPath,
+    newPath,
+    newType,
+    newPages,
+    newName: keepName,
+    updatedEvents: 0,
+    updatedBlocks: 0,
+  };
+  document.dispatchEvent(new CustomEvent('sp:replace-media-doc', { detail }));
+  const evTip = detail.updatedEvents > 0
+    ? `，已同步更新 ${detail.updatedEvents} 个节目单`
+    : '';
+  toast(`已覆盖替换「${keepName}」（共 ${newPages} 页）${evTip}`, 4200);
+  return true;
+}
+
 async function renameCurrentDoc() {
   if (currentDoc < 0) return toast('请先选择文稿');
   const d = docs[currentDoc];
@@ -443,6 +544,7 @@ export function initPpt() {
     if (!d?.path) return;
     showCtxMenu(e, [
       { label: '加入节目单（按页展开）', action: () => requestAddToProgram([d.path], isPdf(d) ? 'pdf' : 'ppt') },
+      { label: '替换文件（同步更新节目单）…', action: () => replaceDocByPath(d.path) },
       { sep: true },
       ...buildMoveFolderMenuItems('ppt', d.path, () => renderDocs()),
       { sep: true },
@@ -523,8 +625,23 @@ export function initPpt() {
     const files = await ensureLocalMediaMany(raw, 'ppt');
     if (!files.length) return 0;
     let added = 0;
+    let replaced = 0;
     for (const f of files) {
       if (docs.some((d) => d.path === f)) continue;
+      const base = cleanDocBaseName(f);
+      const sameNameDoc = base
+        ? docs.find((d) => cleanDocBaseName(d.path) === base || cleanDocBaseName(d.name) === base)
+        : null;
+      if (sameNameDoc) {
+        const ok = await uiConfirm(
+          `文稿库中已有同名文件「${sameNameDoc.name || fileName(sameNameDoc.path)}」。\n是否直接覆盖替换旧文件，并同步更新所有已加入的节目单？\n（点「取消」则作为新文件另存一份）`,
+          '检测到同名文稿',
+        );
+        if (ok) {
+          const done = await replaceDocByPath(sameNameDoc.path, f, { alreadyLocal: true });
+          if (done) { replaced++; continue; }
+        }
+      }
       registerStub(f);
       added++;
     }
@@ -536,10 +653,17 @@ export function initPpt() {
       const grid = $('ppt-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文稿列表打开预览</div>';
     }
-    const tip = added ? `已添加 ${added} 个到 PPT 库（支持 PPT / PDF，已存应用目录）` : '这些文稿已在库里';
-    toast(skipped ? `${tip}（跳过 ${skipped} 个不支持格式）` : tip);
-    return added;
+    if (added > 0 || !replaced) {
+      const tip = added ? `已添加 ${added} 个到 PPT 库（支持 PPT / PDF，已存应用目录）` : '这些文稿已在库里';
+      toast(skipped ? `${tip}（跳过 ${skipped} 个不支持格式）` : tip);
+    }
+    return added + replaced;
   }
+
+  document.addEventListener('sp:request-replace-doc', (e) => {
+    const oldPath = e.detail?.oldPath;
+    if (oldPath) replaceDocByPath(oldPath);
+  });
 
   document.addEventListener('sp:import-ppt', async () => {
     const files = await pickFiles([{ name: 'PPT / PDF 演示文稿', extensions: ['pptx', 'pdf'] }], '导入 PPT / PDF');

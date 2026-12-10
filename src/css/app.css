@@ -9793,10 +9793,32 @@ html[data-theme="sepia"] .cd-textarea {
   cursor: grabbing;
 }
 .pg-outline-row.drop-before {
-  box-shadow: inset 0 2px 0 0 var(--accent, #3b82f6);
+  box-shadow: inset 0 3px 0 0 #3b82f6;
 }
 .pg-outline-row.drop-after {
-  box-shadow: inset 0 -2px 0 0 var(--accent, #3b82f6);
+  box-shadow: inset 0 -3px 0 0 #3b82f6;
+}
+body.pg-outline-dragging,
+body.pg-outline-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+.pg-outline-ghost {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(30, 34, 46, 0.94);
+  border: 1px solid rgba(96, 165, 250, 0.7);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .pg-outline-grip {
   flex: 0 0 auto;
