@@ -22,12 +22,14 @@ const ALL_KEYS = [
   'feat_karaoke',
 ];
 
-/** 礼拜日模式：节目单（常驻）+ 歌词 + 音频 + PPT + 圣经 + 直播绿幕 */
+/** 礼拜日模式：节目单（常驻）+ 歌词 + 音频 + PPT + 圣经 + 通知 + 聚会倒计时 + 直播绿幕 */
 const SUNDAY_ENABLED = new Set([
   'mod_lyrics',
   'mod_audio',
   'mod_ppt',
   'feat_bible',
+  'feat_notice',
+  'feat_timers',
   'feat_livestream',
 ]);
 
@@ -79,7 +81,7 @@ function applyAll() {
     chip.classList.toggle('primary', on);
     chip.textContent = on ? '礼拜日模式 · 开' : '礼拜日模式';
     chip.title = on
-      ? '当前为礼拜日精简界面（节目单/歌词/音频/PPT/圣经/绿幕）。点击恢复全部功能'
+      ? '当前为礼拜日精简界面（节目单/歌词/音频/PPT/圣经/通知/倒计时/绿幕）。点击恢复全部功能'
       : '一键隐藏专业演播模块，只留敬拜常用功能';
   }
 }

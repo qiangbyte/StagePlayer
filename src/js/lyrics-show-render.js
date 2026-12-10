@@ -533,37 +533,48 @@ function paintStanza(wrap, p, force) {
   }
 }
 
-/** 段落行数过多（或直播横排单行偏长）时才微调缩放，避免不同歌曲之间字号忽大忽小 */
-function fitStanza(box, minFit = 0.65) {
+/**
+ * 段落超框时用二分查找求出「恰好能完整放进画面」的最大缩放系数：
+ * 保证拖动字号滑条增大时严格单调递增（拉到最大时顶格停在最大可读字号，绝不会突然变小）。
+ */
+function fitStanza(box, minFit = 0.45) {
   box.style.setProperty('--sfit', '1');
   const kids = [...box.children].filter((el) => !el.classList.contains('lshow-cover-gap'));
   if (!kids.length || !(box.clientHeight > 0)) return;
   const wrap = box.closest('.out-lshow');
   const checkWidth = !!wrap?.classList.contains('is-chroma-pair');
-  // 用布局位置（offset*）而不是屏幕矩形：切换动画中的位移 / 缩放不影响测量
-  let top = Infinity, bottom = -Infinity;
-  let maxChildW = 0;
-  for (const el of kids) {
-    top = Math.min(top, el.offsetTop);
-    bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
-    if (checkWidth) maxChildW = Math.max(maxChildW, el.scrollWidth || el.offsetWidth || 0);
+  const fits = () => {
+    let top = Infinity, bottom = -Infinity, maxW = 0;
+    for (const el of kids) {
+      top = Math.min(top, el.offsetTop);
+      bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
+      if (checkWidth) maxW = Math.max(maxW, el.scrollWidth || el.offsetWidth || 0);
+    }
+    const hOk = (bottom - top) <= box.clientHeight + 2;
+    const wOk = !checkWidth || !(box.clientWidth > 0) || maxW <= box.clientWidth + 2;
+    return hOk && wOk;
+  };
+  if (fits()) return;
+  let lo = minFit;
+  let hi = 1.0;
+  let best = minFit;
+  for (let step = 0; step < 7; step++) {
+    const mid = Math.round(((lo + hi) / 2) * 100) / 100;
+    box.style.setProperty('--sfit', String(mid));
+    if (fits()) {
+      best = mid;
+      lo = mid;
+    } else {
+      hi = mid;
+    }
   }
-  const contentH = Math.max(1, bottom - top);
-  const kh = contentH > box.clientHeight ? (box.clientHeight / contentH) : 1;
-  const kw = checkWidth && box.clientWidth > 0 && maxChildW > box.clientWidth
-    ? Math.min(1, box.clientWidth / maxChildW)
-    : 1;
-  const k = Math.min(kh, kw);
-  if (k < 1) {
-    const floor = checkWidth ? 0.45 : minFit;
-    box.style.setProperty('--sfit', String(Math.max(floor, Math.floor(k * 0.97 * 100) / 100)));
-  }
+  box.style.setProperty('--sfit', String(best));
 }
 
 function refitStanza(wrap) {
   const box = wrap.querySelector('.lshow-stanza');
   if (box && wrap.classList.contains('view-stanza')) {
-    fitStanza(box, box.classList.contains('is-cover') ? 0.68 : 0.65);
+    fitStanza(box, box.classList.contains('is-cover') ? 0.55 : 0.45);
   }
 }
 

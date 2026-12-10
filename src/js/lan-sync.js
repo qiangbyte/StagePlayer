@@ -908,7 +908,7 @@ export function initLanSync() {
       paintLanColorBtns(patch.textColor);
     }
     if (patch.chromaLayout && $('lan-chroma-layout')) $('lan-chroma-layout').value = patch.chromaLayout;
-    if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && !slavePaused) {
+    if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && slaveConnected && !slavePaused && pendingRemoteOutput) {
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
     }
   };
@@ -927,14 +927,22 @@ export function initLanSync() {
     updateChromaStyle({ textColor: b.dataset.lcolor });
   });
 
-  // 歌词面板里调字号/字体/颜色时，也实时同步到 B 机当前绿幕输出
+  // 歌词面板里调字号/字体/颜色时，仅在「从机已连接主控且处于绿幕联动中」才同步到 B 机绿幕输出
+  // （未连接或单机使用时绝不能推送空绿幕覆盖本机大屏！）
   document.addEventListener('sp:lshow-style-change', (e) => {
     const st = e?.detail || {};
     if (st.scale != null) {
       if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(st.scale);
       if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = Number(st.scale).toFixed(2);
     }
-    if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && !slavePaused) {
+    if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && slaveConnected && !slavePaused && pendingRemoteOutput) {
+      const cur = lsGet('sp.lshow.style', {}) || {};
+      const next = { ...cur };
+      if (st.scale != null) next.scale = +st.scale;
+      if (st.textColor) next.textColor = st.textColor;
+      if (st.font) next.font = st.font;
+      if (st.chromaBottom != null) next.chromaBottom = +st.chromaBottom;
+      lsSet('sp.lshow.style', next);
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
     }
   });
