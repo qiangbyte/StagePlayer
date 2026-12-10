@@ -5,7 +5,7 @@ import { initAudio, toggleAudio, toggleAudioDuck, fadeOutPauseAudio, getAudioSna
 import { initVideo, restartVideo, toggleVideo, nudgeVideoVolume } from './video.js';
 import { initPpt, pptNavigate } from './ppt.js';
 import { initPdf, pdfNavigate } from './pdf.js';
-import { initProgram, programGo, programStep, programActiveType, stepBgAudio, toggleBgAudio } from './program.js';
+import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio } from './program.js';
 import { initBibleQuick, openBibleQuick, closeBibleQuick, isBibleQuickOpen, bibleQuickNavigate } from './bible-quick.js';
 import { initSpl } from './spl.js';
 import { initKaraoke } from './karaoke.js';
@@ -92,6 +92,7 @@ function applyPreviewCollapsed(collapsed) {
 }
 
 function switchModule(m) {
+  if (m === 'pdf') m = 'ppt';
   if (!MODULES[m]) return;
   module = m;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.module === m));
@@ -955,8 +956,14 @@ function initKeyboard() {
       e.preventDefault();
       return;
     }
-    // 节目单当前条是歌词：↑/↓ 换行、C/V/Q… 跳段落
-    if (module === 'program' && programActiveType() === 'lyrics' && lyricsProgramKey(e)) {
+    // 节目单当前条是未展开的整首歌词时：↑/↓ 换行、C/V/Q… 跳段落；
+    // 已按段展开的独立歌词卡（带 sectionIndex）直接交给节目单翻下一张卡（翻页笔/方向键逐卡切换）
+    if (
+      module === 'program'
+      && programActiveType() === 'lyrics'
+      && !Number.isInteger(programActiveItem()?.sectionIndex)
+      && lyricsProgramKey(e)
+    ) {
       e.preventDefault();
       return;
     }
@@ -1124,7 +1131,17 @@ function initKeyboard() {
           ctx.remove();
           break;
         }
-        // 2) 快捷键弹窗 / 设置面板
+        // 2) 快捷键 / 通知 / 聚会倒计时弹窗 / 设置面板
+        const cdModal = $('countdown-modal');
+        if (cdModal && !cdModal.classList.contains('hidden')) {
+          $('cd-modal-close')?.click();
+          break;
+        }
+        const noticeModal = $('notice-modal');
+        if (noticeModal && !noticeModal.classList.contains('hidden')) {
+          noticeModal.classList.add('hidden');
+          break;
+        }
         const kb = $('shortcuts-modal');
         if (kb && !kb.classList.contains('hidden')) {
           kb.classList.add('hidden');

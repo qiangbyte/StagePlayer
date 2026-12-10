@@ -1,7 +1,7 @@
 // 计时器与聚会倒计时模块：正计时（秒表）+ 聚会大屏倒计时（顶部实时同步 + 动画主题）
 
 import { fmtTimeLong, toast, lsGet, lsSet, pickFiles, fileName } from './util.js';
-import { pushToOutput, getCurrentOutput } from './output-main.js';
+import { pushToOutput, claimOutputSeq, getCurrentOutput } from './output-main.js';
 import {
   COUNTDOWN_THEMES,
   COUNTDOWN_DIGIT_STYLES,
@@ -144,10 +144,20 @@ export function initTimers() {
 
   let cdRunning = false;
   let cdRemain = Math.max(0, (Number(cfg.minutes) || 10) * 60);
-  let cdEndAtEpoch = 0; // Date.now() 截止时间（毫秒）
+  let cdEndAtEpoch = 0; // Date.now() 截止时间（毫秒，供输出窗口与目标时刻使用）
+  let cdEndAtPerf = 0;  // performance.now() 单调截止时间（防系统时钟跳变导致固定时长倒计时提前归零）
+  let cdRunMode = 'duration';
   let cdTimer = null;
   let modalOpen = false;
   let targetHintTimer = null;
+
+  function calcLiveRemain() {
+    if (!cdRunning) return cdRemain;
+    if (cdRunMode === 'duration' && cdEndAtPerf > 0) {
+      return Math.max(0, Math.ceil((cdEndAtPerf - performance.now()) / 1000));
+    }
+    return Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
+  }
 
   if (cdMin) cdMin.value = String(cfg.minutes || 10);
 
@@ -160,6 +170,7 @@ export function initTimers() {
   }
 
   function buildPayload() {
+    const liveRem = calcLiveRemain();
     return {
       kind: 'countdown',
       title: cfg.title || DEFAULT_CFG.title,
@@ -172,15 +183,13 @@ export function initTimers() {
       digitAnim: cfg.digitAnim || 'pulse',
       bgImage: cfg.bgImage || '',
       running: cdRunning,
-      endAt: cdRunning ? cdEndAtEpoch : 0,
-      remainSec: cdRunning ? Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000)) : cdRemain,
+      endAt: cdRunning ? (Date.now() + liveRem * 1000) : 0,
+      remainSec: liveRem,
     };
   }
 
   function syncTopbarAndStatus() {
-    const remain = cdRunning
-      ? Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000))
-      : cdRemain;
+    const remain = calcLiveRemain();
     cdRemain = remain;
 
     if (cdEl) {
@@ -230,7 +239,7 @@ export function initTimers() {
       }
     }
     if (forcePush || getCurrentOutput()?.kind === 'countdown') {
-      pushToOutput(payload);
+      pushToOutput(payload, claimOutputSeq());
     }
   }
 
@@ -242,19 +251,23 @@ export function initTimers() {
   }
 
   function startCountdown({ pushScreen = false, fresh = false } = {}) {
-    if (fresh || cdRemain <= 0 || cfg.mode === 'target') {
-      if (cfg.mode === 'target') {
+    cdRunMode = cfg.mode === 'target' ? 'target' : 'duration';
+    if (fresh || cdRemain <= 0 || cdRunMode === 'target') {
+      if (cdRunMode === 'target') {
         const info = computeTargetMs(cfg.targetTime);
         cdEndAtEpoch = info.ms;
+        cdEndAtPerf = 0;
         cdRemain = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
       } else {
         const mins = Math.max(1, Number(cfg.minutes) || 10);
         cfg.minutes = mins;
         cdRemain = Math.round(mins * 60);
         cdEndAtEpoch = Date.now() + cdRemain * 1000;
+        cdEndAtPerf = performance.now() + cdRemain * 1000;
       }
     } else {
       cdEndAtEpoch = Date.now() + cdRemain * 1000;
+      cdEndAtPerf = cdRunMode === 'duration' ? (performance.now() + cdRemain * 1000) : 0;
     }
 
     if (cdRemain <= 0) {
@@ -268,11 +281,12 @@ export function initTimers() {
     syncPreviewAndLiveOutput(pushScreen);
 
     cdTimer = setInterval(() => {
-      const rem = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
+      const rem = calcLiveRemain();
       cdRemain = rem;
       syncTopbarAndStatus();
       if (rem === 0) {
         cdRunning = false;
+        cdEndAtPerf = 0;
         stopTick();
         syncTopbarAndStatus();
         syncPreviewAndLiveOutput(false);
@@ -284,8 +298,9 @@ export function initTimers() {
 
   function pauseCountdown() {
     if (!cdRunning) return;
-    cdRemain = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
+    cdRemain = calcLiveRemain();
     cdRunning = false;
+    cdEndAtPerf = 0;
     stopTick();
     syncTopbarAndStatus();
     syncPreviewAndLiveOutput(false);
@@ -293,6 +308,7 @@ export function initTimers() {
 
   function resetCountdown() {
     cdRunning = false;
+    cdEndAtPerf = 0;
     stopTick();
     cdRemain = plannedRemainSec();
     cdEndAtEpoch = 0;
@@ -465,9 +481,10 @@ export function initTimers() {
   document.addEventListener('keydown', (e) => {
     if (modalOpen && e.key === 'Escape') {
       e.preventDefault();
+      e.stopImmediatePropagation();
       closeModal();
     }
-  });
+  }, true);
 
   // 切换模式：固定时长 / 目标时刻
   const setMode = (mode) => {

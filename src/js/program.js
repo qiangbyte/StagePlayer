@@ -2326,10 +2326,13 @@ export function programHasItems() {
   return !!curEvent()?.items?.length;
 }
 
-export function programActiveType() {
+export function programActiveItem() {
   const ev = curEvent();
-  const item = ev?.items.find((i) => i.id === activeItemId);
-  return item?.type || null;
+  return ev?.items.find((i) => i.id === activeItemId) || null;
+}
+
+export function programActiveType() {
+  return programActiveItem()?.type || null;
 }
 
 /** 全局圣经快插：插到当前条后面（没有当前条则末尾），可选立即投屏 */

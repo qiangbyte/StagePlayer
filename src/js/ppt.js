@@ -15,8 +15,15 @@ import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import { applySlideOverride, slideToPageText } from './page-overrides.js';
 import { openPageEditor } from './page-edit.js';
+import {
+  getPageCount as pdfGetPageCount,
+  mountPdfPreview,
+  playPage as pdfPlayPage,
+} from './pdf.js';
 
 const LS_KEY = 'sp.ppt.paths';
+const isPdf = (d) => fileExt(typeof d === 'string' ? d : d?.path) === 'pdf';
+const docPageCount = (d) => (isPdf(d) ? (Number(d?.numPages) || 0) : (d?.doc?.slides?.length || 0));
 
 let docs = [];          // [{ name, path, doc|null }] doc 惰性解析
 let currentDoc = -1;
@@ -84,8 +91,10 @@ function renderDocs() {
     sel.innerHTML = vis.length
       ? vis.map((d) => {
         const i = docs.findIndex((x) => x.path === d.path);
-        const pages = docs[i]?.doc ? `${docs[i].doc.slides.length}页` : '待加载';
-        return `<option value="${i}" ${i === currentDoc ? 'selected' : ''}>${esc(d.name)} · ${pages}</option>`;
+        const cnt = docPageCount(docs[i]);
+        const pages = cnt ? `${cnt}页` : '待加载';
+        const tag = isPdf(docs[i]) ? '[PDF] ' : '';
+        return `<option value="${i}" ${i === currentDoc ? 'selected' : ''}>${tag}${esc(d.name)} · ${pages}</option>`;
       }).join('')
       : '<option value="">此目录暂无文稿</option>';
   }
@@ -104,10 +113,12 @@ function renderDocs() {
       ? vis.map((d) => {
         const i = docs.findIndex((x) => x.path === d.path);
         const doc = docs[i];
-        const pages = doc?.doc ? `${doc.doc.slides.length}页` : '待加载';
+        const cnt = docPageCount(doc);
+        const pages = cnt ? `${cnt}页` : '待加载';
+        const pdfDoc = isPdf(doc);
         return `
       <div class="file-item ${i === currentDoc ? 'active' : ''}" data-i="${i}" title="${esc(d.path)}">
-        <span class="fi-icon">P</span>
+        <span class="fi-icon">${pdfDoc ? 'PDF' : 'P'}</span>
         <span class="fi-name">${esc(d.name)}</span>
         <span class="fi-badge">${pages}</span>
         <button type="button" class="fi-del" data-act="del" title="从列表移除（不删除电脑上的文件）">✕</button>
@@ -128,11 +139,46 @@ function renderGrid() {
   const myToken = gridToken;
   grid.innerHTML = '';
   if (currentDoc < 0) {
-    grid.innerHTML = '<div class="empty-tip big">导入 .pptx 文件开始播放</div>';
+    grid.innerHTML = '<div class="empty-tip big">导入 .pptx / .pdf 文件开始播放</div>';
     if (info) info.textContent = '';
     return;
   }
-  const { doc } = docs[currentDoc];
+  const cur = docs[currentDoc];
+  if (isPdf(cur)) {
+    const total = Number(cur.numPages) || 0;
+    if (!total) {
+      grid.innerHTML = '<div class="empty-tip big">正在加载 PDF 文稿…</div>';
+      if (info) info.textContent = '';
+      return;
+    }
+    const cells = Array.from({ length: total }, (_, i) => {
+      const cell = document.createElement('div');
+      cell.className = 'thumb-cell' + (i === currentSlide ? ' active' : '');
+      cell.dataset.i = i;
+      cell.title = '单击投屏';
+      const num = document.createElement('div');
+      num.className = 'thumb-num';
+      num.textContent = i + 1;
+      cell.appendChild(num);
+      grid.appendChild(cell);
+      return cell;
+    });
+    if (info) {
+      info.textContent = currentSlide >= 0 ? `${currentSlide + 1} / ${total}` : `共 ${total} 页`;
+    }
+    let i = 0;
+    const fillPdf = () => {
+      if (myToken !== gridToken) return;
+      for (let k = 0; k < 2 && i < total; k++, i++) {
+        const pageIdx = i;
+        mountPdfPreview(cells[pageIdx], cur.path, pageIdx).catch(() => {});
+      }
+      if (i < total) requestAnimationFrame(fillPdf);
+    };
+    requestAnimationFrame(fillPdf);
+    return;
+  }
+  const { doc } = cur;
   if (!doc) {
     grid.innerHTML = '<div class="empty-tip big">正在加载演示文稿…</div>';
     if (info) info.textContent = '';
@@ -181,8 +227,17 @@ function renderGrid() {
 
 async function ensureDocLoaded(i, token = selectDocToken) {
   if (i < 0 || i >= docs.length) return -1;
-  if (docs[i].doc) return i;
   const path = docs[i].path;
+  if (isPdf(docs[i])) {
+    if (docs[i].numPages > 0) return i;
+    const numPages = await pdfGetPageCount(path);
+    const j = docs.findIndex((d) => d.path === path);
+    if (j < 0) return -1;
+    docs[j] = { name: docs[j].name || defaultDocName(path), path, doc: null, numPages };
+    if (token === selectDocToken) toast(`已加载 PDF 共 ${numPages} 页`, 3000);
+    return j;
+  }
+  if (docs[i].doc) return i;
   toast('正在按原稿导出幻灯片画面（首次较慢，请稍候）…', 8000);
   const doc = await parseOnce(path);
   const j = docs.findIndex((d) => d.path === path);
@@ -232,8 +287,8 @@ function highlightSlide(i) {
     if (!cells.length) return false;
     cells.forEach((c) => c.classList.toggle('active', +c.dataset.i === i));
   }
-  if (info && currentDoc >= 0 && docs[currentDoc].doc) {
-    const total = docs[currentDoc].doc.slides.length;
+  if (info && currentDoc >= 0 && docPageCount(docs[currentDoc]) > 0) {
+    const total = docPageCount(docs[currentDoc]);
     info.textContent = i >= 0 ? `${i + 1} / ${total}` : `共 ${total} 页`;
   }
   return true;
@@ -241,7 +296,16 @@ function highlightSlide(i) {
 
 function goto(i, opts = {}) {
   if (currentDoc < 0) return false;
-  const doc = docs[currentDoc].doc;
+  const cur = docs[currentDoc];
+  if (isPdf(cur)) {
+    const total = Number(cur.numPages) || 0;
+    if (i < 0 || i >= total) return false;
+    currentSlide = i;
+    if (!highlightSlide(i)) renderGrid();
+    pdfPlayPage(cur.path, i, { stay: true, outputSeq: opts.outputSeq }).catch(() => {});
+    return true;
+  }
+  const doc = cur.doc;
   if (!doc) return false;
   const slides = doc.slides;
   if (i < 0 || i >= slides.length) return false;
@@ -286,7 +350,7 @@ function persistPaths() {
 }
 
 function defaultDocName(path) {
-  return getDisplayName(path, fileName(path).replace(/\.pptx$/i, ''));
+  return getDisplayName(path, fileName(path).replace(/\.(pptx|pdf)$/i, ''));
 }
 
 async function renameCurrentDoc() {
@@ -378,7 +442,7 @@ export function initPpt() {
     const d = docs[i];
     if (!d?.path) return;
     showCtxMenu(e, [
-      { label: '加入节目单（按页展开）', action: () => requestAddToProgram([d.path], 'ppt') },
+      { label: '加入节目单（按页展开）', action: () => requestAddToProgram([d.path], isPdf(d) ? 'pdf' : 'ppt') },
       { sep: true },
       ...buildMoveFolderMenuItems('ppt', d.path, () => renderDocs()),
       { sep: true },
@@ -447,10 +511,13 @@ export function initPpt() {
   });
 
   async function importPptPaths(paths) {
-    const raw = (paths || []).filter((p) => fileExt(p) === 'pptx');
+    const raw = (paths || []).filter((p) => {
+      const ext = fileExt(p);
+      return ext === 'pptx' || ext === 'pdf';
+    });
     const skipped = (paths || []).length - raw.length;
     if (!raw.length) {
-      toast(skipped ? '当前是 PPT 页，请拖入 .pptx（旧版 .ppt 请先另存为 pptx，或到「歌词」页导入敬拜 PPT）' : '没有可导入的 PPT');
+      toast(skipped ? '当前是 PPT 页，支持拖入 .pptx 或 .pdf（旧版 .ppt 请先另存为 pptx）' : '没有可导入的 PPT / PDF');
       return 0;
     }
     const files = await ensureLocalMediaMany(raw, 'ppt');
@@ -469,13 +536,13 @@ export function initPpt() {
       const grid = $('ppt-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文稿列表打开预览</div>';
     }
-    const tip = added ? `已添加 ${added} 个到 PPT 库（已存应用目录）` : '这些文稿已在库里';
-    toast(skipped ? `${tip}（跳过 ${skipped} 个非 pptx）` : tip);
+    const tip = added ? `已添加 ${added} 个到 PPT 库（支持 PPT / PDF，已存应用目录）` : '这些文稿已在库里';
+    toast(skipped ? `${tip}（跳过 ${skipped} 个不支持格式）` : tip);
     return added;
   }
 
   document.addEventListener('sp:import-ppt', async () => {
-    const files = await pickFiles([{ name: 'PowerPoint', extensions: ['pptx'] }], '导入 PPT');
+    const files = await pickFiles([{ name: 'PPT / PDF 演示文稿', extensions: ['pptx', 'pdf'] }], '导入 PPT / PDF');
     if (!files.length) return;
     await importPptPaths(files);
   });
@@ -504,16 +571,17 @@ export function initPpt() {
     renderGrid();
   });
 
-  // 启动只恢复路径列表，点开/节目单需要时再 parse（避免启动卡顿）
+  // 启动恢复 PPT 路径列表，同时无缝并入旧 PDF 库里已导入的文稿（零丢失）
   const saved = lsGet(LS_KEY, []);
-  if (Array.isArray(saved) && saved.length) {
-    for (const p of saved) {
-      if (typeof p === 'string' && p) {
-        registerStub(p);
-      } else if (p?.path) {
-        registerStub(p.path, p.name);
-        if (p.name) setDisplayName(p.path, p.name);
-      }
+  const legacyPdf = lsGet('sp.pdf.paths', []);
+  const merged = [...(Array.isArray(saved) ? saved : []), ...(Array.isArray(legacyPdf) ? legacyPdf : [])];
+  if (merged.length) {
+    for (const p of merged) {
+      const pathStr = typeof p === 'string' ? p : p?.path;
+      const nameStr = typeof p === 'string' ? undefined : p?.name;
+      if (!pathStr || docs.some((d) => d.path === pathStr)) continue;
+      registerStub(pathStr, nameStr);
+      if (nameStr) setDisplayName(pathStr, nameStr);
     }
     persistPaths();
     renderDocs();

@@ -321,6 +321,18 @@ function detectRunningHeaderTitle(lines, allEntries, idx) {
  * @param {Array<{ lines: string[], slide?: object }>} entries
  * @param {{ fallbackTitle?: string, category?: string, chroma?: boolean }} [opts]
  */
+/** 无明确歌名页时，从首句歌词提取干净歌名，绝不把 PPT 文件名直接当歌名 */
+function inferTitleFromLines(lines) {
+  for (const raw of lines || []) {
+    const t = String(raw || '')
+      .replace(/^[\d一二三四五六七八九十]+[\s.、．:：)）]+/, '')
+      .replace(/[，。！？；、,.!?…]+.*$/, '')
+      .trim();
+    if (t && t.length >= 2) return t.slice(0, 14);
+  }
+  return '未命名诗歌';
+}
+
 export function groupPptSongs(entries, opts = {}) {
   const fallbackTitle = typeof opts === 'string' ? opts : (opts.fallbackTitle || '未命名');
   const category = (typeof opts === 'string' ? '' : opts.category) || '敬拜';
@@ -349,7 +361,8 @@ export function groupPptSongs(entries, opts = {}) {
       title,
       singer: isBible ? '' : (cur.singer || ''),
       text: pagesToLyricText(title, cur.singer, cur.pages, { bible: isBible }),
-      bg: chroma ? makeChromaBg() : pickSongBg(cur.titleSlide, cur.pageSlides),
+      // 默认沿用经典渐变主题（观感统一、字迹清晰）；直播绿幕导入仍走纯绿底
+      bg: chroma ? makeChromaBg() : defaultLshowBg(),
       category,
       source: isBible ? 'ppt-bible' : (chroma ? 'ppt-live' : 'ppt'),
       pages: cur.pages.length,
@@ -422,7 +435,7 @@ export function groupPptSongs(entries, opts = {}) {
 
     // 普通歌词页（离开经文段）
     if (cur?.kind === 'bible') flush();
-    if (!cur) startSong(fallbackTitle, '', null);
+    if (!cur) startSong(inferTitleFromLines(lines), '', null);
     cur.pages.push(lines.join('\n'));
     if (slide) cur.pageSlides.push(slide);
   }

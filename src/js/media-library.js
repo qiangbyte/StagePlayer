@@ -382,7 +382,7 @@ export function showDirCtxMenu(e, kind, folderId, onChange, folderItems = null) 
     if (paths.length) {
       items.push({
         label: `整目录加入节目单（共 ${paths.length} ${unit}${suffix}）`,
-        action: () => requestAddToProgram(paths, kind),
+        action: () => requestAddToProgram(paths, kind === 'ppt' ? null : kind),
       });
     } else {
       items.push({

@@ -219,8 +219,15 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
     }
 
     let mut rx = ctx.tx.subscribe();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(10));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = keepalive.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(txt) => {
@@ -228,7 +235,15 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // 滞后追帧：立刻补发最新一帧，避免从机停在旧页
+                        let latest = ctx.last_output.lock().clone();
+                        if let Some(msg) = latest {
+                            if socket.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -239,9 +254,17 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                             break;
                         }
                     }
+                    Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Text(t))) => {
                         if t.as_str() == "ping" {
-                            let _ = socket.send(Message::Text("pong".into())).await;
+                            if socket.send(Message::Text("pong".into())).await.is_err() {
+                                break;
+                            }
+                        } else if t.as_str() == "sync" {
+                            let latest = ctx.last_output.lock().clone();
+                            if let Some(msg) = latest {
+                                let _ = socket.send(Message::Text(msg.into())).await;
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -365,7 +388,7 @@ pub async fn lan_sync_start_master(
     }
     let listener = listener.ok_or_else(|| "局域网同步端口 19830–19840 全部被占用".to_string())?;
 
-    let (tx, _) = broadcast::channel::<String>(64);
+    let (tx, _) = broadcast::channel::<String>(256);
     let ctx = ServerCtx {
         app,
         pin: clean_pin.clone(),

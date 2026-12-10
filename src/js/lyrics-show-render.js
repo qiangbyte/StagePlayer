@@ -482,7 +482,7 @@ function paintStanza(wrap, p, force) {
   const showJp = !!(p.style?.showJianpu) && sec.type !== 'cover';
   // 宽屏且段落较长：两栏排布；简谱模式不拆栏，谱词对齐更稳
   const cols = wrap.classList.contains('is-wide') && n > 4 && !showJp;
-  const layoutKey = `${si}|${cols}|${sec.type || ''}|jp${showJp ? 1 : 0}`;
+  const layoutKey = `${p.songId || ''}|${si}|${cols}|${sec.type || ''}|jp${showJp ? 1 : 0}`;
   if (force || box.dataset.sec !== layoutKey) {
     box.dataset.sec = layoutKey;
     box.classList.toggle('cols-2', cols && sec.type !== 'cover');
@@ -533,31 +533,37 @@ function paintStanza(wrap, p, force) {
   }
 }
 
-/** 段落行数多或单行横排较长时整体缩小字号，保证一整段放得下（不出框、不被裁） */
-function fitStanza(box, minFit = 0.4) {
+/** 段落行数过多（或直播横排单行偏长）时才微调缩放，避免不同歌曲之间字号忽大忽小 */
+function fitStanza(box, minFit = 0.65) {
   box.style.setProperty('--sfit', '1');
   const kids = [...box.children].filter((el) => !el.classList.contains('lshow-cover-gap'));
   if (!kids.length || !(box.clientHeight > 0)) return;
+  const wrap = box.closest('.out-lshow');
+  const checkWidth = !!wrap?.classList.contains('is-chroma-pair');
   // 用布局位置（offset*）而不是屏幕矩形：切换动画中的位移 / 缩放不影响测量
   let top = Infinity, bottom = -Infinity;
   let maxChildW = 0;
   for (const el of kids) {
     top = Math.min(top, el.offsetTop);
     bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
-    maxChildW = Math.max(maxChildW, el.scrollWidth || el.offsetWidth || 0);
+    if (checkWidth) maxChildW = Math.max(maxChildW, el.scrollWidth || el.offsetWidth || 0);
   }
-  const kh = Math.min(1, box.clientHeight / Math.max(1, bottom - top));
-  const kw = box.clientWidth > 0 && maxChildW > box.clientWidth
+  const contentH = Math.max(1, bottom - top);
+  const kh = contentH > box.clientHeight ? (box.clientHeight / contentH) : 1;
+  const kw = checkWidth && box.clientWidth > 0 && maxChildW > box.clientWidth
     ? Math.min(1, box.clientWidth / maxChildW)
     : 1;
   const k = Math.min(kh, kw);
-  if (k < 1) box.style.setProperty('--sfit', String(Math.max(minFit, Math.floor(k * 0.97 * 100) / 100)));
+  if (k < 1) {
+    const floor = checkWidth ? 0.45 : minFit;
+    box.style.setProperty('--sfit', String(Math.max(floor, Math.floor(k * 0.97 * 100) / 100)));
+  }
 }
 
 function refitStanza(wrap) {
   const box = wrap.querySelector('.lshow-stanza');
   if (box && wrap.classList.contains('view-stanza')) {
-    fitStanza(box, box.classList.contains('is-cover') ? 0.42 : 0.4);
+    fitStanza(box, box.classList.contains('is-cover') ? 0.68 : 0.65);
   }
 }
 
@@ -740,10 +746,10 @@ export function updateLyricShowInPlace(stage, p) {
   const wrap = stage.querySelector('.out-lshow');
   if (!wrap || wrap.dataset.sig !== layoutSig(p)) return false;
   const metricsChanged = applyLiveStyle(wrap, p);
+  paint(wrap, p, false, metricsChanged);
   if (metricsChanged && isStanzaView(p)) {
     refitStanza(wrap);
   }
-  paint(wrap, p, false, metricsChanged);
   return true;
 }
 

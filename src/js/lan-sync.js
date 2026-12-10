@@ -390,15 +390,25 @@ function itemToChromaSeed(it) {
   return null;
 }
 
+let masterBroadcastSeq = 0;
+
 async function broadcastOutputFromMaster(payload) {
   if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
+  const seq = ++masterBroadcastSeq;
   // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
   if (subCleared) {
     subCleared = false;
     paintUi();
   }
   try {
-    const wire = await rewritePayloadForLan(payload);
+    let wire = payload;
+    try {
+      wire = await rewritePayloadForLan(payload);
+    } catch {
+      wire = payload;
+    }
+    // 异步媒体注册期间若主控已翻到更新的一页，丢弃旧页，绝不倒退覆盖
+    if (seq !== masterBroadcastSeq) return;
     const nextSeed = itemToChromaSeed(peekNextChromaSource());
     const nextChroma = nextSeed ? toChromaSubtitlePayload(nextSeed, false) : null;
     const msg = JSON.stringify({
@@ -577,9 +587,20 @@ async function stopMaster() {
   paintUi();
 }
 
+let slavePingTimer = 0;
+let slaveLastRxAt = 0;
+
+function stopSlaveHeartbeat() {
+  if (slavePingTimer) {
+    clearInterval(slavePingTimer);
+    slavePingTimer = 0;
+  }
+}
+
 function disconnectSlave(silent = false) {
   clearTimeout(slaveReconnectTimer);
   slaveReconnectTimer = 0;
+  stopSlaveHeartbeat();
   if (slaveWs) {
     try {
       slaveWs.onclose = null;
@@ -624,14 +645,31 @@ function connectSlave() {
   ws.onopen = () => {
     if (slaveWs !== ws) return;
     slaveConnected = true;
+    slaveLastRxAt = Date.now();
+    stopSlaveHeartbeat();
+    // 每 4 秒发心跳；14 秒未收到任何响应判定半开死链并自动重连
+    slavePingTimer = setInterval(() => {
+      if (slaveWs !== ws) { stopSlaveHeartbeat(); return; }
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - slaveLastRxAt > 14000) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
+      try { ws.send('ping'); } catch {
+        try { ws.close(); } catch { /* ignore */ }
+      }
+    }, 4000);
     toast(`已连接局域网主控 ${host}:${port}`);
     paintUi();
   };
 
   ws.onmessage = (ev) => {
     if (slaveWs !== ws) return;
+    slaveLastRxAt = Date.now();
+    const raw = String(ev.data || '');
+    if (raw === 'pong') return;
     let msg;
-    try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
+    try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || !msg.type) return;
     if (msg.type === 'hello') {
       slaveMasterName = msg.name || host;
@@ -677,6 +715,7 @@ function connectSlave() {
 
   ws.onclose = () => {
     if (slaveWs !== ws) return;
+    stopSlaveHeartbeat();
     const wasConnected = slaveConnected;
     slaveConnected = false;
     paintUi();
@@ -839,8 +878,15 @@ export function initLanSync() {
   if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = initScale.toFixed(2);
   if ($('lan-chroma-bottom')) $('lan-chroma-bottom').value = String(initBottom);
   if ($('lan-chroma-bottom-val')) $('lan-chroma-bottom-val').textContent = `${initBottom.toFixed(1)}%`;
-  const initLayout = ['pair', 'stack', 'single'].includes(initSt.chromaLayout) ? initSt.chromaLayout : 'pair';
+  const initLayout = ['pair', 'stack', 'single'].includes(savedStyle.chromaLayout) ? savedStyle.chromaLayout : 'pair';
   if ($('lan-chroma-layout')) $('lan-chroma-layout').value = initLayout;
+  const paintLanColorBtns = (hex) => {
+    const want = String(hex || '#ffffff').toLowerCase();
+    $('lan-chroma-colors')?.querySelectorAll('[data-lcolor]').forEach((b) => {
+      b.classList.toggle('accent', String(b.dataset.lcolor || '').toLowerCase() === want);
+    });
+  };
+  paintLanColorBtns(savedStyle.textColor || '#ffffff');
 
   // B 机实时调节绿幕字幕字号、距底高度与颜色（原地更新 CSS 变量，零闪动）
   const updateChromaStyle = (patch) => {
@@ -857,7 +903,10 @@ export function initLanSync() {
       if ($('lshow-chroma-bottom')) $('lshow-chroma-bottom').value = String(patch.chromaBottom);
       if ($('lshow-chroma-bottom-val')) $('lshow-chroma-bottom-val').textContent = `${Number(patch.chromaBottom).toFixed(1)}%`;
     }
-    if (patch.textColor && $('lshow-text-color')) $('lshow-text-color').value = patch.textColor;
+    if (patch.textColor) {
+      if ($('lshow-text-color')) $('lshow-text-color').value = patch.textColor;
+      paintLanColorBtns(patch.textColor);
+    }
     if (patch.chromaLayout && $('lan-chroma-layout')) $('lan-chroma-layout').value = patch.chromaLayout;
     if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && !slavePaused) {
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
@@ -933,6 +982,17 @@ export function initLanSync() {
     masterStatus.clients = Number(e?.payload) || 0;
     paintUi();
   }).catch(() => {});
+
+  // 网络恢复或切回窗口时，若从机处于断线重连态则立即重连
+  const tryQuickReconnect = () => {
+    if (cfg.role === 'slave' && cfg.host && slaveWs && !slaveConnected) {
+      connectSlave();
+    }
+  };
+  window.addEventListener('online', tryQuickReconnect);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') tryQuickReconnect();
+  });
 
   paintUi();
 }
