@@ -716,7 +716,7 @@ const ANIM_CLASSES = ['anim-fade', 'anim-rise', 'anim-zoom', 'anim-blur', 'anim-
 function applyLiveStyle(wrap, p) {
   const st = p.style || {};
   const isChroma = (p.bg?.mode || '') === 'chroma';
-  const nextScale = String(Math.min(2, Math.max(0.5, +st.scale || 1)));
+  const nextScale = String(Math.min(2.4, Math.max(0.7, +st.scale || 1)));
   const nextColor = /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff';
   const nextFont = LSHOW_FONTS[st.font] || LSHOW_FONTS.fzchs;
   const nextLetter = `${Math.min(0.4, Math.max(0, +st.letterSpacing || 0))}em`;
@@ -738,6 +738,8 @@ function applyLiveStyle(wrap, p) {
   wrap.style.setProperty('--lbottom', nextBottom);
   wrap.classList.toggle('has-chroma-box', isChroma && !!st.chromaBox);
   wrap.classList.toggle('is-chroma-pair', isChroma && (st.chromaLayout === 'pair' || st.chromaLayout === 'single'));
+  wrap.classList.toggle('valign-top', !isChroma && st.valign === 'top');
+  wrap.classList.toggle('valign-upper', !isChroma && st.valign === 'upper');
 
   const animCls = `anim-${anim}`;
   if (!wrap.classList.contains(animCls)) {
@@ -782,7 +784,7 @@ export function rebuildLyricShowKeepChroma(stage, p) {
 
   wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
-  wrap.style.setProperty('--lscale', String(Math.min(2, Math.max(0.5, +st.scale || 1))));
+  wrap.style.setProperty('--lscale', String(Math.min(2.4, Math.max(0.7, +st.scale || 1))));
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
   wrap.style.setProperty('--chroma', chromaCol);
   wrap.style.setProperty('--glow', 'none');
@@ -840,10 +842,11 @@ export function renderLyricShowInto(stage, p, opts = {}) {
   const isChroma = bg.mode === 'chroma';
   const hasChromaBox = isChroma && !!st.chromaBox;
   const isChromaPair = isChroma && (st.chromaLayout === 'pair' || st.chromaLayout === 'single');
+  const valignCls = !isChroma && (st.valign === 'top' || st.valign === 'upper') ? ` valign-${st.valign}` : '';
   const chromaCol = isChroma ? chromaKeyColor(bg) : '';
-  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} anim-${anim}`;
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''}${valignCls} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
-  wrap.style.setProperty('--lscale', String(Math.min(2, Math.max(0.5, +st.scale || 1))));
+  wrap.style.setProperty('--lscale', String(Math.min(2.4, Math.max(0.7, +st.scale || 1))));
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
   wrap.style.setProperty('--chroma', chromaCol || '#00b140');
   wrap.style.setProperty('--glow', isChroma ? 'none' : paletteFromColor(bg.color).glow);

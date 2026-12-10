@@ -41,22 +41,29 @@ fn sanitize_file_name(name: &str) -> String {
       c => c,
     })
     .collect();
+  let clean = clean.trim_matches(|c: char| c == ' ' || c == '.').to_string();
   if clean.is_empty() {
     return "media.bin".into();
   }
-  if clean.chars().count() <= 100 {
+  if clean.chars().count() <= 56 {
     return clean;
   }
   if let Some(dot) = clean.rfind('.') {
     let ext = &clean[dot..];
     if ext.len() <= 16 && !ext.contains(' ') {
-      let stem: String = clean[..dot].chars().take(84).collect();
+      let stem: String = clean[..dot].chars().take(40).collect();
+      let stem = stem.trim_end_matches(|c: char| c == ' ' || c == '.');
       if !stem.is_empty() {
         return format!("{stem}{ext}");
       }
     }
   }
-  clean.chars().take(100).collect()
+  clean
+    .chars()
+    .take(56)
+    .collect::<String>()
+    .trim_end_matches(|c: char| c == ' ' || c == '.')
+    .to_string()
 }
 
 fn already_compressed(name: &str) -> bool {
@@ -252,10 +259,14 @@ fn export_blocking(dest: &str, mut event: Value) -> Result<String, String> {
   };
 
   let _ = fs::remove_file(&dest_path);
-  fs::rename(&tmp, &dest_path).map_err(|e| {
+  if let Err(_rename_err) = fs::rename(&tmp, &dest_path) {
+    // 跨盘符或 Windows 文件短暂占用时回退 copy + remove
+    fs::copy(&tmp, &dest_path).map_err(|e| {
+      let _ = fs::remove_file(&tmp);
+      format!("保存失败: {e}")
+    })?;
     let _ = fs::remove_file(&tmp);
-    format!("保存失败: {e}")
-  })?;
+  }
   Ok(if missing > 0 {
     format!("已打包 {files} 个素材（{missing} 个源文件缺失）")
   } else {

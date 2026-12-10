@@ -406,7 +406,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.64</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.65</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -933,7 +933,15 @@
                     </select>
                   </label>
                   <span class="lshow-font-tip hidden" id="lshow-font-tip">本机未安装「方正粗黑宋简体」，暂用微软雅黑显示。安装字体后重启软件即可生效</span>
-                  <label class="lshow-range"><span class="lshow-range-hd">字号</span><input type="range" id="lshow-scale" min="0.6" max="1.6" step="0.05" value="1" /></label>
+                  <label class="lshow-range"><span class="lshow-range-hd">字号 <em class="mono" id="lshow-scale-val">1.00x</em></span><input type="range" id="lshow-scale" min="0.85" max="2.2" step="0.05" value="1" /></label>
+                  <label>
+                    <span>歌词位置（现场大屏）</span>
+                    <select id="lshow-valign">
+                      <option value="center">居中显示（默认）</option>
+                      <option value="upper">偏上显示（黄金视觉区）</option>
+                      <option value="top">靠上显示（防讲台/人像遮挡）</option>
+                    </select>
+                  </label>
                   <label class="lshow-range"><span class="lshow-range-hd">字间距 <em class="mono" id="lshow-letter-val">0.00em</em></span><input type="range" id="lshow-letter" min="0" max="0.35" step="0.01" value="0" /></label>
                   <label class="lshow-range"><span class="lshow-range-hd">行间距 <em class="mono" id="lshow-line-val">1.35</em></span><input type="range" id="lshow-line" min="1" max="2.2" step="0.05" value="1.35" /></label>
                   <div class="lshow-checks">

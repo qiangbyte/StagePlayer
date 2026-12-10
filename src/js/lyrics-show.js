@@ -175,6 +175,7 @@ function payload() {
       lineHeight: style.lineHeight,
       textColor: style.textColor || '#ffffff',
       chromaBox: !!style.chromaBox,
+      valign: ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center',
     },
   };
 }
@@ -985,7 +986,10 @@ function renderEditor() {
     el.classList.toggle('active', el.dataset.color === bg.color);
   });
   $('lshow-mode').value = modeOf(style);
-  $('lshow-scale').value = String(style.scale);
+  const clampedScale = Math.min(2.2, Math.max(0.85, Number(style.scale) || 1));
+  $('lshow-scale').value = String(clampedScale);
+  if ($('lshow-scale-val')) $('lshow-scale-val').textContent = `${clampedScale.toFixed(2)}x`;
+  if ($('lshow-valign')) $('lshow-valign').value = ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center';
   if ($('lshow-letter')) $('lshow-letter').value = String(style.letterSpacing ?? 0);
   if ($('lshow-line')) $('lshow-line').value = String(style.lineHeight ?? 1.35);
   if ($('lshow-letter-val')) $('lshow-letter-val').textContent = `${Number(style.letterSpacing || 0).toFixed(2)}em`;
@@ -2168,9 +2172,16 @@ export function initLyricsShow() {
     if (isPage()) go(sec.start, { send: isLive() });
     else if (style.step === 2) go(sec.start + Math.floor((active - sec.start) / 2) * 2, { send: isLive() });
   });
-  const onScale = (e) => setStyle({ scale: +e.target.value });
+  const onScale = (e) => {
+    const v = +e.target.value;
+    if ($('lshow-scale-val')) $('lshow-scale-val').textContent = `${v.toFixed(2)}x`;
+    setStyle({ scale: v });
+  };
   $('lshow-scale')?.addEventListener('input', onScale);
   $('lshow-scale')?.addEventListener('change', onScale);
+  $('lshow-valign')?.addEventListener('change', (e) => {
+    setStyle({ valign: e.target.value || 'center' });
+  });
   const onLetter = (e) => {
     const v = +e.target.value;
     if ($('lshow-letter-val')) $('lshow-letter-val').textContent = `${v.toFixed(2)}em`;

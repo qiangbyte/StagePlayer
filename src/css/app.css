@@ -3614,15 +3614,23 @@ body.live-locked #btn-media-clean {
   text-shadow: 0 0 .45em color-mix(in srgb, #3fd0a8 55%, transparent);
 }
 .lshow-stanza {
-  position: absolute; inset: 12cqh 7cqw; display: none; flex-direction: column; justify-content: center;
+  position: absolute; inset: 8cqh 5cqw; display: none; flex-direction: column; justify-content: center;
   align-items: center; gap: .3em;
+}
+.out-lshow.valign-top:not(.is-chroma) .lshow-stanza {
+  justify-content: flex-start;
+  padding-top: 2cqh;
+}
+.out-lshow.valign-upper:not(.is-chroma) .lshow-stanza {
+  justify-content: flex-start;
+  padding-top: 12cqh;
 }
 .view-stanza .lshow-stanza { display: flex; }
 .lshow-stanza.is-in { animation: lshowStanza .45s ease; }
 /* 只做淡入，不做位移：位移动画中途是小数像素，字会发虚再变清 */
 @keyframes lshowStanza { from { opacity: 0; } to { opacity: 1; } }
 .lshow-sline {
-  font-size: calc(5.6cqh * var(--lscale) * var(--sfit, 1));
+  font-size: calc(6.4cqh * var(--lscale) * var(--sfit, 1));
   opacity: .5; transition: opacity .35s ease;
 }
 .lshow-sline.is-active { opacity: 1; }
@@ -3662,11 +3670,11 @@ body.live-locked #btn-media-clean {
   opacity: 1;
 }
 .lshow-stanza.is-cover .lshow-sline.is-cover-title {
-  font-size: calc(13.5cqh * var(--lscale) * var(--sfit, 1));
+  font-size: calc(9.8cqh * clamp(0.85, var(--lscale, 1), 1.35) * var(--sfit, 1));
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.10em;
   line-height: 1.25;
-  margin: 0 0 0.7em;
+  margin: 0 0 0.6em;
   max-width: 92%;
 }
 .lshow-stanza.is-cover .lshow-sline.is-cover-meta {

@@ -27,7 +27,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::io::ReaderStream;
@@ -648,6 +648,7 @@ pub async fn lan_sync_pull_pack(
         };
         let url = format!("http://{clean_host}:{port}/pack/latest{q}");
         let client = reqwest::blocking::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -667,7 +668,12 @@ pub async fn lan_sync_pull_pack(
         }
         let dir = std::env::temp_dir().join("StagePlayer-LanSync");
         fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-        let dest = dir.join("lan-sync-latest.spshow");
+        // 用时间戳生成独立文件名，避免 Windows 上旧句柄/杀软占用同一文件名导致写入失败
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest = dir.join(format!("lan-sync-{ts}.spshow"));
         let mut file = fs::File::create(&dest).map_err(|e| format!("创建本地文件失败：{e}"))?;
         let mut buf = [0u8; 64 * 1024];
         loop {
@@ -691,7 +697,14 @@ pub async fn lan_sync_pull_pack(
 pub fn lan_sync_temp_pack_path() -> Result<String, String> {
     let dir = std::env::temp_dir().join("StagePlayer-LanSync");
     fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-    Ok(dir.join("master-stage.spshow").to_string_lossy().to_string())
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Ok(dir
+        .join(format!("master-stage-{ts}.spshow"))
+        .to_string_lossy()
+        .to_string())
 }
 
 #[cfg(test)]
