@@ -2806,45 +2806,54 @@ body.live-locked #btn-media-clean {
 .pop-divider { height: 1px; background: var(--c-3a3a40); margin: 12px 0; }
 .pop-tip { color: var(--c-6a6a72); font-size: 11px; margin-top: 8px; }
 
-/* ============ 背景音乐漂浮条（叠播 PPT/歌词时可随时关） ============ */
+/* ============ 背景音乐停靠控台（固定在右侧预览栏底部，不悬空遮挡任何按钮） ============ */
 .audio-float {
-  position: fixed;
-  right: 18px;
-  bottom: 18px;
-  z-index: 900;
+  position: static;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 8px 8px;
+  padding: 8px 9px;
+  min-width: 0;
+  border-radius: 8px;
+  background: var(--c-1b1b20);
+  border: 1px solid rgba(61, 213, 95, 0.35);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+}
+.audio-float-top {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 280px;
-  max-width: min(420px, calc(100vw - 36px));
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: rgba(var(--r-121612), 0.94);
-  border: 1px solid var(--c-2f4a32);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(8px);
+  gap: 8px;
+  min-width: 0;
 }
-.audio-float.hidden { display: none; }
+.audio-float-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.audio-float.hidden { display: none !important; }
 .audio-float-icon {
   flex: 0 0 auto;
-  width: 34px; height: 34px;
-  border-radius: 8px;
+  width: 30px; height: 30px;
+  border-radius: 7px;
   display: grid; place-items: center;
   background: var(--c-1d3a24);
   color: var(--c-3dd55f);
-  font-size: 16px;
+  font-size: 14px;
 }
 .audio-float-meta { flex: 1; min-width: 0; }
 .audio-float-title {
-  font-size: 13px; font-weight: 600; color: var(--c-f2f2f4);
+  font-size: 12.5px; font-weight: 600; color: var(--c-f2f2f4);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .audio-float-sub {
-  margin-top: 2px;
+  margin-top: 1px;
   font-size: 11px; color: var(--c-8a8a92);
   font-variant-numeric: tabular-nums;
 }
-.audio-float .mini-btn { flex: 0 0 auto; }
+.audio-float .mini-btn { flex: 0 0 auto; padding: 3px 7px; font-size: 11.5px; }
 .audio-float .mini-btn.danger {
   color: var(--c-ffb4a8);
   border-color: var(--c-5a3030);
@@ -8391,9 +8400,55 @@ html[data-theme="sepia"] .score-step.active {
   display: none !important;
 }
 
-/* 歌词投屏右侧编辑/显示设置栏折叠 */
+/* 歌词投屏右侧编辑/显示设置栏折叠（与左右侧栏统一的 34px 竖条折叠样式） */
+.lshow-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--c-2c2c30);
+  flex-shrink: 0;
+}
+.lshow-side-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-a8a8b2);
+  letter-spacing: .06em;
+  user-select: none;
+}
 .lshow-layout.side-collapsed .lshow-side {
+  width: 34px !important;
+  min-width: 34px !important;
+  max-width: 34px !important;
+  flex: 0 0 34px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  scrollbar-gutter: auto;
+  cursor: pointer;
+}
+.lshow-layout.side-collapsed .lshow-side > :not(.lshow-side-head) {
   display: none !important;
+}
+.lshow-layout.side-collapsed .lshow-side-head {
+  height: auto;
+  flex-direction: column-reverse;
+  justify-content: flex-start;
+  align-items: center;
+  padding: 8px 4px;
+  gap: 12px;
+  border-bottom: none;
+}
+.lshow-layout.side-collapsed .lshow-side-title {
+  writing-mode: vertical-rl;
+  letter-spacing: .25em;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-8a8a94);
+  cursor: pointer;
+}
+.lshow-layout.side-collapsed .lshow-side:hover .lshow-side-title {
+  color: var(--c-ffffff);
 }
 
 /* 浅色 / 护眼主题下的折叠按钮配色 */
@@ -9170,9 +9225,8 @@ html[data-hide-feat_karaoke] #audio-karaoke {
 
   /* 悬浮音乐小条在 720p 下更小巧、紧贴底部，避免遮挡设置控件 */
   #audio-float {
-    bottom: 8px;
-    right: 44px;
-    padding: 5px 8px;
+    margin: 0 6px 6px;
+    padding: 6px 7px;
     gap: 5px;
   }
 }
@@ -9671,3 +9725,127 @@ html[data-theme="sepia"] .cd-textarea {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- 节目单左侧「节目目录大纲」（支持按文件/歌曲分组与整组拖拽调序） ---------- */
+.pg-side-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.pg-events-box {
+  flex: 0 0 auto;
+  max-height: 128px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--c-2a2a31);
+  padding-bottom: 4px;
+}
+.pg-outline-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-9a9aa2);
+  user-select: none;
+}
+.pg-outline-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--c-7a7a85);
+}
+.pg-outline-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 6px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pg-outline-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-d2d2da);
+  font-size: 12.5px;
+  cursor: grab;
+  user-select: none;
+  transition: background .12s, border-color .12s, opacity .12s;
+}
+.pg-outline-row:hover {
+  background: var(--c-23232a);
+}
+.pg-outline-row.is-active {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #fff;
+}
+.pg-outline-row.is-dragging {
+  opacity: 0.42;
+  cursor: grabbing;
+}
+.pg-outline-row.drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent, #3b82f6);
+}
+.pg-outline-row.drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent, #3b82f6);
+}
+.pg-outline-grip {
+  flex: 0 0 auto;
+  font-size: 11px;
+  opacity: 0.36;
+  letter-spacing: -1px;
+}
+.pg-outline-row:hover .pg-outline-grip {
+  opacity: 0.8;
+}
+.pg-outline-ic {
+  flex: 0 0 auto;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--c-2a2a33);
+  color: var(--c-c8c8d2);
+}
+.pg-outline-ic.t-ppt { background: rgba(234, 88, 12, 0.24); color: #fdba74; }
+.pg-outline-ic.t-pdf { background: rgba(220, 38, 38, 0.24); color: #fca5a5; }
+.pg-outline-ic.t-lyrics { background: rgba(59, 130, 246, 0.24); color: #93c5fd; }
+.pg-outline-ic.t-audio { background: rgba(34, 197, 94, 0.22); color: #86efac; }
+.pg-outline-ic.t-video { background: rgba(168, 85, 247, 0.24); color: #d8b4fe; }
+.pg-outline-ic.t-image { background: rgba(20, 184, 166, 0.22); color: #5eead4; }
+.pg-outline-ic.t-bible { background: rgba(234, 179, 8, 0.22); color: #fde047; }
+.pg-outline-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pg-outline-badge {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--c-8a8a92);
+  font-variant-numeric: tabular-nums;
+}
+.pg-item-jump-flash {
+  outline: 2px solid var(--accent, #3b82f6) !important;
+  outline-offset: 2px;
+}
+html[data-theme="light"] .pg-outline-row:hover { background: #e2e8f0; }
+html[data-theme="light"] .pg-outline-row.is-active { background: rgba(37, 99, 235, 0.12); color: #0f172a; }
+html[data-theme="sepia"] .pg-outline-row:hover { background: #ece3d2; }
+html[data-theme="sepia"] .pg-outline-row.is-active { background: rgba(180, 83, 9, 0.14); color: #241c15; }

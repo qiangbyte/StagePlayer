@@ -423,7 +423,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.67</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.68</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -498,7 +498,14 @@
             <button type="button" class="mini-btn danger" id="pdf-dir-del" title="删除（也可右键）">删</button>
           </div>
         </div>
-        <div id="program-events-wrap" class="file-list-wrap" style="display:none"><div id="program-events" class="file-list"></div></div>
+        <div id="program-events-wrap" class="file-list-wrap pg-side-wrap" style="display:none">
+          <div id="program-events" class="file-list pg-events-box"></div>
+          <div class="pg-outline-head">
+            <span>节目目录</span>
+            <span class="pg-outline-count" id="pg-outline-count" title="拖动下方条目可调整整组节目顺序">0 项</span>
+          </div>
+          <div id="pg-outline" class="file-list pg-outline-list" aria-label="节目单目录（可拖拽调整整组顺序）"></div>
+        </div>
         <div id="lyrics-list-wrap" class="file-list-wrap lyrics-list-wrap" style="display:none">
           <div class="lyrics-list-head">
             <input type="search" id="lyrics-search" class="rename-input" placeholder="搜索歌名 / 歌词" />
@@ -880,6 +887,10 @@
               <div class="lshow-lines" id="lshow-lines"></div>
             </div>
             <div class="lshow-side" id="lshow-editor">
+              <div class="lshow-side-head">
+                <span class="lshow-side-title" id="lshow-side-title" title="点击展开/收起歌词设置">歌词设置</span>
+                <button type="button" class="side-toggle" id="lshow-side-rail-toggle" title="收起/展开歌词设置栏" aria-label="收起或展开歌词设置栏">▸</button>
+              </div>
               <div class="lshow-mini out-stage" id="lshow-mini"></div>
               <details class="lshow-box">
                 <summary>歌词</summary>
@@ -1624,6 +1635,25 @@
           </div>
           <div class="bg-audio-list" id="bg-audio-list"></div>
         </section>
+        <!-- 背景音乐叠播控台：固定停靠在右侧预览栏底部，绝不漂浮遮挡节目单/歌词/底栏控件 -->
+        <div id="audio-float" class="audio-float hidden" aria-live="polite">
+          <div class="audio-float-top">
+            <span class="audio-float-icon" aria-hidden="true">♪</span>
+            <div class="audio-float-meta">
+              <div class="audio-float-title" id="audio-float-title">音乐播放中</div>
+              <div class="audio-float-sub" id="audio-float-sub">00:00 / 00:00</div>
+            </div>
+            <button type="button" class="mini-btn danger" id="audio-float-stop" title="停止背景音乐">关闭</button>
+          </div>
+          <div class="audio-float-btns">
+            <button type="button" class="mini-btn" id="audio-float-prev" title="上一首背景音乐">⏮</button>
+            <button type="button" class="mini-btn primary" id="audio-float-toggle" title="暂停/继续">⏸</button>
+            <button type="button" class="mini-btn" id="audio-float-next" title="下一首背景音乐">⏭</button>
+            <span class="grow"></span>
+            <button type="button" class="mini-btn" id="audio-float-mode" title="切换节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目">播完停</button>
+            <button type="button" class="mini-btn" id="audio-float-fade" title="2.5 秒柔和淡出并暂停（Shift+Space）">淡出停</button>
+          </div>
+        </div>
       </aside>
     </main>
 
@@ -1876,21 +1906,6 @@
           <button type="button" class="btn primary" id="shortcuts-close">知道了</button>
         </div>
       </div>
-    </div>
-
-    <!-- 背景音乐叠播时漂浮条：随时切歌/淡出/改播完策略，不打断当前画面 -->
-    <div id="audio-float" class="audio-float hidden" aria-live="polite">
-      <span class="audio-float-icon" aria-hidden="true">♪</span>
-      <div class="audio-float-meta">
-        <div class="audio-float-title" id="audio-float-title">音乐播放中</div>
-        <div class="audio-float-sub" id="audio-float-sub">00:00 / 00:00</div>
-      </div>
-      <button type="button" class="mini-btn" id="audio-float-prev" title="上一首背景音乐">⏮</button>
-      <button type="button" class="mini-btn" id="audio-float-toggle" title="暂停/继续">⏸</button>
-      <button type="button" class="mini-btn" id="audio-float-next" title="下一首背景音乐">⏭</button>
-      <button type="button" class="mini-btn" id="audio-float-mode" title="切换节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目">播完停</button>
-      <button type="button" class="mini-btn" id="audio-float-fade" title="2.5 秒柔和淡出并暂停（Shift+Space）">淡出停</button>
-      <button type="button" class="mini-btn danger" id="audio-float-stop" title="停止背景音乐">关闭</button>
     </div>
 
     <!-- AI 伴奏：下载 / 分离进度面板 -->

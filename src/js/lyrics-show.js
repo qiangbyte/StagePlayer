@@ -2232,10 +2232,12 @@ export function initLyricsShow() {
     $('lshow-chroma-bottom').addEventListener('input', onChromaBottom);
     $('lshow-chroma-bottom').addEventListener('change', onChromaBottom);
   }
-  // 右侧歌词编辑/背景设置面板折叠（720p 小屏腾出歌词主列表空间）
+  // 右侧歌词编辑/背景设置面板折叠（默认收起成 34px 竖条，点竖条或顶部按钮即可展开/收起）
   {
     const layout = document.querySelector('#panel-lyrics .lshow-layout');
     const toggleBtn = $('lshow-side-toggle');
+    const railToggleBtn = $('lshow-side-rail-toggle');
+    const sideEl = $('lshow-editor');
     const applyLshowSide = (collapsed) => {
       if (!layout) return;
       layout.classList.toggle('side-collapsed', !!collapsed);
@@ -2243,12 +2245,24 @@ export function initLyricsShow() {
         toggleBtn.textContent = collapsed ? '展开设置' : '收起设置';
         toggleBtn.classList.toggle('active', !!collapsed);
       }
+      if (railToggleBtn) {
+        railToggleBtn.textContent = collapsed ? '◂' : '▸';
+        railToggleBtn.title = collapsed ? '展开歌词设置栏' : '收起歌词设置栏';
+      }
     };
-    applyLshowSide(!!lsGet('sp.ui.lshowSideCollapsed', false));
-    toggleBtn?.addEventListener('click', () => {
+    const toggleLshowSide = () => {
       const next = !layout?.classList.contains('side-collapsed');
       applyLshowSide(next);
       lsSet('sp.ui.lshowSideCollapsed', next);
+    };
+    applyLshowSide(!!lsGet('sp.ui.lshowSideCollapsed', true));
+    toggleBtn?.addEventListener('click', toggleLshowSide);
+    railToggleBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleLshowSide();
+    });
+    sideEl?.addEventListener('click', () => {
+      if (layout?.classList.contains('side-collapsed')) toggleLshowSide();
     });
   }
   $('lshow-text-color')?.addEventListener('input', (e) => setStyle({ textColor: e.target.value }));

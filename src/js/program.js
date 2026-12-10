@@ -2783,10 +2783,266 @@ function patchRowPosition(row, it, i, aidx) {
   if (numEl && numEl.textContent !== String(i + 1)) numEl.textContent = String(i + 1);
 }
 
+/** 清理本地缓存路径里的 16 位哈希前缀，让目录名更干净直观 */
+function cleanOutlineTitle(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '未命名';
+  return s.replace(/^[0-9a-f]{12,24}_/i, '').trim() || s;
+}
+
+/**
+ * 把节目单扁平条目按「连续同来源」聚合成左侧节目目录：
+ * - 连续同 path 的 PPT/PDF 页 → 合并为 1 条（显示文稿名 + N页）
+ * - 连续同 songId 的歌词段 → 合并为 1 条（显示歌名 + N段）
+ * - 音频 / 视频 / 图片 / 圣经 / 空白页 → 独立 1 条
+ */
+function buildProgramOutline(items) {
+  const groups = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it) continue;
+    let groupKey = null;
+    if ((it.type === 'ppt' || it.type === 'pdf') && it.path) {
+      groupKey = `${it.type}:${it.path}`;
+    } else if (it.type === 'lyrics' && it.songId) {
+      groupKey = `lyrics:${it.songId}`;
+    }
+
+    const prev = groups[groups.length - 1];
+    if (groupKey && prev && prev.groupKey === groupKey) {
+      prev.end = i + 1;
+      prev.count += 1;
+      prev.ids.push(it.id);
+      if (it.id === activeItemId) prev.active = true;
+      continue;
+    }
+
+    let icon = '•';
+    let typeCls = '';
+    let title = '';
+    if (it.type === 'ppt') {
+      icon = 'P';
+      typeCls = 't-ppt';
+      const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PPT');
+      title = cleanOutlineTitle(base);
+    } else if (it.type === 'pdf') {
+      icon = 'PDF';
+      typeCls = 't-pdf';
+      const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PDF');
+      title = cleanOutlineTitle(base);
+    } else if (it.type === 'lyrics') {
+      icon = '词';
+      typeCls = 't-lyrics';
+      const rawName = String(it.name || '歌词').replace(/\s*·\s*(歌名|歌名页|T\s*封面|T\s*歌名页|第\d+段|V\d*\s*主歌|C\d*\s*副歌|经文\d*).*$/i, '');
+      title = cleanOutlineTitle(rawName || it.name || '歌词');
+    } else if (it.type === 'video') {
+      icon = '▶';
+      typeCls = 't-video';
+      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '视频'));
+    } else if (it.type === 'audio') {
+      icon = '♪';
+      typeCls = 't-audio';
+      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '音乐'));
+    } else if (it.type === 'image') {
+      icon = '图';
+      typeCls = 't-image';
+      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '图片'));
+    } else if (it.type === 'bible') {
+      icon = '经';
+      typeCls = 't-bible';
+      title = String(it.name || it.ref || '经文').trim();
+    } else {
+      icon = '页';
+      typeCls = 't-blank';
+      title = String(it.name || '空白页').trim();
+    }
+
+    groups.push({
+      groupKey,
+      type: it.type,
+      start: i,
+      end: i + 1,
+      count: 1,
+      ids: [it.id],
+      active: it.id === activeItemId,
+      icon,
+      typeCls,
+      title,
+    });
+  }
+  return groups;
+}
+
+function moveOutlineGroup(fromIdx, toIdx, placeAfter = false) {
+  const ev = curEvent();
+  if (!ev || !Array.isArray(ev.items)) return;
+  const groups = buildProgramOutline(ev.items);
+  if (fromIdx < 0 || fromIdx >= groups.length || toIdx < 0 || toIdx >= groups.length || fromIdx === toIdx) return;
+
+  const snap = ev.items.slice();
+  const moved = groups[fromIdx];
+  const nextGroups = groups.slice();
+  const [g] = nextGroups.splice(fromIdx, 1);
+  let targetPos = nextGroups.findIndex((x) => x.start === groups[toIdx].start && x.end === groups[toIdx].end);
+  if (targetPos < 0) return;
+  if (placeAfter) targetPos += 1;
+  nextGroups.splice(targetPos, 0, g);
+
+  const reordered = [];
+  for (const grp of nextGroups) {
+    reordered.push(...ev.items.slice(grp.start, grp.end));
+  }
+  ev.items = reordered;
+  save();
+  renderItems();
+  updateNowBar();
+  pushUndo(`调整「${moved.title}」顺序`, () => {
+    const cur = curEvent();
+    if (!cur) return;
+    cur.items = snap;
+    save();
+    renderItems();
+    updateNowBar();
+  });
+}
+
+function removeOutlineGroup(groupIdx) {
+  const ev = curEvent();
+  if (!ev || !Array.isArray(ev.items)) return;
+  const groups = buildProgramOutline(ev.items);
+  const g = groups[groupIdx];
+  if (!g) return;
+  const snap = ev.items.slice();
+  const idSet = new Set(g.ids);
+  ev.items = ev.items.filter((it) => !idSet.has(it.id));
+  if (idSet.has(activeItemId)) activeItemId = null;
+  save();
+  renderEvents();
+  renderItems();
+  updateNowBar();
+  pushUndo(`移除「${g.title}」（${g.count} 项）`, () => {
+    const cur = curEvent();
+    if (!cur) return;
+    cur.items = snap;
+    save();
+    renderEvents();
+    renderItems();
+    updateNowBar();
+  });
+  toast(`已移除「${g.title}」（共 ${g.count} 项）`);
+}
+
+function jumpToOutlineGroup(g, playFirst = false) {
+  if (!g?.ids?.length) return;
+  const firstId = g.ids[0];
+  if (playFirst) {
+    const ev = curEvent();
+    const it = ev?.items?.find((x) => x.id === firstId);
+    if (it) activate(it);
+  }
+  const card = $('pg-items')?.querySelector(`.pg-item[data-id="${CSS.escape(firstId)}"]`);
+  if (card) {
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.remove('pg-item-jump-flash');
+    void card.offsetWidth;
+    card.classList.add('pg-item-jump-flash');
+    setTimeout(() => card.classList.remove('pg-item-jump-flash'), 900);
+  }
+}
+
+let outlineDragIdx = -1;
+
+function renderProgramOutline(ev) {
+  const box = $('pg-outline');
+  const countEl = $('pg-outline-count');
+  if (!box) return;
+  const items = Array.isArray(ev?.items) ? ev.items : [];
+  const groups = buildProgramOutline(items);
+  if (countEl) countEl.textContent = `${groups.length} 组`;
+  if (!groups.length) {
+    box.innerHTML = '<div class="empty-tip" style="font-size:11.5px;padding:12px 6px">导入 PPT / PDF / 歌词 / 音视频后，这里会显示完整目录，支持拖动调序</div>';
+    return;
+  }
+
+  box.innerHTML = groups.map((g, gi) => {
+    const badge = g.type === 'ppt' || g.type === 'pdf'
+      ? `${g.count}页`
+      : g.type === 'lyrics'
+        ? (g.count > 1 ? `${g.count}段` : '词')
+        : '';
+    return `
+      <div class="pg-outline-row ${g.active ? 'is-active' : ''}" draggable="true" data-gi="${gi}" title="${esc(g.title)}${badge ? `（${badge}）` : ''}&#10;单击定位 · 双击播第一页 · 拖动调整整组顺序 · 右键更多">
+        <span class="pg-outline-grip" aria-hidden="true">⋮⋮</span>
+        <span class="pg-outline-ic ${g.typeCls}">${esc(g.icon)}</span>
+        <span class="pg-outline-name">${esc(g.title)}</span>
+        ${badge ? `<span class="pg-outline-badge">${esc(badge)}</span>` : ''}
+      </div>`;
+  }).join('');
+
+  box.querySelectorAll('.pg-outline-row').forEach((row) => {
+    const gi = +row.dataset.gi;
+    row.addEventListener('click', () => jumpToOutlineGroup(groups[gi], false));
+    row.addEventListener('dblclick', () => jumpToOutlineGroup(groups[gi], true));
+    row.addEventListener('contextmenu', (e) => {
+      const g = groups[gi];
+      if (!g) return;
+      showCtxMenu(e, [
+        { label: '定位到第一页', action: () => jumpToOutlineGroup(g, false) },
+        { label: '立即播放第一页', action: () => jumpToOutlineGroup(g, true) },
+        { sep: true },
+        { label: '上移整组', disabled: gi === 0, action: () => moveOutlineGroup(gi, gi - 1, false) },
+        { label: '下移整组', disabled: gi >= groups.length - 1, action: () => moveOutlineGroup(gi, gi + 1, true) },
+        { label: '移到最前面', disabled: gi === 0, action: () => moveOutlineGroup(gi, 0, false) },
+        { sep: true },
+        { label: `整组移除（共 ${g.count} 项）`, danger: true, action: () => removeOutlineGroup(gi) },
+      ]);
+    });
+    row.addEventListener('dragstart', (e) => {
+      outlineDragIdx = gi;
+      row.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(gi));
+      }
+    });
+    row.addEventListener('dragend', () => {
+      outlineDragIdx = -1;
+      row.classList.remove('is-dragging');
+      box.querySelectorAll('.drop-before, .drop-after').forEach((n) => n.classList.remove('drop-before', 'drop-after'));
+    });
+    row.addEventListener('dragover', (e) => {
+      if (outlineDragIdx < 0 || outlineDragIdx === gi) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      const rect = row.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      box.querySelectorAll('.drop-before, .drop-after').forEach((n) => {
+        if (n !== row) n.classList.remove('drop-before', 'drop-after');
+      });
+      row.classList.toggle('drop-before', !after);
+      row.classList.toggle('drop-after', after);
+    });
+    row.addEventListener('dragleave', () => {
+      row.classList.remove('drop-before', 'drop-after');
+    });
+    row.addEventListener('drop', (e) => {
+      if (outlineDragIdx < 0 || outlineDragIdx === gi) return;
+      e.preventDefault();
+      const rect = row.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      const from = outlineDragIdx;
+      outlineDragIdx = -1;
+      row.classList.remove('drop-before', 'drop-after');
+      moveOutlineGroup(from, gi, after);
+    });
+  });
+}
+
 function renderItems(opts = {}) {
   syncEventPrefs();
   if (splitAvMode) renderBgAudioDock();
   const ev = curEvent();
+  renderProgramOutline(ev);
   const box = $('pg-items');
   if (!box) return;
   const items = Array.isArray(ev?.items) ? ev.items : [];
