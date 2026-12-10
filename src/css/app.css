@@ -3576,7 +3576,7 @@ body.live-locked #btn-media-clean {
 }
 .view-stanza .lshow-viewport { display: none; }
 .lshow-track { padding: 0 6cqw; will-change: transform; }
-/* 歌词行：专业演播级清晰度与立体层次（paint-order: stroke fill 保证描边在字芯外侧、绝不吃笔画） */
+/* 歌词行：默认「纯净高清」——无厚重黑描边、无脏黑影，仅极轻柔自然微影，字芯通透锐利 */
 .lshow-line, .lshow-sline {
   position: relative;
   text-align: center; font-weight: 700;
@@ -3584,44 +3584,41 @@ body.live-locked #btn-media-clean {
   letter-spacing: var(--lletter, 0em);
   color: #fff;
   paint-order: stroke fill;
-  -webkit-text-stroke: 0.045em rgba(0, 0, 0, 0.58);
+  -webkit-text-stroke: 0 transparent;
   text-shadow:
-    0 0.025em 0.04em rgba(0, 0, 0, 0.88),
-    0 0.08em 0.16em rgba(0, 0, 0, 0.62),
-    0 0.20em 0.42em rgba(0, 0, 0, 0.42);
+    0 0.015em 0.03em rgba(0, 0, 0, 0.34),
+    0 0.05em 0.16em rgba(0, 0, 0, 0.38);
   -webkit-font-smoothing: antialiased;
   will-change: opacity; backface-visibility: hidden;
 }
 .lshow-line::before, .lshow-sline::before {
   content: attr(data-t); position: absolute; inset: 0; z-index: -1; padding: inherit;
   color: transparent; pointer-events: none;
-  text-shadow: 0 0 .32em color-mix(in srgb, var(--glow) 48%, transparent);
+  text-shadow: 0 0 .28em color-mix(in srgb, var(--glow) 40%, transparent);
   opacity: 0; will-change: opacity; backface-visibility: hidden;
   transition: opacity .45s ease;
 }
-/* 仅「电影微光」风格启用克制外光晕；默认「立体高清」彻底关闭糊边光晕，笔画如印刷般锐利 */
+/* 仅「电影微光」风格启用克制外光晕；默认「纯净高清」关闭光晕，笔画通透不发虚 */
 .out-lshow.fx-glow .lshow-line.is-active::before,
-.out-lshow.fx-glow .lshow-sline.is-active::before { opacity: .62; }
+.out-lshow.fx-glow .lshow-sline.is-active::before { opacity: .48; }
 
-/* 非绿幕背景叠加极柔和的四周暗角，拉升画面纵深与文字前景对比度 */
+/* 非绿幕背景叠加极轻柔的四周暗角，自然拉出纵深但不压暗画面 */
 .out-lshow:not(.is-chroma) .lshow-bg::after {
   content: '';
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background: radial-gradient(ellipse 82% 76% at 50% 48%, rgba(0, 0, 0, 0) 36%, rgba(0, 0, 0, 0.34) 100%);
+  background: radial-gradient(ellipse 84% 78% at 50% 48%, rgba(0, 0, 0, 0) 44%, rgba(0, 0, 0, 0.24) 100%);
 }
 
-/* 质感 2：广电黑边（亮图/复杂视频背景下依旧清晰锐利） */
+/* 质感 2：清晰描边（仅亮底/花哨图片时选用，细描边不厚重） */
 .out-lshow.fx-stroke:not(.is-chroma) .lshow-line,
 .out-lshow.fx-stroke:not(.is-chroma) .lshow-sline {
-  -webkit-text-stroke: 0.088em rgba(0, 0, 0, 0.88);
-  text-shadow:
-    0 0.04em 0.08em rgba(0, 0, 0, 0.92),
-    0 0.14em 0.30em rgba(0, 0, 0, 0.58);
+  -webkit-text-stroke: 0.055em rgba(0, 0, 0, 0.68);
+  text-shadow: 0 0.04em 0.12em rgba(0, 0, 0, 0.48);
 }
 
-/* 质感 3：羽化暗带（礼堂级水平渐变暗衬条，背景丰富时可读性拉满） */
+/* 质感 3：柔雾暗带（礼堂级水平羽化暗衬条，字身无黑边、高级通透） */
 .out-lshow.fx-band:not(.is-chroma) .lshow-stanza {
   left: 0;
   right: 0;
@@ -3635,19 +3632,19 @@ body.live-locked #btn-media-clean {
   right: 0;
   top: 50%;
   transform: translateY(-50%);
-  height: min(68%, 54cqh);
+  height: min(64%, 50cqh);
   z-index: -1;
   pointer-events: none;
   background: linear-gradient(
     90deg,
     rgba(0, 0, 0, 0) 0%,
-    rgba(0, 0, 0, 0.42) 14%,
-    rgba(0, 0, 0, 0.50) 50%,
-    rgba(0, 0, 0, 0.42) 86%,
+    rgba(0, 0, 0, 0.28) 15%,
+    rgba(0, 0, 0, 0.36) 50%,
+    rgba(0, 0, 0, 0.28) 85%,
     rgba(0, 0, 0, 0) 100%
   );
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
 }
 .out-lshow.fx-band.valign-top:not(.is-chroma) .lshow-stanza::before {
   top: 0;
@@ -3658,13 +3655,11 @@ body.live-locked #btn-media-clean {
   transform: none;
 }
 
-/* 质感 4：电影微光（紧贴暗底托字 + 克制外光晕，有氛围不发虚） */
+/* 质感 4：电影微光（极淡单层底影 + 克制柔光） */
 .out-lshow.fx-glow:not(.is-chroma) .lshow-line,
 .out-lshow.fx-glow:not(.is-chroma) .lshow-sline {
-  -webkit-text-stroke: 0.032em rgba(0, 0, 0, 0.48);
-  text-shadow:
-    0 0.03em 0.06em rgba(0, 0, 0, 0.82),
-    0 0.10em 0.24em rgba(0, 0, 0, 0.55);
+  -webkit-text-stroke: 0 transparent;
+  text-shadow: 0 0.03em 0.12em rgba(0, 0, 0, 0.32);
 }
 .lshow-line {
   --d: 3; padding: .28em 0;
