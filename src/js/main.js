@@ -6,7 +6,7 @@ import { initVideo, restartVideo, toggleVideo, nudgeVideoVolume } from './video.
 import { initPpt, pptNavigate } from './ppt.js';
 import { initPdf, pdfNavigate } from './pdf.js';
 import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio, setProgramSelectMode } from './program.js';
-import { cancelPendingNextAll, getPendingNextAll } from './program-audio-dock.js';
+import { cancelPendingNextAll, getPendingNextAll, toggleSplitAvMode } from './program-audio-dock.js';
 import { initBibleQuick, openBibleQuick, closeBibleQuick, isBibleQuickOpen, bibleQuickNavigate } from './bible-quick.js';
 import { initSpl } from './spl.js';
 import { initKaraoke } from './karaoke.js';
@@ -20,7 +20,7 @@ import {
   setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, resyncOutput,
   noteOutputWindowOpen, getOutputFrozenElapsedSec, getOutputBlackElapsedSec, formatOutputGateElapsed,
 } from './output-main.js';
-import { invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
+import { appLog, invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
 import { undoLast } from './undo.js';
 import { flushStore } from './store-sync.js';
 import { initVenue, monitorSigOf, resolveTargetMonitor } from './venue.js';
@@ -38,6 +38,17 @@ import { initMediaIndex } from './media-index.js';
 import { emitBus } from './sp-bus.js';
 
 const $ = (id) => document.getElementById(id);
+
+// 全局未捕获异常落盘到 data/logs/app-YYYY-MM-DD.log，方便现场排查
+window.addEventListener('error', (e) => {
+  const detail = e?.error?.stack || e?.message || 'unknown error';
+  appLog('ERROR', 'ui-error', `${detail} (${e?.filename || ''}:${e?.lineno || 0})`);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e?.reason;
+  const detail = r?.stack || r?.message || String(r || 'unhandledrejection');
+  appLog('ERROR', 'ui-reject', detail);
+});
 
 const MODULES = {
   audio: { listTitle: '目录', importEv: 'sp:import-audio' },
@@ -1270,7 +1281,7 @@ function initKeyboard() {
       }
     }
 
-    // Alt+N/S/P/T/K：折叠导航/侧栏/预览/计时 & 直播清字；Alt+O：大屏通知
+    // Alt+N/S/P/T/K：折叠导航/侧栏/预览/计时 & 直播清字；Alt+O：大屏通知；Alt+D：压低；Alt+V：开关音画分离
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       const k = e.key.toLowerCase();
       if (k === 'n') { e.preventDefault(); $('btn-rail-toggle')?.click(); return; }
@@ -1280,6 +1291,7 @@ function initKeyboard() {
       if (k === 'k') { e.preventDefault(); $('btn-lan-clear-sub')?.click(); return; }
       if (k === 'o') { e.preventDefault(); openNoticeModal(); return; }
       if (k === 'd') { e.preventDefault(); toggleAudioDuck(); return; }
+      if (k === 'v') { e.preventDefault(); toggleSplitAvMode(); return; }
     }
 
     // 歌词投屏：换行 / 段落跳转（B、F、Esc 等全局键不拦）

@@ -3,7 +3,7 @@
 import {
   OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode, applyTransitionMode,
 } from './output-core.js';
-import { listen, emit, invoke, lsGet, esc } from './util.js';
+import { appLog, listen, emit, invoke, lsGet, esc } from './util.js';
 
 const stage = () => document.getElementById('output-stage');
 
@@ -17,10 +17,11 @@ let closing = false;
 let lastErrNotify = 0;
 function reportError(where, err) {
   console.error(`[输出窗口] ${where}:`, err);
+  const msg = String(err?.message || err || '未知错误');
+  appLog('ERROR', 'output-win', `${where}: ${msg}`);
   const now = Date.now();
   if (now - lastErrNotify < 10000) return;
   lastErrNotify = now;
-  const msg = String(err?.message || err || '未知错误');
   emit('output:error', { where, message: msg }).catch(() => {});
 }
 window.addEventListener('error', (e) => reportError('脚本错误', e.error || e.message));

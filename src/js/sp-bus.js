@@ -23,15 +23,16 @@ export function off(type, fn) {
 
 export function emitBus(type, detail) {
   const set = listeners.get(type);
-  if (!set?.size) return;
-  for (const fn of [...set]) {
-    try {
-      fn(detail);
-    } catch (err) {
-      console.warn('[sp-bus]', type, err);
+  if (set?.size) {
+    for (const fn of [...set]) {
+      try {
+        fn(detail);
+      } catch (err) {
+        console.warn('[sp-bus]', type, err);
+      }
     }
   }
-  // 同步桥到 DOM，方便既有 CustomEvent 监听渐进迁移
+  // 同步桥到 DOM，方便既有 CustomEvent 监听渐进迁移（即使 bus 侧暂无订阅也必须派发）
   try {
     document.dispatchEvent(new CustomEvent(type, { detail }));
   } catch { /* ignore */ }

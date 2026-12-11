@@ -25,7 +25,7 @@ fn is_setup_asset(name: &str) -> bool {
     l.contains("setup") || l.contains("installer")
 }
 
-/// 启动时顺手清理上次原地更新留下的 `.old` 备份文件
+/// 启动时顺手清理上次原地更新留下的 `.old` 备份与临时助手文件
 fn cleanup_old_backup() {
     if let Ok(cur_exe) = std::env::current_exe() {
         let old = PathBuf::from(format!("{}.old", cur_exe.display()));
@@ -35,6 +35,19 @@ fn cleanup_old_backup() {
         let leftover_new = PathBuf::from(format!("{}.new", cur_exe.display()));
         if leftover_new.exists() {
             let _ = fs::remove_file(&leftover_new);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join("StagePlayer-Update");
+    if let Ok(rd) = fs::read_dir(&tmp_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if name.starts_with("stage-player-updater-")
+                    || name.starts_with("apply-update-")
+                {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
     }
 }
@@ -377,6 +390,21 @@ fn cnb_download_url(slug: &str, raw_tag: &str, name: &str) -> String {
     format!("https://cnb.cool/{slug}/-/releases/download/{raw_tag}/{name}")
 }
 
+/// 探测远程文件是否存在：优先 HEAD，若对象存储签名拒绝 HEAD（403/405）则回退 Range GET
+fn remote_asset_exists(client: &reqwest::blocking::Client, url: &str) -> bool {
+    if let Ok(r) = client.head(url).send() {
+        if r.status().is_success() {
+            return true;
+        }
+    }
+    client
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .send()
+        .map(|r| r.status().is_success() || r.status().as_u16() == 206)
+        .unwrap_or(false)
+}
+
 /// CNB OpenAPI 对公开仓也可能要求登录；网页 Releases 可匿名读取。
 fn check_cnb_via_html(
     client: &reqwest::blocking::Client,
@@ -384,6 +412,7 @@ fn check_cnb_via_html(
     current: &str,
 ) -> Result<UpdateCheckResult, String> {
     let page = format!("https://cnb.cool/{slug}/-/releases");
+    crate::logger::info("updater", format!("check_cnb_via_html page={page}"));
     let resp = client
         .get(&page)
         .header("Accept", "text/html")
@@ -411,20 +440,23 @@ fn check_cnb_via_html(
     // 优先主程序 stage-player.exe（原地覆盖更新，不卸载不重装，完整保留同目录 data）
     let mut asset_name = PRIMARY_EXE_ASSET.to_string();
     let mut download_url = cnb_download_url(slug, &raw_tag, &asset_name);
-    let head_ok = client
-        .head(&download_url)
-        .send()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    if !head_ok {
+    if !remote_asset_exists(client, &download_url) {
         asset_name = SETUP_ASSET.to_string();
         download_url = cnb_download_url(slug, &raw_tag, &asset_name);
     }
     let sha_url = cnb_download_url(slug, &raw_tag, &format!("{asset_name}.sha256"));
-    let sha256_url = match client.head(&sha_url).send() {
-        Ok(r) if r.status().is_success() => Some(sha_url),
-        _ => None,
+    let sha256_url = if remote_asset_exists(client, &sha_url) {
+        Some(sha_url)
+    } else {
+        None
     };
+    crate::logger::info(
+        "updater",
+        format!(
+            "check_cnb_via_html resolved latest={latest} asset={asset_name} has_sha={}",
+            sha256_url.is_some()
+        ),
+    );
 
     Ok(UpdateCheckResult {
         has_update: is_newer_version(current, &latest),
@@ -600,9 +632,21 @@ fn check_update_sync(cfg: &UpdateConfig) -> Result<UpdateCheckResult, String> {
 #[tauri::command]
 pub async fn updater_check(app: AppHandle) -> Result<UpdateCheckResult, String> {
     let cfg = read_config(&app);
-    tauri::async_runtime::spawn_blocking(move || check_update_sync(&cfg))
+    crate::logger::info("updater", format!("updater_check repo={}", cfg.repo_url));
+    let res = tauri::async_runtime::spawn_blocking(move || check_update_sync(&cfg))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    match &res {
+        Ok(r) => crate::logger::info(
+            "updater",
+            format!(
+                "updater_check ok current={} latest={} has_update={} asset={}",
+                r.current_version, r.latest_version, r.has_update, r.asset_name
+            ),
+        ),
+        Err(e) => crate::logger::warn("updater", format!("updater_check err={e}")),
+    }
+    res
 }
 
 fn emit_progress(app: &AppHandle, phase: &str, downloaded: u64, total: u64, message: &str) {
@@ -747,188 +791,423 @@ fn download_and_verify(
     Ok(())
 }
 
+/// 向 updater.log 写一行带本地时间戳的日志（优先写到 data/logs/updater.log，失败回退 %TEMP%）
+fn append_updater_log(log_path: &Path, msg: &str) {
+    let line = format!("[{}] [updater] {}\r\n", crate::logger::format_timestamp(), msg);
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.flush();
+        return;
+    }
+    let fallback = std::env::temp_dir()
+        .join("StagePlayer-Update")
+        .join("apply-update.log");
+    if let Some(p) = fallback.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&fallback)
+    {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.flush();
+    }
+}
+
+/// 探测目录是否可写
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sp_upd_probe_{}", std::process::id()));
+    let ok = fs::write(&probe, b"ok").is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+/// 等旧进程完全退出（Windows 原生 OpenProcess + WaitForSingleObject；超时后强制结束）
 #[cfg(windows)]
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+fn wait_or_terminate_pid(pid: u32, log_path: &Path) {
+    use std::ffi::c_void;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            append_updater_log(log_path, &format!("pid={pid} already exited (OpenProcess null)"));
+            return;
+        }
+        append_updater_log(log_path, &format!("waiting for old pid={pid} to exit (up to 8s)…"));
+        let res = WaitForSingleObject(h, 8_000);
+        CloseHandle(h);
+        if res == WAIT_OBJECT_0 {
+            append_updater_log(log_path, &format!("old pid={pid} exited cleanly"));
+            return;
+        }
+        if res == WAIT_TIMEOUT {
+            append_updater_log(log_path, &format!("old pid={pid} still alive after 8s, terminating…"));
+            let ht = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+            if !ht.is_null() {
+                let ok = TerminateProcess(ht, 0);
+                let w2 = WaitForSingleObject(ht, 5_000);
+                CloseHandle(ht);
+                append_updater_log(
+                    log_path,
+                    &format!("TerminateProcess ok={ok} wait={w2:#x}"),
+                );
+            }
+        } else {
+            append_updater_log(log_path, &format!("WaitForSingleObject returned {res:#x}"));
         }
     }
+}
+
+/// 原子替换目标 exe（带重试与回滚），全程使用原生 UTF-16 文件 API，天然兼容任意中文路径
+fn perform_file_swap(
+    cur_exe: &Path,
+    new_exe: &Path,
+    min_bytes: u64,
+    log_path: &Path,
+) -> Result<(), String> {
+    let expected_size = fs::metadata(new_exe)
+        .map_err(|e| format!("读取新版文件失败：{e}"))?
+        .len();
+    if expected_size < min_bytes {
+        return Err(format!("新版文件体积异常（{expected_size} < {min_bytes}）"));
+    }
+
+    let old_exe = PathBuf::from(format!("{}.old", cur_exe.display()));
+    let mut last_err = String::new();
+
+    for attempt in 1..=25 {
+        if old_exe.exists() {
+            let _ = fs::remove_file(&old_exe);
+        }
+
+        // 1) 把旧 exe 挪为 .old（同卷 rename 原子操作）
+        let moved_old = if cur_exe.exists() {
+            match fs::rename(cur_exe, &old_exe) {
+                Ok(()) => true,
+                Err(e) => {
+                    last_err = format!("rename cur->old failed: {e}");
+                    append_updater_log(log_path, &format!("try {attempt}/25 {last_err}"));
+                    std::thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
+            }
+        } else {
+            false
+        };
+
+        // 2) 拷贝新 exe 到原路径并校验体积
+        match fs::copy(new_exe, cur_exe) {
+            Ok(copied) if copied == expected_size => {
+                append_updater_log(
+                    log_path,
+                    &format!("try {attempt}/25 swap ok! copied={copied} bytes"),
+                );
+                return Ok(());
+            }
+            Ok(copied) => {
+                last_err = format!("copy size mismatch: copied={copied} expected={expected_size}");
+                let _ = fs::remove_file(cur_exe);
+            }
+            Err(e) => {
+                last_err = format!("copy new->cur failed: {e}");
+            }
+        }
+
+        append_updater_log(log_path, &format!("try {attempt}/25 {last_err}, rolling back…"));
+        if moved_old && !cur_exe.exists() && old_exe.exists() {
+            let _ = fs::rename(&old_exe, cur_exe);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    // 最后兜底：若目标仍在，尝试直接覆盖写
+    if let Ok(copied) = fs::copy(new_exe, cur_exe) {
+        if copied == expected_size {
+            append_updater_log(
+                log_path,
+                &format!("fallback direct copy ok! copied={copied} bytes"),
+            );
+            return Ok(());
+        }
+    }
+
+    Err(format!("多次重试仍无法替换程序文件：{last_err}"))
+}
+
+/// 入口钩子：当以 `--apply-update` 参数启动时，作为独立更新助手执行原地替换与重启，不启动 Tauri/单实例锁
+pub fn maybe_run_update_helper() -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if !args.iter().any(|a| a == "--apply-update") {
+        return false;
+    }
+
+    let mut pid: u32 = 0;
+    let mut cur_exe: Option<PathBuf> = None;
+    let mut new_exe: Option<PathBuf> = None;
+    let mut log_path: Option<PathBuf> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        let key = args[i].to_string_lossy();
+        if key == "--pid" && i + 1 < args.len() {
+            pid = args[i + 1].to_string_lossy().parse::<u32>().unwrap_or(0);
+            i += 2;
+        } else if key == "--cur" && i + 1 < args.len() {
+            cur_exe = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if key == "--new" && i + 1 < args.len() {
+            new_exe = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if key == "--log" && i + 1 < args.len() {
+            log_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let log_file = log_path.unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("StagePlayer-Update")
+            .join("apply-update.log")
+    });
+    append_updater_log(
+        &log_file,
+        &format!(
+            "==== helper start helper_pid={} target_pid={} cur={:?} new={:?}",
+            std::process::id(),
+            pid,
+            cur_exe,
+            new_exe
+        ),
+    );
+
+    let (Some(cur), Some(new_p)) = (cur_exe, new_exe) else {
+        append_updater_log(&log_file, "ERROR: missing --cur or --new argument");
+        return true;
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        wait_or_terminate_pid(pid, &log_file);
+        // 留短暂窗口让 Windows / WebView2 / 杀软释放文件句柄
+        std::thread::sleep(Duration::from_millis(350));
+
+        let swapped = match perform_file_swap(&cur, &new_p, MIN_EXE_BYTES, &log_file) {
+            Ok(()) => true,
+            Err(e) => {
+                append_updater_log(&log_file, &format!("SWAP FAILED: {e}"));
+                false
+            }
+        };
+
+        let cur_dir = cur
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::temp_dir());
+        let launch_target = if cur.exists() {
+            &cur
+        } else if new_p.exists() {
+            &new_p
+        } else {
+            append_updater_log(&log_file, "FATAL: neither cur nor new exe exists to launch");
+            return true;
+        };
+
+        append_updater_log(
+            &log_file,
+            &format!(
+                "relaunching {:?} in {:?} (swapped={swapped})",
+                launch_target, cur_dir
+            ),
+        );
+        match Command::new(launch_target)
+            .current_dir(&cur_dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+        {
+            Ok(child) => {
+                append_updater_log(&log_file, &format!("relaunch ok new_pid={}", child.id()));
+            }
+            Err(e) => {
+                append_updater_log(&log_file, &format!("relaunch FAILED: {e}"));
+            }
+        }
+
+        std::thread::sleep(Duration::from_secs(2));
+        if swapped {
+            let old_exe = PathBuf::from(format!("{}.old", cur.display()));
+            let _ = fs::remove_file(&old_exe);
+            let _ = fs::remove_file(&new_p);
+        }
+        append_updater_log(&log_file, "==== helper done");
+    }
+
+    true
+}
+
+#[cfg(windows)]
+fn quote_win_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
     out
 }
 
-/// 启动替换脚本并与当前进程彻底脱钩。
-/// 不用 powershell -EncodedCommand + DETACHED（实测经常不起脚本、无日志、不重启）；
-/// 改走：UTF-8 JSON 路径清单 + UTF-8 BOM 的 .ps1 + cmd start 拉起。
+#[cfg(windows)]
+fn spawn_helper_elevated(helper_exe: &Path, args: &[String]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = helper_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let param_str = args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params: Vec<u16> = param_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(0),
+        )
+    };
+    if (h.0 as isize) <= 32 {
+        return Err(format!(
+            "请求管理员权限失败（代码 {}），请右键以管理员身份运行或把软件移到非 Program Files 目录",
+            h.0 as isize
+        ));
+    }
+    Ok(())
+}
+
+/// 启动原生 Rust 更新助手（不依赖 cmd/PowerShell/短路径），支持任意中文安装路径与 UAC 提权回退
 #[cfg(windows)]
 fn launch_inplace_swap_and_restart(cur_exe: &Path, new_exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
     let pid = std::process::id();
     let cur_dir = cur_exe
         .parent()
         .ok_or_else(|| "无法获取当前程序所在目录".to_string())?;
-    let old_exe = PathBuf::from(format!("{}.old", cur_exe.display()));
 
-    let script_dir = std::env::temp_dir().join("StagePlayer-Update");
-    fs::create_dir_all(&script_dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
+    let helper_dir = std::env::temp_dir().join("StagePlayer-Update");
+    fs::create_dir_all(&helper_dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
+    let helper_exe = helper_dir.join(format!("stage-player-updater-{pid}.exe"));
+    fs::copy(cur_exe, &helper_exe).map_err(|e| format!("无法准备更新助手：{e}"))?;
 
-    let cfg_path = script_dir.join(format!("apply-update-{pid}.json"));
-    let ps_path = script_dir.join(format!("apply-update-{pid}.ps1"));
-    let cmd_path = script_dir.join(format!("apply-update-{pid}.cmd"));
-    let boot_log = script_dir.join("launcher.log");
-
-    let cfg_json = format!(
-        "{{\n  \"pid\": {pid},\n  \"cur\": \"{cur}\",\n  \"new\": \"{new}\",\n  \"old\": \"{old}\",\n  \"dir\": \"{dir}\"\n}}\n",
-        pid = pid,
-        cur = json_escape(&cur_exe.to_string_lossy()),
-        new = json_escape(&new_exe.to_string_lossy()),
-        old = json_escape(&old_exe.to_string_lossy()),
-        dir = json_escape(&cur_dir.to_string_lossy()),
-    );
-    fs::write(&cfg_path, cfg_json.as_bytes()).map_err(|e| format!("无法写入更新配置：{e}"))?;
-
-    // 脚本从同目录 JSON 读中文路径（UTF-8），避免命令行/环境变量编码翻车
-    let script = format!(
-        r#"$ErrorActionPreference = 'Continue'
-$logDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $logDir) {{ $logDir = Join-Path $env:TEMP 'StagePlayer-Update' }}
-$log = Join-Path $logDir 'apply-update.log'
-function Log([string]$m) {{
-  try {{ Add-Content -LiteralPath $log -Value (('[' + (Get-Date -Format o) + '] ') + $m) -Encoding UTF8 }} catch {{}}
-}}
-Log 'ps script start'
-$cfgPath = Join-Path $logDir 'apply-update-{pid}.json'
-if (-not (Test-Path -LiteralPath $cfgPath)) {{ Log ("cfg missing: " + $cfgPath); exit 1 }}
-try {{
-  $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-}} catch {{
-  Log ("cfg parse fail: $($_.Exception.Message)"); exit 2
-}}
-$targetPid = [int]$cfg.pid
-$curExe = [string]$cfg.cur
-$newExe = [string]$cfg.new
-$oldExe = [string]$cfg.old
-$curDir = [string]$cfg.dir
-Log ("begin pid=$targetPid cur=$curExe new=$newExe")
-if (-not $curExe -or -not $newExe) {{ Log 'missing paths'; exit 3 }}
-if (-not (Test-Path -LiteralPath $newExe)) {{ Log 'new exe missing'; exit 4 }}
-
-# 若主程序迟迟不退，强制结束（避免「下载完不关闭」卡住替换）
-for ($i = 0; $i -lt 40; $i++) {{
-  if ($targetPid -le 0) {{ break }}
-  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 250
-}}
-if ($targetPid -gt 0 -and (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{
-  Log "force stop pid=$targetPid"
-  try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
-  Start-Sleep -Milliseconds 800
-}}
-# 同名残留进程也清掉（单实例插件偶发留下幽灵）
-Get-Process -Name 'stage-player' -ErrorAction SilentlyContinue | ForEach-Object {{
-  if ($_.Id -ne $PID) {{
-    Log ("stop leftover stage-player pid=$($_.Id)")
-    try {{ Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
-  }}
-}}
-Start-Sleep -Milliseconds 600
-
-function Test-FileFree([string]$p) {{
-  if (-not (Test-Path -LiteralPath $p)) {{ return $true }}
-  try {{
-    $fs = [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None')
-    $fs.Close()
-    return $true
-  }} catch {{ return $false }}
-}}
-for ($i = 0; $i -lt 80; $i++) {{
-  if ((Test-FileFree $curExe) -and (Test-FileFree $newExe)) {{ break }}
-  Start-Sleep -Milliseconds 250
-}}
-
-$swapped = $false
-for ($try = 0; $try -lt 40; $try++) {{
-  try {{
-    if (Test-Path -LiteralPath $oldExe) {{ Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path -LiteralPath $curExe) {{ Move-Item -LiteralPath $curExe -Destination $oldExe -Force }}
-    Copy-Item -LiteralPath $newExe -Destination $curExe -Force
-    Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
-    if (-not (Test-Path -LiteralPath $curExe)) {{ throw 'copy produced no target' }}
-    $swapped = $true
-    Log ("swapped ok try=$try size=" + (Get-Item -LiteralPath $curExe).Length)
-    break
-  }} catch {{
-    Log ("try=$try fail: $($_.Exception.Message)")
-    if ((-not (Test-Path -LiteralPath $curExe)) -and (Test-Path -LiteralPath $oldExe)) {{
-      Move-Item -LiteralPath $oldExe -Destination $curExe -Force -ErrorAction SilentlyContinue
-    }}
-    Start-Sleep -Milliseconds 400
-  }}
-}}
-if (-not $swapped) {{
-  try {{
-    Copy-Item -LiteralPath $newExe -Destination $curExe -Force
-    $swapped = Test-Path -LiteralPath $curExe
-    Log ("fallback copy swapped=$swapped")
-  }} catch {{ Log ("fallback fail: $($_.Exception.Message)") }}
-}}
-
-$launch = $null
-if (Test-Path -LiteralPath $curExe) {{ $launch = $curExe }}
-elseif (Test-Path -LiteralPath $newExe) {{ $launch = $newExe }}
-if ($launch) {{
-  try {{
-    Start-Process -FilePath $launch -WorkingDirectory $curDir
-    Log ("started $launch swapped=$swapped")
-  }} catch {{ Log ("start fail: $($_.Exception.Message)") }}
-}} else {{ Log 'no file to start' }}
-
-Start-Sleep -Seconds 2
-if ($swapped -and (Test-Path -LiteralPath $oldExe)) {{
-  Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
-}}
-try {{ Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue }} catch {{}}
-"#,
-        pid = pid
+    let log_path = crate::logger::updater_log_path();
+    append_updater_log(
+        &log_path,
+        &format!(
+            "prepare pid={pid} cur={} new={} helper={}",
+            cur_exe.display(),
+            new_exe.display(),
+            helper_exe.display()
+        ),
     );
 
-    let mut bom_script = vec![0xEFu8, 0xBB, 0xBF];
-    bom_script.extend(script.as_bytes());
-    fs::write(&ps_path, &bom_script).map_err(|e| format!("无法写入更新脚本：{e}"))?;
+    let args = vec![
+        "--apply-update".to_string(),
+        "--pid".to_string(),
+        pid.to_string(),
+        "--cur".to_string(),
+        cur_exe.to_string_lossy().into_owned(),
+        "--new".to_string(),
+        new_exe.to_string_lossy().into_owned(),
+        "--log".to_string(),
+        log_path.to_string_lossy().into_owned(),
+    ];
 
-    // .cmd 只含 ASCII 临时路径；用 start 彻底脱离父进程
-    let cmd_body = format!(
-        "@echo off\r\nchcp 65001 >nul\r\necho launcher {pid} %DATE% %TIME%>>\"{boot}\"\r\nstart \"StagePlayerUpdate\" /MIN powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{ps}\"\r\n",
-        pid = pid,
-        boot = boot_log.to_string_lossy().replace('"', ""),
-        ps = ps_path.to_string_lossy().replace('"', ""),
-    );
-    fs::write(&cmd_path, cmd_body.as_bytes()).map_err(|e| format!("无法写入启动器：{e}"))?;
+    if is_dir_writable(cur_dir) {
+        let child = Command::new(&helper_exe)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| format!("无法启动更新助手：{e}"))?;
+        let msg = format!(
+            "spawned updater helper pid={} (writable dir)",
+            child.id()
+        );
+        crate::logger::info("updater", &msg);
+        append_updater_log(&log_path, &msg);
+    } else {
+        let msg = format!(
+            "install dir {:?} is not writable, requesting UAC elevation for helper",
+            cur_dir
+        );
+        crate::logger::warn("updater", &msg);
+        append_updater_log(&log_path, &msg);
+        spawn_helper_elevated(&helper_exe, &args)?;
+    }
 
-    Command::new("cmd.exe")
-        .args(["/C", &cmd_path.to_string_lossy()])
-        .creation_flags(
-            CREATE_NO_WINDOW
-                | DETACHED_PROCESS
-                | CREATE_NEW_PROCESS_GROUP
-                | CREATE_BREAKAWAY_FROM_JOB,
-        )
-        .spawn()
-        .map_err(|e| format!("无法启动更新器：{e}"))?;
     Ok(())
 }
 
@@ -937,18 +1216,22 @@ fn launch_installer_and_quit_prep(setup_path: &Path, target_dir: Option<&Path>) 
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let mut cmd = Command::new(setup_path);
-    // 静默安装；/D= 必须是最后一个参数且不带引号
+    // 静默安装；NSIS 要求 /D= 必须是最后一个参数且不带引号（含空格路径不能走 arg 自动加引号）
     cmd.arg("/S");
     if let Some(dir) = target_dir {
-        cmd.arg(format!("/D={}", dir.display()));
+        cmd.raw_arg(format!("/D={}", dir.display()));
     }
-    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+    let child = cmd
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("无法启动安装程序：{e}"))?;
+    crate::logger::info(
+        "updater",
+        format!("spawned setup installer pid={} path={}", child.id(), setup_path.display()),
+    );
     Ok(())
 }
 
@@ -999,20 +1282,18 @@ pub async fn updater_download_and_apply(
         .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     let is_setup = is_setup_asset(&name);
 
-    // 原地替换模式：优先下载到当前 exe 同目录 `.new`（同盘 Move 原子无拷贝）；若无写权限再回退 temp 目录
+    crate::logger::info(
+        "updater",
+        format!(
+            "download_and_apply start asset={name} is_setup={is_setup} cur_exe={} url={download_url}",
+            cur_exe.display()
+        ),
+    );
+
     let target = if is_setup {
         update_download_path(&name)
     } else {
-        let same_dir_new = PathBuf::from(format!("{}.new", cur_exe.display()));
-        match fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&same_dir_new)
-        {
-            Ok(_) => same_dir_new,
-            Err(_) => update_download_path(&format!("{name}.new")),
-        }
+        update_download_path("stage-player-incoming.exe")
     };
 
     let cfg = read_config(&app);
@@ -1022,11 +1303,20 @@ pub async fn updater_download_and_apply(
     let dl_url = download_url.clone();
     let sha_url = sha256_url.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let dl_res = tauri::async_runtime::spawn_blocking(move || {
         download_and_verify(&app_dl, &dl_url, sha_url.as_deref(), &token, &target_dl)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
+
+    if let Err(e) = dl_res {
+        crate::logger::error("updater", format!("download_and_verify failed: {e}"));
+        return Err(e);
+    }
+    crate::logger::info(
+        "updater",
+        format!("download_and_verify ok target={}", target.display()),
+    );
 
     if is_setup {
         emit_progress(
@@ -1036,7 +1326,10 @@ pub async fn updater_download_and_apply(
             100,
             "校验通过，正在打开安装向导并退出当前程序…",
         );
-        launch_installer_and_quit_prep(&target, cur_exe.parent())?;
+        if let Err(e) = launch_installer_and_quit_prep(&target, cur_exe.parent()) {
+            crate::logger::error("updater", format!("launch_installer failed: {e}"));
+            return Err(e);
+        }
     } else {
         emit_progress(
             &app,
@@ -1045,13 +1338,17 @@ pub async fn updater_download_and_apply(
             100,
             "校验通过，正在原地覆盖更新并自动重启（data 数据完整保留）…",
         );
-        launch_inplace_swap_and_restart(&cur_exe, &target)?;
+        if let Err(e) = launch_inplace_swap_and_restart(&cur_exe, &target) {
+            crate::logger::error("updater", format!("launch_inplace_swap failed: {e}"));
+            return Err(e);
+        }
     }
 
     // 必须硬退出：app.exit 可能被主窗口 CloseRequested 拦截，表现为「下载完不关不重启」
+    crate::logger::info("updater", "destroying output window and scheduling hard exit(0)");
     crate::output::destroy_output(&app);
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(400));
         std::process::exit(0);
     });
     Ok(())
@@ -1084,5 +1381,27 @@ mod tests {
         assert_eq!(url2, "https://gitee.com/mlzt/stage-player");
 
         assert!(parse_repo("only-one-part").is_err());
+    }
+
+    #[test]
+    fn perform_file_swap_works_with_chinese_path() {
+        let base = std::env::temp_dir().join(format!(
+            "StagePlayer测试中文路径_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cur = base.join("stage-player.exe");
+        let incoming = base.join("stage-player-incoming.exe");
+        let log = base.join("updater.log");
+        fs::write(&cur, b"MZ_OLD_VERSION_CONTENT").unwrap();
+        fs::write(&incoming, b"MZ_NEW_VERSION_CONTENT_LONGER").unwrap();
+
+        perform_file_swap(&cur, &incoming, 4, &log).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"MZ_NEW_VERSION_CONTENT_LONGER");
+        assert!(base.join("stage-player.exe.old").exists());
+        assert!(fs::read_to_string(&log).unwrap().contains("swap ok"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -20,6 +20,20 @@ export async function pickFiles(extensions, title = '选择文件') {
   }
 }
 
+/** 写一条应用日志到 data/logs/app-YYYY-MM-DD.log（异步不阻塞 UI，失败静默忽略） */
+export function appLog(level, tag, message) {
+  try {
+    const fn = window.__TAURI__?.core?.invoke;
+    if (typeof fn === 'function') {
+      fn('app_log', {
+        level: String(level || 'INFO'),
+        tag: String(tag || 'ui'),
+        message: String(message ?? ''),
+      }).catch(() => {});
+    }
+  } catch { /* ignore */ }
+}
+
 /** 底部提示条 */
 export function toast(msg, ms = 4000) {
   let box = document.getElementById('sp-toast-box');

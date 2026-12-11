@@ -436,7 +436,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.75</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.77</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -450,6 +450,7 @@
                   <div class="pop-row" style="margin-top:8px">
                     <button type="button" id="btn-upd-save" class="mini-btn">保存配置</button>
                     <button type="button" id="btn-upd-check" class="mini-btn primary" style="flex:1">立即检查更新</button>
+                    <button type="button" id="btn-open-logs" class="mini-btn" title="打开 data/logs 日志目录以便排查更新与主从机联动问题">打开日志</button>
                   </div>
                   <div id="upd-status" class="pop-tip" style="margin-top:6px">默认检查 cnb.cool/meilizhou/stagePlayer。发现新版本将原地覆盖替换当前程序并自动重启，不提示卸载，原目录 data 数据完整保留。</div>
                 </div>
@@ -1069,7 +1070,7 @@
             <span class="grow"></span>
             <div class="pg-tool-group pg-tool-secondary" id="pg-tool-secondary">
               <input type="search" id="pg-search" class="pg-search" placeholder="筛选…" title="按节目名称、备注或类型快速过滤（不影响原序号）" />
-              <button type="button" class="mini-btn pg-chip" id="pg-split-av" title="音画分离（背景音乐模式）：点音乐只在后台播放不抢大屏">音画分离</button>
+              <button type="button" class="mini-btn pg-chip pg-split-chip" id="pg-split-av" title="音画分离（背景音乐模式，快捷键 Alt+V）：点音乐只在后台播放不抢大屏">音画分离</button>
               <button type="button" class="mini-btn pg-chip" id="pg-lobby-toggle" title="开场页：到点大屏倒计时，可自动播节目单第一条">开场页</button>
               <div class="pg-menu-wrap">
                 <button type="button" class="mini-btn pg-menu-trigger" data-pg-menu="manage" title="整场打包、导入、自检与演出管理">更多 ▾</button>
@@ -1631,10 +1632,10 @@
           </div>
           <div class="stage-note-list" id="stage-note-list"></div>
         </section>
-        <!-- 音画分离模式专属：当前节目单全部背景音乐集中控台（替换备注区） -->
+        <!-- 音画分离模式专属：当前节目单全部背景音乐集中控台 -->
         <section class="bg-audio-dock hidden" id="bg-audio-dock" aria-label="背景音乐控台">
           <div class="bg-audio-dock-hd">
-            <span class="bg-audio-dock-title" title="音画分离主控 · 拖拽排序 · [ 上首 / ] 下首 / \\ 播停">🎵 背景音乐（音画分离主控） <em id="bg-audio-count" class="mono">0</em></span>
+            <span class="bg-audio-dock-title" title="音画分离主控（Alt+V 开关）· 拖拽排序 · [ 上首 / ] 下首 / \ 播停">🎵 背景音乐 <em id="bg-audio-count" class="mono">0</em></span>
             <button type="button" class="mini-btn" id="bg-audio-add" title="向当前节目单添加背景音乐">＋ 加音乐</button>
           </div>
           <div class="bg-audio-now" id="bg-audio-now">
@@ -1642,15 +1643,18 @@
             <span class="bg-audio-now-name" id="bg-audio-now-name">暂无播放中的背景音乐</span>
             <span class="bg-audio-now-src hidden" id="bg-audio-now-src"></span>
           </div>
-          <div class="bg-audio-dock-tip">拖拽可调序 · <kbd>[</kbd> 上首 <kbd>]</kbd> 下首 <kbd>\</kbd> 播停</div>
           <div class="bg-audio-dock-ctrl">
-            <button type="button" class="mini-btn" id="bg-audio-prev" title="上一首">⏮</button>
-            <button type="button" class="mini-btn primary" id="bg-audio-toggle" title="播放/暂停">▶</button>
-            <button type="button" class="mini-btn" id="bg-audio-next" title="下一首">⏭</button>
-            <button type="button" class="mini-btn" id="bg-audio-mode" title="节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目">播完停</button>
-            <button type="button" class="mini-btn" id="bg-audio-fade" title="2.5 秒柔和淡出停（Shift+Space）">淡出</button>
-            <button type="button" class="mini-btn" id="bg-audio-duck" title="讲话时平滑压低背景音乐到 22%（Alt+D）">🎙 压低</button>
-            <button type="button" class="mini-btn danger" id="bg-audio-stop" title="停止背景音乐">停</button>
+            <div class="bg-audio-ctrl-row is-transport">
+              <button type="button" class="mini-btn" id="bg-audio-prev" title="上一首（[）">⏮</button>
+              <button type="button" class="mini-btn primary bg-audio-play-btn" id="bg-audio-toggle" title="播放/暂停（\）">▶</button>
+              <button type="button" class="mini-btn" id="bg-audio-next" title="下一首（]）">⏭</button>
+              <button type="button" class="mini-btn danger" id="bg-audio-stop" title="停止背景音乐">停</button>
+            </div>
+            <div class="bg-audio-ctrl-row is-tools">
+              <button type="button" class="mini-btn" id="bg-audio-mode" title="节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目">播完停</button>
+              <button type="button" class="mini-btn" id="bg-audio-fade" title="2.5 秒柔和淡出停（Shift+Space）">淡出</button>
+              <button type="button" class="mini-btn" id="bg-audio-duck" title="讲话时平滑压低背景音乐到 22%（Alt+D）">🎙 压低</button>
+            </div>
           </div>
           <div class="bg-audio-dock-prog">
             <span id="bg-audio-pos" class="mono">0:00</span>
@@ -1658,6 +1662,7 @@
             <span id="bg-audio-dur" class="mono">0:00</span>
           </div>
           <div class="bg-audio-list" id="bg-audio-list"></div>
+          <div class="bg-audio-dock-tip" title="拖拽可调序 · [ 上首 · ] 下首 · \ 播停 · Alt+V 开关音画分离"><kbd>[</kbd> 上首 <kbd>]</kbd> 下首 <kbd>\</kbd> 播停 · <kbd>Alt</kbd>+<kbd>V</kbd> 分离</div>
         </section>
         <!-- 背景音乐叠播控台：固定停靠在右侧预览栏底部，绝不漂浮遮挡节目单/歌词/底栏控件 -->
         <div id="audio-float" class="audio-float hidden" aria-live="polite">
@@ -1911,6 +1916,8 @@
           <div class="sp-kb-group">
             <div class="sp-kb-head">节目单与大屏</div>
             <div class="sp-kb-row" data-kb-mod="program"><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span><span>下一条并播放 / 上一条并播放</span></div>
+            <div class="sp-kb-row" data-kb-mod="*"><span><kbd>Alt</kbd>+<kbd>V</kbd></span><span>开关音画分离模式（节目单后台播乐）</span></div>
+            <div class="sp-kb-row" data-kb-mod="*"><span><kbd>[</kbd> / <kbd>]</kbd> / <kbd>\</kbd></span><span>背景音乐：上一首 / 下一首 / 播停</span></div>
             <div class="sp-kb-row" data-kb-mod="program"><span><kbd>G</kbd> / 双击 <kbd>G</kbd></span><span>播/停当前 / 从头重播</span></div>
             <div class="sp-kb-row" data-kb-mod="*"><span><kbd>F</kbd> / <kbd>Shift</kbd>+<kbd>F</kbd></span><span>全屏输出 / 冻结画面</span></div>
             <div class="sp-kb-row" data-kb-mod="*"><span><kbd>B</kbd></span><span>黑屏 / 恢复（现场锁下仍可用）</span></div>

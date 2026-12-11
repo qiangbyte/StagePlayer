@@ -6,43 +6,11 @@ import { searchScoreCache, upsertScoreCache, removeScoreCache } from './score-ca
 import { ensureLocalMedia } from './media-vault.js';
 import { ensureCoverPage, defaultLshowBg } from './lyrics-show-render.js';
 import { normalizeJianpuInText, looksLikeJianpuLine, renderJianpuEditorRow } from './jianpu.js';
+import { reformatScoreLyrics } from './score-lyrics-format.js';
 import { uiConfirm } from './ui-dialog.js';
 
 const LS_SCORE_TPL = 'sp.score.template';
-
-/** 把任意歌词整理为「直播绿幕字幕模板」（参考直播 PPT：纯歌名首页 + 每页 2 行干净唱词，去掉简谱与署名） */
-function formatAsLiveSubtitle(rawText, { title = '' } = {}) {
-  const rows = String(rawText || '').replace(/^\uFEFF/, '').split(/\r?\n/);
-  const sung = [];
-  let inCover = false;
-  for (const raw of rows) {
-    const t = raw.trim();
-    if (!t) continue;
-    if (/^[[【(（]\s*(封面|首页|题页|title|cover|t)\s*[\]】)）]$/i.test(t)) {
-      inCover = true;
-      continue;
-    }
-    if (/^[[【(（].*[\]】)）]$/.test(t)) {
-      inCover = false;
-      continue;
-    }
-    if (inCover) continue;
-    if (t.startsWith('@') || looksLikeJianpuLine(t)) continue;
-    if (/^(作词|作曲|原唱|演唱|所属|歌手)\s*[:：]/.test(t)) continue;
-    sung.push(t);
-  }
-  const name = String(title || '').trim() || '未命名';
-  const out = ['[封面]', name, ''];
-  if (!sung.length) return `${out.join('\n').trim()}\n`;
-  let pageNo = 1;
-  for (let i = 0; i < sung.length; i += 2) {
-    const chunk = sung.slice(i, i + 2);
-    out.push(`[V${pageNo++}]`);
-    out.push(...chunk);
-    out.push('');
-  }
-  return `${out.join('\n').trim()}\n`;
-}
+const LS_SCORE_PAGE_LINES = 'sp.score.pageLines';
 
 /** 展示用：本地 path → asset URL；外网 url 原样 */
 function scoreDisplaySrc(scoreOrImg) {
@@ -174,11 +142,21 @@ export function openScoreSearchDialog(opts = {}) {
           </div>
         </div>
         <div class="sp-modal-actions">
-          <label class="score-tpl-wrap" title="普通投影：保留完整分段与封面署名；直播绿幕：每页 2 行干净唱词 + 纯绿幕底部字幕">
+          <label class="score-tpl-wrap" title="普通投影：保留完整主歌/副歌分段与封面署名；直播绿幕字幕：纯绿幕底部字幕并保留主副歌分段">
             <span>模板</span>
             <select id="score-template" class="score-tpl-sel">
               <option value="standard">普通投影</option>
-              <option value="live-chroma">🟢 直播绿幕字幕（每页2行）</option>
+              <option value="live-chroma">🟢 直播绿幕字幕</option>
+            </select>
+          </label>
+          <label class="score-tpl-wrap" title="按所选句数在各主歌/副歌段落内分页（绝不跨段混拼）">
+            <span>分页</span>
+            <select id="score-page-lines" class="score-tpl-sel">
+              <option value="4">4 句/页</option>
+              <option value="2">2 句/页</option>
+              <option value="1">1 句/页</option>
+              <option value="5">5 句/页</option>
+              <option value="0">整段不拆</option>
             </select>
           </label>
           <label class="check" style="margin-right:auto" title="入库后自动加入当前演出节目单"><input type="checkbox" id="score-add-program" />同时加入节目单</label>
@@ -211,20 +189,53 @@ export function openScoreSearchDialog(opts = {}) {
     const zoomVal = mask.querySelector('#score-zoom-val');
     const useWordBtn = mask.querySelector('#score-use-word');
     const tplSel = mask.querySelector('#score-template');
+    const pageLinesSel = mask.querySelector('#score-page-lines');
     const metaTitle = mask.querySelector('#score-meta-title');
+
+    const currentPageLines = () => {
+      const v = Number(pageLinesSel?.value ?? 4);
+      return [0, 1, 2, 4, 5].includes(v) ? v : 4;
+    };
+    const pageLinesLabel = (n) => (n === 0 ? '整段不拆' : `每页 ${n} 句`);
+
+    const applyPaginationFormat = ({ notify = false } = {}) => {
+      const raw = String(previewText.value || '').trim();
+      if (!raw) return;
+      const meta = readMeta();
+      const liveChroma = tplSel?.value === 'live-chroma';
+      const pageLines = currentPageLines();
+      previewText.value = reformatScoreLyrics(raw, {
+        pageLines,
+        liveChroma,
+        title: meta.title || selectedHit?.title || '',
+        lyricist: meta.lyricist || '',
+        singer: meta.singer || '',
+      });
+      previewText.dispatchEvent(new Event('input'));
+      if (livePreview && !livePreview.classList.contains('hidden')) renderLivePreview();
+      if (notify) {
+        setStatus(
+          liveChroma
+            ? `已按「直播绿幕字幕 · ${pageLinesLabel(pageLines)}」整理（保留主歌/副歌，入库自动启用纯绿幕）`
+            : `已按「普通投影 · ${pageLinesLabel(pageLines)}」重排（保留主歌/副歌分段）`,
+        );
+      }
+    };
 
     if (tplSel) {
       const savedTpl = localStorage.getItem(LS_SCORE_TPL) || 'standard';
       tplSel.value = savedTpl === 'live-chroma' ? 'live-chroma' : 'standard';
       tplSel.addEventListener('change', () => {
         localStorage.setItem(LS_SCORE_TPL, tplSel.value);
-        if (tplSel.value === 'live-chroma' && String(previewText.value || '').trim()) {
-          const meta = readMeta();
-          previewText.value = formatAsLiveSubtitle(previewText.value, { title: meta.title || selectedHit?.title || '' });
-          previewText.dispatchEvent(new Event('input'));
-          if (livePreview && !livePreview.classList.contains('hidden')) renderLivePreview();
-          setStatus('已按「直播绿幕字幕模板」整理为每页 2 行（入库自动启用纯绿幕）');
-        }
+        applyPaginationFormat({ notify: true });
+      });
+    }
+    if (pageLinesSel) {
+      const savedN = Number(localStorage.getItem(LS_SCORE_PAGE_LINES));
+      pageLinesSel.value = [0, 1, 2, 4, 5].includes(savedN) ? String(savedN) : '4';
+      pageLinesSel.addEventListener('change', () => {
+        localStorage.setItem(LS_SCORE_PAGE_LINES, pageLinesSel.value);
+        applyPaginationFormat({ notify: true });
       });
     }
 
@@ -670,12 +681,19 @@ export function openScoreSearchDialog(opts = {}) {
           lyricist,
           singer,
         }, { refreshCover: true });
+        const formattedText = reformatScoreLyrics(polished.text, {
+          pageLines: currentPageLines(),
+          liveChroma: tplSel?.value === 'live-chroma',
+          title: nextHit.title,
+          lyricist,
+          singer,
+        });
         fillMeta({ title: nextHit.title, lyricist, singer });
         generated = {
           title: nextHit.title,
           lyricist,
           singer,
-          text: polished.text,
+          text: formattedText,
           hymnal: nextHit.hymnal || '',
           img: nextHit.img,
           scorePath: res.scorePath || hit?.score?.path || null,
@@ -816,19 +834,26 @@ export function openScoreSearchDialog(opts = {}) {
           aiRecall: true,
           source: 'ai-recall',
         };
+        const formattedText = reformatScoreLyrics(polished.text, {
+          pageLines: currentPageLines(),
+          liveChroma: tplSel?.value === 'live-chroma',
+          title,
+          lyricist,
+          singer,
+        });
         fillMeta({ title, lyricist, singer });
         generated = {
           title,
           lyricist,
           singer,
-          text: polished.text,
+          text: formattedText,
           hymnal: 'AI 找词',
           img: '',
           scorePath: null,
           source: 'ai-recall',
           cues: [],
         };
-        showTextOnly(`${title} · AI 找词（可改后再入库）`, polished.text);
+        showTextOnly(`${title} · AI 找词（可改后再入库）`, formattedText);
         aiBtn.disabled = true;
         resultsEl.querySelectorAll('.score-hit').forEach((el) => el.classList.remove('active'));
         setStatus(polished.warnings.length
@@ -850,12 +875,23 @@ export function openScoreSearchDialog(opts = {}) {
       }
       const meta = readMeta();
       const isLiveChroma = tplSel?.value === 'live-chroma';
+      const pageLines = currentPageLines();
       if (isLiveChroma) {
-        text = formatAsLiveSubtitle(text, meta);
+        text = reformatScoreLyrics(text, {
+          pageLines,
+          liveChroma: true,
+          title: meta.title || selectedHit?.title || '',
+        });
         previewText.value = text;
       } else {
         const polished = polishText(text, meta, { refreshCover: true });
-        text = polished.text;
+        text = reformatScoreLyrics(polished.text, {
+          pageLines,
+          liveChroma: false,
+          title: meta.title || selectedHit?.title || '',
+          lyricist: meta.lyricist || '',
+          singer: meta.singer || '',
+        });
         previewText.value = text;
         if (polished.warnings.length) {
           setStatus(`简谱可能对不齐：${polished.warnings[0]}（仍可入库，建议对照原谱改）`, true);

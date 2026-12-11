@@ -2,7 +2,7 @@
 // - 主控机（A 机）：毫秒级广播当前画面与黑屏状态给局域网从机；支持一键推送当前整场包（含素材）
 // - 从机（B 机）：支持「🟢 直播绿幕字幕跟随（接 BMD 导播台，非字幕自动清字留纯绿幕）」与「🖥 主备镜像跟随（接视频矩阵）」，随时一键开关或暂停跟随
 
-import { invoke, listen, lsGet, lsSet, toast } from './util.js';
+import { appLog, invoke, listen, lsGet, lsSet, toast } from './util.js';
 import {
   pushToOutput,
   claimOutputSeq,
@@ -13,6 +13,7 @@ import {
 } from './output-main.js';
 import { exportShowPackToPath, importShowPackFromPath } from './program-io.js';
 import { getCurrentProgramEvent, appendImportedProgramEvent } from './program.js';
+import { compactChromaLines, sliceLyricChromaWindow } from './chroma-format.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -174,62 +175,6 @@ function extractPptSubtitleLines(slide) {
   return out;
 }
 
-/** 计算文本视觉宽度（中文/全角按 1，英文/数字/空格按 0.55） */
-function visualTextLen(s) {
-  let n = 0;
-  for (const ch of String(s || '')) {
-    n += ch.charCodeAt(0) > 127 ? 1 : 0.55;
-  }
-  return n;
-}
-
-/**
- * 直播绿幕字幕横排压缩：
- * - 'pair'（默认）：3 句及以上时两句并一行横排（4句→2+2两行，3句→2+1两行），单行总宽超过 34 字不硬拼
- * - 'single'：短词全部并一行（总宽 ≤ 36 字），超出则自动回落到 'pair'
- * - 'stack'：保持与主屏一致的竖排
- */
-function compactChromaLines(rawLines, mode = 'pair') {
-  const list = (Array.isArray(rawLines) ? rawLines : [])
-    .map((x) => String(x || '').trim())
-    .filter(Boolean);
-  if (list.length <= 1 || mode === 'stack') return list;
-
-  const SEP = '\u3000\u3000';
-  const NO_PAIR_RE = /^(——|--|作词|作曲|原唱|演唱|词|曲|出处|经文)[:：\s]?/;
-
-  if (mode === 'single') {
-    const canSingle = list.length <= 4
-      && list.every((l) => !NO_PAIR_RE.test(l))
-      && list.reduce((acc, l) => acc + visualTextLen(l), 0) + (list.length - 1) * 2 <= 36;
-    if (canSingle) return [list.join(SEP)];
-    // 超长则自动回落为两句一行
-  }
-
-  // 仅 2 句时，在 pair 模式下本来就只有 2 行，直接保持 2 行（高度已很低、阅读更舒展）
-  if (list.length === 2 && mode === 'pair') return list;
-
-  const out = [];
-  let i = 0;
-  while (i < list.length) {
-    const a = list[i];
-    const b = i + 1 < list.length ? list[i + 1] : null;
-    if (
-      b
-      && !NO_PAIR_RE.test(a)
-      && !NO_PAIR_RE.test(b)
-      && visualTextLen(a) + visualTextLen(b) <= 34
-    ) {
-      out.push(`${a}${SEP}${b}`);
-      i += 2;
-    } else {
-      out.push(a);
-      i += 1;
-    }
-  }
-  return out;
-}
-
 /** 把主控推送的任意载荷转换为「直播绿幕下三分之一字幕」载荷 */
 function toChromaSubtitlePayload(p, isBlack) {
   if (isBlack || !p || !p.kind) return makeEmptyChromaPayload();
@@ -257,22 +202,15 @@ function toChromaSubtitlePayload(p, isBlack) {
     const sec = Array.isArray(p.sections) ? p.sections[si] : null;
     const isCover = sec?.type === 'cover';
 
-    // 非封面且开启横排（pair / single）时，提取当前段歌词做 2+2 横排压缩
+    // 非封面：按段内固定页（4句→2行，2句→1行）稳定跟随，翻句不抖动、不错位重配
     if (!isCover && chromaLayout !== 'stack' && srcLines.length) {
-      let slice;
-      if (sec && sec.end > sec.start && (p.view === 'page' || p.view === 'stanza')) {
-        slice = srcLines.slice(sec.start, sec.end);
-      } else {
-        slice = [srcLines[activeIdx]];
-        if (p.step === 2 && activeIdx + 1 < srcLines.length && p.secOf?.[activeIdx + 1] === si) {
-          slice.push(srcLines[activeIdx + 1]);
-        }
-      }
-      const lines = compactChromaLines(slice, chromaLayout);
-      if (!lines.length) return makeEmptyChromaPayload();
+      const win = sliceLyricChromaWindow(p, chromaLayout);
+      if (!win) return makeEmptyChromaPayload();
+      const { lines, blockIndex } = win;
       return {
         kind: 'lyricshow',
-        songId: `__lan_live_${p.songId || ''}_${si}_${chromaLayout}__`,
+        // 带上段号与页块号，翻页/换歌必变，同页 4 句内保持稳定不闪烁
+        songId: `__lan_live_${p.songId || ''}_${si}_b${blockIndex}_${chromaLayout}__`,
         title: p.title || '',
         lines,
         secOf: lines.map(() => 0),
@@ -326,6 +264,30 @@ function toChromaSubtitlePayload(p, isBlack) {
       kind: 'lyricshow',
       songId: `__lan_ppt_${p.path || ''}_${p.page ?? p.index ?? 0}_${chromaLayout}__`,
       title: '',
+      lines,
+      secOf: lines.map(() => 0),
+      sections: [{ name: '', type: 'verse', start: 0, end: lines.length }],
+      active: 0,
+      view: 'page',
+      step: 1,
+      bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
+      style: baseStyle,
+    };
+  }
+
+  if (p.kind === 'audio' && p.mode === 'lyrics' && Array.isArray(p.lines) && p.lines.length) {
+    const activeIdx = Math.max(0, Math.min(p.lines.length - 1, p.active | 0));
+    const win = chromaLayout === 'pair' ? 2 : 1;
+    const rawLines = p.lines
+      .slice(activeIdx, Math.min(p.lines.length, activeIdx + win))
+      .map((item) => (typeof item === 'string' ? item : String(item?.text || '')).trim())
+      .filter(Boolean);
+    const lines = compactChromaLines(rawLines, chromaLayout);
+    if (!lines.length) return makeEmptyChromaPayload();
+    return {
+      kind: 'lyricshow',
+      songId: `__lan_audio_lrc_${p.title || ''}_${activeIdx}_${chromaLayout}__`,
+      title: p.title || '',
       lines,
       secOf: lines.map(() => 0),
       sections: [{ name: '', type: 'verse', start: 0, end: lines.length }],
@@ -477,7 +439,14 @@ async function broadcastOutputFromMaster(payload, { force = false } = {}) {
       force: !!force,
     });
     await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: true, black: null });
-  } catch { /* ignore */ }
+    appLog(
+      'INFO',
+      'lan-master',
+      `broadcast seq=${seq} kind=${payload?.kind || 'none'} song=${payload?.songId || ''} active=${payload?.active ?? '-'} frozen=${frozen} force=${!!force}`,
+    );
+  } catch (err) {
+    appLog('ERROR', 'lan-master', `broadcast failed: ${err?.message || err}`);
+  }
 }
 
 function markSubCleared(on) {
@@ -527,7 +496,10 @@ async function broadcastBlackFromMaster(black) {
 }
 
 function applyRemoteState(payload, black) {
-  if (cfg.role !== 'slave' || slavePaused) return;
+  if (cfg.role !== 'slave' || slavePaused) {
+    appLog('INFO', 'lan-slave', `skip apply role=${cfg.role} paused=${slavePaused}`);
+    return;
+  }
   applyingRemote = true;
   try {
     if (cfg.slaveMode === 'chroma') {
@@ -542,10 +514,20 @@ function applyRemoteState(payload, black) {
         chromaPayload = makeEmptyChromaPayload();
       }
       pushToOutput(chromaPayload, claimOutputSeq());
+      appLog(
+        'INFO',
+        'lan-slave',
+        `apply chroma srcKind=${payload?.kind || 'none'} srcActive=${payload?.active ?? '-'} outSong=${chromaPayload.songId || ''} lines=${chromaPayload.lines?.length || 0} cleared=${subCleared} black=${!!black}`,
+      );
     } else {
       // 主备镜像模式：完整同步画面与黑屏
       if (payload) pushToOutput(payload, claimOutputSeq());
       setOutputBlack(!!black);
+      appLog(
+        'INFO',
+        'lan-slave',
+        `apply mirror kind=${payload?.kind || 'none'} active=${payload?.active ?? '-'} black=${!!black}`,
+      );
     }
   } finally {
     applyingRemote = false;
@@ -795,6 +777,8 @@ function connectSlave() {
       }
     }, 4000);
     toast(`已连接局域网主控 ${host}:${port}`);
+    appLog('INFO', 'lan-slave', `ws open host=${host}:${port} mode=${cfg.slaveMode}`);
+    try { ws.send('sync'); } catch { /* ignore */ }
     paintUi();
   };
 
@@ -845,15 +829,17 @@ function connectSlave() {
     }
   };
 
-  ws.onerror = () => {
+  ws.onerror = (err) => {
+    appLog('WARN', 'lan-slave', `ws error host=${host}:${port} ${err?.message || ''}`);
     // 交给 onclose 统一重连
   };
 
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
     if (slaveWs !== ws) return;
     stopSlaveHeartbeat();
     const wasConnected = slaveConnected;
     slaveConnected = false;
+    appLog('WARN', 'lan-slave', `ws closed host=${host}:${port} code=${ev?.code ?? 0} wasConnected=${wasConnected}`);
     paintUi();
     if (wasConnected) {
       toast('与主控机断线：当前画面保持不动，正在自动重连…', 5000);

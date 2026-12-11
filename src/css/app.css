@@ -3232,14 +3232,19 @@ button.pg-now-next:hover { color: var(--c-d8d8de); text-decoration: underline; }
   background: rgba(248, 113, 113, 0.14);
 }
 .stage-notes.is-compact {
-  max-height: 132px;
-  overflow: auto;
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  min-height: 0 !important;
+  max-height: 86px;
+  overflow: hidden;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
+.stage-notes.is-compact .stage-notes-head {
+  padding: 5px 10px;
+  font-size: 12px;
+}
 .stage-notes.is-compact .stage-note-list {
-  max-height: 84px;
-  overflow: auto;
+  max-height: 48px;
+  overflow-y: auto;
 }
 .topbar-cd-pill {
   cursor: pointer;
@@ -8339,11 +8344,14 @@ body.pg-split-av #pg-items .pg-item[data-type="audio"] {
 }
 .bg-audio-dock {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 168px;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 10px 8px;
+  gap: 6px;
+  padding: 8px 10px 7px;
   border-top: 1px solid var(--c-2a2a34);
   background: var(--c-121218);
   overflow: hidden;
@@ -8429,10 +8437,19 @@ html[data-theme="sepia"] .bg-audio-now.is-playing {
   color: #241c15;
 }
 .bg-audio-dock-tip {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--c-8a8a94);
-  margin-top: -3px;
   flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  padding-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+.bg-audio-dock-tip kbd {
+  font-size: 10px;
+  padding: 0 3px;
 }
 .bg-audio-row.dragging { opacity: .45; }
 .bg-audio-row.drag-before { box-shadow: inset 0 2px 0 0 var(--c-3a6fe8); }
@@ -8455,30 +8472,59 @@ html[data-theme="sepia"] .bg-audio-now.is-playing {
 }
 .bg-audio-dock-ctrl {
   display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.bg-audio-ctrl-row {
+  display: flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
+  min-width: 0;
+}
+.bg-audio-ctrl-row .mini-btn {
+  min-width: 0;
+  white-space: nowrap;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+.bg-audio-ctrl-row.is-transport .bg-audio-play-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+.bg-audio-ctrl-row.is-tools .mini-btn {
+  flex: 1 1 0;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .bg-audio-dock-prog {
   display: flex;
   align-items: center;
   gap: 6px;
+  padding: 0 2px;
   font-size: 11px;
   color: var(--c-8a8a94);
   flex-shrink: 0;
+  min-width: 0;
+}
+.bg-audio-dock-prog .mono {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 .bg-audio-dock-prog input[type="range"] {
   flex: 1;
   min-width: 0;
 }
 .bg-audio-list {
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 1 76px;
+  min-height: 64px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   padding-right: 2px;
 }
 .bg-audio-row {
@@ -9181,6 +9227,34 @@ html[data-theme="sepia"] .side-toggle:hover {
   .stage-notes { min-height: 140px; margin: 0 6px 6px; }
   .stage-notes-head { padding: 6px 8px; font-size: 12.5px; }
 
+  /* 小屏音画分离右侧栏：压缩预览与备忘，把完整高度留给背景音乐控台与曲目列表 */
+  #preview.has-bg-audio-dock #preview-wrap { margin: 5px 8px; max-height: 122px; }
+  #preview.has-bg-audio-dock .preview-next { margin: 0 8px 5px; padding: 4px 8px; }
+  #preview.has-bg-audio-dock .stage-notes.is-compact {
+    min-height: 0 !important;
+    max-height: 60px;
+    margin: 0 8px 5px;
+  }
+  #preview.has-bg-audio-dock .stage-notes.is-compact .stage-notes-head {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  #preview.has-bg-audio-dock .stage-notes.is-compact .stage-note-list {
+    max-height: 30px;
+    padding: 2px 6px 4px;
+  }
+  #preview.has-bg-audio-dock .bg-audio-dock {
+    padding: 6px 8px 5px;
+    gap: 5px;
+  }
+  #preview.has-bg-audio-dock .bg-audio-now {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  #preview.has-bg-audio-dock .bg-audio-row {
+    padding: 5px 8px;
+  }
+
   /* 通用工具栏 & 节目单 */
   .lib-toolbar { padding: 7px 10px; gap: 6px; }
   .lib-folder-title { font-size: 14px; }
@@ -9193,7 +9267,8 @@ html[data-theme="sepia"] .side-toggle:hover {
   .pg-audio-bar { max-width: 280px; padding: 1px 6px; }
   .pg-audio-bar .mono { font-size: 11px; min-width: 34px; }
   .pg-toolbar-clean { padding: 4px 8px; gap: 4px; min-height: 32px; }
-  .pg-toolbar-clean .pg-chip { display: none; }
+  .pg-toolbar-clean .pg-chip:not(.pg-split-chip) { display: none; }
+  .pg-toolbar-clean .pg-split-chip { padding: 3px 7px; font-size: 11.5px; }
   .pg-toolbar-clean .pg-search { width: 84px; flex-basis: 84px; }
   .pg-toolbar-clean .pg-search:focus { width: 120px; flex-basis: 120px; }
   .pg-view-btn { padding: 3px 7px; font-size: 11.5px; }

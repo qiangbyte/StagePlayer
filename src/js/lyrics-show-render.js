@@ -324,16 +324,27 @@ export function defaultLshowBg() {
 
 // ---------- 渲染 ----------
 
+/** 轻量内容哈希（FNV-1a 32-bit）：防止同字数不同文本被 layoutSig 误判为未变化 */
+function fastTextHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 /** 影响整体结构的签名：变了才全量重建（换行与字号/颜色/字体/字距/行距/灰底框/动画/压暗均走就地无闪更新） */
 function layoutSig(p) {
   const bg = p.bg || {};
   const st = p.style || {};
-  const jp = (p.jianpu || []).map((x) => x || '').join('~').length;
+  const joined = (p.lines || []).join('\n');
+  const jp = (p.jianpu || []).map((x) => x || '').join('~');
   return [
-    p.songId, p.lines?.length, (p.lines || []).join('\n').length, p.view,
+    p.songId, p.lines?.length, joined.length, fastTextHash(joined), p.view,
     bg.mode, bg.color, bg.anim, bg.speed, bg.image, bg.video,
     st.showLabel, st.showTitle, p.title,
-    st.showJianpu ? 1 : 0, jp,
+    st.showJianpu ? 1 : 0, jp.length, jp ? fastTextHash(jp) : '',
   ].join('|');
 }
 
@@ -543,6 +554,15 @@ function fitStanza(box, minFit = 0.45) {
   if (!kids.length || !(box.clientHeight > 0)) return;
   const wrap = box.closest('.out-lshow');
   const checkWidth = !!wrap?.classList.contains('is-chroma-pair');
+  const effectiveMin = checkWidth ? Math.min(minFit, 0.32) : minFit;
+  let availW = box.clientWidth;
+  if (checkWidth && availW > 0) {
+    try {
+      const cs = getComputedStyle(box);
+      const padH = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      if (padH > 0 && padH < availW) availW -= padH;
+    } catch { /* ignore */ }
+  }
   const fits = () => {
     let top = Infinity, bottom = -Infinity, maxW = 0;
     for (const el of kids) {
@@ -551,14 +571,14 @@ function fitStanza(box, minFit = 0.45) {
       if (checkWidth) maxW = Math.max(maxW, el.scrollWidth || el.offsetWidth || 0);
     }
     const hOk = (bottom - top) <= box.clientHeight + 2;
-    const wOk = !checkWidth || !(box.clientWidth > 0) || maxW <= box.clientWidth + 2;
+    const wOk = !checkWidth || !(availW > 0) || maxW <= availW + 2;
     return hOk && wOk;
   };
   if (fits()) return;
-  let lo = minFit;
+  let lo = effectiveMin;
   let hi = 1.0;
-  let best = minFit;
-  for (let step = 0; step < 7; step++) {
+  let best = effectiveMin;
+  for (let step = 0; step < 8; step++) {
     const mid = Math.round(((lo + hi) / 2) * 100) / 100;
     box.style.setProperty('--sfit', String(mid));
     if (fits()) {
@@ -786,10 +806,11 @@ export function rebuildLyricShowKeepChroma(stage, p) {
   const st = p.style || {};
   const chromaCol = chromaKeyColor(bg);
   const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
+  const fx = ['depth', 'stroke', 'band', 'glow'].includes(st.textFx) ? st.textFx : 'depth';
   const hasChromaBox = !!st.chromaBox;
   const isChromaPair = st.chromaLayout === 'pair' || st.chromaLayout === 'single';
 
-  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} anim-${anim}`;
+  wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} fx-${fx} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
   wrap.style.setProperty('--lscale', String(Math.min(2.4, Math.max(0.7, +st.scale || 1))));
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
@@ -833,6 +854,7 @@ export function rebuildLyricShowKeepChroma(stage, p) {
   paint(wrap, p, true);
   requestAnimationFrame(() => {
     paint(wrap, wrap._lshow, false);
+    refitStanza(wrap);
     if (track) requestAnimationFrame(() => { delete track.dataset.instant; });
   });
   return true;

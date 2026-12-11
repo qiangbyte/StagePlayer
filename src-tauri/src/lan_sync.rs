@@ -201,6 +201,10 @@ async fn handle_ws(
 async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
     let count = ctx.clients.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = ctx.app.emit("lan-sync:clients", count);
+    crate::logger::info("lan-sync", format!("ws client connected, total={count}"));
+
+    // 先订阅广播通道再读取初始快照，防止刚连上时漏掉临界帧
+    let mut rx = ctx.tx.subscribe();
 
     // 刚连上立即补发欢迎 + 最新画面 + 黑屏态 + 最新同步包通知
     let hello = serde_json::json!({
@@ -230,7 +234,6 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
         let _ = socket.send(Message::Text(msg.into())).await;
     }
 
-    let mut rx = ctx.tx.subscribe();
     let mut keepalive = tokio::time::interval(Duration::from_secs(10));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -247,7 +250,8 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        crate::logger::warn("lan-sync", format!("ws client lagged skipped={skipped}, resending latest"));
                         // 滞后追帧：立刻补发最新一帧，避免从机停在旧页
                         let latest = ctx.last_output.lock().clone();
                         if let Some(msg) = latest {
@@ -289,6 +293,7 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
 
     let left = ctx.clients.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
     let _ = ctx.app.emit("lan-sync:clients", left);
+    crate::logger::info("lan-sync", format!("ws client disconnected, remaining={left}"));
 }
 
 fn mime_for_path(p: &std::path::Path) -> &'static str {
@@ -475,6 +480,10 @@ pub async fn lan_sync_start_master(
     });
 
     let mut guard = st.inner.lock();
+    crate::logger::info(
+        "lan-sync",
+        format!("master started ip={ip} port={bound_port} name={host_name} has_pin={}", !clean_pin.is_empty()),
+    );
     *guard = Some(ActiveServer {
         ip,
         port: bound_port,
@@ -490,6 +499,7 @@ pub async fn lan_sync_start_master(
 pub fn lan_sync_stop_master(st: State<'_, LanSyncState>) -> LanSyncStatus {
     let mut guard = st.inner.lock();
     if let Some(mut old) = guard.take() {
+        crate::logger::info("lan-sync", format!("master stopped port={}", old.port));
         if let Some(tx) = old.stop_tx.take() {
             let _ = tx.send(());
         }

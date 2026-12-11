@@ -38,7 +38,7 @@ fn dir_writable(dir: &Path) -> bool {
     ok
 }
 
-fn portable_dir() -> Option<PathBuf> {
+pub(crate) fn portable_dir() -> Option<PathBuf> {
     // 每次读写都写探针文件是纯 IO 浪费；目录可写性一个进程内基本不变，缓存即可
     // （用户中途改了目录权限，重启应用生效）
     static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -104,7 +104,7 @@ fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
     }
 }
 
-fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     // 迁移会整份读旧 store.json 并校验，每进程只做一次（OnceLock::get_or_init 保证并发安全）
     static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if let Some(dir) = portable_dir() {

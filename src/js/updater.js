@@ -1,6 +1,6 @@
 // 在线更新（CNB Releases → 下载新版 stage-player.exe → 原地覆盖替换并重启，完整保留 data 数据）
 
-import { esc, invoke, listen, toast } from './util.js';
+import { appLog, esc, invoke, listen, toast } from './util.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -126,19 +126,23 @@ function openUpdateModal(info) {
           }
         }
       });
+      appLog('INFO', 'updater-ui', `apply start ver=${info.latestVersion} asset=${info.assetName || ''} url=${info.downloadUrl}`);
       await invoke('updater_download_and_apply', {
         downloadUrl: info.downloadUrl,
         sha256Url: info.sha256Url || null,
         assetName: info.assetName || null,
       });
+      appLog('INFO', 'updater-ui', 'updater_download_and_apply returned ok, waiting for exit');
       if (progTxt) progTxt.textContent = isSetup ? '校验通过，正在打开安装向导并退出…' : '校验通过，正在原地覆盖更新并自动重启…';
     } catch (err) {
       updating = false;
       applyBtn.disabled = false;
       laterBtn.disabled = false;
       applyBtn.textContent = '重试更新';
-      if (progTxt) progTxt.textContent = `更新失败：${err?.message || err}`;
-      toast(`在线更新失败：${err?.message || err}`, 6000);
+      const errMsg = err?.message || String(err);
+      appLog('ERROR', 'updater-ui', `apply failed: ${errMsg}`);
+      if (progTxt) progTxt.textContent = `更新失败：${errMsg}`;
+      toast(`在线更新失败：${errMsg}`, 6000);
     } finally {
       try { unlisten?.(); } catch { /* ignore */ }
     }
@@ -196,6 +200,7 @@ export async function checkForUpdates({ silent = false } = {}) {
     return res;
   } catch (err) {
     const msg = String(err?.message || err || '检查更新失败');
+    appLog('WARN', 'updater-ui', `check failed (silent=${silent}): ${msg}`);
     if (!silent) {
       if (statusEl) statusEl.textContent = msg;
       toast(msg, 5000);
@@ -228,6 +233,15 @@ export function initUpdater() {
   });
 
   $('btn-upd-check')?.addEventListener('click', () => checkForUpdates({ silent: false }));
+
+  $('btn-open-logs')?.addEventListener('click', async () => {
+    try {
+      const dir = await invoke('app_open_log_dir');
+      toast(`已打开日志目录：${dir}`, 3500);
+    } catch (err) {
+      toast('打开日志目录失败：' + (err?.message || err), 5000);
+    }
+  });
 
   // 启动后读取配置，已默认指向 CNB 仓库；若开启自动检查则延迟 4 秒静默检查
   fillUpdaterSettingsUi().then((cfg) => {

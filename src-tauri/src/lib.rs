@@ -7,6 +7,7 @@ mod dictation_polish;
 mod fileio;
 mod karaoke;
 mod lan_sync;
+mod logger;
 mod lyric_follow;
 mod ebook;
 mod ocr;
@@ -78,6 +79,11 @@ fn ensure_main_on_screen(win: &tauri::WebviewWindow) {
 }
 
 pub fn run() {
+    // 原地更新助手模式：在 Tauri 与 single-instance 插件初始化之前直接执行替换并退出
+    if updater::maybe_run_update_helper() {
+        return;
+    }
+
     tauri::Builder::default()
         // 必须最先注册：第二个实例在这里就退出，并把主窗口唤到前台
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -100,6 +106,7 @@ pub fn run() {
         .manage(lan_sync::LanSyncState::new())
         .manage(karaoke::KaraokeState(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))))
         .setup(|app| {
+            logger::init(app.handle());
             app.manage(audio::AudioHandle::new(app.handle().clone()));
             app.manage(spl::SplHandle::new(app.handle().clone()));
             stem::init_progress_bridge(app.handle().clone());
@@ -247,7 +254,10 @@ pub fn run() {
             lan_sync::lan_sync_stage_pack,
             lan_sync::lan_sync_discover,
             lan_sync::lan_sync_pull_pack,
-            lan_sync::lan_sync_temp_pack_path
+            lan_sync::lan_sync_temp_pack_path,
+            logger::app_log,
+            logger::app_log_dir,
+            logger::app_open_log_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -160,8 +160,10 @@ export function paintSplitAvBtn() {
   }
   document.body.classList.toggle('pg-split-av', splitAvMode);
   const showDock = isRightAudioDockActive();
+  const previewCol = h.$('preview');
   const notes = h.$('stage-notes');
   const dock = h.$('bg-audio-dock');
+  if (previewCol) previewCol.classList.toggle('has-bg-audio-dock', showDock);
   // 音画分离时保留备忘区（压缩高度），不再整块藏掉——现场备忘仍要看得见
   if (notes) {
     notes.classList.remove('hidden');
@@ -275,14 +277,20 @@ export function initBgAudioDock() {
     paintSplitAvBtn();
     syncAudioFloat();
   });
-  h.$('bg-audio-add')?.addEventListener('click', () => h.$('pg-add-audio')?.click());
+  const blurDock = () => {
+    const ae = document.activeElement;
+    if (ae?.closest?.('#bg-audio-dock')) ae.blur();
+  };
+  h.$('bg-audio-add')?.addEventListener('click', () => { h.$('pg-add-audio')?.click(); blurDock(); });
   h.$('bg-audio-prev')?.addEventListener('click', () => {
     if (getAudioSnapshot().source === 'library') audioStep(-1);
     else stepBgAudio(-1);
+    blurDock();
   });
   h.$('bg-audio-next')?.addEventListener('click', () => {
     if (getAudioSnapshot().source === 'library') audioStep(1);
     else stepBgAudio(1);
+    blurDock();
   });
   h.$('bg-audio-toggle')?.addEventListener('click', () => {
     const snap = getAudioSnapshot();
@@ -290,19 +298,22 @@ export function initBgAudioDock() {
       const first = (h.curEvent()?.items || []).find((i) => i.type === 'audio');
       if (first) playBgAudioItem(first);
       else toast('当前节目单暂无音乐');
+      blurDock();
       return;
     }
     toggleAudio();
     renderBgAudioDock();
+    blurDock();
   });
   h.$('bg-audio-mode')?.addEventListener('click', () => {
     cyclePgAudioMode();
-    h.$('bg-audio-mode')?.blur();
+    blurDock();
   });
   h.$('bg-audio-fade')?.addEventListener('click', async () => {
     await fadeOutPauseAudio(2.5);
     renderBgAudioDock();
     syncAudioFloat();
+    blurDock();
   });
   h.$('bg-audio-stop')?.addEventListener('click', async () => {
     await stopAudio();
@@ -310,6 +321,7 @@ export function initBgAudioDock() {
     renderBgAudioDock();
     syncAudioFloat();
     toast('已停止背景音乐');
+    blurDock();
   });
   const seekEl = h.$('bg-audio-seek');
   if (seekEl) {
