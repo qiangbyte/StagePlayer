@@ -748,14 +748,34 @@ fn download_and_verify(
 }
 
 #[cfg(windows)]
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 启动替换脚本并与当前进程彻底脱钩。
+/// 不用 powershell -EncodedCommand + DETACHED（实测经常不起脚本、无日志、不重启）；
+/// 改走：UTF-8 JSON 路径清单 + UTF-8 BOM 的 .ps1 + cmd start 拉起。
+#[cfg(windows)]
 fn launch_inplace_swap_and_restart(cur_exe: &Path, new_exe: &Path) -> Result<(), String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
     let pid = std::process::id();
     let cur_dir = cur_exe
@@ -764,134 +784,143 @@ fn launch_inplace_swap_and_restart(cur_exe: &Path, new_exe: &Path) -> Result<(),
     let old_exe = PathBuf::from(format!("{}.old", cur_exe.display()));
 
     let script_dir = std::env::temp_dir().join("StagePlayer-Update");
-    let _ = fs::create_dir_all(&script_dir);
+    fs::create_dir_all(&script_dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
 
-    // 脚本本身只用 ASCII；中文路径一律走环境变量（避免 PS5.1 读无 BOM UTF-8 乱码导致「下载成功但不替换」）
-    // 流程：等旧进程退出 → 等文件解锁 → 备份为 .old → Copy 覆盖 → 原目录重启 → 清理
-    let script = r#"
-$ErrorActionPreference = 'Continue'
-$logDir = Join-Path $env:TEMP 'StagePlayer-Update'
-if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    let cfg_path = script_dir.join(format!("apply-update-{pid}.json"));
+    let ps_path = script_dir.join(format!("apply-update-{pid}.ps1"));
+    let cmd_path = script_dir.join(format!("apply-update-{pid}.cmd"));
+    let boot_log = script_dir.join("launcher.log");
+
+    let cfg_json = format!(
+        "{{\n  \"pid\": {pid},\n  \"cur\": \"{cur}\",\n  \"new\": \"{new}\",\n  \"old\": \"{old}\",\n  \"dir\": \"{dir}\"\n}}\n",
+        pid = pid,
+        cur = json_escape(&cur_exe.to_string_lossy()),
+        new = json_escape(&new_exe.to_string_lossy()),
+        old = json_escape(&old_exe.to_string_lossy()),
+        dir = json_escape(&cur_dir.to_string_lossy()),
+    );
+    fs::write(&cfg_path, cfg_json.as_bytes()).map_err(|e| format!("无法写入更新配置：{e}"))?;
+
+    // 脚本从同目录 JSON 读中文路径（UTF-8），避免命令行/环境变量编码翻车
+    let script = format!(
+        r#"$ErrorActionPreference = 'Continue'
+$logDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $logDir) {{ $logDir = Join-Path $env:TEMP 'StagePlayer-Update' }}
 $log = Join-Path $logDir 'apply-update.log'
-function Log([string]$m) {
-  try { Add-Content -LiteralPath $log -Value ('[{0}] {1}' -f (Get-Date -Format o), $m) -Encoding UTF8 } catch {}
-}
-$targetPid = 0
-[void][int]::TryParse($env:SP_UPD_PID, [ref]$targetPid)
-$curExe = $env:SP_UPD_CUR
-$newExe = $env:SP_UPD_NEW
-$oldExe = $env:SP_UPD_OLD
-$curDir = $env:SP_UPD_DIR
+function Log([string]$m) {{
+  try {{ Add-Content -LiteralPath $log -Value ('[{0}] {1}' -f (Get-Date -Format o), $m) -Encoding UTF8 }} catch {{}}
+}}
+Log 'ps script start'
+$cfgPath = Join-Path $logDir 'apply-update-{pid}.json'
+if (-not (Test-Path -LiteralPath $cfgPath)) {{ Log ("cfg missing: " + $cfgPath); exit 1 }}
+try {{
+  $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+}} catch {{
+  Log ("cfg parse fail: $($_.Exception.Message)"); exit 2
+}}
+$targetPid = [int]$cfg.pid
+$curExe = [string]$cfg.cur
+$newExe = [string]$cfg.new
+$oldExe = [string]$cfg.old
+$curDir = [string]$cfg.dir
 Log ("begin pid=$targetPid cur=$curExe new=$newExe")
-if (-not $curExe -or -not $newExe) { Log 'missing env paths'; exit 1 }
-if (-not (Test-Path -LiteralPath $newExe)) { Log 'new exe missing'; exit 2 }
+if (-not $curExe -or -not $newExe) {{ Log 'missing paths'; exit 3 }}
+if (-not (Test-Path -LiteralPath $newExe)) {{ Log 'new exe missing'; exit 4 }}
 
-# 1) 等旧主程序退出（最多 45 秒）
-for ($i = 0; $i -lt 180; $i++) {
-  if ($targetPid -le 0) { break }
-  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+# 若主程序迟迟不退，强制结束（避免「下载完不关闭」卡住替换）
+for ($i = 0; $i -lt 40; $i++) {{
+  if ($targetPid -le 0) {{ break }}
+  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Milliseconds 800
+}}
+if ($targetPid -gt 0 -and (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{
+  Log "force stop pid=$targetPid"
+  try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
+  Start-Sleep -Milliseconds 800
+}}
+# 同名残留进程也清掉（单实例插件偶发留下幽灵）
+Get-Process -Name 'stage-player' -ErrorAction SilentlyContinue | ForEach-Object {{
+  if ($_.Id -ne $PID) {{
+    Log ("stop leftover stage-player pid=$($_.Id)")
+    try {{ Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
+  }}
+}}
+Start-Sleep -Milliseconds 600
 
-# 2) 等文件锁释放（杀软/索引器常见）
-function Test-FileFree([string]$p) {
-  if (-not (Test-Path -LiteralPath $p)) { return $true }
-  try {
+function Test-FileFree([string]$p) {{
+  if (-not (Test-Path -LiteralPath $p)) {{ return $true }}
+  try {{
     $fs = [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None')
     $fs.Close()
     return $true
-  } catch { return $false }
-}
-for ($i = 0; $i -lt 80; $i++) {
-  if ((Test-FileFree $curExe) -and (Test-FileFree $newExe)) { break }
+  }} catch {{ return $false }}
+}}
+for ($i = 0; $i -lt 80; $i++) {{
+  if ((Test-FileFree $curExe) -and (Test-FileFree $newExe)) {{ break }}
   Start-Sleep -Milliseconds 250
-}
+}}
 
-# 3) 原地替换（Copy 兼容跨盘；失败回滚 .old）
 $swapped = $false
-for ($try = 0; $try -lt 40; $try++) {
-  try {
-    if (Test-Path -LiteralPath $oldExe) { Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $curExe) {
-      Move-Item -LiteralPath $curExe -Destination $oldExe -Force
-    }
+for ($try = 0; $try -lt 40; $try++) {{
+  try {{
+    if (Test-Path -LiteralPath $oldExe) {{ Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $curExe) {{ Move-Item -LiteralPath $curExe -Destination $oldExe -Force }}
     Copy-Item -LiteralPath $newExe -Destination $curExe -Force
     Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
-    if (-not (Test-Path -LiteralPath $curExe)) { throw 'copy produced no target' }
+    if (-not (Test-Path -LiteralPath $curExe)) {{ throw 'copy produced no target' }}
     $swapped = $true
     Log ("swapped ok try=$try size=" + (Get-Item -LiteralPath $curExe).Length)
     break
-  } catch {
+  }} catch {{
     Log ("try=$try fail: $($_.Exception.Message)")
-    if ((-not (Test-Path -LiteralPath $curExe)) -and (Test-Path -LiteralPath $oldExe)) {
+    if ((-not (Test-Path -LiteralPath $curExe)) -and (Test-Path -LiteralPath $oldExe)) {{
       Move-Item -LiteralPath $oldExe -Destination $curExe -Force -ErrorAction SilentlyContinue
-    }
+    }}
     Start-Sleep -Milliseconds 400
-  }
-}
-
-# 4) 最后兜底：直接覆盖写入（不先挪走）
-if (-not $swapped) {
-  try {
+  }}
+}}
+if (-not $swapped) {{
+  try {{
     Copy-Item -LiteralPath $newExe -Destination $curExe -Force
     $swapped = Test-Path -LiteralPath $curExe
     Log ("fallback copy swapped=$swapped")
-  } catch {
-    Log ("fallback fail: $($_.Exception.Message)")
-  }
-}
+  }} catch {{ Log ("fallback fail: $($_.Exception.Message)") }}
+}}
 
-# 5) 原目录拉起（优先已替换的 cur；失败则临时启动 .new）
 $launch = $null
-if (Test-Path -LiteralPath $curExe) { $launch = $curExe }
-elseif (Test-Path -LiteralPath $newExe) { $launch = $newExe }
-if ($launch) {
-  try {
+if (Test-Path -LiteralPath $curExe) {{ $launch = $curExe }}
+elseif (Test-Path -LiteralPath $newExe) {{ $launch = $newExe }}
+if ($launch) {{
+  try {{
     Start-Process -FilePath $launch -WorkingDirectory $curDir
     Log ("started $launch swapped=$swapped")
-  } catch {
-    Log ("start fail: $($_.Exception.Message)")
-  }
-} else {
-  Log 'no file to start'
-}
+  }} catch {{ Log ("start fail: $($_.Exception.Message)") }}
+}} else {{ Log 'no file to start' }}
 
-Start-Sleep -Seconds 3
-if ($swapped -and (Test-Path -LiteralPath $oldExe)) {
+Start-Sleep -Seconds 2
+if ($swapped -and (Test-Path -LiteralPath $oldExe)) {{
   Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
-}
-"#;
-
-    // PowerShell -EncodedCommand 需要 UTF-16LE Base64，彻底避开脚本文件编码问题
-    let encoded = STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect::<Vec<u8>>(),
+}}
+try {{ Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+"#,
+        pid = pid
     );
 
-    // 同时落一份带 BOM 的 .ps1，便于人工排查；真正执行走 EncodedCommand + 环境变量路径
-    let script_path = script_dir.join(format!("apply-update-{pid}.ps1"));
     let mut bom_script = vec![0xEFu8, 0xBB, 0xBF];
     bom_script.extend(script.as_bytes());
-    let _ = fs::write(&script_path, &bom_script);
+    fs::write(&ps_path, &bom_script).map_err(|e| format!("无法写入更新脚本：{e}"))?;
 
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .env("SP_UPD_PID", pid.to_string())
-        .env("SP_UPD_CUR", cur_exe.as_os_str())
-        .env("SP_UPD_NEW", new_exe.as_os_str())
-        .env("SP_UPD_OLD", old_exe.as_os_str())
-        .env("SP_UPD_DIR", cur_dir.as_os_str())
+    // .cmd 只含 ASCII 临时路径；用 start 彻底脱离父进程
+    let cmd_body = format!(
+        "@echo off\r\nchcp 65001 >nul\r\necho launcher {pid} %DATE% %TIME%>>\"{boot}\"\r\nstart \"StagePlayerUpdate\" /MIN powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{ps}\"\r\n",
+        pid = pid,
+        boot = boot_log.to_string_lossy().replace('"', ""),
+        ps = ps_path.to_string_lossy().replace('"', ""),
+    );
+    fs::write(&cmd_path, cmd_body.as_bytes()).map_err(|e| format!("无法写入启动器：{e}"))?;
+
+    Command::new("cmd.exe")
+        .args(["/C", &cmd_path.to_string_lossy()])
         .creation_flags(
             CREATE_NO_WINDOW
                 | DETACHED_PROCESS
@@ -899,7 +928,7 @@ if ($swapped -and (Test-Path -LiteralPath $oldExe)) {
                 | CREATE_BREAKAWAY_FROM_JOB,
         )
         .spawn()
-        .map_err(|e| format!("无法启动原地更新脚本：{e}"))?;
+        .map_err(|e| format!("无法启动更新器：{e}"))?;
     Ok(())
 }
 
@@ -1019,11 +1048,11 @@ pub async fn updater_download_and_apply(
         launch_inplace_swap_and_restart(&cur_exe, &target)?;
     }
 
-    // 稍等前端提示与替换脚本拉起后再退出，释放旧 exe 文件锁
-    let app_exit = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        app_exit.exit(0);
+    // 必须硬退出：app.exit 可能被主窗口 CloseRequested 拦截，表现为「下载完不关不重启」
+    crate::output::destroy_output(&app);
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(0);
     });
     Ok(())
 }
