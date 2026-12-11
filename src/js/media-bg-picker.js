@@ -1,6 +1,6 @@
 // 歌词背景素材库弹窗：左选素材 / AI 生成，右上角实时投屏预览
 
-import { esc, invoke, toast, pickFiles, IMAGE_EXT, VIDEO_EXT, convertFileSrc, fileName } from './util.js';
+import { esc, invoke, toast, pickFiles, IMAGE_EXT, VIDEO_EXT, convertFileSrc, fileName, fileExt } from './util.js';
 import { ensureLocalMedia } from './media-vault.js';
 import { renderOutput } from './output-core.js';
 import { defaultLshowBg } from './lyrics-show-render.js';
@@ -152,7 +152,8 @@ export function openMediaBgPicker(opts = {}) {
         },
       };
       try {
-        renderOutput(previewEl, p, { muted: true, videoPoster: true });
+        // 背景素材弹窗里允许静音播放视频预览，方便直观确认视频背景效果
+        renderOutput(previewEl, p, { muted: true, videoPoster: false });
       } catch (err) {
         previewEl.innerHTML = `<div class="empty-tip">预览失败：${esc(err?.message || err)}</div>`;
       }
@@ -191,9 +192,20 @@ export function openMediaBgPicker(opts = {}) {
         }
         if (seq !== listSeq || done) return;
         dirEl.textContent = `素材目录：${rootDir}\\${reqKind}（把文件放进程序根目录 data\\${reqKind}，或点导入）`;
-        const files = await invoke('list_media_files', { kind: reqKind }) || [];
+        const rawFiles = await invoke('list_media_files', { kind: reqKind }) || [];
         if (seq !== listSeq || done) return;
-        listCache = files;
+        const allowExt = reqKind === 'video' ? VIDEO_EXT : IMAGE_EXT;
+        const baseOf = (n) => String(n || '').replace(/\.[^.]+$/, '').toLowerCase();
+        // data/video 中若存在同名 .jpg/.png/.webp 伴随封面图，用作视频缩略图（不作为独立黑块项显示）
+        const posterMap = new Map();
+        if (reqKind === 'video') {
+          for (const f of rawFiles) {
+            if (IMAGE_EXT.includes(fileExt(f.name || f.path))) {
+              posterMap.set(baseOf(f.name || fileName(f.path)), f.path);
+            }
+          }
+        }
+        listCache = rawFiles.filter((f) => allowExt.includes(fileExt(f.name || f.path)));
         if (!listCache.length) {
           grid.innerHTML = `<div class="empty-tip">data\\${reqKind} 里还没有文件。可把素材拷进该目录，或点「导入文件」${reqKind === 'image' ? '，也可用 AI 生成' : ''}</div>`;
           setStatus('');
@@ -203,6 +215,13 @@ export function openMediaBgPicker(opts = {}) {
         grid.innerHTML = listCache.map((it, i) => {
           const src = convertFileSrc(it.path);
           if (reqKind === 'video') {
+            const posterPath = posterMap.get(baseOf(it.name || fileName(it.path)));
+            if (posterPath) {
+              return `<button type="button" class="media-bg-item" data-i="${i}" title="${esc(it.name)}">
+                <img class="media-bg-thumb" src="${esc(convertFileSrc(posterPath))}" alt="" loading="lazy" />
+                <span class="media-bg-name">${esc(it.name)}</span>
+              </button>`;
+            }
             return `<button type="button" class="media-bg-item" data-i="${i}" title="${esc(it.name)}">
               <video class="media-bg-thumb" src="${esc(src)}" muted preload="metadata"></video>
               <span class="media-bg-name">${esc(it.name)}</span>

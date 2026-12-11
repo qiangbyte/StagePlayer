@@ -2202,19 +2202,27 @@ export function initLyricsShow() {
   // 背景
   $('lshow-bg-mode')?.addEventListener('change', (e) => {
     const mode = e.target.value;
-    if (mode === 'chroma') setBg({ mode: 'chroma', color: '#00b140', anim: false, dim: 0 });
-    else setBg({ mode });
+    if (mode === 'chroma') {
+      setBg({ mode: 'chroma', color: '#00b140', anim: false, dim: 0 });
+    } else if (mode === 'gradient') {
+      const wasChroma = song?.bg?.mode === 'chroma' && String(song?.bg?.color || '').toLowerCase() === '#00b140';
+      setBg({ mode: 'gradient', anim: true, ...(wasChroma ? { color: defaultLshowBg().color } : {}) });
+    } else {
+      setBg({ mode });
+    }
   });
-  $('lshow-bg-color')?.addEventListener('input', (e) => setBg({ color: e.target.value }));
+  $('lshow-bg-color')?.addEventListener('input', (e) => setBg({ mode: 'gradient', color: e.target.value }));
   $('lshow-swatches')?.addEventListener('click', (e) => {
     const b = e.target.closest('.lshow-swatch');
-    if (b) setBg({ color: b.dataset.color });
+    if (b) setBg({ mode: 'gradient', color: b.dataset.color });
   });
   $('lshow-bg-random')?.addEventListener('click', () => {
-    setBg({ color: hslToHex(Math.random() * 360, 55 + Math.random() * 25, 48) });
+    setBg({ mode: 'gradient', color: hslToHex(Math.random() * 360, 55 + Math.random() * 25, 48) });
   });
   $('lshow-bg-anim')?.addEventListener('change', (e) => setBg({ anim: e.target.checked }));
+  $('lshow-bg-speed')?.addEventListener('input', (e) => setBg({ speed: +e.target.value }));
   $('lshow-bg-speed')?.addEventListener('change', (e) => setBg({ speed: +e.target.value }));
+  $('lshow-bg-dim')?.addEventListener('input', (e) => setBg({ dim: +e.target.value }));
   $('lshow-bg-dim')?.addEventListener('change', (e) => setBg({ dim: +e.target.value }));
   $('lshow-bg-pick')?.addEventListener('click', async () => {
     if (!song) return toast('请先选一首歌');
@@ -2237,7 +2245,7 @@ export function initLyricsShow() {
     const img = song?.bg?.image;
     if (!img) return toast('请先选择一张背景图片');
     const c = await colorFromImage(img).catch(() => null);
-    if (c) { setBg({ color: c }); toast('已按图片主色生成渐变'); } else toast('这张图片取不到明显的主色');
+    if (c) { setBg({ mode: 'gradient', color: c, anim: true }); toast('已按图片主色生成渐变'); } else toast('这张图片取不到明显的主色');
   });
 
   // 显示

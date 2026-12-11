@@ -43,11 +43,6 @@ export function renderAudioList(host) {
       mode === 'stop' ? '播完即停' : mode === 'one' ? '单曲循环' : '',
     ].filter(Boolean).join(' · ');
     const loopCls = mode === 'one' ? 'loop-one' : mode === 'stop' ? 'loop-stop' : '';
-    const stateBadge = on
-      ? (playing
-        ? '<div class="audio-card-playing-badge" aria-live="polite">播放中</div>'
-        : '<div class="audio-card-paused-badge" aria-live="polite">已暂停</div>')
-      : '';
     const metaBadges = [
       vocalOn ? '<span class="audio-card-chip">仅伴奏</span>' : '',
       mode === 'stop' ? '<span class="audio-card-chip is-stop">播完即停</span>' : '',
@@ -64,7 +59,6 @@ export function renderAudioList(host) {
             <button type="button" class="audio-card-go ${lm.cls}" data-act="loop" title="${esc(lm.title)}">${lm.icon}</button>
           </div>
         </div>
-        ${stateBadge}
         <div class="audio-card-name">${esc(label)}</div>
         ${note ? `<div class="audio-card-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         ${badge ? `<div class="audio-card-cue">${esc(badge)}</div>` : ''}
