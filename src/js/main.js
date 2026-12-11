@@ -17,7 +17,7 @@ import { initTheme } from './theme.js';
 import { initStageNotes } from './stage-notes.js';
 import {
   setPreviewEl, getCurrentOutput, pushFitMode, pushTransitionMode, toggleBlack, isOutputBlack,
-  setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, resyncOutput,
+  setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, resyncOutput, setOutputAspect,
   noteOutputWindowOpen, getOutputFrozenElapsedSec, getOutputBlackElapsedSec, formatOutputGateElapsed,
 } from './output-main.js';
 import { appLog, invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
@@ -432,6 +432,11 @@ function initSettings() {
           return `<option value="${m.index}">${m.index + 1}. ${tag} ${m.name ? m.name + ' ' : ''}${sizeTxt}${star}</option>`;
         }).join('');
         if (target !== null) selMonitor.value = String(target);
+        // 未开输出窗时，也按目标扩展屏的真实分辨率提前对齐监看比例（换现场不同尺寸屏即刻生效）
+        const targetMon = target !== null ? monitors.find((m) => m.index === target) : null;
+        if (!outputOpen && targetMon && targetMon.width > 0 && targetMon.height > 0) {
+          setOutputAspect(Math.round((targetMon.width / targetMon.height) * 1000) / 1000);
+        }
         if (hadPrev && monitors.length > prevCount && !manual) {
           const extN = monitors.filter((m) => !m.is_primary).length;
           toast(`检测到新显示器（共 ${monitors.length} 块${extN ? `，含 ${extN} 块扩展屏` : ''}），已自动更新列表`, 3200);

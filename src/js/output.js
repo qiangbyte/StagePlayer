@@ -97,11 +97,16 @@ window.addEventListener('DOMContentLoaded', async () => {
     wrap.scrollTop = wrap.scrollHeight;
   });
 
-  // 回报所在屏幕的尺寸，主控预览按同样比例显示
-  const reportSize = () => emit('output:size', { w: window.screen.width, h: window.screen.height }).catch(() => {});
+  // 回报输出窗口真实视口尺寸（切到任意比例扩展屏/LED 墙都立刻精准同步到主控监看）
+  const reportSize = () => {
+    const w = window.innerWidth || window.screen.width;
+    const h = window.innerHeight || window.screen.height;
+    if (w > 0 && h > 0) emit('output:size', { w, h }).catch(() => {});
+  };
   let sizeTimer = 0;
-  window.addEventListener('resize', () => { clearTimeout(sizeTimer); sizeTimer = setTimeout(reportSize, 300); });
+  window.addEventListener('resize', () => { clearTimeout(sizeTimer); sizeTimer = setTimeout(reportSize, 180); });
   reportSize();
+  setTimeout(reportSize, 400);
 
   // 通知主控：输出窗口已就绪，请重推当前画面
   try { await emit('output:ready', {}); } catch { /* ignore */ }

@@ -1015,7 +1015,7 @@ function renderEditor() {
   $('lshow-bg-file').textContent = bg.mode === 'image' ? (bg.image ? fileName(bg.image) : '未选择图片')
     : bg.mode === 'video' ? (bg.video ? fileName(bg.video) : '未选择视频') : '';
   document.querySelectorAll('#lshow-swatches .lshow-swatch').forEach((el) => {
-    el.classList.toggle('active', el.dataset.color === bg.color);
+    el.classList.toggle('active', bg.mode === 'gradient' && el.dataset.color === bg.color);
   });
   $('lshow-mode').value = modeOf(style);
   const clampedScale = Math.min(2.2, Math.max(0.85, Number(style.scale) || 1));

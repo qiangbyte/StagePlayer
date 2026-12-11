@@ -373,8 +373,8 @@ function bgHtml(bg, opts) {
     return `${grad}<img class="lshow-media" src="${esc(convertFileSrc(bg.image))}" draggable="false" alt="">${dim}`;
   }
   if (bg.mode === 'video' && bg.video) {
-    // 主控预览不解码背景视频（与视频模块同理），只显示渐变 + 标注
-    if (opts.videoPoster) return `${grad}${dim}<span class="lshow-badge">视频背景</span>`;
+    // 仅在开启「低配模式」时跳过预览区视频解码；正常模式下监看预览与大屏保持 100% 所见即所得
+    if (opts.videoPoster && lowSpec) return `${grad}${dim}<span class="lshow-badge">视频背景</span>`;
     return `${grad}<video class="lshow-media" src="${esc(convertFileSrc(bg.video))}" autoplay loop muted playsinline></video>${dim}`;
   }
   return grad;

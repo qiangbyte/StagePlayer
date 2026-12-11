@@ -3964,7 +3964,9 @@ button.pg-now-next:hover { color: var(--c-d8d8de); text-decoration: underline; }
   .lshow-lines { grid-template-columns: 1fr; font-size: 22px; }
 }
 .lshow-mini {
-  flex: 0 0 auto; width: 100%;
+  flex: 0 0 auto;
+  width: min(100%, calc(min(150px, 22vh) * var(--out-ar, 1.778)));
+  margin: 0 auto;
   aspect-ratio: var(--out-ar, 16 / 9);
   max-height: min(150px, 22vh);
   border-radius: 6px; overflow: hidden;
@@ -9266,8 +9268,13 @@ html[data-theme="sepia"] .side-toggle:hover {
   .stage-notes { min-height: 140px; margin: 0 6px 6px; }
   .stage-notes-head { padding: 6px 8px; font-size: 12.5px; }
 
-  /* 小屏音画分离右侧栏：压缩预览与备忘，把完整高度留给背景音乐控台与曲目列表 */
-  #preview.has-bg-audio-dock #preview-wrap { margin: 5px 8px; max-height: 122px; }
+  /* 小屏音画分离右侧栏：等比缩小预览（严格锁定 --out-ar 长宽比，确保监看换行与大屏 100% 一致） */
+  #preview.has-bg-audio-dock #preview-wrap {
+    margin: 5px auto;
+    width: min(calc(100% - 16px), calc(126px * var(--out-ar, 1.778)));
+    max-height: 126px;
+    aspect-ratio: var(--out-ar, 16 / 9);
+  }
   #preview.has-bg-audio-dock .preview-next { margin: 0 8px 5px; padding: 4px 8px; }
   #preview.has-bg-audio-dock .stage-notes.is-compact {
     min-height: 0 !important;
@@ -10031,6 +10038,7 @@ html[data-hide-feat_karaoke] #audio-karaoke {
     padding: 8px 8px 72px;
   }
   .lshow-mini {
+    width: min(100%, calc(120px * var(--out-ar, 1.778)));
     max-height: 120px;
   }
 
