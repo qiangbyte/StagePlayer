@@ -1,7 +1,7 @@
 // PPT 播放模块：解析 pptx → 幻灯片网格 → 输出同步
 
 import { pickFiles, esc, fileName, fileExt, invoke, lsGet, lsSet, toast } from './util.js';
-import { pushToOutput, clearOutput } from './output-main.js';
+import { pushToOutput, clearOutput, isOutputFrozen } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import {
   renderDirList, filterByFolder, folderTitle,
@@ -125,7 +125,12 @@ function renderDocs() {
         <button type="button" class="fi-del" data-act="del" title="从列表移除（不删除电脑上的文件）">✕</button>
       </div>`;
       }).join('')
-      : '<div class="empty-tip">此目录暂无文稿</div>';
+      : `<div class="empty-tip">此目录暂无文稿<br/>
+          <button type="button" class="mini-btn primary" id="ppt-empty-import-dir" style="margin-top:10px">导入文稿</button>
+        </div>`;
+    docList.querySelector('#ppt-empty-import-dir')?.addEventListener('click', () => {
+      document.dispatchEvent(new CustomEvent('sp:import-ppt'));
+    });
   }
 }
 
@@ -140,7 +145,13 @@ function renderGrid() {
   const myToken = gridToken;
   grid.innerHTML = '';
   if (currentDoc < 0) {
-    grid.innerHTML = '<div class="empty-tip big">导入 .pptx / .pdf 文件开始播放</div>';
+    grid.innerHTML = `<div class="empty-tip big">导入 .pptx / .pdf 开始播放<br/>
+      <button type="button" class="mini-btn primary" id="ppt-empty-import" style="margin-top:10px">导入文稿</button>
+      <div style="font-size:12px;opacity:.7;margin-top:8px">侧栏收起时也可从这里导入 · 支持拖入</div>
+    </div>`;
+    grid.querySelector('#ppt-empty-import')?.addEventListener('click', () => {
+      document.dispatchEvent(new CustomEvent('sp:import-ppt'));
+    });
     if (info) info.textContent = '';
     return;
   }
@@ -226,6 +237,13 @@ function renderGrid() {
   requestAnimationFrame(fill);
 }
 
+/** 文稿加载过程提示：默认关闭（缩略图本身已能看出进度）；失败仍会提示 */
+function wantRasterTips() {
+  return !!lsGet('sp.ppt.rasterTips', false);
+}
+
+const rasterTipBusy = new Set();
+
 async function ensureDocLoaded(i, token = selectDocToken) {
   if (i < 0 || i >= docs.length) return -1;
   const path = docs[i].path;
@@ -235,26 +253,35 @@ async function ensureDocLoaded(i, token = selectDocToken) {
     const j = docs.findIndex((d) => d.path === path);
     if (j < 0) return -1;
     docs[j] = { name: docs[j].name || defaultDocName(path), path, doc: null, numPages };
-    if (token === selectDocToken) toast(`已加载 PDF 共 ${numPages} 页`, 3000);
+    if (token === selectDocToken && wantRasterTips()) toast(`已加载 PDF 共 ${numPages} 页`, 3000);
     return j;
   }
   if (docs[i].doc) return i;
-  toast('正在按原稿导出幻灯片画面（首次较慢，请稍候）…', 8000);
-  const doc = await parseOnce(path);
-  const j = docs.findIndex((d) => d.path === path);
-  if (j < 0) return -1; // 解析期间列表被清空
-  docs[j] = { name: docs[j].name || defaultDocName(path), path, doc };
-  if (token !== selectDocToken) return j;
-  const slides = doc.slides || [];
-  const rastered = slides.filter((s) => s.raster).length;
-  if (rastered > 0 && rastered >= slides.length) {
-    toast(`已按原稿样式加载全部 ${rastered} 页`, 4000);
-  } else if (rastered > 0) {
-    toast(`已按原稿加载 ${rastered}/${slides.length} 页（其余为近似还原）`, 6000);
-  } else {
-    toast('未能导出原稿画面，当前为近似还原。请确认已安装 PowerPoint 后重新打开该文稿', 8000);
+  const tipBusy = rasterTipBusy.has(path);
+  if (wantRasterTips() && !tipBusy) {
+    rasterTipBusy.add(path);
+    toast('正在按原稿导出幻灯片画面（首次较慢，请稍候）…', 8000);
   }
-  return j;
+  try {
+    const doc = await parseOnce(path);
+    const j = docs.findIndex((d) => d.path === path);
+    if (j < 0) return -1; // 解析期间列表被清空
+    docs[j] = { name: docs[j].name || defaultDocName(path), path, doc };
+    if (token !== selectDocToken) return j;
+    const slides = doc.slides || [];
+    const rastered = slides.filter((s) => s.raster).length;
+    if (rastered > 0 && rastered >= slides.length) {
+      if (wantRasterTips()) toast(`已按原稿样式加载全部 ${rastered} 页`, 4000);
+    } else if (rastered > 0) {
+      if (wantRasterTips()) toast(`已按原稿加载 ${rastered}/${slides.length} 页（其余为近似还原）`, 6000);
+    } else {
+      // 失败提示始终保留：现场需要知道画面是近似还原
+      toast('未能导出原稿画面，当前为近似还原。请确认已安装 PowerPoint 后重新打开该文稿', 8000);
+    }
+    return j;
+  } finally {
+    rasterTipBusy.delete(path);
+  }
 }
 
 async function selectDoc(i) {
@@ -295,6 +322,14 @@ function highlightSlide(i) {
   return true;
 }
 
+let lastFrozenPageToastAt = 0;
+function tipFrozenPageFlip() {
+  if (!isOutputFrozen()) return;
+  if (Date.now() - lastFrozenPageToastAt < 8000) return;
+  lastFrozenPageToastAt = Date.now();
+  toast('画面仍冻结 · 翻页只改主控 · 解冻后观众才跟', 3200);
+}
+
 function goto(i, opts = {}) {
   if (currentDoc < 0) return false;
   const cur = docs[currentDoc];
@@ -304,6 +339,7 @@ function goto(i, opts = {}) {
     currentSlide = i;
     if (!highlightSlide(i)) renderGrid();
     pdfPlayPage(cur.path, i, { stay: true, outputSeq: opts.outputSeq }).catch(() => {});
+    tipFrozenPageFlip();
     return true;
   }
   const doc = cur.doc;
@@ -318,6 +354,7 @@ function goto(i, opts = {}) {
     { kind: 'ppt', slide, index: i, total: slides.length, path, page: i },
     opts.outputSeq,
   );
+  if (ok !== false) tipFrozenPageFlip();
   return ok !== false;
 }
 

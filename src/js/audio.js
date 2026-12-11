@@ -1,8 +1,9 @@
 // 音频模块：波形 / 频谱 / LED 计时 + 活动目录绑定
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
-import { showCtxMenu } from './ctx-menu.js';
-import { bindCardDrag } from './list-drag.js';
+import { renderAudioList } from './audio-list-ui.js';
+import { paintAudioSongActive, bindAudioListInteractions } from './audio-list-actions.js';
+import { emitBus, on as onBus } from './sp-bus.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
@@ -57,6 +58,25 @@ let loopMode = ['all', 'one', 'none'].includes(lsGet(LS_LOOP, 'all')) ? lsGet(LS
 let audioBgOnly = !!lsGet(LS_AUDIO_BG_ONLY, false);
 
 export function isAudioBgOnly() {
+  return audioBgOnly;
+}
+
+/** 节目单音画分离联动：开启时同步音频库「只放背景乐」 */
+export function setAudioBgOnly(on, { silent = false } = {}) {
+  const next = !!on;
+  if (audioBgOnly === next) {
+    paintAudioBgOnlyBtn();
+    return audioBgOnly;
+  }
+  audioBgOnly = next;
+  lsSet(LS_AUDIO_BG_ONLY, audioBgOnly);
+  paintAudioBgOnlyBtn();
+  document.dispatchEvent(new CustomEvent('sp:audio-bg-only-changed', { detail: { enabled: audioBgOnly } }));
+  if (!silent) {
+    toast(audioBgOnly
+      ? '已开启音频库「音画分离」：只放背景音乐不盖大屏'
+      : '已关闭音频库「音画分离」');
+  }
   return audioBgOnly;
 }
 
@@ -872,6 +892,42 @@ function syncVolReadout() {
   if (pctEl) pctEl.textContent = pct + '%';
   if (label) label.textContent = pct + '%';
   if (dbEl) dbEl.textContent = dbTxt;
+  paintAppVolPill();
+}
+
+/** 应用推子≈0：与系统静音区分，播放中推子归零时一眼可见 */
+let lastAppVolMute = false;
+function paintAppVolPill() {
+  const silent = playing && !ducked && volume() <= 0.01;
+  let pill = $('btn-app-vol-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (!host) return;
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'btn-app-vol-pill';
+    pill.className = 'btn btn-ghost-top app-vol-pill hidden';
+    pill.addEventListener('click', () => {
+      const vol = $('audio-volume');
+      const target = 0.35;
+      if (vol) vol.value = String(target);
+      try { fadeTo(target, 0.12); } catch { /* ignore */ }
+      paintAppVolPill();
+      syncVolReadout();
+      toast(`已恢复推子 ${Math.round(target * 100)}%`, 2200);
+    });
+    if (before) host.insertBefore(pill, before);
+    else host.appendChild(pill);
+  }
+  pill.classList.toggle('hidden', !silent);
+  pill.classList.toggle('is-on', silent);
+  pill.textContent = '⚠ 推子≈0';
+  pill.title = '应用内音量推子过低 · 现场可能无声 · 点击恢复到 35%';
+  if (silent && !lastAppVolMute) {
+    toast('推子≈0 · 现场可能无声 · 点顶栏「推子≈0」恢复', 3500);
+  }
+  lastAppVolMute = silent;
 }
 
 function syncMeterReadout() {
@@ -1012,11 +1068,7 @@ function saveAudioNote() {
     item.note = note;
   });
   // 同步到节目单里同路径音频条目，便于现场播控直接看到
-  try {
-    document.dispatchEvent(new CustomEvent('sp:media-note-changed', {
-      detail: { path, note, type: 'audio' },
-    }));
-  } catch { /* ignore */ }
+  emitBus('sp:media-note-changed', { path, note, type: 'audio' });
   if (!ok) return toast('备注未能写入曲库，已存本地');
   renderList();
   toast(note ? '备注已保存' : '已清除备注');
@@ -1208,6 +1260,7 @@ function updatePlayBtn() {
   const btn = $('audio-play');
   const next = playing ? '⏸' : '▶';
   if (btn && btn.textContent !== next) btn.textContent = next;
+  paintAppVolPill();
   document.dispatchEvent(new CustomEvent('sp:audio-state', {
     detail: { playing, path: currentPath, pos, duration: waveDur },
   }));
@@ -1623,141 +1676,22 @@ function fillAudioMoveSelect() {
   if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
 }
 
-/** 只改高亮/状态，不重建整表（起播零卡顿关键） */
 function paintSongActive() {
-  const list = $('audio-song-list') || $('audio-list');
-  if (!list) return;
-  list.querySelectorAll('.audio-card, .song-row, .file-item').forEach((row) => {
-    const path = row.dataset.path;
-    if (!path) return;
-    const on = path === currentPath;
-    const sel = path === selectedSongPath || on;
-    const isPlaying = on && playing;
-    const kb = path === selectedSongPath && !on;
-    row.classList.toggle('active', sel);
-    row.classList.toggle('keyboard-selected', kb);
-    // current=已加载本曲（暂停也保留高亮）；playing=正在出声
-    row.classList.toggle('current', on);
-    row.classList.toggle('playing', isPlaying);
-    const volInfo = cardVolLabel(path);
-    row.classList.toggle('has-vol-preset', volInfo.preset);
-    let stateBadge = row.querySelector('.audio-card-paused-badge, .audio-card-playing-badge');
-    if (on) {
-      const cls = playing ? 'audio-card-playing-badge' : 'audio-card-paused-badge';
-      const text = playing ? '播放中' : '已暂停';
-      if (!stateBadge) {
-        stateBadge = document.createElement('div');
-        stateBadge.className = cls;
-        stateBadge.textContent = text;
-        row.querySelector('.audio-card-body')?.appendChild(stateBadge);
-      } else if (!stateBadge.classList.contains(cls)) {
-        // 只换 class/文案，不删节点，减少布局闪一下
-        stateBadge.className = cls;
-        stateBadge.textContent = text;
-      } else if (stateBadge.textContent !== text) {
-        stateBadge.textContent = text;
-      }
-    } else if (stateBadge) {
-      stateBadge.remove();
-    }
-    const volEl = row.querySelector('.audio-card-vol');
-    if (volEl) {
-      if (volEl.textContent !== volInfo.text) volEl.textContent = volInfo.text;
-      if (volEl.title !== volInfo.title) volEl.title = volInfo.title;
-      volEl.classList.toggle('is-preset', volInfo.preset);
-    }
-    const loopBtn = row.querySelector('[data-act="loop"]');
-    if (loopBtn) {
-      const mode = getItemLoopMode(path);
-      const m = loopBtnMeta(mode);
-      if (loopBtn.textContent !== m.icon) loopBtn.textContent = m.icon;
-      if (loopBtn.title !== m.title) loopBtn.title = m.title;
-      loopBtn.classList.toggle('is-one', mode === 'one');
-      loopBtn.classList.toggle('is-stop', mode === 'stop');
-      loopBtn.classList.toggle('is-next', mode === 'next');
-      row.classList.toggle('loop-one', mode === 'one');
-      row.classList.toggle('loop-stop', mode === 'stop');
-    }
-    const vocalBtn = row.querySelector('[data-act="vocal"]');
-    if (vocalBtn) {
-      const vocalOn = getItemVocalCancel(path);
-      const m = vocalBtnMeta(vocalOn);
-      if (vocalBtn.textContent !== m.icon) vocalBtn.textContent = m.icon;
-      if (vocalBtn.title !== m.title) vocalBtn.title = m.title;
-      vocalBtn.classList.toggle('is-on', vocalOn);
-      row.classList.toggle('vocal-on', vocalOn);
-    }
+  paintAudioSongActive({
+    $, currentPath, selectedSongPath, playing, cardVolLabel, getItemLoopMode, loopBtnMeta,
+    getItemVocalCancel, vocalBtnMeta, folderTitle: () => folderTitle('audio'), visibleAudioItems,
   });
-  const title = $('audio-folder-title');
-  const folder = folderTitle('audio');
-  if (title && title.textContent !== folder) title.textContent = folder;
-  const count = $('audio-card-count');
-  const n = `[${visibleAudioItems().length}]`;
-  if (count && count.textContent !== n) count.textContent = n;
 }
 
 function renderList() {
-  refreshAudioDirs();
-  const list = $('audio-song-list') || $('audio-list');
-  if (!list) return;
-  const items = visibleAudioItems();
-  const count = $('audio-card-count');
-  if (count) count.textContent = `[${items.length}]`;
-  if (!items.length) {
-    list.innerHTML = `<div class="empty-tip">此目录暂无歌曲<br/><span style="font-size:12px;opacity:.75">导入音频，或切换左侧目录</span></div>`;
-    return;
-  }
-  itemCache = new Map();
-  try {
-  list.innerHTML = items.map((it) => {
-    const on = it.path === currentPath;
-    const sel = it.path === selectedSongPath || on;
-    const keyboardSel = it.path === selectedSongPath && !on;
-    const dur = durationOf(it.path);
-    const label = cardLabel(it);
-    const mode = getItemLoopMode(it.path);
-    const lm = loopBtnMeta(mode);
-    const vocalOn = getItemVocalCancel(it.path);
-    const vm = vocalBtnMeta(vocalOn);
-    const cue = getItemCue(it.path);
-    const badge = cueBadgeText(cue);
-    const note = resolveItemNote(it.path);
-    const volInfo = cardVolLabel(it.path);
-    const tipBits = [
-      label, badge, note,
-      vocalOn ? '仅伴奏' : '',
-      mode === 'stop' ? '播完即停' : mode === 'one' ? '单曲循环' : '',
-    ].filter(Boolean).join(' · ');
-    const loopCls = mode === 'one' ? 'loop-one' : mode === 'stop' ? 'loop-stop' : '';
-    return `
-    <div class="audio-card ${sel ? 'active' : ''} ${keyboardSel ? 'keyboard-selected' : ''} ${on ? 'current' : ''} ${on && playing ? 'playing' : ''} ${loopCls} ${vocalOn ? 'vocal-on' : ''} ${volInfo.preset ? 'has-vol-preset' : ''}" data-path="${esc(it.path)}" title="${esc(tipBits)}">
-      <div class="audio-card-body">
-        <span class="audio-card-vol ${volInfo.preset ? 'is-preset' : ''}" title="${esc(volInfo.title)}">${esc(volInfo.text)}</span>
-        <button type="button" class="audio-card-rename" data-act="rename" title="重命名显示名">✎</button>
-        <button type="button" class="audio-card-note-btn" data-act="note" title="编辑备注">📝</button>
-        <button type="button" class="audio-card-vocal ${vm.cls}" data-act="vocal" title="${esc(vm.title)}">${vm.icon}</button>
-        <button type="button" class="audio-card-go ${lm.cls}" data-act="loop" title="${esc(lm.title)}">${lm.icon}</button>
-        <div class="audio-card-name">${esc(label)}</div>
-        ${note ? `<div class="audio-card-note" title="${esc(note)}">${esc(note)}</div>` : ''}
-        ${badge ? `<div class="audio-card-cue">${esc(badge)}</div>` : ''}
-        ${vocalOn ? '<div class="audio-card-vocal-badge">仅伴奏</div>' : ''}
-        ${mode === 'stop' ? '<div class="audio-card-stop-badge">播完即停</div>' : ''}
-        ${on && !playing ? '<div class="audio-card-paused-badge">已暂停</div>' : ''}
-        ${on && playing ? '<div class="audio-card-playing-badge">播放中</div>' : ''}
-      </div>
-      <div class="audio-card-foot">
-        <span class="audio-card-dur mono">${fmtHms(dur)}</span>
-        <button type="button" class="card-del" data-act="del" title="从列表移除（不删除电脑上的文件）">✕</button>
-      </div>
-    </div>`;
-  }).join('');
-  } finally {
-    itemCache = null;
-  }
-  paintMissing();
-  scheduleDurProbe(items.map((it) => it.path));
-  checkMissing(items.map((it) => it.path));
+  renderAudioList({
+    $, refreshAudioDirs, visibleAudioItems, currentPath, selectedSongPath, playing,
+    setItemCache: (v) => { itemCache = v; }, esc, durationOf, fmtHms, cardLabel,
+    getItemLoopMode, loopBtnMeta, getItemVocalCancel, vocalBtnMeta, getItemCue,
+    cueBadgeText, resolveItemNote, cardVolLabel, paintMissing, scheduleDurProbe, checkMissing,
+  });
 }
+
 
 function currentModule() {
   return document.querySelector('.tab.active')?.dataset.module;
@@ -1848,6 +1782,7 @@ export function initAudio() {
   listen('sp-audio-device-fallback', (e) => {
     const name = e?.payload || '';
     toast(`找不到声卡「${name}」，已改用系统默认输出。请检查连线或到设置里重选声卡`, 8000);
+    paintDeviceFallbackPill(name || '原声卡');
   });
 
   listen('sp-audio-ended', (e) => {
@@ -1919,9 +1854,14 @@ export function initAudio() {
     });
   }
 
+  onBus('sp:audio-list-invalidate', ({ soft } = {}) => {
+    if (soft) paintSongActive();
+    else renderList();
+  });
+
   document.addEventListener('sp:program-changed', (e) => {
-    // soft 变更（备注 / 定时等小改动）只刷新当前歌曲高亮：整表重建 500 卡要几百 ms
-    if (e?.detail?.soft) paintSongActive();
+    // soft 变更（备注 / 定时等小改动）只刷新高亮：整表重建 500 卡要几百 ms
+    if (e?.detail?.soft) emitBus('sp:audio-list-invalidate', { soft: true });
     else renderList();
   });
 
@@ -2089,12 +2029,8 @@ export function initAudio() {
     if (panel?.classList.contains('active')) draw();
   }, 100);
 
-  // 右键：加入节目单 / 移目录 / 排序 / 移除
-  list?.addEventListener('contextmenu', (e) => {
-    const item = e.target.closest('.audio-card, .song-row, .file-item');
-    if (!item?.dataset.path) return;
-    const path = item.dataset.path;
-    showCtxMenu(e, [
+  bindAudioListInteractions(list, {
+    onContextMenuItems: (path) => [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'audio') },
       { sep: true },
       ...buildMoveFolderMenuItems('audio', path, () => renderList()),
@@ -2104,12 +2040,7 @@ export function initAudio() {
       { label: '移到最前', action: () => audioMoveTop(path) },
       { sep: true },
       { label: '从音乐库移除', danger: true, action: () => removeAudioItem(path) },
-    ]);
-  });
-
-  // 卡片拖拽排序（pointer 实现）：松手按插入位置落盘
-  const audioDragCtl = bindCardDrag(list, {
-    cardSelector: '.audio-card',
+    ],
     onReorder: (src, target, where) => {
       updateLibrary((items) => {
         const i = items.findIndex((x) => x.path === src);
@@ -2125,20 +2056,8 @@ export function initAudio() {
       });
       renderList();
     },
-  });
-
-  // 单击卡片即播；右上角切换 单曲循环 ↔ 自动下一首
-  let lastCardClick = { path: null, at: 0 };
-  list?.addEventListener('click', (e) => {
-    if (audioDragCtl.consumeClickIfDragged()) return;
-    const item = e.target.closest('.audio-card, .song-row, .file-item');
-    if (!item?.dataset.path) return;
-    if (e.target.closest('[data-act="rename"]')) {
-      renameAudioItem(item.dataset.path);
-      return;
-    }
-    if (e.target.closest('[data-act="note"]')) {
-      const path = item.dataset.path;
+    onRename: renameAudioItem,
+    onNote: (path) => {
       selectedSongPath = path;
       fillCueBar(path);
       const cur = resolveItemNote(path);
@@ -2148,58 +2067,37 @@ export function initAudio() {
         if (noteEl) noteEl.value = v.trim();
         saveAudioNote();
       });
-      return;
-    }
-    if (e.target.closest('[data-act="del"]')) {
-      removeAudioItem(item.dataset.path);
-      return;
-    }
-    if (e.target.closest('[data-act="loop"]')) {
-      toggleItemLoopMode(item.dataset.path);
-      e.target.closest('[data-act="loop"]')?.blur?.();
-      return;
-    }
-    if (e.target.closest('[data-act="vocal"]')) {
-      toggleItemVocalCancel(item.dataset.path);
-      e.target.closest('[data-act="vocal"]')?.blur?.();
-      return;
-    }
-    // 同一张卡片 400ms 内的第二下当手抖忽略（否则刚开播就被暂停）
-    const now = Date.now();
-    if (item.dataset.path === lastCardClick.path && now - lastCardClick.at < 400) return;
-    lastCardClick = { path: item.dataset.path, at: now };
-    selectedSongPath = item.dataset.path;
-    fillCueBar(item.dataset.path);
-    if (item.dataset.path === currentPath) {
-      // 当前这首：播放中 → 暂停；暂停中 → 从原位置继续（不从头重播）
-      if (playing) {
-        cancelFade();
-        invoke('audio_pause').then(() => {
-          playing = false;
-          updatePlayBtn();
-          paintSongActive();
-        }).catch((err) => toast('暂停失败：' + err));
-      } else {
-        play();
+    },
+    onDelete: removeAudioItem,
+    onLoop: toggleItemLoopMode,
+    onVocal: toggleItemVocalCancel,
+    onCardActivate: (path) => {
+      selectedSongPath = path;
+      fillCueBar(path);
+      if (path === currentPath) {
+        if (playing) {
+          cancelFade();
+          invoke('audio_pause').then(() => {
+            playing = false;
+            updatePlayBtn();
+            paintSongActive();
+          }).catch((err) => toast('暂停失败：' + err));
+        } else {
+          play();
+        }
+        return;
       }
-      return;
-    }
-    // skipList：先出声，不在起播前整表重渲
-    loadFile(item.dataset.path, true, { skipList: true }).catch(() => {});
+      loadFile(path, true, { skipList: true }).catch(() => {});
+    },
   });
 
   $('audio-play').addEventListener('click', () => toggleAudio());
   $('audio-fade-pause')?.addEventListener('click', () => fadeOutPauseAudio(2.5));
   $('audio-duck')?.addEventListener('click', () => toggleAudioDuck());
   $('bg-audio-duck')?.addEventListener('click', () => toggleAudioDuck());
+  $('audio-float-duck')?.addEventListener('click', () => toggleAudioDuck());
   $('audio-bg-only')?.addEventListener('click', () => {
-    audioBgOnly = !audioBgOnly;
-    lsSet(LS_AUDIO_BG_ONLY, audioBgOnly);
-    paintAudioBgOnlyBtn();
-    document.dispatchEvent(new CustomEvent('sp:audio-bg-only-changed', { detail: { enabled: audioBgOnly } }));
-    toast(audioBgOnly
-      ? '已开启音频库「音画分离」：只放背景音乐不盖大屏，切到其他模块可在右侧实时查看与控制'
-      : '已关闭音频库「音画分离」');
+    setAudioBgOnly(!audioBgOnly);
     $('audio-bg-only')?.blur();
   });
   paintAudioBgOnlyBtn();
@@ -2613,6 +2511,7 @@ function initSystemVolume() {
     if (!dragging) slider.value = String(st.volume);
     const pct = Math.round(st.volume * 100);
     if (label) label.textContent = st.muted ? '静音' : `${pct}%`;
+    paintSysMutePill(st);
   };
   const unavailable = () => {
     wrap.classList.add('is-unavailable');
@@ -2657,20 +2556,71 @@ function initSystemVolume() {
   });
 
   refresh();
+  let muteTick = 0;
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
-    // 只在音频页可见时轮询：每次 refresh 都是一次 COM 建拆（CoCreateInstance + Activate），
-    // 2.5 次/秒任何页都跑是纯浪费。硬件音量键的改动由回到音频页的下一拍补齐
-    if (currentModule() !== 'audio') return;
-    refresh();
+    // 音频页：高频跟滑条；其它页：约 1.2s 一拍只为顶栏「系统静音」告警
+    if (currentModule() === 'audio') {
+      refresh();
+      return;
+    }
+    muteTick += 1;
+    if (muteTick % 3 === 0) refreshMuteWatch();
   }, 400);
   // 切回音乐页时立刻刷新，不等下一拍（顺带覆盖 visibilitychange 的场景）
   document.addEventListener('visibilitychange', () => {
     if (currentModule() === 'audio') refresh();
+    else refreshMuteWatch();
   });
   document.addEventListener('sp:module-change', (e) => {
     if (e.detail === 'audio') refresh();
   });
+  // 启动后立刻拉一拍，不必先进音频页才看得到系统静音告警
+  refreshMuteWatch();
+}
+
+/** 顶栏系统静音告警：Fn 静音后 UI 仍在播、现场无声时一眼可见 */
+let lastSysMute = false;
+async function refreshMuteWatch() {
+  try {
+    const st = await invoke('system_volume_get');
+    paintSysMutePill(st);
+  } catch { /* 非 Windows / 偶发失败忽略 */ }
+}
+
+function paintSysMutePill(st) {
+  const silent = !!st?.muted || (typeof st?.volume === 'number' && st.volume <= 0.01);
+  let pill = $('btn-sys-mute-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (!host) return;
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'btn-sys-mute-pill';
+    pill.className = 'btn btn-ghost-top sys-mute-pill hidden';
+    pill.addEventListener('click', async () => {
+      try {
+        const cur = await invoke('system_volume_get');
+        const target = Math.max(0.35, Number(cur?.volume) || 0.35);
+        const next = await invoke('system_volume_set', { v: target });
+        paintSysMutePill(next);
+        toast(`已恢复系统音量 ${Math.round((next?.volume || target) * 100)}%`, 2200);
+      } catch (err) {
+        toast('无法恢复系统音量：' + (err?.message || err));
+      }
+    });
+    if (before) host.insertBefore(pill, before);
+    else host.appendChild(pill);
+  }
+  pill.classList.toggle('hidden', !silent);
+  pill.classList.toggle('is-on', silent);
+  pill.textContent = st?.muted ? '⚠ 系统静音' : '⚠ 系统音量≈0';
+  pill.title = 'Windows 系统静音或音量过低 · 点击恢复到安全音量（并取消静音）';
+  if (silent && !lastSysMute) {
+    toast('系统静音中 · 现场可能无声 · 点顶栏「系统静音」恢复', 4000);
+  }
+  lastSysMute = silent;
 }
 
 /** 节目单/外部调用；opts.stay=true 时不切换 Tab，并优先出声 */
@@ -2834,15 +2784,76 @@ export function getLoopModeLabel() {
 /** 现场一键平滑淡出并暂停（归零后恢复原目标音量，下次起播不静音） */
 let ducked = false;
 let duckSavedVol = null;
+let duckSince = 0;
+let duckTick = 0;
+let duckLongToastAt = 0;
+
+function fmtDuckClock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+}
+
+function duckElapsedSec() {
+  if (!ducked || !duckSince) return 0;
+  return Math.max(0, Math.floor((Date.now() - duckSince) / 1000));
+}
+
+function ensureDuckTick() {
+  if (duckTick) return;
+  duckTick = setInterval(() => {
+    if (!ducked) {
+      clearInterval(duckTick);
+      duckTick = 0;
+      return;
+    }
+    paintDuckBtns();
+    const sec = duckElapsedSec();
+    if (sec >= 180 && Date.now() - duckLongToastAt > 90000) {
+      duckLongToastAt = Date.now();
+      toast(`🎙 仍在压低（已 ${fmtDuckClock(sec)}）· 点顶栏或 Alt+D 恢复`, 3500);
+    }
+  }, 1000);
+}
 
 function paintDuckBtns() {
-  for (const id of ['audio-duck', 'bg-audio-duck']) {
+  for (const id of ['audio-duck', 'bg-audio-duck', 'audio-float-duck']) {
     const b = $(id);
     if (!b) continue;
     b.classList.toggle('active', ducked);
-    b.textContent = ducked ? '🔊 恢复音量' : '🎙 压低';
+    b.classList.toggle('is-on', ducked);
+    b.textContent = ducked ? '🔊 恢复' : '🎙 压低';
     b.title = ducked ? '恢复压低前的音量（Alt+D）' : '司仪/牧师讲话时平滑压低背景音乐到 22%（Alt+D）';
   }
+  let pill = $('btn-duck-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (host) {
+      pill = document.createElement('button');
+      pill.type = 'button';
+      pill.id = 'btn-duck-pill';
+      pill.className = 'btn btn-ghost-top duck-pill hidden';
+      pill.addEventListener('click', () => { toggleAudioDuck(); });
+      if (before) host.insertBefore(pill, before);
+      else host.appendChild(pill);
+    }
+  }
+  if (pill) {
+    const sec = duckElapsedSec();
+    pill.classList.toggle('hidden', !ducked);
+    pill.classList.toggle('is-on', ducked);
+    pill.textContent = ducked
+      ? (sec >= 10 ? `🎙 已压低 · ${fmtDuckClock(sec)}` : '🎙 已压低')
+      : '🎙 压低';
+    pill.title = ducked
+      ? `背景音乐已压低 ${fmtDuckClock(sec)} · 点击或 Alt+D 恢复`
+      : 'Alt+D 压低背景音乐';
+  }
+}
+
+export function isAudioDucked() {
+  return !!ducked;
 }
 
 /** 一键说话压低（Duck）：0.7s 平滑压低至 22%，再按一次 0.8s 平滑恢复原音量 */
@@ -2851,7 +2862,10 @@ export async function toggleAudioDuck() {
     const base = volume();
     duckSavedVol = base;
     ducked = true;
+    duckSince = Date.now();
+    duckLongToastAt = 0;
     paintDuckBtns();
+    ensureDuckTick();
     const target = Math.max(0.08, Math.min(base, +(base * 0.22).toFixed(2)));
     toast('🎙 已压低背景音乐（再按 Alt+D 平滑恢复）', 2200);
     await fadeTo(target, 0.7);
@@ -2859,6 +2873,7 @@ export async function toggleAudioDuck() {
     const restore = duckSavedVol != null ? duckSavedVol : volume();
     ducked = false;
     duckSavedVol = null;
+    duckSince = 0;
     paintDuckBtns();
     toast('🔊 正在平滑恢复音量…', 1800);
     await fadeTo(restore, 0.8);
@@ -2866,14 +2881,36 @@ export async function toggleAudioDuck() {
   return ducked;
 }
 
+let fadingOut = false;
+
+function paintFadeBtns() {
+  for (const id of ['audio-fade-pause', 'bg-audio-fade', 'audio-float-fade']) {
+    const b = $(id);
+    if (!b) continue;
+    b.classList.toggle('is-on', fadingOut);
+    b.classList.toggle('active', fadingOut);
+    b.textContent = fadingOut ? '淡出中…' : (id === 'audio-fade-pause' ? (b.dataset.label || '淡出停') : '淡出停');
+    b.title = fadingOut
+      ? '正在平滑淡出并暂停…'
+      : '2.5 秒柔和淡出并暂停（Shift+Space）';
+    b.disabled = !!fadingOut;
+  }
+}
+
+export function isAudioFadingOut() {
+  return !!fadingOut;
+}
+
 export async function fadeOutPauseAudio(durationSec = 2.5) {
-  if (!currentPath || !playing) return false;
+  if (!currentPath || !playing || fadingOut) return false;
   const savedVol = volume();
   const genBefore = getFadeGen() + 1;
+  fadingOut = true;
+  paintFadeBtns();
   toast(`正在淡出暂停（${durationSec}s）…`, 1800);
-  await fadeTo(0, durationSec);
-  if (getFadeGen() !== genBefore || !playing) return false;
   try {
+    await fadeTo(0, durationSec);
+    if (getFadeGen() !== genBefore || !playing) return false;
     await invoke('audio_pause');
     playing = false;
     setEngineVol(savedVol);
@@ -2884,5 +2921,47 @@ export async function fadeOutPauseAudio(durationSec = 2.5) {
     setEngineVol(savedVol);
     toast('淡出暂停失败：' + err);
     return false;
+  } finally {
+    fadingOut = false;
+    paintFadeBtns();
+  }
+}
+
+/** 声卡掉线 / 回落默认设备：顶栏可点 pill，对齐系统静音告警 */
+function paintDeviceFallbackPill(deviceName) {
+  let pill = $('btn-device-fallback-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (!host) return;
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'btn-device-fallback-pill';
+    pill.className = 'btn btn-ghost-top device-fallback-pill is-on';
+    pill.addEventListener('click', () => {
+      $('btn-settings')?.click();
+      setTimeout(() => {
+        document.querySelector('[data-pop-tab="audio"]')?.click();
+        $('btn-refresh-devices')?.click();
+        $('sel-audio-device')?.focus();
+      }, 40);
+      toast('请重选声卡或点「刷新设备」', 2800);
+    });
+    if (before) host.insertBefore(pill, before);
+    else host.appendChild(pill);
+  }
+  pill.classList.remove('hidden');
+  pill.classList.add('is-on');
+  pill.textContent = '⚠ 声卡已回落';
+  pill.title = deviceName
+    ? `找不到声卡「${deviceName}」，已改用系统默认 · 点击打开设置重选`
+    : '声卡已回落到系统默认 · 点击打开设置重选';
+  // 用户重选设备后清掉
+  const sel = $('sel-audio-device');
+  if (sel && !sel._fallbackClearBound) {
+    sel._fallbackClearBound = true;
+    sel.addEventListener('change', () => {
+      $('btn-device-fallback-pill')?.classList.add('hidden');
+    });
   }
 }

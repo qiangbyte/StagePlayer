@@ -68,5 +68,13 @@ export function createAiFeedback({ fmtTs, setProgress }) {
     setProgress(pct ?? (state === 'done' ? 100 : 0), `${text} · 用时 ${used}`, state, false);
   }
 
-  return { fbBegin, fbSet, fbDelta, fbChars, fbEnd };
+  function fbIsActive() {
+    return fb.active;
+  }
+
+  function fbPeek() {
+    return { stage: fb.stage, pct: fb.pct };
+  }
+
+  return { fbBegin, fbSet, fbDelta, fbChars, fbEnd, fbIsActive, fbPeek };
 }

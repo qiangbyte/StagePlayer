@@ -5,7 +5,8 @@ import { initAudio, toggleAudio, toggleAudioDuck, fadeOutPauseAudio, getAudioSna
 import { initVideo, restartVideo, toggleVideo, nudgeVideoVolume } from './video.js';
 import { initPpt, pptNavigate } from './ppt.js';
 import { initPdf, pdfNavigate } from './pdf.js';
-import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio } from './program.js';
+import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio, setProgramSelectMode } from './program.js';
+import { cancelPendingNextAll, getPendingNextAll } from './program-audio-dock.js';
 import { initBibleQuick, openBibleQuick, closeBibleQuick, isBibleQuickOpen, bibleQuickNavigate } from './bible-quick.js';
 import { initSpl } from './spl.js';
 import { initKaraoke } from './karaoke.js';
@@ -17,6 +18,7 @@ import { initStageNotes } from './stage-notes.js';
 import {
   setPreviewEl, getCurrentOutput, pushFitMode, pushTransitionMode, toggleBlack, isOutputBlack,
   setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, resyncOutput,
+  noteOutputWindowOpen, getOutputFrozenElapsedSec, getOutputBlackElapsedSec, formatOutputGateElapsed,
 } from './output-main.js';
 import { invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
 import { undoLast } from './undo.js';
@@ -26,7 +28,7 @@ import { getMediaLibraryStats, cleanupMediaLibrary } from './media-vault.js';
 import { initCaptions } from './captions.js';
 import { initRemote } from './remote-main.js';
 import { initLanSync } from './lan-sync.js';
-import { initNotice } from './notice.js';
+import { initNotice, openNoticeModal, isNoticeActive, clearNotice } from './notice.js';
 import { initPreShowCheck } from './preshow-check.js';
 import { initFeatures } from './features.js';
 import { uiConfirm } from './ui-dialog.js';
@@ -72,8 +74,8 @@ const MODULE_NAMES = {
   lyrics: '歌词投屏',
   audio: '音频库',
   video: '视频库',
-  ppt: 'PPT 演示',
-  pdf: 'PDF 文档',
+  ppt: '演示文稿',
+  pdf: '演示文稿',
   spl: '声压测量',
   talk: '讲话记录',
   transcribe: '录音转写',
@@ -251,7 +253,16 @@ function initTabs() {
     const ev = MODULES[module].importEv;
     if (ev) document.dispatchEvent(new CustomEvent(ev));
   });
-  $('btn-clear').addEventListener('click', () => {
+  $('btn-clear').addEventListener('click', async () => {
+    if (liveLocked) {
+      toast('已开启现场防误触锁（Ctrl+L 或点顶部「已锁定」解锁）');
+      return;
+    }
+    const name = MODULE_NAMES[module] || '当前列表';
+    if (!(await uiConfirm(
+      `清空「${name}」列表？\n（不会删除电脑上的原文件；可用 Ctrl+Z 撤销）`,
+      { title: '清空列表确认', okText: '清空', danger: true },
+    ))) return;
     document.dispatchEvent(new CustomEvent('sp:clear-list'));
   });
 }
@@ -283,9 +294,12 @@ function initSettings() {
     const initialLow = isLowSpecMode();
     chkLowSpec.checked = initialLow;
     document.documentElement.toggleAttribute('data-low-spec', initialLow);
+    paintLowSpecPill(initialLow);
     chkLowSpec.addEventListener('change', () => {
       const on = !!chkLowSpec.checked;
       pushLowSpecMode(on);
+      document.documentElement.toggleAttribute('data-low-spec', on);
+      paintLowSpecPill(on);
       document.dispatchEvent(new CustomEvent('sp:low-spec-change', { detail: on }));
       toast(on ? '已开启低配流畅模式（静态背景 · 禁预览双路解码 · 直切）' : '已关闭低配流畅模式');
     });
@@ -463,6 +477,15 @@ function initSettings() {
     try { await invoke('set_output_always_on_top', { onTop: chkTop.checked }); } catch { /* ignore */ }
   });
 
+  const chkRasterTips = $('chk-ppt-raster-tips');
+  if (chkRasterTips) {
+    chkRasterTips.checked = !!lsGet('sp.ppt.rasterTips', false);
+    chkRasterTips.addEventListener('change', () => {
+      lsSet('sp.ppt.rasterTips', !!chkRasterTips.checked);
+      toast(chkRasterTips.checked ? '已开启文稿加载过程提示' : '已关闭文稿加载过程提示（失败仍会提示）', 2200);
+    });
+  }
+
   initVenue();
 
   // 设置面板底部展示当前版本号
@@ -476,6 +499,22 @@ function initSettings() {
 
 let outputReadyAt = 0;
 let outputOpen = false;
+/** 上次主动/被动关屏时间：二次打开时给 Windows 收回独占全屏留一点时间 */
+let lastOutputClosedAt = 0;
+/** 当前输出是否落在主屏（常驻提醒，避免盖住主控） */
+let lastCastIsPrimary = false;
+let primaryCastToastAt = 0;
+
+function setOutputOpenState(open) {
+  const next = !!open;
+  if (outputOpen && !next) {
+    lastOutputClosedAt = Date.now();
+    lastCastIsPrimary = false;
+  }
+  outputOpen = next;
+  noteOutputWindowOpen(outputOpen);
+  document.dispatchEvent(new CustomEvent('sp:output-open-change', { detail: { open: outputOpen } }));
+}
 
 /** 刷新右侧预览标题栏的 ON AIR 实时状态徽标 + 顶栏输出按钮状态 + 监看屏 Tally 灯边 */
 function updateOnAirBadge() {
@@ -511,19 +550,79 @@ function updateOnAirBadge() {
   if (!badge || !txt) return;
   badge.classList.remove('is-off', 'is-live', 'is-black', 'is-frozen');
   badge.classList.add(state);
+  if (state !== 'is-off') document.body.classList.remove('output-dropped');
   if (state === 'is-off') {
-    txt.textContent = '未投屏';
-    badge.title = '大屏输出窗口尚未打开（按 F 或点「全屏输出」）';
-  } else if (state === 'is-frozen') {
-    txt.textContent = '已冻结';
-    badge.title = '大屏画面已冻结，主控翻页不会影响观众看到的内容';
+    const dropped = document.body.classList.contains('output-dropped');
+    txt.textContent = dropped ? '屏已断' : '未投屏';
+    badge.title = dropped
+      ? '输出意外关闭 · 按 F 或点「全屏输出」恢复'
+      : '大屏输出窗口尚未打开（按 F 或点「全屏输出」）';
   } else if (state === 'is-black') {
-    txt.textContent = '黑屏中';
-    badge.title = '大屏当前为黑屏（再按 B 或点「黑屏」恢复）';
+    const stillFrozen = isOutputFrozen();
+    const blackSec = getOutputBlackElapsedSec();
+    const clock = blackSec > 0 ? ` ${formatOutputGateElapsed(blackSec)}` : '';
+    txt.textContent = stillFrozen ? `黑屏 · 仍冻结${clock}` : `黑屏中${clock}`;
+    badge.title = stillFrozen
+      ? '大屏黑屏中且仍冻结：指挥条点「黑屏·冻」可一键恢复，或先 B 再解冻'
+      : '大屏当前为黑屏（再按 B 或点指挥条「黑屏」恢复）';
+  } else if (state === 'is-frozen') {
+    const frozenSec = getOutputFrozenElapsedSec();
+    const clock = frozenSec > 0 ? ` ${formatOutputGateElapsed(frozenSec)}` : '';
+    txt.textContent = `已冻结${clock}`;
+    badge.title = '大屏已冻结 · 点指挥条「冻结」一键解冻，或 Shift+F';
   } else {
-    txt.textContent = '投屏中';
-    badge.title = '大屏正在实时输出（ON AIR）';
+    txt.textContent = lastCastIsPrimary ? '主屏全屏中' : '投屏中';
+    badge.title = lastCastIsPrimary
+      ? '输出落在主屏 · 可能盖住主控窗口 · 有扩展屏请改到「设置 → 投屏」'
+      : '大屏正在实时输出（ON AIR）';
   }
+  // 预览栏折叠时，把 tally 同步到节目单指挥条
+  const nowTally = $('pg-now-tally');
+  if (nowTally) {
+    nowTally.classList.remove('is-off', 'is-live', 'is-black', 'is-frozen');
+    nowTally.classList.add(state);
+    if (state === 'is-off' && document.body.classList.contains('output-dropped')) {
+      nowTally.textContent = '屏已断 · 点恢复';
+      nowTally.classList.add('is-dropped');
+      nowTally.title = '输出意外关闭 · 点击恢复全屏输出（或按 F）';
+    } else {
+      nowTally.classList.remove('is-dropped');
+      const both = state === 'is-black' && isOutputFrozen();
+      const blackSec = getOutputBlackElapsedSec();
+      const frozenSec = getOutputFrozenElapsedSec();
+      const blackClock = blackSec > 0 ? ` ${formatOutputGateElapsed(blackSec)}` : '';
+      const frozenClock = frozenSec > 0 ? ` ${formatOutputGateElapsed(frozenSec)}` : '';
+      nowTally.textContent = state === 'is-live'
+        ? (lastCastIsPrimary ? '主屏全屏' : 'ON AIR')
+        : state === 'is-frozen' ? `冻结${frozenClock} · 点恢复`
+          : state === 'is-black' ? (both ? `黑屏·冻${blackClock} · 点恢复` : `黑屏${blackClock} · 点恢复`)
+            : '未投屏';
+      nowTally.classList.toggle('is-primary-cast', state === 'is-live' && lastCastIsPrimary);
+      nowTally.title = state === 'is-off'
+        ? '未投屏 · 点击全屏输出（或按 F）'
+        : (state === 'is-black' || state === 'is-frozen')
+          ? '点击一键恢复观众画面（取消黑屏并解冻）'
+          : badge.title;
+    }
+  }
+  // 冻/黑屏过久限频提醒
+  maybeToastGateLong(state);
+}
+
+let gateLongToastAt = 0;
+function maybeToastGateLong(state) {
+  if (state !== 'is-black' && state !== 'is-frozen') return;
+  const sec = state === 'is-black' ? getOutputBlackElapsedSec() : getOutputFrozenElapsedSec();
+  if (sec < 90) return;
+  const now = Date.now();
+  if (now - gateLongToastAt < 60000) return;
+  gateLongToastAt = now;
+  toast(
+    state === 'is-black'
+      ? `黑屏已持续 ${formatOutputGateElapsed(sec)} · 点指挥条一键恢复`
+      : `冻结已持续 ${formatOutputGateElapsed(sec)} · 点指挥条一键解冻`,
+    3500,
+  );
 }
 
 /**
@@ -535,6 +634,24 @@ async function openOutput(fullscreen, forceIndex = null) {
   try {
     const startedAt = performance.now();
     const monitors = await invoke('list_monitors');
+    const extCount = (monitors || []).filter((m) => !m.is_primary).length;
+    // 首次全屏或无扩展屏：轻向导说明选屏路径（与顶栏 F / 设置里「投屏到所选显示器」同一套）
+    if (fullscreen && forceIndex === null && !lsGet('sp.output.wizardDone', false)) {
+      const tip = extCount
+        ? `已检测到 ${extCount} 块扩展屏。将按设置里的「输出显示器」投屏并全屏（快捷键 F）。\n可在「设置 → 投屏与场地」改屏或存场地方案。`
+        : '未检测到扩展屏。可先接好 HDMI/矩阵并设为「扩展」，或仍在主屏全屏预览。\n显示器选择在「设置 → 投屏与场地」。';
+      const ok = await uiConfirm(tip, {
+        title: '投屏提示',
+        okText: extCount ? '开始全屏' : '仍要全屏',
+        cancelText: '先去设置',
+      });
+      lsSet('sp.output.wizardDone', true);
+      if (!ok) {
+        document.getElementById('btn-settings')?.click();
+        document.querySelector('[data-pop-tab="display"]')?.click();
+        return;
+      }
+    }
     const target = resolveTargetMonitor(monitors, forceIndex);
     const mon = monitors.find((m) => m.index === target);
     // 扩展屏丢失保护：仅剩主屏且非首次/曾连接过扩展屏时，全屏前轻确认避免覆盖主控
@@ -551,18 +668,33 @@ async function openOutput(fullscreen, forceIndex = null) {
     if (target !== null) lsSet('sp.output.monitor', target);
     if (mon) lsSet('sp.output.monitorSig', monitorSigOf(mon));
 
-    // 创建时就落到目标屏，避免先出现在主屏再跳
+    // 创建时就落到目标屏，避免先出现在主屏再跳。
+    // 刚关过屏再开：Windows 收回独占全屏需要一点时间，过早钉屏会只剩黑桌面+任务栏。
+    const recentlyClosed = Date.now() - lastOutputClosedAt < 8000;
     await invoke('open_output_window', { monitorIndex: target });
-    await new Promise((r) => setTimeout(r, 180));
+    await new Promise((r) => setTimeout(r, recentlyClosed ? 320 : 180));
 
     if (target !== null) {
       const info = await invoke('place_output_on_monitor', {
         index: target,
         fullscreen: !!fullscreen,
       });
+      if (recentlyClosed && fullscreen) {
+        await new Promise((r) => setTimeout(r, 180));
+        await invoke('place_output_on_monitor', {
+          index: target,
+          fullscreen: true,
+        }).catch(() => {});
+      }
+      lastCastIsPrimary = !!info?.is_primary;
       const tag = info?.is_primary ? '主屏' : '扩展屏';
       toast(`已投到${tag}${info?.name ? ' ' + info.name : ''}（${info?.width || ''}×${info?.height || ''}）`);
+      if (lastCastIsPrimary && Date.now() - primaryCastToastAt > 60000) {
+        primaryCastToastAt = Date.now();
+        setTimeout(() => toast('当前落在主屏全屏 · 注意别盖住主控操作区', 3500), 800);
+      }
     } else if (fullscreen) {
+      lastCastIsPrimary = true;
       await invoke('set_output_fullscreen', { fullscreen: true });
     }
 
@@ -572,7 +704,7 @@ async function openOutput(fullscreen, forceIndex = null) {
       try { await invoke('set_output_always_on_top', { onTop: true }); } catch { /* ignore */ }
     }
 
-    outputOpen = true;
+    setOutputOpenState(true);
     updateOnAirBadge();
 
     // 优先由输出窗口 output:ready 事件握手同步；若新建冷启动尚未触发 ready，仅做一次 450ms 兜底
@@ -589,14 +721,32 @@ async function openOutput(fullscreen, forceIndex = null) {
   }
 }
 
+/** 主动关屏时置位，避免 output:closed 再弹「被动关闭」提示 */
+let closingOutputIntentional = false;
+
 /** 从主控关闭扩展屏输出（演出场景不必跑到大屏点关闭） */
-async function closeOutputFromMain() {
+async function closeOutputFromMain({ skipConfirm = false } = {}) {
+  if (!outputOpen) return;
+  if (liveLocked) {
+    toast('已开启现场锁：已拦截关大屏（Ctrl+L 解锁后再关）');
+    return;
+  }
+  if (!skipConfirm) {
+    const ok = await uiConfirm('确定关闭输出窗口？大屏将停止显示。', {
+      title: '关闭大屏输出',
+      okText: '关闭输出',
+      danger: true,
+    });
+    if (!ok) return;
+  }
   try {
+    closingOutputIntentional = true;
     await invoke('close_output_window');
-    outputOpen = false;
+    setOutputOpenState(false);
     updateOnAirBadge();
     toast('已关闭输出窗口');
   } catch (err) {
+    closingOutputIntentional = false;
     toast('关闭失败：' + err);
   }
 }
@@ -638,10 +788,22 @@ function setLiveLock(next, silent = false) {
     const txt = btn.querySelector('.lock-txt');
     if (txt) txt.textContent = liveLocked ? '已锁定' : '现场锁';
     else btn.textContent = liveLocked ? '已锁定' : '现场锁';
+    btn.title = liveLocked
+      ? '已上锁 · 仍可走台 / 黑屏(B) / 冻结(Shift+F)；禁清空、删除、导入、切整场、调序；开/关大屏请用顶栏或先 Ctrl+L'
+      : '现场防误触锁（Ctrl+L）：锁定后禁用清空、删除、导入、切整场、调序与误关大屏单键；黑屏/冻结/走台仍可用';
+  }
+  const clearBtn = $('btn-clear');
+  if (clearBtn) {
+    clearBtn.disabled = liveLocked;
+    clearBtn.classList.toggle('is-disabled', liveLocked);
+  }
+  // 上锁时退出多选，避免误删
+  if (liveLocked) {
+    try { setProgramSelectMode(false); } catch { /* ignore */ }
   }
   if (!silent) {
     toast(liveLocked
-      ? '已开启现场防误触锁：禁用清空/删除/导入与误关大屏单键（Ctrl+L 解锁）'
+      ? '已上锁 · 仍可走台 / 黑屏(B) / 冻结；已禁清空、删除、导入、切整场、调序（开大屏用顶栏或 Ctrl+L）'
       : '已关闭现场防误触锁');
   }
 }
@@ -652,7 +814,7 @@ function initLiveLock() {
   document.addEventListener('click', (e) => {
     if (!liveLocked) return;
     const hit = e.target?.closest?.(
-      '#btn-clear, #btn-import, [data-act="del"], [data-op="del"], #pg-delete, #pg-del-sel, #pg-clear-items, #pg-import, #pg-add-mixed, #bg-audio-add, #lshow-del, #lyrics-batch-del, #lyrics-import, #lyrics-import-ppt, #lyrics-import-live-ppt, #talk-del, #tr-del, #ai-key-clear, #audio-dir-del, #video-dir-del, #ppt-dir-del, #pdf-dir-del, #btn-venue-del, #btn-media-clean, .sp-ctx-item.is-danger',
+      '#btn-clear, #btn-import, [data-act="del"], [data-op="del"], [data-op="up"], [data-op="down"], #pg-rename, #pg-delete, #pg-del-sel, #pg-clear-items, #pg-import, #pg-add-mixed, #bg-audio-add, #lshow-del, #lyrics-batch-del, #lyrics-import, #lyrics-import-chooser, #lyrics-import-ppt, #lyrics-import-live-ppt, #talk-del, #tr-del, #ai-key-clear, #audio-dir-del, #video-dir-del, #ppt-dir-del, #pdf-dir-del, #btn-venue-del, #btn-media-clean, .sp-ctx-item.is-danger',
     );
     if (!hit) return;
     e.preventDefault();
@@ -661,28 +823,135 @@ function initLiveLock() {
   }, true);
 }
 
+/** 弹窗 / 内联面板打开时，屏蔽 Enter / G / 空格等走台键，避免翻页笔误切条 */
+function isLiveUiBlocking() {
+  const modalIds = [
+    'countdown-modal', 'notice-modal', 'shortcuts-modal', 'settings-pop', 'bible-quick-modal',
+  ];
+  for (const id of modalIds) {
+    const el = $(id);
+    if (el && !el.classList.contains('hidden') && el.style.display !== 'none') return true;
+  }
+  // 动态确认框等：只认「未 hidden」的 mask。页面里常驻的 notice/countdown 等
+  // 也带 .sp-modal-mask，若用 querySelector('.sp-modal-mask') 会永远命中，空格/翻页全废。
+  if (document.querySelector('.sp-modal-mask:not(.hidden)')) return true;
+  const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
+  for (const id of inlineIds) {
+    const el = $(id);
+    if (el && !el.classList.contains('hidden')) return true;
+  }
+  // 定时开播 15s 预警条：挡住走台热键，避免冲掉即将自动开播的条
+  const cueWarn = $('cue-warn-bar');
+  if (cueWarn && !cueWarn.classList.contains('hidden')) return true;
+  return false;
+}
+
+function paintLowSpecPill(on) {
+  let pill = $('btn-low-spec-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (!host) return;
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'btn-low-spec-pill';
+    pill.className = 'btn btn-ghost-top low-spec-pill hidden';
+    pill.addEventListener('click', () => {
+      const chk = $('chk-low-spec');
+      if (chk) {
+        chk.checked = false;
+        chk.dispatchEvent(new Event('change'));
+      }
+    });
+    if (before) host.insertBefore(pill, before);
+    else host.appendChild(pill);
+  }
+  pill.classList.toggle('hidden', !on);
+  pill.classList.toggle('is-on', !!on);
+  pill.textContent = '低配模式';
+  pill.title = '低配流畅模式开启中 · 点击关闭（恢复动画与预览双路）';
+}
+
+function syncFreezeBtn(frozen) {
+  const btnFreeze = $('btn-freeze');
+  if (!btnFreeze) return;
+  const on = !!frozen;
+  btnFreeze.classList.toggle('active', on);
+  btnFreeze.classList.toggle('primary', on);
+  btnFreeze.textContent = on ? '解冻' : '冻结';
+}
+
 function initOutputControls() {
   initLiveLock();
   const btnClose = ensureCloseOutputButton();
   $('btn-open-output')?.addEventListener('click', () => openOutput(false));
-  $('btn-fs-output')?.addEventListener('click', () => openOutput(true));
+  $('btn-fs-output')?.addEventListener('click', () => {
+    // 现场锁下仍允许「开」大屏（补投屏）；关屏走关闭按钮确认
+    openOutput(true);
+  });
   document.addEventListener('sp:open-output', (e) => {
     openOutput(e.detail?.fullscreen !== false);
   });
-  btnClose.addEventListener('click', () => closeOutputFromMain());
+  document.addEventListener('sp:venue-applied', async (e) => {
+    const name = e.detail?.name || '场地方案';
+    if (outputOpen) return;
+    const ok = await uiConfirm(`场地方案「${name}」已套用。是否立刻全屏输出到该屏？`, {
+      title: '投屏确认',
+      okText: '全屏输出 (F)',
+      cancelText: '稍后',
+    });
+    if (ok) openOutput(true);
+  });
+  btnClose.addEventListener('click', () => { closeOutputFromMain(); });
   $('btn-black').addEventListener('click', () => {
-    toggleBlack();
+    const next = toggleBlack();
     updateOnAirBadge();
+    if (next) {
+      toast(
+        isOutputFrozen()
+          ? '黑屏中 · 再按 B 恢复；当前仍冻结，取消黑屏后还需解冻'
+          : '黑屏中 · 再按 B 恢复画面',
+        2200,
+      );
+    }
   });
   document.addEventListener('sp:output-black-change', () => updateOnAirBadge());
+  document.addEventListener('sp:output-freeze-change', (e) => {
+    syncFreezeBtn(e.detail?.frozen);
+    updateOnAirBadge();
+  });
+  document.addEventListener('sp:onair-refresh', () => updateOnAirBadge());
+  // 冻/黑屏时每秒刷新「已持续」计时
+  setInterval(() => {
+    if (isOutputBlack() || isOutputFrozen()) updateOnAirBadge();
+  }, 1000);
+  syncFreezeBtn(isOutputFrozen());
   const btnFreeze = $('btn-freeze');
+  // 指挥条 tally：黑屏 / 冻结一键恢复观众画面
+  document.addEventListener('sp:restore-output-view', () => {
+    const wasBlack = isOutputBlack();
+    const wasFrozen = isOutputFrozen();
+    if (!wasBlack && !wasFrozen) return;
+    if (wasBlack) toggleBlack();
+    if (isOutputFrozen()) setOutputFrozen(false);
+    syncFreezeBtn(false);
+    updateOnAirBadge();
+    toast(
+      wasBlack && wasFrozen ? '已取消黑屏并解冻 · 观众画面已恢复'
+        : wasBlack ? '已取消黑屏 · 观众画面已恢复'
+          : '已解冻 · 观众画面已恢复',
+      2200,
+    );
+  });
   btnFreeze.addEventListener('click', () => {
     const next = !isOutputFrozen();
     setOutputFrozen(next);
-    btnFreeze.classList.toggle('active', next);
-    btnFreeze.textContent = next ? '解冻' : '冻结';
-    btnFreeze.classList.toggle('primary', next);
-    updateOnAirBadge();
+    // 样式由 sp:output-freeze-change 统一刷新，避免与遥控不同步
+    if (next && !outputOpen) {
+      toast('已标记冻结 · 当前未投屏，观众暂无画面可冻；开大屏后生效', 2800);
+    } else {
+      toast(next ? '已冻结大屏 · 主控可继续换页，观众仍看旧画面' : '已解冻 · 观众画面跟随主控', 2200);
+    }
   });
 
   // 关闭主窗口前先落盘；存盘失败时让用户重试或明确选择仍然退出。
@@ -716,29 +985,62 @@ function initOutputControls() {
   // 输出窗口加载完成后自动同步画面并更新 ON AIR 徽标
   listen('output:ready', () => {
     outputReadyAt = performance.now();
-    outputOpen = true;
+    setOutputOpenState(true);
     updateOnAirBadge();
     resyncOutput();
   }).catch(() => {});
 
   // 无论从主控按钮、扩展屏右上角还是 Alt+F4 关闭输出窗口，ON AIR 与 Tally 灯边均立刻归位
   listen('output:closed', () => {
-    outputOpen = false;
+    const wasOpen = outputOpen;
+    const intentional = closingOutputIntentional;
+    closingOutputIntentional = false;
+    setOutputOpenState(false);
     updateOnAirBadge();
+    if (wasOpen && !intentional) {
+      document.body.classList.add('output-dropped');
+      const tally = $('pg-now-tally');
+      if (tally) {
+        tally.classList.add('is-dropped');
+        tally.textContent = '屏已断 · 点恢复';
+        tally.title = '输出意外关闭 · 点击恢复全屏输出（或按 F）';
+      }
+      toast('输出窗口已关闭 · 若非手动操作请检查 HDMI/矩阵 · 点指挥条「屏已断」或按 F 恢复', 5000);
+    }
   }).catch(() => {});
 
   listen('output:set', () => {
     updateOnAirBadge();
   }).catch(() => {});
 
+  // 首次观众上线走台：轻提示开现场锁（只提示一次）
+  document.addEventListener('sp:program-activated', () => {
+    if (!outputOpen || liveLocked || lsGet('sp.liveLock.tipSeen', false)) return;
+    lsSet('sp.liveLock.tipSeen', true);
+    toast('观众已上线 · 建议 Ctrl+L 开现场锁，防误删/误导入', 3200);
+  });
+
   updateOnAirBadge();
 }
 
 /** 快捷键速查弹窗 + 节目单工具栏下拉菜单交互 */
 function initUiPopovers() {
-  // 1) 快捷键速查弹窗
+  // 1) 快捷键速查弹窗（按当前模块灰显不适用项）
   const kbModal = $('shortcuts-modal');
-  const openKb = () => kbModal?.classList.remove('hidden');
+  const paintKbForModule = () => {
+    const m = module || 'program';
+    const hint = $('shortcuts-mod-hint');
+    if (hint) hint.textContent = `当前模块：${MODULE_NAMES[m] || m}（灰色项在本页不适用）`;
+    kbModal?.querySelectorAll('.sp-kb-row[data-kb-mod]').forEach((row) => {
+      const spec = row.getAttribute('data-kb-mod') || '*';
+      const ok = spec === '*' || spec.split(',').includes(m);
+      row.classList.toggle('is-dim', !ok);
+    });
+  };
+  const openKb = () => {
+    paintKbForModule();
+    kbModal?.classList.remove('hidden');
+  };
   const closeKb = () => kbModal?.classList.add('hidden');
   $('btn-shortcuts')?.addEventListener('click', openKb);
   $('shortcuts-close')?.addEventListener('click', closeKb);
@@ -811,10 +1113,11 @@ function isTyping(el) {
 
 /** 音量提示只占一条：按住 ↑/↓ 时原地刷新数字，不刷屏 */
 let volToastTimer = 0;
-function showVolumeToast(v) {
+function showVolumeToast(v, kind = 'audio') {
+  const label = kind === 'video' ? '视频音量' : '音乐音量';
   let box = document.getElementById('sp-toast-box');
   if (!box) {
-    toast(`音乐音量 ${Math.round(v * 100)}%`, 1500);
+    toast(`${label} ${Math.round(v * 100)}%`, 1500);
     return;
   }
   let el = document.getElementById('sp-vol-toast');
@@ -824,7 +1127,7 @@ function showVolumeToast(v) {
     el.className = 'sp-toast';
     box.appendChild(el);
   }
-  el.textContent = `音乐音量 ${Math.round(v * 100)}%`;
+  el.textContent = `${label} ${Math.round(v * 100)}%`;
   clearTimeout(volToastTimer);
   volToastTimer = setTimeout(() => el.remove(), 1500);
 }
@@ -879,6 +1182,33 @@ function initKeyboard() {
     const isSpace = e.key === ' ';
     const isEnter = e.key === 'Enter';
     const tag = active?.tagName;
+
+    // 焦点停在叠播浮条 / 背景乐坞上时：先失焦再走台，避免空格/翻页被按钮吃掉
+    //（常见：刚点过上一曲/暂停，空格变成「再点一次按钮」而不是歌词换行）
+    const walkKey = isSpace || isEnter
+      || e.key === 'PageDown' || e.key === 'PageUp'
+      || e.key === 'ArrowRight' || e.key === 'ArrowLeft'
+      || e.key === 'ArrowUp' || e.key === 'ArrowDown';
+    if (walkKey && active?.closest?.('#audio-float, #bg-audio-dock, .pg-audio-bar')) {
+      e.preventDefault();
+      active.blur();
+      active = document.activeElement;
+    }
+
+    // 弹窗 / 内联面板打开时：不吃走台键（Enter / G / 空格 / 翻页），Esc 仍可关面板
+    if (isLiveUiBlocking()) {
+      const blockWalk =
+        isEnter
+        || isSpace
+        || e.key === 'g' || e.key === 'G'
+        || e.key === 'PageDown' || e.key === 'PageUp'
+        || e.key === 'ArrowRight' || e.key === 'ArrowLeft'
+        || e.key === 'ArrowUp' || e.key === 'ArrowDown';
+      if (blockWalk && e.key !== 'Escape') {
+        e.preventDefault();
+        return;
+      }
+    }
 
     // 空格是演出主快捷键（暂停音乐 / 换行 / 下一条）：
     // 焦点若留在「循环」按钮、音量滑条、下拉框上，浏览器会先点控件，导致歌停不掉。
@@ -940,7 +1270,7 @@ function initKeyboard() {
       }
     }
 
-    // Alt+N / Alt+S / Alt+P / Alt+T / Alt+K：一键收起/展开 导航栏/左侧栏/预览栏/计时器 & 直播绿幕间隙清字
+    // Alt+N/S/P/T/K：折叠导航/侧栏/预览/计时 & 直播清字；Alt+O：大屏通知
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       const k = e.key.toLowerCase();
       if (k === 'n') { e.preventDefault(); $('btn-rail-toggle')?.click(); return; }
@@ -948,6 +1278,7 @@ function initKeyboard() {
       if (k === 'p') { e.preventDefault(); $('preview-toggle')?.click(); return; }
       if (k === 't') { e.preventDefault(); $('btn-timers-toggle')?.click(); return; }
       if (k === 'k') { e.preventDefault(); $('btn-lan-clear-sub')?.click(); return; }
+      if (k === 'o') { e.preventDefault(); openNoticeModal(); return; }
       if (k === 'd') { e.preventDefault(); toggleAudioDuck(); return; }
     }
 
@@ -1097,7 +1428,7 @@ function initKeyboard() {
         const step = (e.shiftKey ? 0.01 : 0.05) * (e.key === 'ArrowUp' ? 1 : -1);
         const v = onAudio ? nudgeAudioVolume(step) : nudgeVideoVolume(step);
         if (v != null && ((onAudio && module !== 'audio') || (onVideo && module !== 'video'))) {
-          showVolumeToast(v);
+          showVolumeToast(v, onVideo ? 'video' : 'audio');
         }
         break;
       }
@@ -1108,21 +1439,29 @@ function initKeyboard() {
           $('btn-freeze')?.click();
           break;
         }
-        if (liveLocked) {
-          toast('已开启现场锁：请点顶部「全屏输出」按钮或 Ctrl+L 解锁');
+        e.preventDefault();
+        // 现场锁下仍允许「开」大屏；若已投屏则 F 不重复打扰
+        if (liveLocked && outputOpen) {
+          toast('已投屏 · 现场锁开启中（关屏请用顶栏「关闭」并先 Ctrl+L 解锁）');
           break;
         }
         openOutput(true);
         break;
       case 'b':
-      case 'B':
-        if (liveLocked) {
-          toast('已开启现场锁：请点顶部「黑屏」按钮或 Ctrl+L 解锁');
-          break;
-        }
-        toggleBlack();
+      case 'B': {
+        // 现场锁仍允许黑屏（与顶栏按钮、翻页笔「.」一致）
+        const next = toggleBlack();
         updateOnAirBadge();
+        if (next) {
+          toast(
+            isOutputFrozen()
+              ? '黑屏中 · 再按 B 恢复；当前仍冻结，取消黑屏后还需解冻'
+              : '黑屏中 · 再按 B 恢复画面',
+            2200,
+          );
+        }
         break;
+      }
       case 'Escape': {
         e.preventDefault();
         // 1) 右键菜单
@@ -1159,44 +1498,31 @@ function initKeyboard() {
           openPanel.classList.add('hidden');
           break;
         }
-        // 4) 退出节目单多选 / 歌词批量模式
-        const pgSelBar = $('pg-select-bar');
+        // 4) 取消顺播下条倒计时 / 退出节目单多选 / 歌词批量模式
+        if (getPendingNextAll() && cancelPendingNextAll()) break;
+        const pgSelBar = $('pg-sel-bar');
         if (pgSelBar && !pgSelBar.classList.contains('hidden')) {
-          $('pg-sel-cancel')?.click();
+          setProgramSelectMode(false);
+          toast('已退出多选', 1400);
           break;
         }
         const lyBatchBar = $('lyrics-batch-bar');
         if (lyBatchBar && !lyBatchBar.classList.contains('hidden')) {
-          $('lyrics-batch-btn')?.click();
+          $('lyrics-batch')?.click();
           break;
         }
-        // 5) 未投屏时不弹关屏确认；现场锁开启时拦截
+        // 5) 关屏：统一走 closeOutputFromMain（含现场锁拦截 + 二次确认）
         if (!outputOpen) break;
-        if (liveLocked) {
-          toast('已开启现场锁：已拦截误关大屏快捷键');
-          break;
-        }
-        // 礼拜中易误触：二次确认后再关扩展屏
-        uiConfirm('确定关闭输出窗口？大屏将停止显示。', { title: '关闭大屏输出', okText: '关闭输出', danger: true }).then((ok) => {
-          if (ok) closeOutputFromMain();
-        });
+        closeOutputFromMain();
         break;
       }
       case 'x':
       case 'X':
         if (!outputOpen) break;
-        if (liveLocked) {
-          e.preventDefault();
-          toast('已开启现场锁：已拦截误关大屏快捷键');
-          break;
-        }
         // 节目单里 X 容易误触，仅非节目单时关闭输出
-        // 与 Esc 一样先确认：演出中误按一下大屏就黑了
         if (module !== 'program') {
           e.preventDefault();
-          uiConfirm('确定关闭输出窗口？大屏将停止显示。', { title: '关闭大屏输出', okText: '关闭输出', danger: true }).then((ok) => {
-            if (ok) closeOutputFromMain();
-          });
+          closeOutputFromMain();
         }
         break;
     }

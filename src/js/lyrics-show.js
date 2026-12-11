@@ -637,7 +637,22 @@ function go(i, { send = true, fromAuto = false } = {}) {
   paintAutoUi();
   renderMini();
   if (send) push();
+  if (isLive()) document.dispatchEvent(new CustomEvent('sp:lyrics-live-progress'));
   return true;
+}
+
+/** 节目单指挥条：歌词剩行 / 末句（page 模式按段计） */
+export function getLyricsLiveProgress() {
+  if (!isLive() || !sheet.lines.length || active < 0) return null;
+  if (isPage()) {
+    const si = sheet.secOf[active] | 0;
+    const total = sheet.sections.length || 1;
+    const remaining = Math.max(0, total - si - 1);
+    return { remaining, atEnd: remaining === 0, mode: 'page' };
+  }
+  const step = style.step === 2 ? 2 : 1;
+  const remaining = Math.max(0, Math.ceil((sheet.lines.length - active - 1) / step));
+  return { remaining, atEnd: remaining === 0, mode: 'line' };
 }
 
 function secAt(i) { return sheet.sections[sheet.secOf[i] | 0]; }
@@ -732,11 +747,11 @@ export function lyricsHandleKey(e) {
   }
 }
 
-/** 节目单里当前条是歌词时：↑/↓ 换行、字母键跳段落（←/→/Enter 仍是走台） */
+/** 节目单里当前条是歌词时：↑/↓/空格/翻页笔换行，字母键跳段落（←/→/Enter 仍是走台） */
 export function lyricsProgramKey(e) {
   if (e.ctrlKey || e.altKey || e.metaKey || !isLive()) return false;
-  if (e.key === 'ArrowDown') return next(), true;
-  if (e.key === 'ArrowUp') return prev(), true;
+  if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') return next(), true;
+  if (e.key === 'ArrowUp' || e.key === 'PageUp') return prev(), true;
   return letterJump(e);
 }
 
@@ -941,7 +956,23 @@ function renderList() {
   const q = filter.trim().toLowerCase();
   const matched = songs.filter((s) => songMatchesFilter(s, q));
   if (!matched.length) {
-    box.innerHTML = `<div class="empty-tip">${songs.length ? '没有匹配的歌' : '点「＋新歌」或「搜歌谱」添加歌词'}</div>`;
+    if (songs.length) {
+      box.innerHTML = `<div class="empty-tip">没有匹配的歌</div>`;
+    } else {
+      box.innerHTML = `<div class="empty-tip">歌词库还是空的<br/>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px">
+          <button type="button" class="mini-btn primary" id="lyrics-empty-import">导入 PPT…</button>
+          <button type="button" class="mini-btn" id="lyrics-empty-new">＋ 新歌</button>
+        </div>
+        <div style="font-size:12px;opacity:.7;margin-top:8px">敬拜拆歌请用「导入 PPT」· 按页播请去文稿模块</div>
+      </div>`;
+      box.querySelector('#lyrics-empty-import')?.addEventListener('click', () => {
+        $('lyrics-import-chooser')?.click();
+      });
+      box.querySelector('#lyrics-empty-new')?.addEventListener('click', () => {
+        $('lyrics-new')?.click();
+      });
+    }
     return;
   }
   const cats = allCategories().filter((c) => matched.some((s) => songCategory(s) === c));
@@ -1963,6 +1994,10 @@ export function initLyricsShow() {
   });
   $('lyrics-expand-all')?.addEventListener('click', () => expandAllCats());
   $('lyrics-collapse-all')?.addEventListener('click', () => collapseAllCats());
+  $('lyrics-batch-done')?.addEventListener('click', () => {
+    if (!batchMode) return;
+    $('lyrics-batch')?.click();
+  });
   $('lyrics-batch')?.addEventListener('click', () => {
     batchMode = !batchMode;
     if (!batchMode) selectedIds.clear();
@@ -2019,6 +2054,42 @@ export function initLyricsShow() {
   });
   $('lyrics-import-ppt')?.addEventListener('click', () => { importPptLyricsFiles(); });
   $('lyrics-import-live-ppt')?.addEventListener('click', () => { importLivePptLyricsFiles(); });
+  $('lyrics-import-chooser')?.addEventListener('click', () => {
+    const mask = document.createElement('div');
+    mask.className = 'sp-modal-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+    mask.innerHTML = `
+      <div class="sp-modal-card" style="width:min(440px,92vw)">
+        <div class="sp-modal-title">导入 PPT 用哪种？</div>
+        <div class="lyrics-import-choices">
+          <button type="button" class="lyrics-import-choice" data-role="worship">
+            <strong>敬拜拆歌</strong>
+            <span>把敬拜 PPT 拆成歌曲 + 经文进歌词库（一份 PPT 一个分类）</span>
+          </button>
+          <button type="button" class="lyrics-import-choice" data-role="live">
+            <strong>直播绿幕字幕</strong>
+            <span>识别直播 PPT 每页歌词，去重后做纯绿幕底部字幕</span>
+          </button>
+          <button type="button" class="lyrics-import-choice" data-role="pages">
+            <strong>按页播原文稿</strong>
+            <span>去「文稿」模块按页输出原 PPT/PDF（不是拆成歌词）</span>
+          </button>
+        </div>
+        <div class="sp-modal-actions"><button type="button" class="btn" data-role="cancel">取消</button></div>
+      </div>`;
+    const close = () => mask.remove();
+    mask.querySelector('[data-role="cancel"]')?.addEventListener('click', close);
+    mask.querySelector('[data-role="worship"]')?.addEventListener('click', () => { close(); importPptLyricsFiles(); });
+    mask.querySelector('[data-role="live"]')?.addEventListener('click', () => { close(); importLivePptLyricsFiles(); });
+    mask.querySelector('[data-role="pages"]')?.addEventListener('click', () => {
+      close();
+      document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'ppt' }));
+      toast('已切到「文稿」模块 · 用导入添加 PPT/PDF 后按页播放', 3600);
+    });
+    mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+    document.body.appendChild(mask);
+  });
   $('lshow-chroma-toggle')?.addEventListener('click', () => {
     const curBg = currentBg();
     if (curBg.mode === 'chroma') {

@@ -2,21 +2,28 @@
 
 import {
   pickFiles, esc, fileName, fileExt, lsGet, lsSet, toast, convertFileSrc, listen, lsApproxBytes,
-  invoke, AUDIO_EXT, VIDEO_EXT, IMAGE_EXT, PPT_EXT, PDF_EXT, detectMediaType,
+  invoke, fmtTime, AUDIO_EXT, VIDEO_EXT, IMAGE_EXT, PPT_EXT, PDF_EXT, detectMediaType,
 } from './util.js';
 import { emitBus } from './sp-bus.js';
+import { isOutputWindowOpen } from './output-main.js';
 import {
-  getLiveVideoProgress, sendVideoControl,
-} from './output-main.js';
+  bindSeekHost, bindMediaSeek, bindProgramCardSeek, syncItemSeek,
+  getActiveMediaProgress, isSeekingMedia, getScrubTargetSec, fmtClock,
+} from './program-seek-ui.js';
 import {
-  playByPath as audioPlay,
+  bindAudioDockHost, syncEventPrefs, cyclePgAudioMode,
+  toggleSplitAvMode, renderBgAudioDock, syncBgAudioDockProgress,
+  initBgAudioDock, paintBgAudioCards, playBgAudioItem,
+  initAudioFloat, syncAudioFloat, handleProgramAudioEnded,
+  getSplitAvMode, getBgAudioItemId, setBgAudioItemId,
+  getPgAudioMode, pgAudioModeLabel,
+  cancelPendingNextAll, getPendingNextAll,
+} from './program-audio-dock.js';
+import { showCtxMenu } from './ctx-menu.js';
+import { getStageNotesCount } from './stage-notes.js';
+import {
   getAudioSnapshot,
-  seekAudio,
   toggleAudio,
-  stopAudio,
-  fadeOutPauseAudio,
-  audioStep,
-  isAudioBgOnly,
 } from './audio.js';
 import { bindCardDrag } from './list-drag.js';
 import { getDisplayName, getMediaNote } from './media-library.js';
@@ -33,14 +40,16 @@ import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
 import {
-  bindCueHost, editItemCue, syncCueCountdowns, tickCueAutoPlay,
+  bindCueHost, editItemCue, syncCueCountdowns, tickCueAutoPlay, nextCueSummary, stuckCueSummary,
 } from './program-cue.js';
+import { refreshMediaExists, listMissing, getMediaMeta } from './media-index.js';
 import {
   bindLobbyHost, tickLobbyAutoStart, defaultLobby, ensureLobby, fillLobbyForm, readLobbyForm,
-  syncLobbyRemain, pushLobbyPage,
+  syncLobbyRemain, pushLobbyPage, nextLobbySummary,
 } from './program-lobby.js';
 import { exportEvent, exportShowPack, importEvent } from './program-io.js';
 import { lyricPreviewSnippet, parseLyricSheet } from './lyrics-show-render.js';
+import { getLyricsLiveProgress } from './lyrics-show.js';
 import { pushUndo } from './undo.js';
 import { ensureLocalMedia } from './media-vault.js';
 import {
@@ -51,6 +60,8 @@ import {
   bindActivateHost, activate, programGo as activateProgramGo, programStep as activateProgramStep,
   syncPlayGoBtn,
 } from './program-activate.js';
+
+export { stepBgAudio, toggleBgAudio } from './program-audio-dock.js';
 
 const LS_EVENTS = 'sp.program.events';
 const LS_CURRENT = 'sp.program.current';
@@ -66,16 +77,13 @@ let activateSeq = 0; // 快速切条时只采纳最后一次
 let selectMode = false;
 const selectedIds = new Set();
 let lastSelectAnchorId = null;
+/** 定时/开场已触发但大屏未开：指挥条粘性提示 */
+let offlineFireHint = '';
 /** 导入插入位置：end | after | ask */
 let insertAtMode = (() => {
   const v = lsGet(LS_INSERT, 'end');
   return v === 'after' || v === 'ask' ? v : 'end';
 })();
-/** 顶部进度条 / 卡片进度条拖拽中（松手后短暂保持，防同步抢滑块） */
-let seekingMedia = false;
-let seekReleaseTimer = 0;
-let lastScrubEmitAt = 0;
-let scrubTargetSec = 0;
 const _savedView = lsGet(LS_VIEW, 'grid');
 let viewMode = _savedView === 'list' ? 'list' : 'grid';
 function initialCardZoom() {
@@ -91,8 +99,8 @@ const TYPE_META = {
   audio: { icon: '♪', label: '音乐', color: '#3dd55f' },
   video: { icon: '▶', label: '视频', color: '#4f8cff' },
   image: { icon: '图', label: '图片', color: '#e8a23a' },
-  ppt: { icon: 'P', label: 'PPT', color: '#ff6b4a' },
-  pdf: { icon: 'PDF', label: 'PDF', color: '#c45cff' },
+  ppt: { icon: '文', label: '文稿', color: '#ff6b4a' },
+  pdf: { icon: '文', label: 'PDF', color: '#c45cff' },
   blank: { icon: '页', label: '空白页', color: '#e8c56a' },
   bible: { icon: '经', label: '圣经', color: '#c9a227' },
   lyrics: { icon: '词', label: '歌词', color: '#ff8fb1' },
@@ -100,308 +108,6 @@ const TYPE_META = {
 
 const genId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
-const LS_PG_AUDIO_MODE = 'sp.pg.audioMode';
-const LS_PG_SPLIT_AV = 'sp.pg.splitAv';
-const PG_AUDIO_MODES = ['stop', 'one', 'next-audio', 'next-all'];
-const PG_AUDIO_MODE_LABELS = {
-  stop: '播完停',
-  one: '单曲循环',
-  'next-audio': '顺播下首',
-  'next-all': '顺播下条',
-};
-let pgAudioMode = PG_AUDIO_MODES.includes(lsGet(LS_PG_AUDIO_MODE, 'stop'))
-  ? lsGet(LS_PG_AUDIO_MODE, 'stop')
-  : 'stop';
-let splitAvMode = !!lsGet(LS_PG_SPLIT_AV, false);
-let bgAudioItemId = null;
-let lastPrefsEventId = null;
-
-/** 切换节目单场次时，加载该场次独立的「音画分离」与「音乐播完策略」偏好 */
-function syncEventPrefs(force = false) {
-  const ev = curEvent();
-  const id = ev?.id || '';
-  if (!force && id === lastPrefsEventId) return;
-  lastPrefsEventId = id;
-  splitAvMode = typeof ev?.splitAv === 'boolean' ? ev.splitAv : !!lsGet(LS_PG_SPLIT_AV, false);
-  pgAudioMode = PG_AUDIO_MODES.includes(ev?.audioMode)
-    ? ev.audioMode
-    : (PG_AUDIO_MODES.includes(lsGet(LS_PG_AUDIO_MODE, 'stop')) ? lsGet(LS_PG_AUDIO_MODE, 'stop') : 'stop');
-  paintSplitAvBtn();
-  paintPgAudioModeBtns();
-}
-
-function pgAudioModeLabel() {
-  return PG_AUDIO_MODE_LABELS[pgAudioMode] || '播完停';
-}
-
-function cyclePgAudioMode() {
-  const i = PG_AUDIO_MODES.indexOf(pgAudioMode);
-  pgAudioMode = PG_AUDIO_MODES[(i + 1) % PG_AUDIO_MODES.length];
-  lsSet(LS_PG_AUDIO_MODE, pgAudioMode);
-  const ev = curEvent();
-  if (ev) {
-    ev.audioMode = pgAudioMode;
-    save({ soft: true });
-  }
-  paintPgAudioModeBtns();
-  const tips = {
-    stop: '音乐播完策略：播完停（放完这首即停止）',
-    one: '音乐播完策略：单曲循环（循环播放当前这首）',
-    'next-audio': '音乐播完策略：顺播下首音乐（自动连播节目单中的音频）',
-    'next-all': '音乐播完策略：顺播下条节目（完整时间轴走台）',
-  };
-  toast(tips[pgAudioMode] || pgAudioModeLabel());
-  return pgAudioMode;
-}
-
-function paintPgAudioModeBtns() {
-  const lbl = pgAudioModeLabel();
-  const floatBtn = $('audio-float-mode');
-  if (floatBtn) {
-    floatBtn.textContent = lbl;
-    floatBtn.classList.toggle('accent', pgAudioMode !== 'stop');
-  }
-  const dockBtn = $('bg-audio-mode');
-  if (dockBtn) {
-    dockBtn.textContent = lbl;
-    dockBtn.classList.toggle('accent', pgAudioMode !== 'stop');
-  }
-  const pgLoop = $('pg-audio-loop');
-  const item = curEvent()?.items.find((i) => i.id === activeItemId);
-  if (pgLoop && item?.type === 'audio') {
-    pgLoop.textContent = lbl;
-    pgLoop.dataset.mode = pgAudioMode;
-    pgLoop.classList.toggle('accent', pgAudioMode !== 'stop');
-  }
-}
-
-function isRightAudioDockActive() {
-  return splitAvMode || isAudioBgOnly();
-}
-
-function paintSplitAvBtn() {
-  const btn = $('pg-split-av');
-  if (btn) {
-    btn.classList.toggle('accent', splitAvMode);
-    btn.textContent = splitAvMode ? '🎵 音画分离：开' : '🎵 音画分离';
-  }
-  document.body.classList.toggle('pg-split-av', splitAvMode);
-  const showDock = isRightAudioDockActive();
-  const notes = $('stage-notes');
-  const dock = $('bg-audio-dock');
-  if (notes) notes.classList.toggle('hidden', showDock);
-  if (dock) dock.classList.toggle('hidden', !showDock);
-  if (showDock) renderBgAudioDock();
-}
-
-let lastBgAudioSig = '';
-
-function renderBgAudioDock() {
-  const listEl = $('bg-audio-list');
-  const countEl = $('bg-audio-count');
-  if (!listEl) return;
-  const ev = curEvent();
-  const audios = (ev?.items || []).filter((i) => i.type === 'audio');
-  if (countEl && countEl.textContent !== String(audios.length)) {
-    countEl.textContent = String(audios.length);
-  }
-  const snap = getAudioSnapshot();
-  const sig = `${ev?.id || ''}|${audios.map((it) => `${it.id}:${it.name || fileName(it.path)}`).join('\u0001')}`;
-
-  if (sig !== lastBgAudioSig) {
-    lastBgAudioSig = sig;
-    if (!audios.length) {
-      listEl.innerHTML = '<div class="empty-tip" style="margin:auto;font-size:12px">当前节目单暂无音乐，点右上角「＋ 加音乐」或从音频库加入</div>';
-    } else {
-      listEl.innerHTML = audios.map((it, idx) => `
-        <button type="button" class="bg-audio-row" data-id="${esc(it.id)}" data-idx="${idx + 1}" title="${esc(it.name || fileName(it.path))}">
-          <span class="bg-audio-row-idx mono">${idx + 1}</span>
-          <span class="bg-audio-row-name">${esc(it.name || fileName(it.path) || '未命名音乐')}</span>
-          <span class="bg-audio-row-state hidden"></span>
-        </button>`).join('');
-    }
-  }
-
-  // 原地刷新高亮与播放状态，避免定时 tick 重建 innerHTML 导致鼠标悬停蓝框闪烁/打断拖拽
-  const audioById = new Map(audios.map((it) => [it.id, it]));
-  listEl.querySelectorAll('.bg-audio-row').forEach((row) => {
-    const it = audioById.get(row.dataset.id);
-    if (!it) return;
-    const isCur = (bgAudioItemId && it.id === bgAudioItemId) || (!bgAudioItemId && snap.path && it.path === snap.path);
-    const isPlay = isCur && !!snap.playing;
-    row.classList.toggle('is-active', isCur);
-    const idxEl = row.querySelector('.bg-audio-row-idx');
-    const wantIdx = isPlay ? '▶' : (row.dataset.idx || '');
-    if (idxEl && idxEl.textContent !== wantIdx) idxEl.textContent = wantIdx;
-    const stEl = row.querySelector('.bg-audio-row-state');
-    if (stEl) {
-      stEl.classList.toggle('hidden', !isCur);
-      const wantSt = isPlay ? '播放中' : '已暂停';
-      if (isCur && stEl.textContent !== wantSt) stEl.textContent = wantSt;
-    }
-  });
-  syncBgAudioDockProgress();
-}
-
-function syncBgAudioDockProgress() {
-  if (!isRightAudioDockActive()) return;
-  const snap = getAudioSnapshot();
-  const tog = $('bg-audio-toggle');
-  if (tog) tog.textContent = snap.playing ? '⏸' : '▶';
-  const nowBox = $('bg-audio-now');
-  const nowName = $('bg-audio-now-name');
-  const nowSrc = $('bg-audio-now-src');
-  if (nowBox && nowName) {
-    const hasTrack = !!snap.path;
-    nowBox.classList.toggle('is-playing', hasTrack && !!snap.playing);
-    nowBox.classList.toggle('is-paused', hasTrack && !snap.playing);
-    const label = hasTrack ? (snap.name || fileName(snap.path) || '背景音乐') : '暂无播放中的背景音乐';
-    if (nowName.textContent !== label) nowName.textContent = label;
-    if (nowSrc) {
-      nowSrc.classList.toggle('hidden', !hasTrack);
-      const srcLabel = snap.source === 'library' ? '音频库' : '节目单';
-      if (hasTrack && nowSrc.textContent !== srcLabel) nowSrc.textContent = srcLabel;
-    }
-  }
-  const posEl = $('bg-audio-pos');
-  const durEl = $('bg-audio-dur');
-  const seekEl = $('bg-audio-seek');
-  const dur = snap.duration || 0;
-  const pos = snap.pos || 0;
-  if (posEl) posEl.textContent = fmtClock(pos);
-  if (durEl) durEl.textContent = fmtClock(dur);
-  if (seekEl && !seekEl._dragging) {
-    seekEl.disabled = !dur;
-    seekEl.value = dur ? String(Math.round((pos / dur) * 1000)) : '0';
-  }
-}
-
-function initBgAudioDock() {
-  document.addEventListener('sp:audio-bg-only-changed', () => {
-    paintSplitAvBtn();
-    syncAudioFloat();
-  });
-  $('bg-audio-add')?.addEventListener('click', () => $('pg-add-audio')?.click());
-  $('bg-audio-prev')?.addEventListener('click', () => {
-    if (getAudioSnapshot().source === 'library') audioStep(-1);
-    else stepBgAudio(-1);
-  });
-  $('bg-audio-next')?.addEventListener('click', () => {
-    if (getAudioSnapshot().source === 'library') audioStep(1);
-    else stepBgAudio(1);
-  });
-  $('bg-audio-toggle')?.addEventListener('click', () => {
-    const snap = getAudioSnapshot();
-    if (!snap.path) {
-      const first = (curEvent()?.items || []).find((i) => i.type === 'audio');
-      if (first) playBgAudioItem(first);
-      else toast('当前节目单暂无音乐');
-      return;
-    }
-    toggleAudio();
-    renderBgAudioDock();
-  });
-  $('bg-audio-mode')?.addEventListener('click', () => {
-    cyclePgAudioMode();
-    $('bg-audio-mode')?.blur();
-  });
-  $('bg-audio-fade')?.addEventListener('click', async () => {
-    await fadeOutPauseAudio(2.5);
-    renderBgAudioDock();
-    syncAudioFloat();
-  });
-  $('bg-audio-stop')?.addEventListener('click', async () => {
-    await stopAudio();
-    bgAudioItemId = null;
-    renderBgAudioDock();
-    syncAudioFloat();
-    toast('已停止背景音乐');
-  });
-  const seekEl = $('bg-audio-seek');
-  if (seekEl) {
-    seekEl.addEventListener('pointerdown', () => { seekEl._dragging = true; });
-    const commitSeek = () => {
-      seekEl._dragging = false;
-      const snap = getAudioSnapshot();
-      if (snap.duration > 0) seekAudio((+seekEl.value / 1000) * snap.duration);
-    };
-    seekEl.addEventListener('pointerup', commitSeek);
-    seekEl.addEventListener('change', commitSeek);
-  }
-  const bgList = $('bg-audio-list');
-  const bgDrag = bindCardDrag(bgList, {
-    cardSelector: '.bg-audio-row',
-    dataKey: 'id',
-    disabled: () => document.body.classList.contains('live-locked'),
-    onReorder(srcId, targetId, where) {
-      const ev = curEvent();
-      if (!ev) return;
-      const from = ev.items.findIndex((i) => i.id === srcId);
-      const to = ev.items.findIndex((i) => i.id === targetId);
-      if (from < 0 || to < 0 || from === to) return;
-      const [moved] = ev.items.splice(from, 1);
-      const nextTo = ev.items.findIndex((i) => i.id === targetId);
-      if (nextTo < 0) return;
-      ev.items.splice(where === 'before' ? nextTo : nextTo + 1, 0, moved);
-      save();
-      renderItems({ soft: false });
-      renderBgAudioDock();
-      toast('已同步调整音乐顺序', 1400);
-    },
-  });
-  bgList?.addEventListener('click', (e) => {
-    if (bgDrag.consumeClickIfDragged()) return;
-    const row = e.target.closest('.bg-audio-row');
-    if (!row) return;
-    const item = (curEvent()?.items || []).find((i) => i.id === row.dataset.id);
-    if (!item) return;
-    const snap = getAudioSnapshot();
-    if (snap.path === item.path && bgAudioItemId === item.id) {
-      toggleAudio();
-      renderBgAudioDock();
-      return;
-    }
-    playBgAudioItem(item);
-  });
-  // 右键菜单：移到最前 / 从节目单移除（音画分离模式下直接在右侧即可完整管理音乐）
-  bgList?.addEventListener('contextmenu', (e) => {
-    const row = e.target.closest('.bg-audio-row');
-    if (!row) return;
-    const ev = curEvent();
-    const item = (ev?.items || []).find((i) => i.id === row.dataset.id);
-    if (!item) return;
-    showCtxMenu(e, [
-      {
-        label: '移到最前',
-        action: () => {
-          const idx = ev.items.indexOf(item);
-          if (idx <= 0) return;
-          ev.items.splice(idx, 1);
-          ev.items.unshift(item);
-          save();
-          renderItems({ soft: false });
-          renderBgAudioDock();
-          toast('已移到最前', 1200);
-        },
-      },
-      { sep: true },
-      {
-        label: '从节目单移除',
-        danger: true,
-        action: () => {
-          const idx = ev.items.indexOf(item);
-          if (idx < 0) return;
-          ev.items.splice(idx, 1);
-          if (bgAudioItemId === item.id) bgAudioItemId = null;
-          save();
-          renderItems({ soft: false });
-          renderBgAudioDock();
-          toast(`已移除「${item.name || fileName(item.path)}」`, 1600);
-        },
-      },
-    ]);
-  });
-}
 
 /** 多节目单时弹窗选择目标场次（只有 1 个节目单且未指定 excludeId/alwaysPrompt 时直接返回） */
 function pickTargetProgramEvent({ title = '选择要加入的节目单', excludeId = null, alwaysPrompt = false } = {}) {
@@ -471,127 +177,6 @@ function pickTargetProgramEvent({ title = '选择要加入的节目单', exclude
   });
 }
 
-function paintBgAudioCards() {
-  const snap = getAudioSnapshot();
-  document.querySelectorAll('#pg-items .pg-item').forEach((el) => {
-    const id = el.dataset.id;
-    const isBg = !!(bgAudioItemId && id === bgAudioItemId && snap.path);
-    el.classList.toggle('is-bg-audio', isBg);
-    el.classList.toggle('is-bg-playing', isBg && !!snap.playing);
-  });
-  if (splitAvMode) renderBgAudioDock();
-}
-
-async function playBgAudioItem(item) {
-  if (!item || item.type !== 'audio') return false;
-  bgAudioItemId = item.id;
-  paintBgAudioCards();
-  try {
-    await Promise.resolve(audioPlay(item.path, { stay: true, pushOutput: false }));
-    syncAudioFloat();
-    paintBgAudioCards();
-    return true;
-  } catch (err) {
-    toast('背景音乐播放失败：' + err);
-    return false;
-  }
-}
-
-export function stepBgAudio(delta) {
-  const ev = curEvent();
-  const audios = (ev?.items || []).filter((i) => i.type === 'audio');
-  if (!audios.length) {
-    toast('当前节目单里没有音乐');
-    return false;
-  }
-  const snap = getAudioSnapshot();
-  let idx = audios.findIndex((i) => i.id === bgAudioItemId);
-  if (idx < 0 && snap.path) idx = audios.findIndex((i) => i.path === snap.path);
-  if (idx < 0) idx = delta > 0 ? -1 : 0;
-  const next = (idx + delta + audios.length) % audios.length;
-  const target = audios[next];
-  playBgAudioItem(target);
-  toast(`♪ ${target.name || fileName(target.path)}`, 1400);
-  return true;
-}
-
-export function toggleBgAudio() {
-  const snap = getAudioSnapshot();
-  if (!snap.path) {
-    const first = (curEvent()?.items || []).find((i) => i.type === 'audio');
-    if (first) {
-      playBgAudioItem(first);
-      toast(`♪ ${first.name || fileName(first.path)}`, 1400);
-      return true;
-    }
-    toast('当前节目单里没有音乐');
-    return false;
-  }
-  toggleAudio();
-  if (splitAvMode) renderBgAudioDock();
-  syncAudioFloat();
-  return true;
-}
-
-function initAudioFloat() {
-  $('audio-float-prev')?.addEventListener('click', () => stepBgAudio(-1));
-  $('audio-float-next')?.addEventListener('click', () => stepBgAudio(1));
-  $('audio-float-mode')?.addEventListener('click', () => {
-    cyclePgAudioMode();
-    $('audio-float-mode')?.blur();
-  });
-  $('audio-float-toggle')?.addEventListener('click', () => {
-    toggleAudio();
-    syncAudioFloat();
-  });
-  $('audio-float-fade')?.addEventListener('click', async () => {
-    await fadeOutPauseAudio(2.5);
-    syncAudioFloat();
-    syncAudioBar(true);
-    syncPlayGoBtn();
-  });
-  $('audio-float-stop')?.addEventListener('click', async () => {
-    await stopAudio();
-    bgAudioItemId = null;
-    paintBgAudioCards();
-    syncAudioFloat();
-    syncAudioBar(true);
-    syncPlayGoBtn();
-    toast('已停止背景音乐');
-  });
-  paintPgAudioModeBtns();
-  document.addEventListener('sp:module-change', () => syncAudioFloat());
-}
-
-/** 音乐叠播其它节目时显示漂浮条（音频模块自身已有完整底栏，绝不遮挡；播放/暂停都保留） */
-function syncAudioFloat() {
-  const dock = $('audio-float');
-  if (!dock) return;
-  const snap = getAudioSnapshot();
-  const item = curEvent()?.items.find((i) => i.id === activeItemId);
-  const onThisAudio = item?.type === 'audio' && snap.path && item.path === snap.path;
-  const onAudioTab = !!document.getElementById('panel-audio')?.classList.contains('active');
-  // 音频页已有完整播控底栏、右侧已有完整背景音乐面板时，不再重复弹出底部浮条
-  const live = !!(snap.path && (snap.playing || snap.pos > 0.2));
-  const show = live && !onAudioTab && !isRightAudioDockActive() && !onThisAudio;
-  dock.classList.toggle('hidden', !show);
-  paintBgAudioCards();
-  if (!show) return;
-  paintPgAudioModeBtns();
-  dock.classList.toggle('is-paused', !snap.playing);
-  const title = $('audio-float-title');
-  const sub = $('audio-float-sub');
-  const btn = $('audio-float-toggle');
-  if (title) title.textContent = snap.name || fileName(snap.path) || '音乐播放中';
-  if (sub) {
-    const state = snap.playing ? '' : '已暂停 · ';
-    sub.textContent = `${state}${fmtClock(snap.pos)} / ${fmtClock(snap.duration)}`;
-  }
-  if (btn) {
-    btn.textContent = snap.playing ? '⏸' : '▶';
-    btn.title = snap.playing ? '暂停' : '继续';
-  }
-}
 
 function curEvent() {
   return events.find((e) => e.id === currentId);
@@ -809,13 +394,6 @@ export function programActivateById(id, index = null) {
   return true;
 }
 
-function fmtClock(sec) {
-  if (!isFinite(sec) || sec < 0) sec = 0;
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-
 export function getCurrentProgramEvent() {
   return curEvent();
 }
@@ -841,12 +419,32 @@ export function initProgram() {
     getActiveItemId: () => activeItemId,
     save,
   });
+  bindSeekHost({
+    curEvent,
+    getActiveItemId: () => activeItemId,
+    syncAudioBar,
+    syncCardLivePreview,
+    $,
+    fmtClock,
+  });
   bindLivePreviewHost({
     curEvent,
     getActiveItemId: () => activeItemId,
     getViewMode: () => viewMode,
-    isSeekingMedia: () => seekingMedia,
-    getScrubTargetSec: () => scrubTargetSec,
+    isSeekingMedia,
+    getScrubTargetSec,
+  });
+  bindAudioDockHost({
+    curEvent,
+    getActiveItemId: () => activeItemId,
+    save,
+    renderItems,
+    syncAudioBar,
+    syncPlayGoBtn,
+    updateNowBar,
+    activate,
+    activeIndex,
+    $,
   });
   bindActivateHost({
     curEvent,
@@ -854,9 +452,9 @@ export function initProgram() {
     setActiveItemId: (id) => { activeItemId = id; },
     getActivateSeq: () => activateSeq,
     setActivateSeq: (n) => { activateSeq = n; },
-    getSplitAvMode: () => splitAvMode,
-    getBgAudioItemId: () => bgAudioItemId,
-    setBgAudioItemId: (id) => { bgAudioItemId = id; },
+    getSplitAvMode,
+    getBgAudioItemId,
+    setBgAudioItemId,
     playBgAudioItem,
     paintActiveState,
     updateNowBar,
@@ -869,7 +467,7 @@ export function initProgram() {
   bindBlankHost({ curEvent, renderItems, save, updateNowBar });
   bindBibleHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindThumbsHost({ TYPE_META, curEvent, syncCueCountdowns, syncItemRemain, viewMode: () => viewMode });
-  bindCueHost({ activate, curEvent, renderItems, save });
+  bindCueHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindLobbyHost({ activate, curEvent, save });
   if (!events.length) {
     events.push({ id: genId(), name: '本场演出', items: [] });
@@ -910,52 +508,38 @@ export function initProgram() {
 
   // 节目单音频播完：按节目单策略（播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目）执行
   document.addEventListener('sp:program-audio-ended', (e) => {
-    const ev = curEvent();
-    if (!ev?.items?.length) return;
-    const endedPath = e?.detail?.path || '';
-    const bgItem = (bgAudioItemId && ev.items.find((i) => i.id === bgAudioItemId))
-      || ev.items.find((i) => i.id === activeItemId && i.type === 'audio')
-      || (endedPath ? ev.items.find((i) => i.type === 'audio' && i.path === endedPath) : null);
+    handleProgramAudioEnded(e.detail);
+  });
 
-    if (pgAudioMode === 'one') {
-      if (bgItem) playBgAudioItem(bgItem);
-      return;
-    }
-    if (pgAudioMode === 'stop') {
+  // 聚会倒计时归零：顶栏 pill 一键开场 / 第一条
+  document.addEventListener('sp:countdown-due-go', () => {
+    const ev = curEvent();
+    if (!ev) return toast('暂无演出');
+    pushLobbyPage(true);
+    toast('已推送开场页 · 到点可 Enter 播第一条', 2800);
+  });
+
+  // 歌词翻行时刷新末句 / 剩行 chip
+  document.addEventListener('sp:lyrics-live-progress', () => {
+    if (programActiveType() === 'lyrics') updateNowBar();
+  });
+
+  // 切走节目单时退出多选，避免回来误删
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail !== 'program' && selectMode) setSelectMode(false);
+  });
+
+  // 顺播下条倒计时 / 未投屏触发 → 刷新指挥条 chip
+  document.addEventListener('sp:next-all-pending', () => updateNowBar());
+  document.addEventListener('sp:offline-fire', (e) => {
+    offlineFireHint = e.detail?.label || '已触发 · 未投屏 · 按 F';
+    updateNowBar();
+  });
+  document.addEventListener('sp:output-open-change', (e) => {
+    if (e.detail?.open) {
+      offlineFireHint = '';
       updateNowBar();
-      syncAudioBar(true);
-      syncAudioFloat();
-      syncPlayGoBtn();
-      toast('音乐已播完（播完停）', 1800);
-      return;
     }
-    if (pgAudioMode === 'next-audio') {
-      const startIdx = bgItem ? ev.items.indexOf(bgItem) : activeIndex();
-      const nextAudio = ev.items.slice(Math.max(0, startIdx + 1)).find((i) => i.type === 'audio');
-      if (!nextAudio) {
-        updateNowBar();
-        syncAudioBar(true);
-        syncAudioFloat();
-        syncPlayGoBtn();
-        toast('节目单音乐已全部播完', 2000);
-        return;
-      }
-      if (splitAvMode) playBgAudioItem(nextAudio);
-      else activate(nextAudio);
-      return;
-    }
-    // next-all：完整时间轴进下一条
-    let idx = activeIndex();
-    if (idx < 0) return;
-    const next = idx + 1;
-    if (next >= ev.items.length) {
-      updateNowBar();
-      syncAudioBar(true);
-      syncPlayGoBtn();
-      toast('节目单已到末条');
-      return;
-    }
-    activate(ev.items[next]);
   });
 
   // 音频库改备注时，同步同路径节目条目
@@ -1167,6 +751,13 @@ export function initProgram() {
   $('pg-prev')?.addEventListener('click', () => programStep(-1));
   $('pg-go')?.addEventListener('click', () => programGo());
   $('pg-next')?.addEventListener('click', () => programStep(1));
+  // 视频播完后指挥条「已播完 · 下一条」可点（元素由 tick 动态改写）
+  $('pg-now')?.addEventListener('click', (e) => {
+    const rem = e.target.closest?.('#pg-now-remain.is-ended');
+    if (!rem) return;
+    e.stopPropagation();
+    programStep(1);
+  });
 
   $('pg-view-list')?.addEventListener('click', () => setViewMode('list'));
   $('pg-view-grid')?.addEventListener('click', () => setViewMode('grid'));
@@ -1185,6 +776,7 @@ export function initProgram() {
     });
   }
   $('pg-select-mode')?.addEventListener('click', () => setSelectMode(!selectMode));
+  $('pg-sel-done')?.addEventListener('click', () => setSelectMode(false));
   $('pg-select-all')?.addEventListener('click', () => {
     const items = curEvent()?.items || [];
     if (!items.length) return;
@@ -1210,18 +802,7 @@ export function initProgram() {
   initProgramDragDrop();
 
   $('pg-split-av')?.addEventListener('click', () => {
-    splitAvMode = !splitAvMode;
-    lsSet(LS_PG_SPLIT_AV, splitAvMode);
-    const ev = curEvent();
-    if (ev) {
-      ev.splitAv = splitAvMode;
-      save({ soft: true });
-    }
-    paintSplitAvBtn();
-    syncAudioFloat();
-    toast(splitAvMode
-      ? '已开启「音画分离」：本场次独立记住此设置，点音乐只在右侧后台播放'
-      : '已关闭「音画分离」：本场次恢复按顺序时间轴走台');
+    toggleSplitAvMode();
     $('pg-split-av')?.blur();
   });
   syncEventPrefs(true);
@@ -1249,39 +830,7 @@ export function initProgram() {
   });
 
   bindMediaSeek($('pg-audio-seek'));
-  // 卡片上的进度条（事件委托）；阻止冒泡以免误触卡片播放
-  $('pg-items')?.addEventListener('pointerdown', (e) => {
-    const el = e.target;
-    if (!el?.classList?.contains('pg-item-seek')) return;
-    e.stopPropagation();
-    beginMediaSeek(el, e);
-  });
-  $('pg-items')?.addEventListener('click', (e) => {
-    if (e.target?.classList?.contains('pg-item-seek') || e.target?.closest?.('.pg-seek-row')) {
-      e.stopPropagation();
-    }
-  });
-  $('pg-items')?.addEventListener('pointerup', (e) => {
-    if (!e.target?.classList?.contains('pg-item-seek')) return;
-    e.stopPropagation();
-    finishMediaSeek(e.target);
-  });
-  $('pg-items')?.addEventListener('pointercancel', (e) => {
-    if (!e.target?.classList?.contains('pg-item-seek')) return;
-    finishMediaSeek(e.target);
-  });
-  $('pg-items')?.addEventListener('input', (e) => {
-    const el = e.target;
-    if (!el?.classList?.contains('pg-item-seek')) return;
-    e.stopPropagation();
-    scrubMediaSeek(el);
-  });
-  $('pg-items')?.addEventListener('change', (e) => {
-    const el = e.target;
-    if (!el?.classList?.contains('pg-item-seek')) return;
-    e.stopPropagation();
-    finishMediaSeek(el);
-  });
+  bindProgramCardSeek($('pg-items'));
 
   setInterval(() => {
     try {
@@ -1369,7 +918,13 @@ export function initProgram() {
     });
   });
 
-  $('pg-rename').addEventListener('click', startRename);
+  $('pg-rename').addEventListener('click', () => {
+    if (document.body.classList.contains('live-locked')) {
+      toast('已开启现场防误触锁：请先解锁再改演出名');
+      return;
+    }
+    startRename();
+  });
   $('pg-rename-ok').addEventListener('click', applyRename);
   $('pg-rename-cancel').addEventListener('click', () => $('pg-rename-row').classList.add('hidden'));
   $('pg-rename-input').addEventListener('keydown', (e) => {
@@ -1438,7 +993,7 @@ export function initProgram() {
       ev.items.splice(where === 'before' ? nextTo : nextTo + 1, 0, moved);
       save();
       renderItems({ soft: false });
-      if (splitAvMode) renderBgAudioDock();
+      if (getSplitAvMode()) renderBgAudioDock();
       updateNowBar();
       toast('已调整节目顺序', 1400);
     },
@@ -1517,13 +1072,22 @@ export function initProgram() {
         }
         activate(item);
       } else if (op === 'up' && idx > 0) {
+        if (document.body.classList.contains('live-locked')) {
+          toast('已开启现场防误触锁：请先解锁再调序');
+          return;
+        }
         [ev.items[idx - 1], ev.items[idx]] = [ev.items[idx], ev.items[idx - 1]];
         save(); renderItems({ soft: false }); updateNowBar();
       } else if (op === 'down' && idx < ev.items.length - 1) {
+        if (document.body.classList.contains('live-locked')) {
+          toast('已开启现场防误触锁：请先解锁再调序');
+          return;
+        }
         [ev.items[idx + 1], ev.items[idx]] = [ev.items[idx], ev.items[idx + 1]];
         save(); renderItems({ soft: false }); updateNowBar();
       } else if (op === 'replace') {
-        replaceDocAtItem(item);
+        if (item.type === 'ppt' || item.type === 'pdf') replaceDocAtItem(item);
+        else relinkMediaAtItem(item);
       } else if (op === 'del') {
         const [removed] = ev.items.splice(idx, 1);
         if (activeItemId === item.id) activeItemId = null;
@@ -1543,7 +1107,7 @@ export function initProgram() {
     activate(item);
   });
 
-  $('program-events').addEventListener('click', (e) => {
+  $('program-events').addEventListener('click', async (e) => {
     const delBtn = e.target.closest('[data-act="del"]');
     if (delBtn) {
       e.stopPropagation();
@@ -1553,7 +1117,23 @@ export function initProgram() {
     }
     const item = e.target.closest('.file-item');
     if (!item) return;
-    currentId = item.dataset.id;
+    const nextId = item.dataset.id;
+    if (!nextId || nextId === currentId) return;
+    if (document.body.classList.contains('live-locked')) {
+      toast('已开启现场防误触锁：请先解锁再切换整场演出');
+      return;
+    }
+    const targetEv = events.find((x) => x.id === nextId);
+    const busy = !!activeItemId || selectedIds.size > 0 || isOutputWindowOpen();
+    const skipConfirm = !!lsGet('sp.pg.skipEventSwitchConfirm', false);
+    if (busy && !skipConfirm) {
+      const ok = await uiConfirm(
+        `切换到演出「${targetEv?.name || '未命名'}」？\n当前走台选中与多选会被清空（可用撤销栏旁的历史不一定找回选中状态）。`,
+        { title: '切换整场演出', okText: '切换', cancelText: '取消' },
+      );
+      if (!ok) return;
+    }
+    currentId = nextId;
     activeItemId = null;
     selectedIds.clear();
     lastSelectAnchorId = null;
@@ -1579,117 +1159,6 @@ export function initProgram() {
   });
 }
 
-/** 当前激活条目的音频/视频进度（同源时钟） */
-function getActiveMediaProgress() {
-  const item = curEvent()?.items.find((i) => i.id === activeItemId);
-  if (!item) return null;
-  if (item.type === 'audio') {
-    const snap = getAudioSnapshot();
-    if (!(snap.path && snap.path === item.path && snap.duration > 0)) {
-      return { kind: 'audio', path: item.path, pos: 0, duration: 0, playing: false };
-    }
-    return {
-      kind: 'audio',
-      path: item.path,
-      pos: snap.pos || 0,
-      duration: snap.duration || 0,
-      playing: !!snap.playing,
-    };
-  }
-  if (item.type === 'video') {
-    const live = getLiveVideoProgress();
-    if (!(live && live.path === item.path && live.d > 0)) {
-      return { kind: 'video', path: item.path, pos: 0, duration: 0, playing: false };
-    }
-    return {
-      kind: 'video',
-      path: item.path,
-      pos: live.t || 0,
-      duration: live.d || 0,
-      playing: !!live.playing,
-    };
-  }
-  return null;
-}
-
-function beginMediaSeek(el, e) {
-  seekingMedia = true;
-  clearTimeout(seekReleaseTimer);
-  lastScrubEmitAt = 0;
-  try { el.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-}
-
-function scrubTimeFromEl(el) {
-  const live = getActiveMediaProgress();
-  if (!live?.duration) return null;
-  const t = Math.max(0, Math.min(live.duration, (+el.value / 1000) * live.duration));
-  scrubTargetSec = t;
-  return { live, t };
-}
-
-/** 拖动中：只刷本地预览/时钟；视频节流推大屏，避免卡顿和滑块回弹 */
-function scrubMediaSeek(el) {
-  seekingMedia = true;
-  clearTimeout(seekReleaseTimer);
-  const hit = scrubTimeFromEl(el);
-  if (!hit) return;
-  const { live, t } = hit;
-  const posEl = $('pg-audio-pos');
-  if (posEl) posEl.textContent = fmtClock(t);
-  document.querySelectorAll('.pg-seek-pos').forEach((p) => {
-    const row = p.closest('.pg-seek-row');
-    if (row && !row.classList.contains('hidden')) p.textContent = fmtClock(t);
-  });
-  // 同步另一个滑块显示，但不触发其事件
-  const top = $('pg-audio-seek');
-  if (top && top !== el && live.duration) {
-    top.value = String(Math.round((t / live.duration) * 1000));
-  }
-  document.querySelectorAll('.pg-item-seek').forEach((s) => {
-    if (s === el || !live.duration) return;
-    const row = s.closest('.pg-seek-row');
-    if (row && !row.classList.contains('hidden')) {
-      s.value = String(Math.round((t / live.duration) * 1000));
-    }
-  });
-  if (live.kind === 'video') {
-    const now = performance.now();
-    // 拖动中优先跟本地预览；隔一会儿才推大屏，手感更稳
-    sendVideoControl('seek', t, { localOnly: true });
-    if (now - lastScrubEmitAt > 140) {
-      lastScrubEmitAt = now;
-      sendVideoControl('seek', t);
-    }
-    syncCardLivePreview(true);
-  }
-}
-
-async function finishMediaSeek(el) {
-  const hit = scrubTimeFromEl(el);
-  if (hit) {
-    const { live, t } = hit;
-    if (live.kind === 'audio') await seekAudio(t);
-    else if (live.kind === 'video') sendVideoControl('seek', t);
-  }
-  try { el.blur?.(); } catch { /* ignore */ }
-  clearTimeout(seekReleaseTimer);
-  // 松手后短暂锁住滑块，等大屏回报追上，避免被旧进度拽回
-  seekReleaseTimer = setTimeout(() => {
-    seekingMedia = false;
-    syncAudioBar(true);
-    syncItemSeek();
-  }, 420);
-}
-
-function bindMediaSeek(seek) {
-  if (!seek) return;
-  seek.addEventListener('pointerdown', (e) => beginMediaSeek(seek, e));
-  seek.addEventListener('pointerup', () => finishMediaSeek(seek));
-  seek.addEventListener('pointercancel', () => finishMediaSeek(seek));
-  seek.addEventListener('input', () => scrubMediaSeek(seek));
-  seek.addEventListener('change', () => finishMediaSeek(seek));
-}
-
 /** 顶部进度条：音频 + 视频都可拖拽跳转 */
 function syncAudioBar(forceLabel = false) {
   syncBgAudioDockProgress();
@@ -1709,9 +1178,9 @@ function syncAudioBar(forceLabel = false) {
   const seek = $('pg-audio-seek');
   const loopBtn = $('pg-audio-loop');
 
-  if (posEl && !seekingMedia) posEl.textContent = fmtClock(pos);
+  if (posEl && !isSeekingMedia()) posEl.textContent = fmtClock(pos);
   if (durEl) durEl.textContent = fmtClock(dur);
-  if (seek && !seekingMedia) {
+  if (seek && !isSeekingMedia()) {
     seek.disabled = !dur;
     seek.value = dur ? String(Math.round((pos / dur) * 1000)) : '0';
     seek.title = item.type === 'video' ? '拖动跳转视频进度' : '拖动跳转音频进度';
@@ -1722,8 +1191,8 @@ function syncAudioBar(forceLabel = false) {
     loopBtn.classList.toggle('hidden', !isAudio && !isVideo);
     if (isAudio) {
       loopBtn.textContent = pgAudioModeLabel();
-      loopBtn.dataset.mode = pgAudioMode;
-      loopBtn.classList.toggle('accent', pgAudioMode !== 'stop');
+      loopBtn.dataset.mode = getPgAudioMode();
+      loopBtn.classList.toggle('accent', getPgAudioMode() !== 'stop');
       loopBtn.title = '切换节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目';
     } else if (isVideo) {
       const on = isVideoLoop(item.path);
@@ -1734,31 +1203,6 @@ function syncAudioBar(forceLabel = false) {
     }
   }
   syncItemSeek();
-}
-
-/** 卡片内进度条：仅当前激活的音/视频显示 */
-function syncItemSeek() {
-  const item = curEvent()?.items.find((i) => i.id === activeItemId);
-  const live = getActiveMediaProgress();
-  document.querySelectorAll('.pg-seek-row').forEach((row) => {
-    const card = row.closest('.pg-item');
-    const id = card?.dataset.id;
-    const show = item && id === item.id && (item.type === 'audio' || item.type === 'video')
-      && live && live.duration > 0;
-    row.classList.toggle('hidden', !show);
-    if (!show || seekingMedia) return;
-    const seek = row.querySelector('.pg-item-seek');
-    const posEl = row.querySelector('.pg-seek-pos');
-    const durEl = row.querySelector('.pg-seek-dur');
-    const pos = live.pos || 0;
-    const dur = live.duration || 0;
-    if (posEl) posEl.textContent = fmtClock(pos);
-    if (durEl) durEl.textContent = fmtClock(dur);
-    if (seek) {
-      seek.disabled = !dur;
-      seek.value = dur ? String(Math.round((pos / dur) * 1000)) : '0';
-    }
-  });
 }
 
 let expandLegacyGen = 0;
@@ -1837,30 +1281,15 @@ async function addItems(type) {
 async function addMixed() {
   const ev = curEvent();
   if (!ev) return;
+  if (document.body.classList.contains('live-locked')) {
+    toast('已开启现场锁 · 导入请先 Ctrl+L 解锁', 2800);
+    return;
+  }
   const all = [...AUDIO_EXT, ...VIDEO_EXT, ...IMAGE_EXT, ...PPT_EXT, ...PDF_EXT];
   const files = await pickFiles([{ name: '演出素材', extensions: all }], '混排导入（可多选）');
   if (!files.length) return;
-  toast('正在导入并拆页…');
-  const built = [];
-  for (const f of files) {
-    const type = detectMediaType(f);
-    if (!type) {
-      toast(`跳过不支持的格式：${fileName(f)}`);
-      continue;
-    }
-    built.push(...await buildMediaItems(f, type));
-  }
-  if (!built.length) {
-    toast('没有可添加的节目');
-    return;
-  }
-  const at = await resolveInsertIndex(ev, built.length);
-  if (at == null) return;
-  insertItemsAt(ev, built, at);
-  save();
-  renderItems();
-  updateNowBar();
-  toast(`已加入 ${built.length} 条节目（第 ${at + 1} 位起）`);
+  // 走统一入口：现场锁 / 投屏中确认 / 插入位置
+  await addFilesToProgram(files, null, ev);
 }
 
 async function appendFiles(ev, files, type) {
@@ -2051,13 +1480,16 @@ function setSelectMode(on) {
     lastSelectAnchorId = null;
   }
   $('pg-select-mode')?.classList.toggle('is-on', selectMode);
-  $('pg-select-all')?.classList.toggle('hidden', !selectMode);
-  $('pg-move-sel')?.classList.toggle('hidden', !selectMode);
-  $('pg-del-sel')?.classList.toggle('hidden', !selectMode);
   $('pg-sel-bar')?.classList.toggle('hidden', !selectMode);
+  $('pg-toolbar')?.classList.toggle('is-selecting', selectMode);
   $('pg-items')?.classList.toggle('select-mode', selectMode);
   syncSelectionUi();
-  if (selectMode) toast('多选已开：点选节目，可批量「移到…」或「删除所选」', 3500);
+  if (selectMode) toast('多选已开：点选 / Ctrl / Shift · Esc 完成', 2800);
+}
+
+/** 供主键盘 Esc 等入口退出多选 */
+export function setProgramSelectMode(on) {
+  setSelectMode(!!on);
 }
 
 function toggleSelectItem(id, { range = false, additive = true } = {}) {
@@ -2085,7 +1517,7 @@ function toggleSelectItem(id, { range = false, additive = true } = {}) {
 function syncSelectionUi() {
   const n = selectedIds.size;
   const countEl = $('pg-sel-count');
-  if (countEl) countEl.textContent = `已选 ${n} 条`;
+  if (countEl) countEl.textContent = n > 0 ? `已选 ${n}` : '已选 0';
   document.querySelectorAll('#pg-items .pg-item').forEach((row) => {
     row.classList.toggle('is-selected', selectedIds.has(row.dataset.id));
   });
@@ -2263,6 +1695,107 @@ async function replaceDocAtItem(item) {
   toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${added.length} 页），位置保持第 ${firstIdx + 1} 位起`);
 }
 
+/** 音视频/图片：只换路径，保留条目位置与备注（用于 U 盘路径变更等） */
+async function relinkMediaAtItem(item) {
+  const ev = curEvent();
+  if (!ev || !item?.path) return;
+  const type = item.type;
+  const filters = type === 'audio'
+    ? [{ name: '音频', extensions: AUDIO_EXT }]
+    : type === 'video'
+      ? [{ name: '视频', extensions: VIDEO_EXT }]
+      : type === 'image'
+        ? [{ name: '图片', extensions: IMAGE_EXT }]
+        : null;
+  if (!filters) return;
+  const oldName = item.name || fileName(item.path);
+  const oldBase = fileName(item.path);
+  const files = await pickFiles(filters, `重选「${oldName}」`);
+  if (!files.length) return;
+  const path = files[0];
+  item.path = path;
+  if (!item.name || item.name === oldBase || /缺失|丢失/.test(item.name)) {
+    item.name = fileName(path);
+  }
+  try {
+    await refreshMediaExists([path]);
+  } catch { /* ignore */ }
+  save();
+  renderItems({ soft: false });
+  updateNowBar();
+  toast(`已重选文件：${fileName(path)}`, 2200);
+}
+
+let missingPaintToken = 0;
+function paintProgramMissing() {
+  const box = $('pg-items');
+  if (!box) return;
+  box.querySelectorAll('.pg-item').forEach((row) => {
+    const id = row.dataset.id;
+    const it = curEvent()?.items?.find((x) => x.id === id);
+    const path = it?.path;
+    const miss = !!(path && getMediaMeta(path)?.exists === false);
+    row.classList.toggle('is-missing', miss);
+    let badge = row.querySelector('.pg-missing-badge');
+    if (miss && !badge) {
+      badge = document.createElement('span');
+      badge.className = 'pg-missing-badge';
+      badge.textContent = '文件缺失';
+      badge.title = '电脑上找不到这个文件（被移动、改名或 U 盘没插）。点「重选/替换」修复';
+      (row.querySelector('.pg-caption') || row.querySelector('.pg-main') || row).appendChild(badge);
+    } else if (!miss && badge) {
+      badge.remove();
+    }
+  });
+}
+
+function scheduleProgramMissingCheck() {
+  const ev = curEvent();
+  const paths = (ev?.items || [])
+    .map((it) => String(it?.path || '').trim())
+    .filter((p) => p && !/^(https?:|data:|blob:)/i.test(p));
+  if (!paths.length) {
+    paintProgramMissing();
+    return;
+  }
+  const token = ++missingPaintToken;
+  const run = () => {
+    refreshMediaExists(paths).then(() => {
+      if (token !== missingPaintToken) return;
+      paintProgramMissing();
+      updateNowBar();
+    }).catch(() => {});
+  };
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1800 });
+  else setTimeout(run, 280);
+}
+
+/** 演前自检：定位并高亮第一条缺失素材 */
+export function focusFirstMissingProgramItem() {
+  const ev = curEvent();
+  if (!ev?.items?.length) {
+    toast('当前节目单为空');
+    return false;
+  }
+  const paths = ev.items.map((it) => it.path).filter(Boolean);
+  const missing = listMissing(paths);
+  const missSet = new Set(missing.map((p) => String(p).toLowerCase().replace(/\//g, '\\')));
+  const hit = ev.items.find((it) => it.path && missSet.has(String(it.path).toLowerCase().replace(/\//g, '\\')));
+  if (!hit) {
+    toast('未发现已标记缺失的文件（可先再跑一次演前自检）');
+    return false;
+  }
+  activeItemId = hit.id;
+  renderItems({ soft: true });
+  updateNowBar();
+  const row = document.querySelector(`.pg-item[data-id="${CSS.escape(hit.id)}"]`);
+  row?.classList.add('is-missing-flash');
+  row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  setTimeout(() => row?.classList.remove('is-missing-flash'), 2400);
+  toast(`已定位缺失条目：#${ev.items.indexOf(hit) + 1} ${hit.name || fileName(hit.path)}`, 3200);
+  return true;
+}
+
 /** 节目单面板是否可见（列表上的倒计时等仅可见时刷新） */
 function programVisible() {
   return !!$('panel-program')?.classList.contains('active');
@@ -2363,10 +1896,24 @@ function initProgramDragDrop() {
  * 供各模块「右键 → 加入节目单」和节目单拖放共用。
  * @returns {Promise<number>} 实际加入的条目数
  */
+let onAirImportAck = false;
+
 export async function addFilesToProgram(paths, forcedType = null, targetEvent = null) {
   const ev = targetEvent || ensureCurrentEvent();
   const list = (paths || []).filter(Boolean);
   if (!list.length) return 0;
+  if (document.body.classList.contains('live-locked')) {
+    toast('已开启现场锁 · 导入/拖入请先 Ctrl+L 解锁', 2800);
+    return 0;
+  }
+  if (isOutputWindowOpen() && !onAirImportAck) {
+    const ok = await uiConfirm(
+      '大屏已开：导入会改动节目时间轴（输出画面不会自动断开）。确定继续？',
+      { title: '走台中导入', okText: '继续导入', cancelText: '取消' },
+    );
+    if (!ok) return 0;
+    onAirImportAck = true;
+  }
   toast(list.some((p) => (forcedType || detectMediaType(p)) === 'ppt' || (forcedType || detectMediaType(p)) === 'pdf')
     ? `正在复制并按页展开加入「${ev.name || '节目单'}」…`
     : `正在复制到应用库并加入「${ev.name || '节目单'}」…`);
@@ -2397,6 +1944,7 @@ export async function addFilesToProgram(paths, forcedType = null, targetEvent = 
     renderItems();
     updateNowBar();
   }
+  if (isOutputWindowOpen()) toast(`已加入 ${n} 条 · 大屏未断，时间轴已变`, 2600);
   return n;
 }
 
@@ -2476,6 +2024,26 @@ export function programInsertItems(items, { play = false, focus = true } = {}) {
 
 let pgSearch = '';
 
+function ensureFilterEmptyEl() {
+  let el = $('pg-filter-empty');
+  if (el) return el;
+  const box = $('pg-items');
+  if (!box?.parentElement) return null;
+  el = document.createElement('div');
+  el.id = 'pg-filter-empty';
+  el.className = 'pg-filter-empty hidden';
+  el.innerHTML = '<span class="pg-filter-empty-text"></span><button type="button" class="mini-btn primary" id="pg-filter-clear">清除筛选</button>';
+  box.parentElement.insertBefore(el, box);
+  el.querySelector('#pg-filter-clear')?.addEventListener('click', () => {
+    const inp = $('pg-search');
+    if (inp) inp.value = '';
+    pgSearch = '';
+    applyProgramFilter();
+    inp?.focus();
+  });
+  return el;
+}
+
 /** 按名称 / 备注 / 类型快速过滤节目单（不改动原序号与缩略图缓存） */
 function applyProgramFilter() {
   const box = $('pg-items');
@@ -2483,9 +2051,11 @@ function applyProgramFilter() {
   const q = pgSearch.trim().toLowerCase();
   const ev = curEvent();
   const byId = new Map((ev?.items || []).map((i) => [i.id, i]));
+  let visible = 0;
   box.querySelectorAll(':scope > .pg-item').forEach((row) => {
     if (!q) {
       row.classList.remove('pg-filtered-out');
+      visible += 1;
       return;
     }
     const it = byId.get(row.dataset.id);
@@ -2495,8 +2065,17 @@ function applyProgramFilter() {
     }
     const label = TYPE_META[it.type]?.label || '';
     const hay = `${it.name || ''} ${it.note || ''} ${label}`.toLowerCase();
-    row.classList.toggle('pg-filtered-out', !hay.includes(q));
+    const hit = hay.includes(q);
+    row.classList.toggle('pg-filtered-out', !hit);
+    if (hit) visible += 1;
   });
+  const empty = ensureFilterEmptyEl();
+  if (empty) {
+    const show = !!q && visible === 0 && (ev?.items?.length || 0) > 0;
+    empty.classList.toggle('hidden', !show);
+    const txt = empty.querySelector('.pg-filter-empty-text');
+    if (txt && show) txt.textContent = `无匹配「${pgSearch.trim()}」`;
+  }
 }
 
 function updatePreviewNext(ev, idx) {
@@ -2521,41 +2100,216 @@ function updateNowBar() {
   const now = $('pg-now');
   const ev = curEvent();
   if (!now) return;
+  const stuck = stuckCueSummary(ev);
+  const cue = stuck || nextCueSummary(ev);
+  const cueHtml = cue
+    ? `<button type="button" class="pg-now-cue${stuck ? ' is-stuck' : ''}" id="pg-now-cue" title="${stuck ? '定时到点但未开播 · 点击立即开播' : '点击编辑该条定时开播'}">${esc(cue.label)}</button>`
+    : '';
+  const lobby = nextLobbySummary(ev);
+  const lobbyHtml = lobby
+    ? `<button type="button" class="pg-now-lobby${lobby.due ? ' is-due' : ''}" id="pg-now-lobby" title="点击打开开场页设置">${esc(lobby.label)}</button>`
+    : '';
+  const tallyHtml = '<button type="button" id="pg-now-tally" class="pg-now-tally is-off" title="扩展屏状态（未投屏时可点恢复）">未投屏</button>';
+  const walkHtml = '<span id="pg-now-walk" class="pg-now-walk hidden" title="本条走台用时">⏱</span>';
+  const remainHtml = '<span id="pg-now-remain" class="pg-now-remain hidden" title="当前音/视频剩余">剩</span>';
+  const bindNowChips = () => {
+    $('pg-now-lobby')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const panel = $('pg-lobby-panel');
+      if (panel?.classList.contains('hidden')) $('pg-lobby-toggle')?.click();
+      else panel?.scrollIntoView({ block: 'nearest' });
+    });
+    $('pg-now-cue')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const item = cue?.item;
+      if (!item) return;
+      if (stuck) {
+        activate(item);
+        return;
+      }
+      const row = document.querySelector(`.pg-item[data-id="${CSS.escape(item.id)}"]`);
+      row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      editItemCue(item);
+    });
+    $('pg-now-tally')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const tally = $('pg-now-tally');
+      if (!tally) return;
+      // 未投屏 / 断屏 → 恢复输出；黑屏 / 冻结 → 一键恢复观众画面
+      if (tally.classList.contains('is-off') || tally.classList.contains('is-dropped')) {
+        document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
+        return;
+      }
+      if (tally.classList.contains('is-black') || tally.classList.contains('is-frozen')) {
+        document.dispatchEvent(new CustomEvent('sp:restore-output-view'));
+      }
+    });
+    $('pg-now-mode')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      cyclePgAudioMode();
+      updateNowBar();
+    });
+    $('pg-now-notes')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.dispatchEvent(new CustomEvent('sp:focus-stage-notes'));
+    });
+    $('pg-now-next')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      programStep(1);
+    });
+    $('pg-now-end')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const first = ev?.items?.[0];
+      if (first) activate(first);
+      else toast('节目单为空');
+    });
+  };
   if (!ev?.items.length) {
-    now.innerHTML = '<span class="pg-now-empty">还没有节目 · 用「混排导入」按演出顺序一次加齐</span>';
+    now.innerHTML = `<div class="pg-now-main">
+        <span class="pg-now-empty">还没有节目 · 按演出顺序一次加齐</span>
+        <button type="button" class="mini-btn primary" id="pg-now-import">混排导入</button>
+        ${tallyHtml}
+      </div>
+      <div class="pg-now-sub">${lobbyHtml}${cueHtml}</div>`;
+    $('pg-now-import')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      $('pg-add-mixed')?.click();
+    });
+    bindNowChips();
     updatePreviewNext(ev, -1);
+    document.dispatchEvent(new CustomEvent('sp:onair-refresh'));
     return;
   }
   const idx = activeIndex();
   const total = ev.items.length;
   updatePreviewNext(ev, idx);
   if (idx < 0) {
-    now.innerHTML = `<span class="pg-now-meta">共 ${total} 条</span>
-      <span class="pg-now-title">准备就绪 · 点「播放」或按 Enter 开始第 1 条</span>`;
+    const first = ev.items[0];
+    now.innerHTML = `<div class="pg-now-main">
+        <span class="pg-now-meta">共 ${total} 条</span>
+        <span class="pg-now-title">准备就绪 · Enter 开始第 1 条</span>
+        ${tallyHtml}
+      </div>
+      <div class="pg-now-sub">
+        ${walkHtml}${remainHtml}
+        <button type="button" class="pg-now-next" id="pg-now-next" title="点击播放第 1 条（Enter）">NEXT · #1 ${esc(first?.name || '未命名')}</button>
+        ${lobbyHtml}${cueHtml}
+      </div>`;
+    bindNowChips();
+    document.dispatchEvent(new CustomEvent('sp:onair-refresh'));
     return;
   }
   const it = ev.items[idx];
   const meta = TYPE_META[it.type] || { label: '?', color: '#888' };
   const next = ev.items[idx + 1];
   const pageHint = (it.type === 'ppt' || it.type === 'pdf') && it.pages
-    ? ` · 第 ${(it.page ?? 0) + 1}/${it.pages} 页`
+    ? ` · ${ (it.page ?? 0) + 1}/${it.pages}`
     : it.type === 'blank'
       ? (it.blankKind === 'lyric' ? ` · 歌词段${it.lyricIndex != null ? it.lyricIndex : ''}` : ' · 歌名片')
       : '';
   const noteText = (it.note || '').trim();
-  const noteCls = noteText ? 'pg-now-note' : 'pg-now-note is-empty';
+  const pushOff = it.type === 'audio' && !$('audio-auto-push')?.checked;
+  const pushHint = pushOff
+    ? '<span class="pg-now-push-hint" title="音频页可勾选「允许投屏」推标题卡/歌词；或用歌词模块上大屏">仅后台出声</span>'
+    : '';
+  const missMeta = it.path ? getMediaMeta(it.path) : null;
+  const missHint = missMeta && missMeta.exists === false
+    ? '<button type="button" class="pg-now-miss" id="pg-now-miss" title="本条文件在电脑上找不到 · 点击重选本地文件">⚠ 缺失 · 重选</button>'
+    : '';
+  const pagesLeft = (it.type === 'ppt' || it.type === 'pdf') && Number(it.pages) > 0
+    ? Math.max(0, Number(it.pages) - ((it.page ?? 0) + 1))
+    : -1;
+  const onLastPage = pagesLeft === 0;
+  const lastPageHtml = onLastPage
+    ? '<button type="button" class="pg-now-lastpage" id="pg-now-lastpage" title="已到文稿末页 · 点击切下一条（Enter）">末页 · 下一条</button>'
+    : (pagesLeft === 2 || pagesLeft === 3)
+      ? `<span class="pg-now-pages-left" title="文稿还剩 ${pagesLeft} 页，可预备下一条">剩 ${pagesLeft} 页</span>`
+      : '';
+  const loopOn = it.type === 'video' && it.path && isVideoLoop(it.path);
+  const loopHtml = loopOn
+    ? '<button type="button" class="pg-now-loop" id="pg-now-loop" title="本视频循环中 · 点击关闭循环">↻ 循环中</button>'
+    : '';
+  let lyricsHtml = '';
+  if (it.type === 'lyrics') {
+    const lp = getLyricsLiveProgress();
+    if (lp?.atEnd) {
+      lyricsHtml = '<button type="button" class="pg-now-lastpage" id="pg-now-lyrics-end" title="歌词已到末句 · 点击切下一条（Enter）">末句 · 下一条</button>';
+    } else if (lp && (lp.remaining === 2 || lp.remaining === 3)) {
+      lyricsHtml = `<span class="pg-now-pages-left" title="歌词还剩 ${lp.remaining} ${lp.mode === 'page' ? '段' : '行'}">剩 ${lp.remaining} ${lp.mode === 'page' ? '段' : '行'}</span>`;
+    }
+  }
+  const startAtSec = it.type === 'audio' ? Math.max(0, Number(it.startAt) || 0) : 0;
+  const startAtHtml = startAtSec > 0
+    ? `<span class="pg-now-startat" title="本曲从 ${fmtTime(startAtSec)} 起播（非曲头）">起播 ${fmtTime(startAtSec)}</span>`
+    : '';
+  const pendingNext = getPendingNextAll();
+  const nextAllHtml = pendingNext
+    ? `<button type="button" class="pg-now-nextall" id="pg-now-nextall-cancel" title="音乐已播完，即将自动切到下一条 · 点击取消">取消切条</button>`
+    : '';
+  const offlineHtml = offlineFireHint
+    ? `<button type="button" class="pg-now-offline" id="pg-now-offline" title="内容已触发但大屏未开 · 点击全屏输出">${esc(offlineFireHint)}</button>`
+    : '';
+  const mode = getPgAudioMode();
+  const modeHtml = mode !== 'stop'
+    ? `<button type="button" class="pg-now-mode${mode === 'next-all' ? ' is-warn' : ''}" id="pg-now-mode" title="音乐播完策略（点击切换）">${esc(pgAudioModeLabel())}</button>`
+    : '';
+  const notesN = getStageNotesCount();
+  const notesHtml = (getSplitAvMode() || notesN > 0)
+    ? `<button type="button" class="pg-now-notes${notesN > 0 ? ' has-notes' : ''}" id="pg-now-notes" title="演出备忘">${notesN > 0 ? `备忘 ${notesN}` : '备忘'}</button>`
+    : '';
+  const noteBtnTitle = noteText || '编辑本条备注';
   now.innerHTML = `
-    <span class="pg-now-meta" style="color:${meta.color}">${idx + 1} / ${total} · ${meta.label}${pageHint}</span>
-    <span class="pg-now-title">${esc(it.name)}</span>
-    <span class="pg-now-note-row">
-      <span class="${noteCls}" title="${esc(noteText || '无备注')}">${esc(noteText || '无备注')}</span>
-      <button type="button" class="mini-btn" id="pg-now-note" title="编辑本条备注">备注</button>
-    </span>
-    <span class="pg-now-next">${next ? '下一条：' + esc(next.name) : '（最后一条）'}</span>`;
+    <div class="pg-now-main">
+      <span class="pg-now-meta" style="color:${meta.color}">${idx + 1}/${total} · ${meta.label}${pageHint}</span>
+      <span class="pg-now-title" title="${esc(it.name)}">${esc(it.name)}</span>
+      ${missHint}${pushHint}${tallyHtml}
+      <button type="button" class="mini-btn pg-now-note-btn" id="pg-now-note" title="${esc(noteBtnTitle)}">${noteText ? '备' : '备注'}</button>
+    </div>
+    <div class="pg-now-sub">
+      ${walkHtml}${remainHtml}
+      ${next
+        ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击播放下一条（Enter）">NEXT · #${idx + 2} ${esc(next.name)}</button>`
+        : `<button type="button" class="pg-now-next is-end" id="pg-now-end" title="已到末条：点此回第一条 / 右键开场页">已结束 · 回第一条</button>`}
+      ${startAtHtml}${nextAllHtml}${offlineHtml}${lastPageHtml}${lyricsHtml}${loopHtml}${modeHtml}${notesHtml}
+      ${noteText ? `<span class="pg-now-note has-text" title="${esc(noteText)}">${esc(noteText)}</span>` : ''}
+      ${lobbyHtml}${cueHtml}
+    </div>`;
   $('pg-now-note')?.addEventListener('click', (e) => {
     e.stopPropagation();
     editItemNote(it);
   });
+  $('pg-now-miss')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    relinkMediaAtItem(it);
+  });
+  $('pg-now-lastpage')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    programStep(1);
+  });
+  $('pg-now-lyrics-end')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    programStep(1);
+  });
+  $('pg-now-loop')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!it.path) return;
+    const on = toggleVideoLoopByPath(it.path);
+    toast(on ? '已开启本视频循环' : '已关闭本视频循环', 1800);
+    updateNowBar();
+  });
+  $('pg-now-nextall-cancel')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    cancelPendingNextAll();
+    updateNowBar();
+  });
+  $('pg-now-offline')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
+  });
+  bindNowChips();
+  document.dispatchEvent(new CustomEvent('sp:onair-refresh'));
+  syncWalkTimes();
+  syncItemRemain();
 }
 
 function scrollActiveIntoView() {
@@ -2812,8 +2566,9 @@ function itemRowHtml(it, i, state, isGrid) {
       <span class="pg-cue-cd"></span>
     </span>`;
 
-  const replaceBtn = (it.type === 'ppt' || it.type === 'pdf')
-    ? `<button type="button" data-op="replace" title="用新文件替换该文档全部页（位置不变）">替换</button>`
+  const canRelink = ['ppt', 'pdf', 'audio', 'video', 'image'].includes(it.type) && !!it.path;
+  const replaceBtn = canRelink
+    ? `<button type="button" data-op="replace" title="${it.type === 'ppt' || it.type === 'pdf' ? '用新文件替换该文档全部页（位置不变）' : '重新选择本地文件（修复缺失路径）'}">${it.type === 'ppt' || it.type === 'pdf' ? '替换' : '重选'}</button>`
     : '';
   const editBtn = ['ppt', 'pdf', 'bible', 'blank', 'lyrics'].includes(it.type)
     ? `<button type="button" data-op="edit" title="编辑本页内容">编辑</button>`
@@ -3257,7 +3012,7 @@ function renderProgramOutline(ev) {
 
 function renderItems(opts = {}) {
   syncEventPrefs();
-  if (splitAvMode) renderBgAudioDock();
+  if (getSplitAvMode()) renderBgAudioDock();
   const ev = curEvent();
   renderProgramOutline(ev);
   const box = $('pg-items');
@@ -3271,13 +3026,18 @@ function renderItems(opts = {}) {
     cancelThumbs();
     box.innerHTML = `<div class="empty-tip big">
       按演出时间顺序添加节目<br/>
-      <span style="font-size:13px;opacity:.8">混排导入 · 或直接把音乐/图片/视频/PPT/PDF 拖进这里</span>
+      <span style="font-size:13px;opacity:.8">或直接把音乐/图片/视频/PPT/PDF 拖进这里</span><br/>
+      <button type="button" class="mini-btn primary" id="pg-empty-import" style="margin-top:10px">混排导入</button>
+      <div style="font-size:12px;opacity:.7;margin-top:8px">上台前可点工具栏「🩺 演前自检」检查缺文件与扩展屏</div>
     </div>`;
+    $('pg-empty-import')?.addEventListener('click', () => $('pg-add-mixed')?.click());
     syncPlayGoBtn();
     return;
   }
   if (opts.soft !== false && trySoftRefreshItems()) {
     applyProgramFilter();
+    paintProgramMissing();
+    scheduleProgramMissingCheck();
     return;
   }
 
@@ -3317,6 +3077,8 @@ function renderItems(opts = {}) {
   syncPlayGoBtn();
   syncSelectionUi();
   applyProgramFilter();
+  paintProgramMissing();
+  scheduleProgramMissingCheck();
   if (isGrid && viewMode === 'grid') queueThumbs();
 }
 

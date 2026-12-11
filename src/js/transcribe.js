@@ -8,12 +8,29 @@ import { cancelPdfExtract } from './pdf-text.js';
 import { BUILTIN_PRESETS as PRESETS, BUILTIN_LABELS } from './prompt-templates.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { createAiFeedback } from './transcribe-feedback.js';
+import { paintTranscribeList, createTranscribeSummaryUi } from './transcribe-ui.js';
 import {
   loadAiSettings, getAiState, setAiProvider, onAiSettingsChange, openAiSettingsTab,
 } from './ai-settings.js';
 import {
   bindJobsHost, startTranscribe, onTranscribeEvent,
 } from './transcribe-jobs.js';
+import { emitBus } from './sp-bus.js';
+import {
+  bindAiHost,
+  summarize,
+  refine,
+  undoRefine,
+  onSummaryEvent,
+  improvePrompt,
+  stopAi,
+  proofreadTranscript,
+  recommendProofIssue,
+  applyProofIssue,
+  getSummarizing,
+  getBusyKind,
+  isProofing,
+} from './transcribe-ai.js';
 
 const KEY = 'sp.transcribe.records';      // 旧版整包数组：只用于一次性迁移
 const KEY_INDEX = 'sp.transcribe.index';  // 新版：小索引（不含正文/总结/校对状态）
@@ -51,12 +68,9 @@ let editorTextLoaded = true;
 /** 全文搜索命中（后端扫描 txt 文件返回的 id 集合）；null = 没有搜索词 */
 let searchHits = null;
 let running = false;
-let summarizing = false;
 let queuedPaths = [];
-let busyKind = ''; // summarizing 为 true 时：'summary'（总结）| 'refine'（精修）
 const HISTORY_MAX = 8; // 每条记录最多保留的可撤销版本数
 let saveTimer = 0;
-let auxiliaryAi = null;
 let proofIssues = [];
 let proofTextSnapshot = '';
 let proofScan = null; // 正在检查的字符范围 {start,end}
@@ -72,7 +86,6 @@ let proofPlay = null; // 正在试听的疑点 {id,start,end,label,ended}
 let proofAudio = null;
 let proofRate = 1;
 let ppDragging = false;
-const isProofing = () => summarizing && busyKind === 'proofread';
 
 function genId() {
   return 'tr' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -336,6 +349,7 @@ async function persist() {
     }
   } else {
     persistWarned = false;
+    emitBus('sp:transcribe-records-changed', { reason: 'persist', id: cur()?.id ?? null });
   }
 }
 
@@ -400,15 +414,13 @@ function setProgress(pct, text, state = '', wait = false) {
 }
 
 // ───────── AI 流式反馈（已拆分至 transcribe-feedback.js）─────────
-const { fbBegin, fbSet, fbDelta, fbChars, fbEnd } = createAiFeedback({ fmtTs, setProgress });
-
-function stopAi() {
-  proofCancel = true;
-  invoke('ai_cancel').catch(() => {});
-}
+const aiFeedback = createAiFeedback({ fmtTs, setProgress });
+const { fbBegin, fbSet, fbDelta, fbChars, fbEnd, fbIsActive, fbPeek } = aiFeedback;
 
 function paintButtons() {
-  const busy = running || summarizing;
+  const summarizing = getSummarizing();
+  const busyKind = getBusyKind();
+  const busy = running || getSummarizing();
   $('tr-start').disabled = busy;
   $('tr-pick').disabled = busy;
   if ($('tr-pick-pdf')) $('tr-pick-pdf').disabled = busy;
@@ -434,32 +446,7 @@ function paintButtons() {
 }
 
 function paintList() {
-  const box = $('tr-list');
-  if (!box) return;
-  const q = ($('tr-search')?.value || '').trim().toLowerCase();
-  const list = records.filter((r) => {
-    if (!q) return true;
-    // 标题/路径/预览即时命中；全文命中来自后端扫描（searchHits 异步补齐）
-    if (`${r.title} ${r.path} ${r.preview}`.toLowerCase().includes(q)) return true;
-    if (r.sums.some((s) => s.text.toLowerCase().includes(q))) return true;
-    return searchHits?.has(r.id) || false;
-  });
-  if (!list.length) {
-    box.innerHTML = '<div class="empty-tip">还没有转写记录<br/><span style="font-size:12px;opacity:.75">选一个录音文件，点「开始转写」</span></div>';
-    return;
-  }
-  box.innerHTML = list
-    .map((r) => {
-      const sub = [dateStr(r.updatedAt), r.durationSec ? fmtDur(r.durationSec) : '', hasSummary(r) ? (r.sums.length > 1 ? `${r.sums.length} 份总结` : '已总结') : '']
-        .filter(Boolean)
-        .join(' · ');
-      return `<div class="file-item talk-item ${r.id === curId ? 'active' : ''}" data-id="${esc(r.id)}">
-        <div class="talk-item-title">${esc(r.title || '（未命名）')}</div>
-        <div class="talk-item-sub">${esc(sub)}</div>
-        ${r.preview ? `<div class="talk-item-preview">${esc(r.preview)}</div>` : ''}
-      </div>`;
-    })
-    .join('');
+  paintTranscribeList({ $, records, curId, searchHits, esc, dateStr, fmtDur, hasSummary });
 }
 
 /** 全文搜索：正文在文件里，交后端扫描（200ms 防抖后调用） */
@@ -487,45 +474,11 @@ let viewerOpen = false;
 let viewerShow = new Set(); // 放大查看里当前显示的列（'text' 或总结 id）
 let viewerFont = Number(lsGet('sp.transcribe.viewerFont', 20)) || 20;
 
-function setSummary(v) {
-  $('tr-summary').value = v || '';
-  renderSummary();
-}
-
-function appendSummary(s) {
-  const ta = $('tr-summary');
-  ta.value += s;
-  ta.scrollTop = ta.scrollHeight;
-  scheduleRenderSummary();
-}
-
-// 流式输出很密，合并到每帧最多渲染一次
-function scheduleRenderSummary() {
-  if (sumRaf) return;
-  sumRaf = requestAnimationFrame(() => {
-    sumRaf = 0;
-    renderSummary();
-  });
-}
-
-function renderSummary() {
-  const src = $('tr-summary').value;
-  const view = $('tr-summary-view');
-  const stick = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
-  view.innerHTML = src.trim()
-    ? renderMarkdown(src)
-    : '<div class="tr-md-empty">转写完成后点「AI 总结」，结果会按格式逐步显示在这里。</div>';
-  if (summarizing && stick) view.scrollTop = view.scrollHeight;
-  if (viewerOpen) refreshViewer(activeSumKey());
-}
-
-function applySummaryMode() {
-  const source = summaryMode === 'source';
-  $('tr-summary').classList.toggle('hidden', !source);
-  $('tr-summary-view').classList.toggle('hidden', source);
-  $('tr-sum-mode').textContent = source ? '预览格式' : '编辑源码';
-  if (!source) renderSummary();
-}
+const summaryUi = createTranscribeSummaryUi({
+  $, renderMarkdown, summarizing: () => getSummarizing(), getViewerOpen: () => viewerOpen,
+  refreshViewer, getActiveSumKey: activeSumKey,
+});
+const { setSummary, appendSummary, scheduleRenderSummary, renderSummary, applySummaryMode } = summaryUi;
 
 /** 从原文识别章节，返回 { id, title, level, start }[]（start 为字符偏移） */
 function detectChapters(text) {
@@ -931,7 +884,7 @@ function colSource(col) {
 }
 
 function colIsLive(col) {
-  return col.key === 'text' ? running : summarizing && col.sum === curSum();
+  return col.key === 'text' ? running : getSummarizing() && col.sum === curSum();
 }
 
 function paintPane(pane, col) {
@@ -1206,7 +1159,7 @@ function newRecord(path = '') {
 }
 
 function selectRecord(id) {
-  if (running || summarizing) return toast('正在处理中，请先等待或取消');
+  if (running || getSummarizing()) return toast('正在处理中，请先等待或取消');
   const r = cur();
   if (r) {
     readEditorInto(r);
@@ -1220,7 +1173,7 @@ function selectRecord(id) {
 async function deleteCurrent() {
   const r = cur();
   if (!r) return toast('没有可删的记录');
-  if (running || summarizing) return toast('正在处理中，请先取消');
+  if (running || getSummarizing()) return toast('正在处理中，请先取消');
   if (!(await uiConfirm(`删除「${r.title || '这条记录'}」？（不会删除原音频文件）`, { title: '删除转写记录', okText: '删除', danger: true }))) return;
   records = records.filter((x) => x.id !== r.id);
   curId = records[0]?.id || null;
@@ -1228,6 +1181,7 @@ async function deleteCurrent() {
   textCache.delete(r.id);
   invoke('transcribe_delete_text', { id: r.id }).catch(() => {}); // 正文文件一并删（幂等）
   persist();
+  emitBus('sp:transcribe-records-changed', { reason: 'delete', id: r.id });
   paintList();
   paintEditor();
   toast('已删除');
@@ -1275,7 +1229,7 @@ function cleanPath(p) {
 function assignPickedFiles(files, kindLabel) {
   if (!files?.length) return;
   if (files.length > 1) {
-    if (running || summarizing) return toast('正在处理中，请完成或取消后再选择文件');
+    if (running || getSummarizing()) return toast('正在处理中，请完成或取消后再选择文件');
     const r = cur();
     if (r) { readEditorInto(r); persist(); }
     queuedPaths = [...files];
@@ -1368,7 +1322,7 @@ function paintTabs() {
   if (!box) return;
   const r = cur();
   const sums = r?.sums || [];
-  const busy = running || summarizing;
+  const busy = running || getSummarizing();
   const tabs = sums
     .map((s, i) => {
       const tip = [s.label || '手动输入', s.model].filter(Boolean).join(' · ');
@@ -1389,7 +1343,7 @@ function paintTabs() {
 }
 
 function selectSum(i) {
-  if (running || summarizing) return;
+  if (running || getSummarizing()) return;
   const r = cur();
   if (!r || !r.sums[i] || i === r.active) return;
   readEditorInto(r);
@@ -1401,7 +1355,7 @@ function selectSum(i) {
 }
 
 async function deleteSum(i) {
-  if (running || summarizing) return;
+  if (running || getSummarizing()) return;
   const r = cur();
   const s = r?.sums[i];
   if (!s) return;
@@ -1494,220 +1448,6 @@ async function ensureKey(vendor) {
   openAiSettingsTab();
   toast(`请先在「设置 → AI」填写并保存 ${label} API Key`);
   return false;
-}
-
-/**
- * 生成总结。
- *  - 默认：重新生成当前这份（旧内容留作可撤销版本），用设置里选的服务商；
- *  - addVendor：新增一份，用指定的服务商，生成完可和已有的并排对比。
- */
-async function summarize(addVendor = '') {
-  if (running || summarizing) return;
-  const text = stripStamps($('tr-text').value);
-  if (text.length < 20) return toast('转写文字太少，先转写或粘贴要总结的内容');
-  await loadKeyState();
-  const vendor = addVendor || aiState?.provider || 'deepseek';
-  if (!(await ensureKey(vendor))) return;
-  const label = aiState?.[vendor]?.label || VENDOR_LABEL[vendor] || 'AI';
-  if (text.length > 28000) {
-    const approxParts = Math.max(2, Math.ceil(text.length / 14000));
-    const loc = aiState?.local;
-    const localOn = loc && loc.mode && loc.mode !== 'off';
-    const okLong = await uiConfirm(
-      `文稿约 ${Math.round(text.length / 1000)} 千字，将分约 ${approxParts} 段提炼（带前文关联），`
-      + (text.length > 80000 ? '必要时再组内合并，' : '')
-      + (localOn
-        ? `分段走本地「${loc.model}」，终稿走 ${label}（原文不整本上传云端）。`
-        : `全程调用 ${label}，费用较高；可在设置里改「长文预处理」用本地蒸馏。`)
-      + `\n\n长书建议模板选「长书 / 长文」。继续？`,
-      { title: '长文分段总结确认', okText: '继续总结' },
-    );
-    if (!okLong) return;
-  }
-
-  const r = cur() || newRecord('');
-  readEditorInto(r);
-  if (addVendor && r.sums.length >= SUMS_MAX) return toast(`最多同时保留 ${SUMS_MAX} 份总结，请先删除一份`);
-
-  const stamp = `${dateStr(r.createdAt)} ${pad2(new Date(r.createdAt).getHours())}:${pad2(new Date(r.createdAt).getMinutes())}:${pad2(new Date(r.createdAt).getSeconds())}`;
-  const prompt = `${$('tr-prompt').value.trim()}\n\n本次记录时间：${stamp}`;
-
-  // 目标这一份：新增 / 重新生成当前 / 还没有任何总结时新建
-  const prevActive = r.active;
-  let target;
-  let created = false;
-  if (addVendor || !curSum(r)) {
-    target = newSum(vendor);
-    r.sums.push(target);
-    r.active = r.sums.length - 1;
-    created = true;
-  } else {
-    target = curSum(r);
-  }
-  const prev = target.text;
-
-  setSummary('');
-  summarizing = true;
-  busyKind = 'summary';
-  paintTabs();
-  paintButtons();
-  fbBegin(`连接 ${label}…`, Math.min(6000, Math.max(1500, Math.round(text.length * 0.22))));
-  let ok = false;
-  try {
-    const full = await invoke('ai_summarize', { text, prompt, vendor });
-    setSummary(full);
-    ok = true;
-    toast(addVendor ? `${label} 的总结已加入，可点「放大」并排对比` : '总结完成');
-    // 正常情况下后端随后会发 sp-summary done 事件收尾；万一事件没到
-    // （监听注册失败等），这里兜底结束进度条，别让它永远空转。fbEnd 幂等
-    setTimeout(() => { if (fb.active) fbEnd('done', '完成'); }, 3000);
-  } catch (err) {
-    const msg = String(err?.message || err);
-    if (msg !== '已取消') toast('总结失败：' + msg, 9000);
-    fbEnd('error', msg === '已取消' ? '已停止' : msg);
-  } finally {
-    summarizing = false;
-    busyKind = '';
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      const got = $('tr-summary').value;
-      if (!ok && !got.trim()) {
-        // 失败 / 停止且什么都没生成：新建的这份撤掉，重新生成的这份放回旧内容
-        if (created) {
-          rec.sums = rec.sums.filter((s) => s.id !== target.id);
-          rec.active = Math.min(prevActive, Math.max(0, rec.sums.length - 1));
-          setSummary(curSum(rec)?.text || '');
-        } else {
-          target.text = prev;
-          setSummary(prev);
-        }
-      } else {
-        // 重新生成会覆盖旧总结：把旧的留作一个可撤销的版本
-        if (ok && !created && prev.trim() && prev !== got) pushHistory(target, prev, '');
-        target.text = got;
-        const st = aiState?.[vendor];
-        target.vendor = vendor;
-        target.label = VENDOR_LABEL[vendor] || st?.label || vendor;
-        target.model = st?.model || st?.defaultModel || '';
-        target.at = Date.now();
-      }
-      rec.updatedAt = Date.now();
-      persist();
-    }
-    paintTabs();
-    paintButtons();
-    paintList();
-  }
-}
-
-function pushHistory(sum, text, note) {
-  sum.history = [...(sum.history || []), { text, note: note || '', at: Date.now() }].slice(-HISTORY_MAX);
-}
-
-/** 精修：按用户写的修改意见，在当前这份总结基础上让 AI 改一版 */
-async function refine() {
-  if (running || summarizing) return;
-  const r = cur();
-  const sum = curSum(r);
-  const before = $('tr-summary').value;
-  if (!sum || before.trim().length < 20) return toast('还没有总结，请先点「AI 总结」');
-  const instruction = $('tr-refine-input').value.trim();
-  if (!instruction) return toast('先写明哪里有问题、想怎么改（也可以点上面的快捷项）');
-  await loadKeyState();
-  // 用生成这份总结的那家来精修；手写的 / 旧数据没有记录就用设置里选的
-  const vendor = sum.vendor || aiState?.provider || 'deepseek';
-  if (!(await ensureKey(vendor))) return;
-  const label = aiState?.[vendor]?.label || VENDOR_LABEL[vendor] || 'AI';
-  const text = stripStamps($('tr-text').value);
-
-  setSummary('');
-  summarizing = true;
-  busyKind = 'refine';
-  paintTabs();
-  paintButtons();
-  fbBegin(`连接 ${label}…`, Math.min(8000, Math.max(800, Math.round(before.length * 1.05))));
-  let ok = false;
-  try {
-    const full = await invoke('ai_refine', { text, summary: before, instruction, vendor });
-    setSummary(full);
-    ok = true;
-    toast('精修完成；不满意可点「撤销」回到上一版');
-  } catch (err) {
-    const msg = String(err?.message || err);
-    if (msg !== '已取消') toast('精修失败：' + msg, 9000);
-    fbEnd('error', msg === '已取消' ? '已停止' : msg);
-    setSummary(before); // 失败 / 停止：保持精修前的内容不变
-  } finally {
-    summarizing = false;
-    busyKind = '';
-    const rec = records.find((x) => x.id === r.id);
-    if (rec) {
-      if (ok) {
-        pushHistory(sum, before, instruction);
-        $('tr-refine-input').value = '';
-      }
-      sum.text = $('tr-summary').value;
-      rec.updatedAt = Date.now();
-      persist();
-    }
-    paintTabs();
-    paintButtons();
-    paintList();
-  }
-}
-
-/** 撤销：回到这份总结的上一版；如果那一版是精修出来的，把当时的修改意见放回输入框方便调整重试 */
-function undoRefine() {
-  if (running || summarizing) return;
-  const r = cur();
-  const sum = curSum(r);
-  if (!sum?.history?.length) return toast('没有可撤销的版本');
-  const h = sum.history.pop();
-  setSummary(h.text);
-  if (h.note) $('tr-refine-input').value = h.note;
-  sum.text = h.text;
-  r.updatedAt = Date.now();
-  persist();
-  paintButtons();
-  paintList();
-  toast(h.note ? '已撤销；上次的修改意见已放回输入框，可调整后重试' : '已回到上一版总结');
-}
-
-function onSummaryEvent(p) {
-  if (!p) return;
-  if (auxiliaryAi) {
-    // 校对 / 改进提示词：进度由调用方自己的循环掌控，这里只收文本并通知“已开始出字”
-    if (p.kind === 'delta') {
-      auxiliaryAi.text += p.text || '';
-      auxiliaryAi.onDelta?.(auxiliaryAi.text.length);
-    }
-    return;
-  }
-  if (!summarizing) return;
-  switch (p.kind) {
-    case 'delta':
-      appendSummary(p.text || '');
-      fbDelta((p.text || '').length);
-      break;
-    case 'start':
-      fbSet({ stage: p.message || fb.stage });
-      break;
-    case 'progress':
-      // 分段提炼等“还没出字”的阶段：显示阶段名 + 等待动画
-      fbSet({ stage: p.message || fb.stage, pct: Math.max(fb.pct, p.percent || 0), waiting: true });
-      break;
-    case 'done':
-      fbEnd('done', p.message || '完成');
-      break;
-    case 'error':
-      fbEnd('error', p.message || '失败');
-      break;
-    case 'cancelled':
-      fbEnd('error', '已停止');
-      break;
-    default:
-      break;
-  }
 }
 
 function applyPreset(name) {
@@ -2038,7 +1778,7 @@ function renderProofread(follow = false) {
        ${proofIssues.length ? '<button class="mini-btn" type="button" data-head="export" title="把待确认的疑点（含时间点）导出成 Markdown 清单，方便对着音频慢慢核">导出清单</button>' : ''}
        <button class="mini-btn" type="button" data-head="clear">清除标记</button>`;
   const hasAudio = !!(cur()?.path || cleanPath($('tr-path').value));
-  const recOff = summarizing ? ' disabled' : '';
+  const recOff = getSummarizing() ? ' disabled' : '';
   panel.innerHTML = `<div class="tr-proofread-head">${head}</div>` + proofIssues.map((p, i) => {
     const before = text.slice(Math.max(0, p.start - 24), p.start);
     const after = text.slice(p.end, Math.min(text.length, p.end + 24));
@@ -2141,299 +1881,6 @@ function scheduleProofRender() {
   proofRenderTimer = setTimeout(renderProofread, 150);
 }
 
-/** 校对 / 改进提示词等“一次性 AI 调用”：只收文本，不动总结框。onDelta(n) 在模型开始出字时回调 */
-async function runAuxAi(text, instruction, vendor, onDelta) {
-  auxiliaryAi = { text: '', onDelta };
-  const own = !summarizing;
-  if (own) { summarizing = true; busyKind = 'aux'; paintButtons(); }
-  try { return await invoke('ai_summarize', { text, prompt: instruction, vendor }); }
-  finally {
-    auxiliaryAi = null;
-    if (own) { summarizing = false; busyKind = ''; paintButtons(); }
-  }
-}
-
-const PROOF_PROMPT = '你是中文语音转写校对助手。下面是一小段语音识别文稿（行首的 [mm:ss] 是时间点，不是正文）。'
-  + '只找有上下文依据的明显错别字、同音误识、人名/术语/经文名称错误、断句错误；不要润色正常表达，没有问题就返回空数组。'
-  + '每条问题的 quote 必须是文稿里原样存在的一小段连续文字（2–20 字，不要含时间点和换行），context 是包含 quote 的原样上下文（前后各约 15 字）。'
-  + '无法确定时 suggestion 写“请听原音核实”，不要猜。只返回 JSON，不要任何解释：'
-  + '{"issues":[{"quote":"…","context":"…","suggestion":"建议改法","reason":"依据上下文的简短理由"}]}';
-const PROOF_CHUNK_CHARS = 1000; // 每次只检查约 1000 字（3–6 段），结果马上出来，可看到“一条一条”往下扫
-
-/** 按段落（行）聚合成约 target 字的小块；优先在换行 / 句末处断开 */
-function splitProofChunks(text, target = PROOF_CHUNK_CHARS) {
-  const spans = [];
-  let start = 0;
-  while (start < text.length) {
-    let end = Math.min(text.length, start + target);
-    if (end < text.length) {
-      const nl = text.lastIndexOf('\n', end - 1);
-      if (nl >= start + target * 0.4) {
-        end = nl + 1;
-      } else {
-        const nextNl = text.indexOf('\n', end);
-        if (nextNl >= 0 && nextNl - start <= target * 1.5) {
-          end = nextNl + 1;
-        } else {
-          const m = text.slice(start + Math.floor(target * 0.5), end).match(/[\s\S]*[。！？；!?;]/);
-          if (m) end = start + Math.floor(target * 0.5) + m[0].length;
-        }
-      }
-    }
-    spans.push({ start, end });
-    start = end;
-  }
-  // 结尾太短的碎片并入前一块
-  if (spans.length > 1 && text.slice(spans[spans.length - 1].start).trim().length < 40) {
-    const last = spans.pop();
-    spans[spans.length - 1].end = last.end;
-  }
-  return spans.map((c) => ({ ...c, text: text.slice(c.start, c.end) })).filter((c) => c.text.trim().length >= 20);
-}
-
-function parseProofItems(raw) {
-  const s = String(raw || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  const tryParse = (t) => { try { return JSON.parse(t); } catch { return undefined; } };
-  const a = s.indexOf('{');
-  const b = s.lastIndexOf('}');
-  let obj = a >= 0 && b > a ? tryParse(s.slice(a, b + 1)) : undefined;
-  if (obj === undefined) {
-    const x = s.indexOf('[');
-    const y = s.lastIndexOf(']');
-    obj = x >= 0 && y > x ? tryParse(s.slice(x, y + 1)) : undefined;
-  }
-  if (Array.isArray(obj)) return obj;
-  if (obj && Array.isArray(obj.issues)) return obj.issues;
-  return null; // 解析失败
-}
-
-/** 把模型给的 quote 定位回这一块文稿里的精确位置；定位不上的丢弃（宁缺毋滥） */
-function locateProofItem(chunk, item) {
-  const quote = typeof item?.quote === 'string' ? item.quote : item?.text;
-  if (typeof quote !== 'string' || quote.trim().length < 2 || /^[\s\d:\[\]]+$/.test(quote)) return null;
-  const context = typeof item.context === 'string' ? item.context : '';
-  let at = -1;
-  if (context.includes(quote)) {
-    const c = chunk.text.indexOf(context);
-    if (c >= 0) at = c + context.indexOf(quote);
-  }
-  if (at < 0 || chunk.text.slice(at, at + quote.length) !== quote) at = chunk.text.indexOf(quote);
-  if (at < 0) return null;
-  const suggestion = String(item.suggestion || '请听原音核实').trim();
-  if (suggestion === quote) return null;
-  return {
-    start: chunk.start + at,
-    end: chunk.start + at + quote.length,
-    text: quote,
-    suggestion,
-    reason: String(item.reason || '').trim(),
-  };
-}
-
-/**
- * 逐段校对：每检查完一小块立刻标出疑点并滚到下一块；检查期间可以照常改文稿、采纳 / 忽略 / 试听，
- * 待检查的区块和已标出的疑点会随编辑实时平移。可随时停止，已标出的保留。
- */
-async function proofreadTranscript() {
-  if (running || summarizing) return;
-  const ta = $('tr-text');
-  const text = ta.value;
-  if (text.trim().length < 20) return toast('转写内容太短，无法校对');
-  await loadKeyState();
-  const vendor = curVendor();
-  if (!(await ensureKey(vendor))) return;
-  const label = aiState?.[vendor]?.label || VENDOR_LABEL[vendor] || 'AI';
-  // 上次没校对完：可以从中断处继续，已标出的疑点保留
-  let from = 0;
-  if (proofResume > 0 && proofResume < text.length - 20) {
-    const pct = Math.round((proofResume / text.length) * 100);
-    if (await uiConfirm(`上次校对在约 ${pct}% 处中断了（已标出 ${proofIssues.length} 处）。\n\n选择“从中断处继续”保留已有进度；选择“重新校对”从头开始。`, { title: '继续上次校对', okText: '从中断处继续', cancelText: '重新校对' })) from = proofResume;
-  }
-  if (!from && proofIssues.length && !(await uiConfirm(`重新校对会清掉当前还没处理的 ${proofIssues.length} 处疑点。继续？`, { title: '重新校对确认', okText: '清空并重校', danger: true }))) return;
-  const chunks = splitProofChunks(text.slice(from)).map((c) => ({ start: c.start + from, end: c.end + from }));
-  const total = chunks.length;
-  if (!total) return toast('没有可校对的内容');
-  if (total > 60 && !(await uiConfirm(`文稿较长，将分 ${total} 段依次调用 ${label}，耗时和费用都会增加。继续？`, { title: '长文校对确认', okText: '继续校对' }))) return;
-
-  proofCancel = false;
-  proofFollow = true;
-  if (!from) {
-    proofIssues = [];
-    proofDrafts.clear();
-  }
-  proofNote = '';
-  proofComplete = false;
-  proofResume = from;
-  proofChunks = chunks;
-  proofTextSnapshot = text;
-  summarizing = true;
-  busyKind = 'proofread';
-  paintButtons();
-  fbBegin(`${label} 校对 1/${total} 段`);
-  const costs = [];
-  let checked = 0;
-  let foundCount = 0;
-  let unparsed = 0;
-  let failure = '';
-  try {
-    for (let c = 0; c < total; c++) {
-      if (proofCancel) break;
-      const chunk = chunks[c];
-      const sent = ta.value.slice(chunk.start, chunk.end); // 取最新文稿（用户可能已改动）
-      if (sent.trim().length < 20) { checked = c + 1; continue; }
-      const avg = costs.length ? costs.reduce((x, y) => x + y, 0) / costs.length : 0;
-      const eta = avg ? ` · 约剩 ${fmtTs(avg * (total - c))}` : '';
-      proofScan = chunk; // 同一个对象：文稿被改动时跟着平移
-      proofNote = `正在检查第 ${c + 1}/${total} 段${eta}`;
-      fbSet({
-        stage: `${label} 校对 ${c + 1}/${total} 段`,
-        step: `已发现 ${foundCount} 处${eta}`,
-        pct: (c / total) * 100,
-        waiting: true,
-      });
-      renderProofread(true);
-      const t0 = Date.now();
-      let raw;
-      try {
-        raw = await runAuxAi(sent, PROOF_PROMPT, vendor, (n) => {
-          fbSet({ waiting: false, pct: ((c + Math.min(0.9, n / 500)) / total) * 100 });
-        });
-      } catch (err) {
-        if (proofCancel || String(err?.message || err) === '已取消') break;
-        throw err;
-      }
-      costs.push((Date.now() - t0) / 1000);
-      const items = parseProofItems(raw);
-      if (!items) {
-        unparsed++;
-      } else {
-        // 等待期间文稿可能被改过：对着“现在”的这个区块重新定位，对不上的丢弃
-        const now = { start: chunk.start, end: chunk.end, text: ta.value.slice(chunk.start, chunk.end) };
-        for (const item of items.slice(0, 15)) {
-          const issue = locateProofItem(now, item);
-          if (issue && !proofIssues.some((x) => issue.start < x.end && issue.end > x.start)) {
-            issue.id = ++proofSeq;
-            proofIssues.push(issue);
-            foundCount++;
-          }
-        }
-        proofIssues.sort((a, b) => a.start - b.start);
-      }
-      checked = c + 1;
-      proofResume = chunk.end;
-      renderProofread();
-      schedulePersist(); // 每查完一块就存本地：中途关掉程序也不会丢
-    }
-  } catch (err) {
-    failure = String(err?.message || err);
-    toast('校对失败：' + failure, 8000);
-  } finally {
-    proofScan = null;
-    proofChunks = [];
-    summarizing = false;
-    busyKind = '';
-    const stopped = proofCancel;
-    const tail = unparsed ? ` · ${unparsed} 段结果无法解析` : '';
-    proofNote = failure
-      ? `中断于第 ${checked + 1} 段：${failure}`
-      : stopped
-        ? `已停止，检查了 ${checked}/${total} 段，共发现 ${foundCount} 处${tail}`
-        : `已检查全部 ${total} 段，共发现 ${foundCount} 处${tail}`;
-    proofComplete = !failure && !stopped;
-    if (proofComplete) proofResume = 0;
-    paintButtons();
-    renderProofread();
-    schedulePersist();
-    if (failure) fbEnd('error', `校对中断：${failure}`, (checked / total) * 100);
-    else if (stopped) fbEnd('error', `已停止 · 检查 ${checked}/${total} 段 · 发现 ${foundCount} 处`, (checked / total) * 100);
-    else {
-      fbEnd('done', `校对完成 · ${total} 段 · ${foundCount ? `发现 ${foundCount} 处` : '没有发现明显疑点'}`);
-      toast(foundCount ? `校对完成：发现 ${foundCount} 处，请在下方逐条确认` : '校对完成，没有找到明显疑点');
-    }
-  }
-}
-
-/** 只替换这一处（其他同词位置不动），其余疑点和待检查区块整体平移 */
-function applyProofIssue(index, replacement) {
-  const issue = proofIssues[index];
-  if (!issue) return;
-  const editor = $('tr-text');
-  const current = editor.value;
-  if (current.slice(issue.start, issue.end) !== issue.text) return toast('这处原文已变化，请重新运行校对');
-  const delta = replacement.length - issue.text.length;
-  editor.value = current.slice(0, issue.start) + replacement + current.slice(issue.end);
-  proofDrafts.delete(issue.id);
-  shiftProofState(issue.start, issue.end, delta);
-  proofTextSnapshot = editor.value;
-  schedulePersist();
-  renderProofread();
-  toast(`已改为「${replacement}」；其他同词位置保持不变`);
-}
-
-const RECOMMEND_PROMPT = '你是中文语音转写校对助手。下面给出一段语音识别文稿里被标为“疑点”的位置：前文、疑点原文、后文，'
-  + '以及此前已被用户否决的建议。请结合上下文重新判断，给出最多 3 个更合理的“替换疑点原文”的写法（按可能性从高到低，只写替换后的那几个字，不要带前后文）。'
-  + '人名、术语、经文名称要符合通行写法；拿不准就少给，不要硬凑。若你认为疑点原文其实没有问题，ok 设为 true，candidates 为空数组。'
-  + '只返回 JSON，不要任何解释：{"ok":false,"candidates":[{"text":"替换后的文字","reason":"简短理由"}]}';
-
-/** 用户觉得建议不对：让 AI 结合上下文再推荐几种改法，点哪个就换成哪个 */
-async function recommendProofIssue(issue) {
-  if (running || summarizing) return toast('AI 正在处理别的任务，等它结束后再点');
-  await loadKeyState();
-  const vendor = curVendor();
-  if (!(await ensureKey(vendor))) return;
-  const text = $('tr-text').value;
-  if (text.slice(issue.start, issue.end) !== issue.text) return toast('这处原文已变化，请重新运行校对');
-  const label = aiState?.[vendor]?.label || VENDOR_LABEL[vendor] || 'AI';
-  const id = issue.id;
-  const find = () => proofIssues.find((x) => x.id === id); // 等待期间用户可能改了别处，对象会被平移复制，所以按 id 找
-  const rejected = [...new Set([issue.suggestion, ...(issue.cands || []).map((c) => c.text)].filter((s) => s && s !== '请听原音核实'))];
-  const user = [
-    `前文：${text.slice(Math.max(0, issue.start - 120), issue.start)}`,
-    `疑点原文：「${issue.text}」`,
-    `后文：${text.slice(issue.end, issue.end + 120)}`,
-    issue.reason ? `之前标为疑点的理由：${issue.reason}` : '',
-    rejected.length ? `已被否决的建议：${rejected.map((s) => `「${s}」`).join('、')}` : '',
-  ].filter(Boolean).join('\n');
-  issue.loading = true;
-  issue.ok = false;
-  fbBegin(`${label} 正在推荐改法…`);
-  const task = runAuxAi(user, RECOMMEND_PROMPT, vendor, () => fbSet({ waiting: false, pct: 60 }));
-  renderProofread(); // runAuxAi 已同步置忙：推荐按钮先置灰
-  try {
-    const raw = await task;
-    const s = String(raw || '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-    const a = s.indexOf('{');
-    const b = s.lastIndexOf('}');
-    let obj = null;
-    try { obj = a >= 0 && b > a ? JSON.parse(s.slice(a, b + 1)) : null; } catch { obj = null; }
-    if (!obj) throw new Error('AI 返回的格式无法解析，请再点一次');
-    const seen = new Set(rejected.concat([issue.text]));
-    const cands = [];
-    for (const c of Array.isArray(obj.candidates) ? obj.candidates : []) {
-      const t = String(typeof c === 'string' ? c : c?.text || '').trim();
-      if (!t || t.length > 80 || seen.has(t)) continue;
-      seen.add(t);
-      cands.push({ text: t, reason: String(c?.reason || '').trim() });
-      if (cands.length >= 3) break;
-    }
-    const it = find();
-    if (it) {
-      it.cands = cands;
-      it.ok = !cands.length && obj.ok === true;
-    }
-    fbEnd('done', cands.length ? `已推荐 ${cands.length} 种改法` : obj.ok === true ? 'AI 认为原文没问题' : 'AI 没有更好的建议');
-    if (!cands.length && obj.ok !== true) toast('AI 没有给出新的改法，可以听原音后自己填，或忽略这条');
-  } catch (err) {
-    const msg = String(err?.message || err);
-    fbEnd('error', msg === '已取消' ? '已停止' : msg);
-    if (msg !== '已取消') toast('推荐失败：' + msg, 7000);
-  } finally {
-    const it = find();
-    if (it) it.loading = false;
-    renderProofread();
-    schedulePersist();
-  }
-}
 
 // ───────── 听原音：定位疑点所在的那一段并试听 ─────────
 
@@ -2676,33 +2123,69 @@ function handleProofreadChoice(e) {
   }
 }
 
-async function improvePrompt() {
-  if (running || summarizing) return;
-  const original = $('tr-prompt').value.trim();
-  if (original.length < 20) return toast('提示词太短，请先写清楚用途和要求');
-  await loadKeyState(); const vendor = curVendor();
-  if (!(await ensureKey(vendor))) return;
-  fbBegin('AI 正在改进提示词…', Math.max(300, Math.round(original.length * 1.3)));
-  try {
-    const improved = (await runAuxAi(original, '请改进下面这段 AI 提示词，让任务目标、输出结构、事实边界和格式要求更清楚、可执行。保留原意，只输出改进后的完整提示词，不要解释。', vendor, (n) => fbChars(n))).trim();
-    fbEnd('done', '提示词已改进');
-    if (!improved) return toast('AI 没有返回改进后的提示词');
-    if (await uiConfirm('AI 已生成改进版。确定替换当前提示词吗？原版不会被覆盖，可先取消并另存。', { title: '应用改进版提示词', okText: '替换提示词' })) {
-      $('tr-prompt').value = improved;
-      $('tr-preset').value = 'custom'; lsSet(LS_PRESET, 'custom'); lsSet(LS_PROMPT, improved);
-      toast('提示词已更新；需要长期保留请点“保存为提示词”');
-    }
-  } catch (err) {
-    const msg = String(err?.message || err);
-    fbEnd('error', msg === '已取消' ? '已停止' : msg);
-    if (msg !== '已取消') toast('提示词改进失败：' + msg, 7000);
-  }
-}
-
 // ───────────────────────── 初始化 ─────────────────────────
 
 export function initTranscribe() {
   if (!$('panel-transcribe')) return;
+
+  bindAiHost({
+    $,
+    toast,
+    invoke,
+    uiConfirm,
+    getRunning: () => running,
+    getRecords: () => records,
+    cur,
+    newRecord,
+    readEditorInto,
+    persist,
+    paintTabs,
+    paintButtons,
+    paintList,
+    setSummary,
+    appendSummary,
+    stripStamps,
+    loadKeyState,
+    getAiState: () => aiState,
+    ensureKey,
+    curVendor,
+    curSum,
+    newSum,
+    dateStr,
+    pad2,
+    fmtTs,
+    VENDOR_LABEL,
+    SUMS_MAX,
+    HISTORY_MAX,
+    lsSet,
+    LS_PRESET,
+    LS_PROMPT,
+    fbBegin,
+    fbSet,
+    fbDelta,
+    fbChars,
+    fbEnd,
+    fbIsActive,
+    fbPeek,
+    setProofCancel: (v) => { proofCancel = !!v; },
+    getProofCancel: () => proofCancel,
+    setProofFollow: (v) => { proofFollow = !!v; },
+    getProofIssues: () => proofIssues,
+    setProofIssues: (v) => { proofIssues = v; },
+    getProofDrafts: () => proofDrafts,
+    setProofNote: (v) => { proofNote = v; },
+    setProofComplete: (v) => { proofComplete = !!v; },
+    getProofResume: () => proofResume,
+    setProofResume: (v) => { proofResume = v; },
+    setProofChunks: (v) => { proofChunks = v; },
+    setProofScan: (v) => { proofScan = v; },
+    getProofTextSnapshot: () => proofTextSnapshot,
+    setProofTextSnapshot: (v) => { proofTextSnapshot = v; },
+    incProofSeq: () => ++proofSeq,
+    shiftProofState,
+    renderProofread,
+    schedulePersist,
+  });
 
   bindJobsHost({
     $,
@@ -2710,7 +2193,7 @@ export function initTranscribe() {
     isDocPath,
     getRunning: () => running,
     setRunning: (v) => { running = !!v; },
-    getSummarizing: () => summarizing,
+    getSummarizing,
     getQueuedPaths: () => queuedPaths,
     setQueuedPaths: (v) => { queuedPaths = Array.isArray(v) ? v : []; },
     cur,
@@ -2788,7 +2271,7 @@ export function initTranscribe() {
   $('tr-play-here')?.addEventListener('click', playFromCaret);
   $('tr-del').addEventListener('click', () => deleteCurrent());
   $('tr-new').addEventListener('click', () => {
-    if (running || summarizing) return toast('正在处理中，请先等待或取消');
+    if (running || getSummarizing()) return toast('正在处理中，请先等待或取消');
     const r = cur();
     if (r) {
       readEditorInto(r);

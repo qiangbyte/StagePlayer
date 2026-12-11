@@ -81,6 +81,8 @@ mod imp {
         unsafe {
             ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null())
                 .map_err(|e| format!("无法设置系统音量: {e}"))?;
+            // 拖系统音量 / 顶栏「系统静音」恢复时顺带取消静音，避免「条上有音量但现场无声」
+            let _ = ep.SetMute(false, std::ptr::null());
         }
         read(&ep)
     }

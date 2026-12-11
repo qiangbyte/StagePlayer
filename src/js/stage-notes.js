@@ -1,4 +1,4 @@
-import { esc, lsGet, lsSet } from './util.js';
+import { esc, lsGet, lsSet, toast } from './util.js';
 
 const KEY = 'sp.stage.notes';
 const DEFAULT_COLOR = '#ffe08a';
@@ -11,6 +11,10 @@ export function getStageNotesSnapshot() {
   return notes
     .filter((n) => (n.text || '').trim())
     .map((n) => ({ text: n.text.trim(), color: n.color }));
+}
+
+export function getStageNotesCount() {
+  return notes.filter((n) => (n.text || '').trim()).length;
 }
 
 /** Pad 触控导播台：远程添加一条演出备忘并同步到电脑侧栏 */
@@ -61,14 +65,16 @@ function render() {
   if (!list) return;
   if (!notes.length) {
     list.innerHTML = '<div class="stage-notes-empty">点击“＋ 添加一行”记录上台时间、流程或提醒</div>';
+    paintCollapsedNotesBtn();
     return;
   }
   list.innerHTML = notes.map((note) => `
-    <div class="stage-note-row" data-note-id="${esc(note.id)}" style="--note-color:${validColor(note.color)}">
+    <div class="stage-note-row${note._dueFlash ? ' is-due' : ''}" data-note-id="${esc(note.id)}" style="--note-color:${validColor(note.color)}">
       <input class="stage-note-text" type="text" maxlength="120" value="${esc(note.text)}" placeholder="例如：19:30 演员上台" aria-label="演出备忘内容">
       <input class="stage-note-color" type="color" value="${validColor(note.color)}" title="设置这行文字颜色" aria-label="设置文字颜色">
       <button class="stage-note-delete" type="button" title="删除这行" aria-label="删除这行">×</button>
     </div>`).join('');
+  paintCollapsedNotesBtn();
 }
 
 function addNote(afterId = null) {
@@ -82,11 +88,104 @@ function addNote(afterId = null) {
   input?.focus();
 }
 
+function paintCollapsedNotesBtn() {
+  let btn = $('preview-notes-pill');
+  const head = document.querySelector('#preview .preview-head');
+  if (!head) return;
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'preview-notes-pill';
+    btn.className = 'mini-btn preview-notes-pill';
+    btn.title = '演出备忘（预览折叠时仍可打开）';
+    head.insertBefore(btn, $('preview-toggle') || null);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const app = $('app');
+      if (app?.classList.contains('preview-collapsed')) {
+        $('preview-toggle')?.click();
+      }
+      setTimeout(() => {
+        $('stage-notes')?.scrollIntoView({ block: 'nearest' });
+        if (!notes.length) $('stage-note-add')?.click();
+      }, 80);
+    });
+  }
+  const n = getStageNotesCount();
+  const due = notes.some((note) => note._dueFlash);
+  btn.textContent = due ? '备忘到点' : (n > 0 ? `备忘 ${n}` : '备忘');
+  btn.classList.toggle('has-notes', n > 0);
+  btn.classList.toggle('is-due', due);
+}
+
+/** 解析行首 HH:MM / H:MM，到点 ±30s 提醒一次 */
+const noteDueFired = new Set();
+function tickNoteDueTimes() {
+  const now = new Date();
+  const minsNow = now.getHours() * 60 + now.getMinutes();
+  const dayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+  let anyDue = false;
+  for (const note of notes) {
+    const m = String(note.text || '').trim().match(/^(\d{1,2}):(\d{2})\b/);
+    if (!m) {
+      note._dueFlash = false;
+      continue;
+    }
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (hh > 23 || mm > 59) {
+      note._dueFlash = false;
+      continue;
+    }
+    const target = hh * 60 + mm;
+    const diff = Math.abs(minsNow - target);
+    // 跨午夜：23:59 vs 00:01
+    const wrap = Math.min(diff, 24 * 60 - diff);
+    const fireKey = `${dayKey}|${note.id}|${m[1]}:${m[2]}`;
+    if (wrap === 0) { // 同一分钟内
+      note._dueFlash = true;
+      anyDue = true;
+      if (!noteDueFired.has(fireKey)) {
+        noteDueFired.add(fireKey);
+        const body = String(note.text || '').trim().slice(0, 48);
+        toast(`备忘到点：${body}`, 5000);
+      }
+    } else if (wrap <= 1) {
+      note._dueFlash = true;
+      anyDue = true;
+    } else {
+      note._dueFlash = false;
+    }
+  }
+  // 到点高亮行（不整表重绘，避免打断输入）
+  for (const row of document.querySelectorAll('.stage-note-row[data-note-id]') || []) {
+    const note = notes.find((n) => n.id === row.dataset.noteId);
+    row.classList.toggle('is-due', !!note?._dueFlash);
+  }
+  if (anyDue || $('preview-notes-pill')?.classList.contains('is-due')) paintCollapsedNotesBtn();
+}
+
 export function initStageNotes() {
   const root = $('stage-notes');
   const list = $('stage-note-list');
   if (!root || !list) return;
   render();
+  paintCollapsedNotesBtn();
+  setInterval(tickNoteDueTimes, 15000);
+  tickNoteDueTimes();
+
+  document.addEventListener('sp:focus-stage-notes', () => {
+    const app = $('app');
+    if (app?.classList.contains('preview-collapsed')) {
+      $('preview-toggle')?.click();
+    }
+    root.classList.remove('hidden');
+    setTimeout(() => {
+      root.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (!notes.length) $('stage-note-add')?.click();
+      else list.querySelector('.stage-note-text')?.focus();
+    }, 80);
+  });
 
   $('stage-note-add')?.addEventListener('click', () => addNote());
   list.addEventListener('input', (event) => {
@@ -103,6 +202,7 @@ export function initStageNotes() {
       return;
     }
     save();
+    paintCollapsedNotesBtn();
   });
   list.addEventListener('click', (event) => {
     const button = event.target.closest('.stage-note-delete');

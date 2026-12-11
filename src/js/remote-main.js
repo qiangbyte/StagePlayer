@@ -2,7 +2,8 @@
 // 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
 // 状态推送以事件驱动为主（output:set / 走台变更），仅在远程服务运行时启用 500ms 兜底轮询。
 
-import { emit, invoke, listen, toast } from './util.js';
+import { emit, invoke, listen, toast, lsGet, lsSet } from './util.js';
+import { uiConfirm } from './ui-dialog.js';
 import {
   toggleBlack, isOutputBlack, clearOutput, getCurrentOutput, isOutputFrozen, setOutputFrozen, getLiveVideoProgress,
 } from './output-main.js';
@@ -38,8 +39,8 @@ const MODULE_LABEL = {
   lyrics: '歌词',
   audio: '音频',
   video: '视频',
-  ppt: 'PPT',
-  pdf: 'PDF',
+  ppt: '文稿',
+  pdf: '文稿',
 };
 
 const regFiles = new Set();
@@ -421,22 +422,95 @@ function toggleFreezeFromRemote() {
   toast(next ? '已冻结大屏输出' : '已解冻大屏输出', 1800);
 }
 
+let prevRemoteClients = 0;
+let remoteWaitingSince = 0;
+let remoteWaitTick = 0;
+let remoteWaitLongToastAt = 0;
+let lastRemoteWaitCode = '';
+
+function ensureRemoteWaitTick() {
+  if (remoteWaitTick) return;
+  remoteWaitTick = setInterval(() => {
+    if (!remoteWaitingSince) {
+      clearInterval(remoteWaitTick);
+      remoteWaitTick = 0;
+      return;
+    }
+    invoke('remote_status').then(paintRemotePill).catch(() => {});
+  }, 1000);
+}
+
+function paintRemotePill(st) {
+  const pill = $('btn-remote-pill');
+  if (!pill) return;
+  const running = !!st?.running;
+  const cnt = Number(st?.clientCount) || (st?.clientConnected ? 1 : 0);
+  if (running && prevRemoteClients > 0 && cnt === 0) {
+    pill.classList.add('is-warn');
+    toast('遥控已断开 · 手机/Pad 可能已离线', 4000);
+    setTimeout(() => pill.classList.remove('is-warn'), 5000);
+  }
+  prevRemoteClients = running ? cnt : 0;
+  pill.classList.toggle('is-on', running);
+  pill.classList.toggle('is-linked', running && cnt > 0);
+  pill.classList.toggle('is-waiting', running && cnt === 0);
+  if (!running) {
+    remoteWaitingSince = 0;
+    lastRemoteWaitCode = '';
+    pill.classList.remove('is-warn', 'is-waiting');
+    pill.textContent = '手机遥控';
+    pill.title = '点此打开设置并启动手机遥控（同一 Wi‑Fi 扫码）';
+  } else if (cnt > 0) {
+    remoteWaitingSince = 0;
+    lastRemoteWaitCode = '';
+    pill.classList.remove('is-warn', 'is-waiting');
+    pill.textContent = cnt > 1 ? `遥控 · ${cnt} 台` : '遥控已连';
+    pill.title = `配对码 ${st.code || ''} · ${st.addr || ''}（点开设置）`;
+  } else {
+    if (!remoteWaitingSince) {
+      remoteWaitingSince = Date.now();
+      remoteWaitLongToastAt = 0;
+      ensureRemoteWaitTick();
+    }
+    lastRemoteWaitCode = String(st.code || '').trim();
+    const sec = Math.max(0, Math.floor((Date.now() - remoteWaitingSince) / 1000));
+    const m = Math.floor(sec / 60);
+    const r = sec % 60;
+    const code = lastRemoteWaitCode ? ` · 码 ${lastRemoteWaitCode}` : '';
+    pill.textContent = `等待手机 ${m}:${String(r).padStart(2, '0')}${code}`;
+    pill.title = `${st.addr || '等待手机连接'} · 单击复制配对码 / 再点设置可看二维码`;
+    if (sec >= 180 && Date.now() - remoteWaitLongToastAt > 90000) {
+      remoteWaitLongToastAt = Date.now();
+      toast('仍在等待手机遥控接入 · 点顶栏可复制配对码', 3500);
+    }
+  }
+}
+
 /** 设置面板的远程块：启动 / 停止 / 地址与配对码展示 */
 function initRemotePanel() {
   const btnToggle = $('btn-remote-toggle');
-  if (!btnToggle) return;
+  const openRemoteSettings = () => {
+    $('btn-settings')?.click();
+    setTimeout(() => {
+      document.querySelector('[data-pop-tab="audio"]')?.click();
+      document.querySelector('[data-lan-scene="phone"]')?.click();
+    }, 40);
+  };
 
   async function refresh() {
     const st = await invoke('remote_status').catch(() => null);
     const running = !!st?.running;
     setRemotePolling(running);
-    btnToggle.textContent = running ? '停止远程控制' : '启动远程控制';
-    btnToggle.classList.toggle('danger', running);
+    paintRemotePill(st);
+    if (btnToggle) {
+      btnToggle.textContent = running ? '停止远程控制' : '启动远程控制';
+      btnToggle.classList.toggle('danger', running);
+    }
     $('remote-info')?.classList.toggle('hidden', !running);
     if (!running || !st) return;
-    $('remote-addr').textContent = st.addr || '（启动中…）';
-    $('remote-code').textContent = st.code || '';
-    $('remote-qr').innerHTML = st.qrSvg || '';
+    if ($('remote-addr')) $('remote-addr').textContent = st.addr || '（启动中…）';
+    if ($('remote-code')) $('remote-code').textContent = st.code || '';
+    if ($('remote-qr')) $('remote-qr').innerHTML = st.qrSvg || '';
     const clientEl = $('remote-client');
     if (clientEl) {
       const cnt = Number(st.clientCount) || (st.clientConnected ? 1 : 0);
@@ -446,23 +520,46 @@ function initRemotePanel() {
     if (!st.addr) setTimeout(refresh, 600);
   }
 
-  btnToggle.addEventListener('click', async () => {
+  btnToggle?.addEventListener('click', async () => {
     const st = await invoke('remote_status').catch(() => null);
     if (st?.running) {
       await invoke('remote_stop').catch(() => {});
       toast('远程控制已停止');
     } else {
+      if (!lsGet('sp.remote.startAck', false)) {
+        const ok = await uiConfirm(
+          '将在本机开启手机遥控服务（同一 Wi‑Fi 可扫码控制走台 / 黑屏）。\n请确认现场网络可信；启动后可用配对码限制接入。',
+          { title: '启动手机遥控', okText: '启动', cancelText: '取消' },
+        );
+        if (!ok) return;
+        lsSet('sp.remote.startAck', true);
+      }
       const started = await invoke('remote_start').catch((err) => {
         toast('启动失败：' + (err?.message || err), 6000);
         return null;
       });
-      if (started) toast('远程控制已启动：手机 / Pad 连同一 Wi-Fi，扫码或输入地址并输入配对码', 6000);
+      if (started) {
+        const code = started.code ? ` · 配对码 ${started.code}` : '';
+        toast(`远程控制已启动${code}：手机 / Pad 连同一 Wi‑Fi，扫码或输入地址`, 6000);
+      }
     }
     refresh();
   });
 
+  $('btn-remote-pill')?.addEventListener('click', async () => {
+    const pill = $('btn-remote-pill');
+    if (pill?.classList.contains('is-waiting') && lastRemoteWaitCode) {
+      try {
+        await navigator.clipboard.writeText(lastRemoteWaitCode);
+        toast(`已复制配对码 ${lastRemoteWaitCode}`, 2200);
+        return;
+      } catch { /* fall through */ }
+    }
+    openRemoteSettings();
+  });
   $('btn-settings')?.addEventListener('click', () => setTimeout(refresh, 150));
   listen('sp-remote-status', () => refresh()).catch(() => {});
+  refresh();
 }
 
 export function initRemote() {

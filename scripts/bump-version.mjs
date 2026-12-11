@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 版本号单一来源：同步 package.json / src-tauri/Cargo.toml / tauri.conf.json / index.html 显示
+ * 版本号单一来源：同步 package.json / src-tauri/Cargo.toml / tauri.conf.json / index.html 显示 / README.md
  *
  * 用法：
  *   node scripts/bump-version.mjs 0.1.57
@@ -20,6 +20,7 @@ const pkgPath = path.join(root, 'package.json');
 const cargoPath = path.join(root, 'src-tauri', 'Cargo.toml');
 const tauriPath = path.join(root, 'src-tauri', 'tauri.conf.json');
 const htmlPath = path.join(root, 'src', 'index.html');
+const readmePath = path.join(root, 'README.md');
 
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 const cur = String(pkg.version || '0.0.0');
@@ -57,8 +58,15 @@ if (fs.existsSync(htmlPath)) {
   fs.writeFileSync(htmlPath, html, 'utf8');
 }
 
+if (fs.existsSync(readmePath)) {
+  let readme = fs.readFileSync(readmePath, 'utf8');
+  readme = readme.replace(/^(- 当前版本：)[\d.]+/m, `$1${ver}`);
+  fs.writeFileSync(readmePath, readme, 'utf8');
+}
+
 console.log(`✓ 版本已统一为 ${ver}`);
 console.log('  - package.json');
 console.log('  - src-tauri/Cargo.toml');
 console.log('  - src-tauri/tauri.conf.json');
 console.log('  - src/index.html (upd-cur-ver)');
+console.log('  - README.md (当前版本)');

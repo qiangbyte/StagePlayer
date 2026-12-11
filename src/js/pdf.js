@@ -2,7 +2,7 @@
 
 import * as pdfjsLib from '../lib/pdfjs/pdf.min.mjs';
 import { pickFiles, esc, fileName, fileExt, convertFileSrc, invoke, lsGet, lsSet, toast } from './util.js';
-import { pushToOutput, clearOutput, currentOutputSeq } from './output-main.js';
+import { pushToOutput, clearOutput, currentOutputSeq, isOutputFrozen } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
   assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
@@ -311,6 +311,14 @@ async function warmAdjacentPages(d, pages) {
   }
 }
 
+let lastFrozenPdfToastAt = 0;
+function tipFrozenPdfFlip() {
+  if (!isOutputFrozen()) return;
+  if (Date.now() - lastFrozenPdfToastAt < 8000) return;
+  lastFrozenPdfToastAt = Date.now();
+  toast('画面仍冻结 · 翻页只改主控 · 解冻后观众才跟', 3200);
+}
+
 /** opts.stay：节目单连翻，不重建 PDF 页缩略图网格 */
 async function showPage(i, opts = {}) {
   if (currentDoc < 0) return false;
@@ -340,6 +348,7 @@ async function showPage(i, opts = {}) {
       overlay: overlay || undefined,
     }, outSeq);
     if (ok === false) return false;
+    tipFrozenPdfFlip();
     // 预热相邻页，连按 Enter 更顺
     const warm = [i + 1, i - 1].filter((p) => p >= 0 && p < d.numPages && !pageCache.has(pageCacheKey(d.path, p)));
     if (warm.length) warmAdjacentPages(d, warm).catch(() => {});
@@ -602,9 +611,9 @@ export function initPdf() {
   }
 
   document.addEventListener('sp:import-pdf', async () => {
-    const files = await pickFiles([{ name: 'PDF', extensions: ['pdf'] }], '导入 PDF');
-    if (!files.length) return;
-    await importPdfPaths(files);
+    // PDF 已并入「文稿」：侧栏导入转发到 PPT 模块统一处理
+    document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'ppt' }));
+    document.dispatchEvent(new CustomEvent('sp:import-ppt'));
   });
 
   document.addEventListener('sp:drop-files', (e) => {

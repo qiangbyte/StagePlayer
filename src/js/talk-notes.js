@@ -435,14 +435,59 @@ function showPartial(text) {
   dirty = true;
 }
 
+function paintTalkRecPill() {
+  let pill = $('btn-talk-rec-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (!host) return;
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'btn-talk-rec-pill';
+    pill.className = 'btn btn-ghost-top talk-rec-pill hidden';
+    pill.addEventListener('click', async () => {
+      document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'talk' }));
+      if (recording) await stopRec({ save: true });
+      else $('talk-rec')?.focus();
+    });
+    if (before) host.insertBefore(pill, before);
+    else host.appendChild(pill);
+  }
+  pill.classList.toggle('hidden', !recording);
+  pill.classList.toggle('is-on', recording);
+  if (recording) {
+    const sec = talkRecSince ? Math.max(0, Math.floor((Date.now() - talkRecSince) / 1000)) : 0;
+    const m = Math.floor(sec / 60);
+    const r = sec % 60;
+    pill.textContent = `识别中 ${m}:${String(r).padStart(2, '0')}`;
+    pill.title = '讲话识别进行中 · 点击结束并保存（切到讲话记录页）';
+  }
+}
+
+let talkRecSince = 0;
+let talkRecTick = 0;
+function ensureTalkRecTick() {
+  if (talkRecTick) return;
+  talkRecTick = setInterval(() => {
+    if (!recording) {
+      clearInterval(talkRecTick);
+      talkRecTick = 0;
+      return;
+    }
+    paintTalkRecPill();
+  }, 1000);
+}
+
 async function stopRec({ save = false } = {}) {
   stopRequested = true;
   recording = false;
+  talkRecSince = 0;
   const btn = $('talk-rec');
   if (btn) {
     btn.textContent = '开始识别';
     btn.classList.remove('danger');
   }
+  paintTalkRecPill();
   try {
     await invoke('dictation_stop');
   } catch { /* ignore */ }
@@ -531,22 +576,26 @@ async function startRec() {
             toast('听写中断：' + (err?.message || err));
             stopRequested = true;
             recording = false;
+            talkRecSince = 0;
             const btn = $('talk-rec');
             if (btn) {
               btn.textContent = '开始识别';
               btn.classList.remove('danger');
             }
+            paintTalkRecPill();
             setStatus('已停止');
             paintMic(0, null, '未听输入', 'off');
           });
         return;
       }
       recording = false;
+      talkRecSince = 0;
       const btn = $('talk-rec');
       if (btn) {
         btn.textContent = '开始识别';
         btn.classList.remove('danger');
       }
+      paintTalkRecPill();
       if (($('talk-status')?.textContent || '').includes('精修') ||
           ($('talk-status')?.textContent || '').includes('定稿')) {
         /* 保留定稿状态文案 */
@@ -591,11 +640,14 @@ async function startRec() {
   // 且误判为「识别完就结束」
   stopRequested = false;
   recording = true;
+  talkRecSince = Date.now();
+  ensureTalkRecTick();
   const btn = $('talk-rec');
   if (btn) {
     btn.textContent = '结束并保存';
     btn.classList.add('danger');
   }
+  paintTalkRecPill();
   setStatus('识别中…', true);
 
   try {

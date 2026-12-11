@@ -2,6 +2,7 @@
 
 import { toast, invoke, lsSet, fileExt } from './util.js';
 import { extractPdfText } from './pdf-text.js';
+import { emitBus } from './sp-bus.js';
 
 const LS_LANG = 'sp.transcribe.lang';
 
@@ -39,6 +40,17 @@ let h = {
 
 export function bindJobsHost(host) {
   h = { ...h, ...host };
+}
+
+function jobSetProgress(pct, text, state = '', wait = false) {
+  h.setProgress(pct, text, state, wait);
+  if (pct > 0 || text || state || wait) {
+    emitBus('sp:transcribe-job-progress', { pct, text, state, wait });
+  }
+}
+
+function jobFinished(detail) {
+  emitBus('sp:transcribe-job-finished', detail);
 }
 
 function cleanPath(p) {
@@ -104,7 +116,8 @@ export async function transcribeOne(path, r, batchProgress = '') {
 
   h.setRunning(true);
   h.paintButtons();
-  h.setProgress(0, batchProgress ? `批量转写 ${batchProgress}：准备中…` : '准备中…');
+  jobSetProgress(0, batchProgress ? `批量转写 ${batchProgress}：准备中…` : '准备中…');
+  let jobStatus = 'done';
   try {
     const res = await invoke('transcribe_file', { path, language: r.language });
     const rec = h.getRecords().find((x) => x.id === r.id);
@@ -129,13 +142,16 @@ export async function transcribeOne(path, r, batchProgress = '') {
     }
     if (msg !== '已取消') {
       if (!batchProgress) toast('转写失败：' + msg, 8000);
-      return 'failed';
+      jobStatus = 'failed';
+      return jobStatus;
     }
-    return 'cancelled';
+    jobStatus = 'cancelled';
+    return jobStatus;
   } finally {
     h.setRunning(false);
     h.paintButtons();
     h.paintList();
+    jobFinished({ recordId: r.id, path, status: jobStatus, batchProgress, kind: 'audio' });
   }
 }
 
@@ -155,8 +171,9 @@ async function transcribeDocOne(path, r, batchProgress = '') {
   h.setRunning(true);
   h.paintButtons();
   const kindLabel = fileExt(path).toUpperCase() || '文稿';
-  h.setProgress(0, batchProgress ? `批量文稿 ${batchProgress}：正在读取…` : `正在读取 ${kindLabel}…`);
+  jobSetProgress(0, batchProgress ? `批量文稿 ${batchProgress}：正在读取…` : `正在读取 ${kindLabel}…`);
   const t0 = Date.now();
+  let jobStatus = 'done';
   try {
     const res = await invoke('extract_doc_text', { path });
     const text = String(res?.text || '').trim();
@@ -175,11 +192,12 @@ async function transcribeDocOne(path, r, batchProgress = '') {
     await h.persist();
     h.paintList();
     h.paintEditor();
-    h.setProgress(100, `已导入 ${kindLabel} · ${res?.chars || text.length} 字`, 'done');
+    jobSetProgress(100, `已导入 ${kindLabel} · ${res?.chars || text.length} 字`, 'done');
     const elapsed = (Date.now() - t0) / 1000;
     if (!text) {
       if (!batchProgress) toast('没有抽出文字');
-      return 'failed';
+      jobStatus = 'failed';
+      return jobStatus;
     }
     if (!batchProgress) {
       toast(`文稿导入完成：${title || h.baseName(path)}（${res?.chars || text.length} 字，用时 ${h.fmtDur(elapsed)}）`, 6000);
@@ -193,12 +211,14 @@ async function transcribeDocOne(path, r, batchProgress = '') {
       await h.persist();
     }
     if (!batchProgress) toast('文稿导入失败：' + msg, 8000);
-    h.setProgress(0, msg, 'error');
-    return 'failed';
+    jobSetProgress(0, msg, 'error');
+    jobStatus = 'failed';
+    return jobStatus;
   } finally {
     h.setRunning(false);
     h.paintButtons();
     h.paintList();
+    jobFinished({ recordId: r.id, path, status: jobStatus, batchProgress, kind: 'doc' });
   }
 }
 
@@ -217,8 +237,9 @@ async function transcribePdfOne(path, r, batchProgress = '') {
 
   h.setRunning(true);
   h.paintButtons();
-  h.setProgress(0, batchProgress ? `批量 PDF ${batchProgress}：准备中…` : '正在打开 PDF…');
+  jobSetProgress(0, batchProgress ? `批量 PDF ${batchProgress}：准备中…` : '正在打开 PDF…');
   const t0 = Date.now();
+  let jobStatus = 'done';
   try {
     const res = await extractPdfText(path, {
       onProgress: (p) => {
@@ -230,7 +251,7 @@ async function transcribePdfOne(path, r, batchProgress = '') {
           if (h.getViewerOpen()) h.refreshViewer('text');
         }
         if (p.phase === 'para' || p.phase === 'progress' || p.phase === 'prepare' || p.phase === 'done') {
-          h.setProgress(
+          jobSetProgress(
             p.percent || 0,
             p.message || (batchProgress ? `批量 PDF ${batchProgress}` : 'PDF 转文字中…'),
             p.phase === 'done' ? 'done' : undefined,
@@ -263,15 +284,18 @@ async function transcribePdfOne(path, r, batchProgress = '') {
       await h.persist();
     }
     if (msg === '已取消' || err?.code === 'cancelled') {
-      h.setProgress(0, '已取消', 'error');
-      return 'cancelled';
+      jobSetProgress(0, '已取消', 'error');
+      jobStatus = 'cancelled';
+      return jobStatus;
     }
     if (!batchProgress) toast('PDF 转文字失败：' + msg, 8000);
-    return 'failed';
+    jobStatus = 'failed';
+    return jobStatus;
   } finally {
     h.setRunning(false);
     h.paintButtons();
     h.paintList();
+    jobFinished({ recordId: r.id, path, status: jobStatus, batchProgress, kind: 'pdf' });
   }
 }
 
@@ -284,22 +308,22 @@ export function onTranscribeEvent(p) {
       ta.scrollTop = ta.scrollHeight;
       if (h.getTextMode() === 'read') h.renderReadView();
       if (h.getViewerOpen()) h.refreshViewer('text');
-      if (typeof p.percent === 'number') h.setProgress(p.percent, `转写中… ${Math.round(p.percent)}%`);
+      if (typeof p.percent === 'number') jobSetProgress(p.percent, `转写中… ${Math.round(p.percent)}%`);
       break;
     }
     case 'prepare':
     case 'download':
     case 'progress':
-      h.setProgress(p.percent || 0, p.message || '');
+      jobSetProgress(p.percent || 0, p.message || '');
       break;
     case 'done':
-      h.setProgress(100, p.message || '完成', 'done');
+      jobSetProgress(100, p.message || '完成', 'done');
       break;
     case 'error':
-      h.setProgress(0, p.message || '失败', 'error');
+      jobSetProgress(0, p.message || '失败', 'error');
       break;
     case 'cancelled':
-      h.setProgress(0, '已取消', 'error');
+      jobSetProgress(0, '已取消', 'error');
       break;
     default:
       break;

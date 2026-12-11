@@ -1,0 +1,246 @@
+// 节目单进度条：顶栏 + 卡片 seek，DOM 事件与媒体控制逻辑同文件。
+
+import { getAudioSnapshot, seekAudio } from './audio.js';
+import { getLiveVideoProgress, sendVideoControl, isOutputFrozen } from './output-main.js';
+import { toast } from './util.js';
+
+let seekingMedia = false;
+let seekReleaseTimer = 0;
+let lastScrubEmitAt = 0;
+let scrubTargetSec = 0;
+let lastFrozenSeekToastAt = 0;
+
+let h = {
+  $: (id) => document.getElementById(id),
+  curEvent: () => null,
+  getActiveItemId: () => null,
+  syncAudioBar: () => {},
+  syncCardLivePreview: () => {},
+  fmtClock: fmtClockLocal,
+};
+
+export function fmtClock(sec) {
+  return fmtClockLocal(sec);
+}
+
+function fmtClockLocal(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function bindSeekHost(host) {
+  h = { ...h, ...host };
+  if (!host?.fmtClock) h.fmtClock = fmtClockLocal;
+}
+
+export function isSeekingMedia() {
+  return seekingMedia;
+}
+
+export function getScrubTargetSec() {
+  return scrubTargetSec;
+}
+
+export function bindProgramSeek(seek, { onStart, onInput, onFinish }) {
+  if (!seek) return;
+  seek.addEventListener('pointerdown', (e) => onStart(seek, e));
+  seek.addEventListener('pointerup', () => onFinish(seek));
+  seek.addEventListener('pointercancel', () => onFinish(seek));
+  seek.addEventListener('input', () => onInput(seek));
+  seek.addEventListener('change', () => onFinish(seek));
+}
+
+/** 当前激活条目的音频/视频进度（同源时钟） */
+export function getActiveMediaProgress() {
+  const item = h.curEvent()?.items.find((i) => i.id === h.getActiveItemId());
+  if (!item) return null;
+  if (item.type === 'audio') {
+    const snap = getAudioSnapshot();
+    if (!(snap.path && snap.path === item.path && snap.duration > 0)) {
+      return { kind: 'audio', path: item.path, pos: 0, duration: 0, playing: false };
+    }
+    return {
+      kind: 'audio',
+      path: item.path,
+      pos: snap.pos || 0,
+      duration: snap.duration || 0,
+      playing: !!snap.playing,
+    };
+  }
+  if (item.type === 'video') {
+    const live = getLiveVideoProgress();
+    if (!(live && live.path === item.path && live.d > 0)) {
+      return { kind: 'video', path: item.path, pos: 0, duration: 0, playing: false };
+    }
+    return {
+      kind: 'video',
+      path: item.path,
+      pos: live.t || 0,
+      duration: live.d || 0,
+      playing: !!live.playing,
+    };
+  }
+  return null;
+}
+
+export function beginMediaSeek(el, e) {
+  seekingMedia = true;
+  clearTimeout(seekReleaseTimer);
+  lastScrubEmitAt = 0;
+  try { el.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+}
+
+function scrubTimeFromEl(el) {
+  const live = getActiveMediaProgress();
+  if (!live?.duration) return null;
+  const t = Math.max(0, Math.min(live.duration, (+el.value / 1000) * live.duration));
+  scrubTargetSec = t;
+  return { live, t };
+}
+
+function paintSeekTip(t, duration) {
+  const tip = h.$('pg-seek-tip');
+  if (!tip || !(duration > 0)) return;
+  tip.textContent = `${h.fmtClock(t)} / ${h.fmtClock(duration)}`;
+  tip.classList.remove('hidden');
+}
+
+function hideSeekTipSoon() {
+  const tip = h.$('pg-seek-tip');
+  if (!tip) return;
+  clearTimeout(tip._hideTimer);
+  tip._hideTimer = setTimeout(() => tip.classList.add('hidden'), 700);
+}
+
+/** 拖动中：只刷本地预览/时钟；视频节流推大屏，避免卡顿和滑块回弹 */
+export function scrubMediaSeek(el) {
+  seekingMedia = true;
+  clearTimeout(seekReleaseTimer);
+  const hit = scrubTimeFromEl(el);
+  if (!hit) return;
+  const { live, t } = hit;
+  const posEl = h.$('pg-audio-pos');
+  if (posEl) posEl.textContent = h.fmtClock(t);
+  paintSeekTip(t, live.duration);
+  document.querySelectorAll('.pg-seek-pos').forEach((p) => {
+    const row = p.closest('.pg-seek-row');
+    if (row && !row.classList.contains('hidden')) p.textContent = h.fmtClock(t);
+  });
+  // 同步另一个滑块显示，但不触发其事件
+  const top = h.$('pg-audio-seek');
+  if (top && top !== el && live.duration) {
+    top.value = String(Math.round((t / live.duration) * 1000));
+  }
+  document.querySelectorAll('.pg-item-seek').forEach((s) => {
+    if (s === el || !live.duration) return;
+    const row = s.closest('.pg-seek-row');
+    if (row && !row.classList.contains('hidden')) {
+      s.value = String(Math.round((t / live.duration) * 1000));
+    }
+  });
+  if (live.kind === 'video') {
+    const now = performance.now();
+    // 拖动中优先跟本地预览；隔一会儿才推大屏，手感更稳
+    sendVideoControl('seek', t, { localOnly: true });
+    if (now - lastScrubEmitAt > 140) {
+      lastScrubEmitAt = now;
+      sendVideoControl('seek', t);
+    }
+    h.syncCardLivePreview(true);
+  }
+}
+
+export async function finishMediaSeek(el) {
+  const hit = scrubTimeFromEl(el);
+  if (hit) {
+    const { live, t } = hit;
+    paintSeekTip(t, live.duration);
+    if (live.kind === 'audio') await seekAudio(t);
+    else if (live.kind === 'video') sendVideoControl('seek', t);
+    if (isOutputFrozen() && Date.now() - lastFrozenSeekToastAt > 8000) {
+      lastFrozenSeekToastAt = Date.now();
+      toast('画面仍冻结 · 观众进度未变 · 解冻后才会跟上', 3200);
+    }
+  }
+  hideSeekTipSoon();
+  try { el.blur?.(); } catch { /* ignore */ }
+  clearTimeout(seekReleaseTimer);
+  // 松手后短暂锁住滑块，等大屏回报追上，避免被旧进度拽回
+  seekReleaseTimer = setTimeout(() => {
+    seekingMedia = false;
+    h.syncAudioBar(true);
+    syncItemSeek();
+  }, 420);
+}
+
+export function bindMediaSeek(seek) {
+  bindProgramSeek(seek, {
+    onStart: beginMediaSeek,
+    onInput: scrubMediaSeek,
+    onFinish: finishMediaSeek,
+  });
+}
+
+/** 卡片进度条事件委托（阻止冒泡以免误触卡片播放） */
+export function bindProgramCardSeek(container) {
+  if (!container) return;
+  container.addEventListener('pointerdown', (e) => {
+    const el = e.target;
+    if (!el?.classList?.contains('pg-item-seek')) return;
+    e.stopPropagation();
+    beginMediaSeek(el, e);
+  });
+  container.addEventListener('click', (e) => {
+    if (e.target?.classList?.contains('pg-item-seek') || e.target?.closest?.('.pg-seek-row')) {
+      e.stopPropagation();
+    }
+  });
+  container.addEventListener('pointerup', (e) => {
+    if (!e.target?.classList?.contains('pg-item-seek')) return;
+    e.stopPropagation();
+    finishMediaSeek(e.target);
+  });
+  container.addEventListener('pointercancel', (e) => {
+    if (!e.target?.classList?.contains('pg-item-seek')) return;
+    finishMediaSeek(e.target);
+  });
+  container.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el?.classList?.contains('pg-item-seek')) return;
+    e.stopPropagation();
+    scrubMediaSeek(el);
+  });
+  container.addEventListener('change', (e) => {
+    const el = e.target;
+    if (!el?.classList?.contains('pg-item-seek')) return;
+    e.stopPropagation();
+    finishMediaSeek(el);
+  });
+}
+
+/** 卡片内进度条：仅当前激活的音/视频显示 */
+export function syncItemSeek() {
+  const item = h.curEvent()?.items.find((i) => i.id === h.getActiveItemId());
+  const live = getActiveMediaProgress();
+  document.querySelectorAll('.pg-seek-row').forEach((row) => {
+    const card = row.closest('.pg-item');
+    const id = card?.dataset.id;
+    const show = item && id === item.id && (item.type === 'audio' || item.type === 'video')
+      && live && live.duration > 0;
+    row.classList.toggle('hidden', !show);
+    if (!show || seekingMedia) return;
+    const seek = row.querySelector('.pg-item-seek');
+    const posEl = row.querySelector('.pg-seek-pos');
+    const durEl = row.querySelector('.pg-seek-dur');
+    const pos = live.pos || 0;
+    const dur = live.duration || 0;
+    if (posEl) posEl.textContent = h.fmtClock(pos);
+    if (durEl) durEl.textContent = h.fmtClock(dur);
+    if (seek) {
+      seek.disabled = !dur;
+      seek.value = dur ? String(Math.round((pos / dur) * 1000)) : '0';
+    }
+  });
+}

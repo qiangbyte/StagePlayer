@@ -36,6 +36,60 @@ let lastPackNotice = null;
 let pendingRemoteOutput = null;
 let pendingRemoteBlack = false;
 let subCleared = false;
+let subClearedSince = 0;
+let subClearTick = 0;
+let subClearLongToastAt = 0;
+let slavePausedSince = 0;
+let slavePauseTick = 0;
+let slavePauseLongToastAt = 0;
+let masterWaitSince = 0;
+let masterWaitTick = 0;
+let masterWaitLongToastAt = 0;
+
+function ensureMasterWaitTick() {
+  if (masterWaitTick) return;
+  masterWaitTick = setInterval(() => {
+    if (!masterStatus.running || (masterStatus.clients || 0) > 0) {
+      clearInterval(masterWaitTick);
+      masterWaitTick = 0;
+      return;
+    }
+    paintUi();
+    const sec = Math.floor((Date.now() - masterWaitSince) / 1000);
+    if (sec >= 180 && Date.now() - masterWaitLongToastAt > 90000) {
+      masterWaitLongToastAt = Date.now();
+      toast('仍在等待从机接入 · 点顶栏可复制配对码', 3500);
+    }
+  }, 1000);
+}
+
+function setSlavePaused(on) {
+  const next = !!on;
+  if (next && !slavePaused) {
+    slavePausedSince = Date.now();
+    slavePauseLongToastAt = 0;
+    ensureSlavePauseTick();
+  }
+  if (!next) slavePausedSince = 0;
+  slavePaused = next;
+}
+
+function ensureSlavePauseTick() {
+  if (slavePauseTick) return;
+  slavePauseTick = setInterval(() => {
+    if (!slavePaused) {
+      clearInterval(slavePauseTick);
+      slavePauseTick = 0;
+      return;
+    }
+    paintUi();
+    const sec = Math.floor((Date.now() - slavePausedSince) / 1000);
+    if (sec >= 180 && Date.now() - slavePauseLongToastAt > 90000) {
+      slavePauseLongToastAt = Date.now();
+      toast('仍暂停跟随主控 · 点顶栏恢复', 3500);
+    }
+  }, 1000);
+}
 /** 从机预取的下一条绿幕帧（切歌时先铺安全绿，再换字） */
 let nextChromaReady = null;
 
@@ -397,7 +451,7 @@ async function broadcastOutputFromMaster(payload) {
   const seq = ++masterBroadcastSeq;
   // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
   if (subCleared) {
-    subCleared = false;
+    markSubCleared(false);
     paintUi();
   }
   try {
@@ -421,8 +475,36 @@ async function broadcastOutputFromMaster(payload) {
   } catch { /* ignore */ }
 }
 
+function markSubCleared(on) {
+  const next = !!on;
+  if (next && !subCleared) {
+    subClearedSince = Date.now();
+    subClearLongToastAt = 0;
+    ensureSubClearTick();
+  }
+  if (!next) subClearedSince = 0;
+  subCleared = next;
+}
+
+function ensureSubClearTick() {
+  if (subClearTick) return;
+  subClearTick = setInterval(() => {
+    if (!subCleared) {
+      clearInterval(subClearTick);
+      subClearTick = 0;
+      return;
+    }
+    paintUi();
+    const sec = Math.floor((Date.now() - subClearedSince) / 1000);
+    if (sec >= 45 && Date.now() - subClearLongToastAt > 60000) {
+      subClearLongToastAt = Date.now();
+      toast('直播清字已超过 45 秒 · 点顶栏恢复或翻下一页', 3500);
+    }
+  }, 1000);
+}
+
 async function broadcastClearSubFromMaster(cleared) {
-  subCleared = !!cleared;
+  markSubCleared(cleared);
   paintUi();
   if (cfg.role !== 'master' || !masterStatus.running) return;
   try {
@@ -494,7 +576,16 @@ function paintUi() {
       (cfg.role === 'slave' && !!slaveWs && cfg.slaveMode === 'chroma');
     clearSubBtn.classList.toggle('hidden', !showClear);
     clearSubBtn.classList.toggle('is-paused', subCleared);
-    clearSubBtn.textContent = subCleared ? '🟢 恢复直播字' : '🧹 直播清字';
+    if (subCleared && subClearedSince) {
+      const sec = Math.max(0, Math.floor((Date.now() - subClearedSince) / 1000));
+      const m = Math.floor(sec / 60);
+      const r = sec % 60;
+      clearSubBtn.textContent = `清字 ${m}:${String(r).padStart(2, '0')} · 点恢复`;
+      clearSubBtn.title = '直播绿幕字幕已清 · 点击恢复（翻下一页也会自动恢复）';
+    } else {
+      clearSubBtn.textContent = subCleared ? '🟢 恢复直播字' : '🧹 直播清字';
+      clearSubBtn.title = '仅清空直播绿幕字幕（保持纯绿底、不影响现场大屏），翻下一页自动恢复（快捷键 Alt+K）';
+    }
   }
 
   if (masterBtn) {
@@ -535,31 +626,66 @@ function paintUi() {
     }
   }
 
-  // 顶栏状态胶囊：关闭时隐藏，开启时一目了然
+  // 顶栏状态胶囊：关闭时隐藏，开启时一目了然（人话状态）
   if (pill) {
     if (cfg.role === 'master' && masterStatus.running) {
-      pill.classList.remove('hidden', 'is-warn', 'is-paused');
+      pill.classList.remove('hidden', 'is-warn', 'is-paused', 'is-idle');
       pill.classList.add('is-master');
       pill.classList.remove('is-slave');
-      pill.textContent = `📡 主控 · ${masterStatus.clients}台`;
-      pill.title = `局域网主控已开启（${masterStatus.ip}:${masterStatus.port}），点此打开设置`;
+      const n = masterStatus.clients || 0;
+      const pin = masterStatus.pin || cfg.pin || '';
+      const pinBit = pin ? ` · 码 ${pin}` : '';
+      if (n > 0) {
+        masterWaitSince = 0;
+        pill.classList.remove('is-waiting');
+        pill.textContent = `已同步 · ${n} 台${pinBit}`;
+      } else {
+        if (!masterWaitSince) {
+          masterWaitSince = Date.now();
+          masterWaitLongToastAt = 0;
+          ensureMasterWaitTick();
+        }
+        pill.classList.add('is-waiting');
+        const sec = Math.max(0, Math.floor((Date.now() - masterWaitSince) / 1000));
+        const m = Math.floor(sec / 60);
+        const r = sec % 60;
+        pill.textContent = `等待从机 ${m}:${String(r).padStart(2, '0')}${pinBit}`;
+      }
+      pill.title = pin
+        ? `局域网主控 ${masterStatus.ip}:${masterStatus.port} · 配对码 ${pin}（点击复制配对码）`
+        : `局域网主控已开启（${masterStatus.ip}:${masterStatus.port}），点此打开设置`;
     } else if (cfg.role === 'slave' && slaveWs) {
+      masterWaitSince = 0;
       pill.classList.remove('hidden', 'is-master');
       pill.classList.add('is-slave');
       pill.classList.toggle('is-warn', !slaveConnected);
       pill.classList.toggle('is-paused', slaveConnected && slavePaused);
       if (!slaveConnected) {
-        pill.textContent = '⚠ 联动重连中';
+        pill.textContent = '已掉线 · 重连中';
         pill.title = '与主控机断线，画面已保持不动，正在自动重连';
       } else if (slavePaused) {
-        pill.textContent = '⏸ 已暂停跟随';
+        if (slavePausedSince) {
+          const sec = Math.max(0, Math.floor((Date.now() - slavePausedSince) / 1000));
+          const m = Math.floor(sec / 60);
+          const r = sec % 60;
+          pill.textContent = `已暂停 · ${m}:${String(r).padStart(2, '0')}`;
+        } else {
+          pill.textContent = '已暂停跟随';
+        }
         pill.title = '点击恢复跟随主控机翻页';
       } else {
-        pill.textContent = cfg.slaveMode === 'chroma' ? '🟢 绿幕联动中' : '🖥 镜像联动中';
+        pill.textContent = cfg.slaveMode === 'chroma' ? '从机跟随中 · 绿幕' : '从机跟随中 · 镜像';
         pill.title = '点击可临时暂停/恢复跟随（本地接管）';
       }
+    } else if (document.documentElement.getAttribute('data-hide-feat_livestream') == null) {
+      // 功能已开但尚未配置主从：弱提示，避免礼拜日模式里完全看不见
+      pill.classList.remove('hidden', 'is-master', 'is-slave', 'is-warn', 'is-paused');
+      pill.classList.add('is-idle');
+      pill.textContent = '直播 · 去配置';
+      pill.title = '点此打开设置 → 副机直播字幕 / 主从机联动';
     } else {
       pill.classList.add('hidden');
+      pill.classList.remove('is-idle');
     }
   }
 }
@@ -682,7 +808,7 @@ function connectSlave() {
       if (msg.nextChroma) nextChromaReady = msg.nextChroma;
       // 主控翻到新页时自动恢复显示字幕（间隙清字仅针对当前停顿期间）
       if (subCleared) {
-        subCleared = false;
+        markSubCleared(false);
         paintUi();
       }
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
@@ -693,7 +819,7 @@ function connectSlave() {
       return;
     }
     if (msg.type === 'clear-sub') {
-      subCleared = !!msg.cleared;
+      markSubCleared(!!msg.cleared);
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
       paintUi();
       return;
@@ -821,6 +947,20 @@ async function pullShowPackFromMaster() {
 export function initLanSync() {
   loadCfg();
 
+  // 场景卡：手机遥控 vs 副机直播字幕
+  const showLanScene = (scene) => {
+    const phone = scene === 'phone';
+    document.querySelectorAll('.lan-scene-card').forEach((b) => {
+      b.classList.toggle('active', b.dataset.lanScene === scene);
+    });
+    $('lan-scene-phone')?.classList.toggle('hidden', !phone);
+    $('lan-scene-lan')?.classList.toggle('hidden', phone);
+  };
+  document.querySelectorAll('[data-lan-scene]').forEach((btn) => {
+    btn.addEventListener('click', () => showLanScene(btn.dataset.lanScene || 'phone'));
+  });
+  showLanScene(cfg.role === 'master' || cfg.role === 'slave' ? 'lan' : 'phone');
+
   // 回填设置表单
   if ($('lan-role')) $('lan-role').value = cfg.role;
   if ($('lan-master-pin')) $('lan-master-pin').value = cfg.pin;
@@ -852,7 +992,7 @@ export function initLanSync() {
   });
 
   $('btn-lan-slave-pause')?.addEventListener('click', () => {
-    slavePaused = !slavePaused;
+    setSlavePaused(!slavePaused);
     if (!slavePaused && pendingRemoteOutput) {
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
     }
@@ -953,7 +1093,7 @@ export function initLanSync() {
       broadcastClearSubFromMaster(!subCleared);
       toast(subCleared ? '已清空直播绿幕字幕（现场大屏不变，翻下一页自动恢复）' : '已恢复直播绿幕字幕');
     } else if (cfg.role === 'slave' && cfg.slaveMode === 'chroma') {
-      subCleared = !subCleared;
+      markSubCleared(!subCleared);
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
       paintUi();
       toast(subCleared ? '已清空本机绿幕字幕（翻下一页自动恢复）' : '已恢复绿幕字幕');
@@ -962,19 +1102,37 @@ export function initLanSync() {
   $('btn-lan-clear-sub')?.addEventListener('click', toggleClearSub);
   $('btn-lan-slave-clear-sub')?.addEventListener('click', toggleClearSub);
 
-  // 顶栏胶囊快捷操作：从机点一下切暂停/恢复；主控点一下打开设置
-  $('btn-lan-pill')?.addEventListener('click', () => {
+  // 顶栏胶囊快捷操作：从机点一下切暂停/恢复；主控有配对码则复制，否则打开设置
+  $('btn-lan-pill')?.addEventListener('click', async () => {
+    if ($('btn-lan-pill')?.classList.contains('is-idle')) {
+      $('btn-settings')?.click();
+      setTimeout(() => {
+        document.querySelector('[data-pop-tab="audio"]')?.click();
+        document.querySelector('[data-lan-scene="lan"]')?.click();
+      }, 40);
+      return;
+    }
     if (cfg.role === 'slave' && slaveWs) {
-      slavePaused = !slavePaused;
+      setSlavePaused(!slavePaused);
       if (!slavePaused && pendingRemoteOutput) {
         applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
       }
       paintUi();
       toast(slavePaused ? '已暂停跟随主控（可本地独立操作）' : '已恢复跟随主控翻页');
-    } else {
-      $('btn-settings')?.click();
-      document.querySelector('[data-pop-tab="audio"]')?.click();
+      return;
     }
+    if (cfg.role === 'master' && masterStatus.running) {
+      const pin = String(masterStatus.pin || cfg.pin || '').trim();
+      if (pin) {
+        try {
+          await navigator.clipboard.writeText(pin);
+          toast(`已复制配对码 ${pin}`, 2200);
+          return;
+        } catch { /* fall through to settings */ }
+      }
+    }
+    $('btn-settings')?.click();
+    document.querySelector('[data-pop-tab="audio"]')?.click();
   });
 
   // 监听主控输出与黑屏事件，实时推送给已连接从机
@@ -986,9 +1144,19 @@ export function initLanSync() {
   });
 
   // 监听后端上报的从机连接数变化
+  let prevLanClients = masterStatus.clients || 0;
   listen('lan-sync:clients', (e) => {
-    masterStatus.clients = Number(e?.payload) || 0;
+    const n = Number(e?.payload) || 0;
+    const prev = prevLanClients;
+    masterStatus.clients = n;
+    prevLanClients = n;
     paintUi();
+    if (cfg.role === 'master' && masterStatus.running && prev > 0 && n === 0) {
+      const pill = $('btn-lan-pill');
+      pill?.classList.add('is-warn');
+      toast('从机已掉线 · 绿幕/镜像可能停在最后一帧', 4500);
+      setTimeout(() => pill?.classList.remove('is-warn'), 5000);
+    }
   }).catch(() => {});
 
   // 网络恢复或切回窗口时，若从机处于断线重连态则立即重连

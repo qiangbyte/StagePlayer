@@ -4,6 +4,7 @@ import {
   OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime,
 } from './output-core.js';
 import { emit, listen, lsGet, lsSet, toast } from './util.js';
+import { emitBus } from './sp-bus.js';
 
 let previewEl = null;
 let current = { kind: 'clear' };
@@ -231,6 +232,40 @@ export function isOutputFrozen() {
   return frozen;
 }
 
+/** 冻结 / 黑屏开始时刻（performance.now），供指挥条「已持续」计时 */
+let frozenSince = 0;
+let blackSince = 0;
+
+export function getOutputFrozenElapsedSec() {
+  if (!frozen || !frozenSince) return 0;
+  return Math.max(0, Math.floor((performance.now() - frozenSince) / 1000));
+}
+
+export function getOutputBlackElapsedSec() {
+  if (!blacked || !blackSince) return 0;
+  return Math.max(0, Math.floor((performance.now() - blackSince) / 1000));
+}
+
+function fmtGateClock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+export function formatOutputGateElapsed(sec) {
+  return fmtGateClock(sec);
+}
+
+/** 主控侧记录输出窗是否已打开（走台提示用，不替代 IPC） */
+let outputWindowOpen = false;
+export function noteOutputWindowOpen(v) {
+  outputWindowOpen = !!v;
+}
+export function isOutputWindowOpen() {
+  return outputWindowOpen;
+}
+
 export function isOutputBlack() {
   return blacked;
 }
@@ -258,8 +293,12 @@ function liveVideoPayload() {
 }
 
 export function setOutputFrozen(v) {
-  frozen = !!v;
+  const next = !!v;
+  if (next && !frozen) frozenSince = performance.now();
+  if (!next) frozenSince = 0;
+  frozen = next;
   emit('output:freeze', { frozen });
+  document.dispatchEvent(new CustomEvent('sp:output-freeze-change', { detail: { frozen } }));
   // 解冻时把主控当前画面与实时字幕重新推给输出窗口
   if (!frozen) {
     emit(OUTPUT_EVENT, liveVideoPayload());
@@ -281,7 +320,10 @@ export function currentOutputSeq() {
  * 再按一次秒恢复原画面；即使处于「冻结」状态也强制立即生效。
  */
 export function setOutputBlack(v) {
-  blacked = !!v;
+  const next = !!v;
+  if (next && !blacked) blackSince = performance.now();
+  if (!next) blackSince = 0;
+  blacked = next;
   const wrap = document.getElementById('preview-wrap');
   if (wrap) wrap.classList.toggle('is-blackout', blacked);
   const btn = document.getElementById('btn-black');
@@ -335,7 +377,7 @@ export function pushToOutput(payload, seq) {
   renderCurrent();
   if (!frozen) {
     emit(OUTPUT_EVENT, payload);
-    document.dispatchEvent(new CustomEvent('sp:output-pushed', { detail: payload }));
+    emitBus('sp:output-pushed', payload);
   }
   return true;
 }

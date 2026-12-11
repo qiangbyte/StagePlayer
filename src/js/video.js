@@ -34,26 +34,58 @@ const convertSrc = (p) => window.__TAURI__.core.convertFileSrc(p);
  *  非常规容器（mkv/avi/wmv/ts…）会先走 ensure_playable_video（本机有 ffmpeg 时转成 mp4 缓存）。 */
 const mediaUrls = new Map();
 const playablePaths = new Map();
+const NATIVE_VIDEO_EXT = new Set(['mp4', 'webm', 'm4v', 'mov']);
+
+function needsVideoConvert(path) {
+  const ext = fileExt(path).toLowerCase();
+  return ext && !NATIVE_VIDEO_EXT.has(ext);
+}
+
+function paintVideoConvertPill(on, label = '转码中…') {
+  let pill = $('btn-video-convert-pill');
+  if (!pill) {
+    const host = document.querySelector('.output-controls');
+    const before = $('btn-fs-output');
+    if (!host) return;
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'btn-video-convert-pill';
+    pill.className = 'btn btn-ghost-top video-convert-pill hidden';
+    pill.title = '非常规视频格式正在转封装 / 转码，完成后自动可播';
+    if (before) host.insertBefore(pill, before);
+    else host.appendChild(pill);
+  }
+  pill.classList.toggle('hidden', !on);
+  pill.classList.toggle('is-on', !!on);
+  if (on) pill.textContent = label;
+}
+
 async function resolvePlayablePath(path) {
   if (playablePaths.has(path)) return playablePaths.get(path);
+  const converting = needsVideoConvert(path);
+  if (converting) paintVideoConvertPill(true, '转码中…');
   try {
     const p = await invoke('ensure_playable_video', { path });
     playablePaths.set(path, p || path);
+    if (converting) {
+      const changed = playablePaths.get(path) !== path;
+      paintVideoConvertPill(false);
+      if (changed) toast('视频已转码，可以播放', 2200);
+    }
     return playablePaths.get(path);
-  } catch {
+  } catch (err) {
     playablePaths.set(path, path);
+    if (converting) {
+      paintVideoConvertPill(false);
+      toast('视频转码失败，将尝试原格式播放', 3500);
+    }
     return path;
   }
 }
 function mediaUrl(path) {
   if (mediaUrls.has(path)) return Promise.resolve(mediaUrls.get(path));
   return resolvePlayablePath(path)
-    .then(async (playable) => {
-      if (playable && playable !== path && !mediaUrls.has(path)) {
-        toast('正在转换视频格式以便播放…', 2500);
-      }
-      return invoke('media_url', { path: playable });
-    })
+    .then(async (playable) => invoke('media_url', { path: playable }))
     .then((u) => {
       mediaUrls.set(path, u);
       return u;
@@ -481,7 +513,10 @@ function syncVideoCardBadge(card, on, playing) {
   const text = playing ? '播放中' : '已暂停';
   if (!badge) {
     badge = document.createElement('div');
-    card.querySelector('.audio-card-body')?.appendChild(badge);
+    const body = card.querySelector('.audio-card-body');
+    const name = body?.querySelector('.audio-card-name');
+    if (body && name) body.insertBefore(badge, name);
+    else body?.appendChild(badge);
   }
   badge.className = cls;
   badge.textContent = text;
@@ -528,7 +563,13 @@ function renderList() {
   const count = $('video-card-count');
   if (count) count.textContent = `[${items.length}]`;
   if (!items.length) {
-    list.innerHTML = '<div class="empty-tip">此目录暂无视频<br/><span style="font-size:12px;opacity:.75">点上方导入添加</span></div>';
+    list.innerHTML = `<div class="empty-tip">此目录暂无视频<br/>
+      <button type="button" class="mini-btn primary" id="video-empty-import" style="margin-top:10px">导入视频</button>
+      <div style="font-size:12px;opacity:.7;margin-top:8px">侧栏收起时也可从这里导入 · 支持拖入</div>
+    </div>`;
+    list.querySelector('#video-empty-import')?.addEventListener('click', () => {
+      document.dispatchEvent(new CustomEvent('sp:import-video'));
+    });
     return;
   }
   const outIdx = outputVideoIndex();
@@ -553,13 +594,17 @@ function renderList() {
     <div class="audio-card video-card ${stateCls}"
          data-i="${idx}" data-path="${esc(it.path)}" title="${esc(tip)}">
       <div class="audio-card-body">
-        <span class="audio-card-vol">🔊 ${vol}</span>
-        <button type="button" class="audio-card-rename" data-act="rename" title="重命名显示名">✎</button>
-        <button type="button" class="audio-card-go" data-push="${idx}" title="${isOut && livePlay ? '暂停输出' : (isOut ? '继续播放' : '推送到输出')}">${isOut && livePlay ? '⏸' : '⇥'}</button>
+        <div class="audio-card-top">
+          <span class="audio-card-vol">🔊 ${vol}</span>
+          <div class="audio-card-actions">
+            <button type="button" class="audio-card-rename" data-act="rename" title="重命名显示名">✎</button>
+            <button type="button" class="audio-card-go" data-push="${idx}" title="${isOut && livePlay ? '暂停输出' : (isOut ? '继续播放' : '推送到输出')}">${isOut && livePlay ? '⏸' : '⇥'}</button>
+          </div>
+        </div>
+        ${on && livePlay ? '<div class="audio-card-playing-badge" aria-live="polite">播放中</div>' : ''}
+        ${on && !livePlay ? '<div class="audio-card-paused-badge" aria-live="polite">已暂停</div>' : ''}
         <div class="audio-card-name">${esc(label)}</div>
         ${note ? `<div class="audio-card-note" title="${esc(note)}">📝 ${esc(note)}</div>` : ''}
-        ${on && livePlay ? '<div class="audio-card-playing-badge">播放中</div>' : ''}
-        ${on && !livePlay ? '<div class="audio-card-paused-badge">已暂停</div>' : ''}
       </div>
       <div class="audio-card-foot">
         <span class="audio-card-dur mono">${dur > 0 ? fmtTimeLong(dur) : '--:--:--'}</span>

@@ -53,10 +53,14 @@ pub async fn open_output_window(
 ) -> Result<(), String> {
     next_place_gen();
     if let Some(win) = app.get_webview_window("output") {
+        // 二次打开：先退出残留全屏态再重钉目标屏，避免扩展屏只剩黑桌面+任务栏
+        let _ = win.set_fullscreen(false);
+        let _ = win.set_decorations(false);
         let _ = win.show();
-        let _ = win.set_focus();
         if let Some(idx) = monitor_index {
             place_on_monitor(&app, idx, false, true)?;
+        } else {
+            let _ = win.set_focus();
         }
         return Ok(());
     }

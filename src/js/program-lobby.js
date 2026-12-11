@@ -1,7 +1,7 @@
 // 节目单 · 大厅页：开场前倒计时画面、表单、到点自动开演
 
 import { fileName, toast, convertFileSrc, fmtTimeLong } from './util.js';
-import { pushToOutput, claimOutputSeq, getCurrentOutput, isOutputFrozen } from './output-main.js';
+import { pushToOutput, claimOutputSeq, getCurrentOutput, isOutputFrozen, isOutputWindowOpen } from './output-main.js';
 import { todayStr } from './program-cue.js';
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +15,7 @@ export function bindLobbyHost(h) {
 
 let lobbyAutoArmed = false;
 let lobbyAutoKey = null;
+let lobbyFrozenTip = false;
 
 function armLobbyAutoStart(ev, L) {
   const startAt = lobbyStartAtMs(L);
@@ -45,7 +46,14 @@ export function tickLobbyAutoStart() {
     return;
   }
   // 冻结时保留 armed，解冻后下一 tick 再开播（与定时 cue 一致）
-  if (isOutputFrozen()) return;
+  if (isOutputFrozen()) {
+    if (!lobbyFrozenTip) {
+      lobbyFrozenTip = true;
+      toast('输出已冻结：到点了但扩展屏未开播，解冻后将自动开播', 5000);
+    }
+    return;
+  }
+  lobbyFrozenTip = false;
   lobbyAutoArmed = false;
   if (!ev.items?.length) {
     toast('到点了，但节目单还是空的');
@@ -53,6 +61,11 @@ export function tickLobbyAutoStart() {
   }
   toast('到点 · 自动播放第一条');
   activate(ev.items[0]);
+  if (!isOutputWindowOpen()) {
+    document.dispatchEvent(new CustomEvent('sp:offline-fire', {
+      detail: { label: '开场已触发 · 未投屏 · 按 F' },
+    }));
+  }
 }
 
 export function defaultLobby(name) {
@@ -79,7 +92,7 @@ export function ensureLobby(ev) {
   return ev.lobby;
 }
 
-function lobbyStartAtMs(lobby) {
+export function lobbyStartAtMs(lobby) {
   if (!lobby?.date || !lobby?.time) return 0;
   const [y, m, d] = lobby.date.split('-').map(Number);
   const parts = lobby.time.split(':').map(Number);
@@ -159,6 +172,44 @@ export function syncLobbyRemain() {
     el.textContent = `开始时间 ${date} ${time} · 倒计时 ${fmtTimeLong(remain)}`;
     el.classList.remove('is-due');
   }
+  // 指挥条 chip 同步走秒（不整条重绘）
+  const chip = $('pg-now-lobby');
+  if (chip) {
+    const sum = nextLobbySummary(ev);
+    if (!sum) {
+      chip.remove();
+    } else {
+      chip.textContent = sum.label;
+      chip.classList.toggle('is-due', !!sum.due);
+    }
+  }
+}
+
+/** 指挥条用：整场开演倒计时摘要；无有效开演时间则返回 null */
+export function nextLobbySummary(ev) {
+  if (!ev) return null;
+  const L = ensureLobby(ev);
+  const date = L.date;
+  const time = L.time;
+  const startAt = lobbyStartAtMs(L);
+  if (!startAt || !time) return null;
+  // 过点超过 2 小时不再常驻占指挥条
+  const remain = Math.floor((startAt - Date.now()) / 1000);
+  if (remain < -7200) return null;
+  const hhmm = String(time).slice(0, 5);
+  const auto = L.autoStart ? ' · 到点开演' : '';
+  if (remain <= 0) {
+    return {
+      remain: 0,
+      due: true,
+      label: `🚪 开演 ${hhmm} · 已到点${auto}`,
+    };
+  }
+  return {
+    remain,
+    due: false,
+    label: `🚪 开演 ${hhmm} · 还有 ${fmtTimeLong(remain)}${auto}`,
+  };
 }
 
 function lobbyPayload(L, evName) {

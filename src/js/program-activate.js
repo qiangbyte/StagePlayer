@@ -2,7 +2,7 @@
 
 import { toast, convertFileSrc } from './util.js';
 import {
-  pushToOutput, claimOutputSeq, isOutputFrozen,
+  pushToOutput, claimOutputSeq, isOutputFrozen, isOutputWindowOpen,
 } from './output-main.js';
 import {
   playByPath as audioPlay,
@@ -52,6 +52,29 @@ export function syncPlayGoBtn() {
   go.classList.toggle('is-pause', live);
 }
 
+let lastGateToastAt = 0;
+let lastGateKind = '';
+function toastOutputGate(kind, msg) {
+  const now = Date.now();
+  if (kind === lastGateKind && now - lastGateToastAt < 4200) return;
+  lastGateKind = kind;
+  lastGateToastAt = now;
+  toast(msg, 2800);
+}
+
+function warnOutputGates(item) {
+  // 纯后台音乐不强制要求输出窗
+  if (item?.type === 'audio' && (h.getSplitAvMode() || !document.getElementById('audio-auto-push')?.checked)) {
+    if (isOutputFrozen()) toastOutputGate('frozen', '观众画面仍冻结 · 点「解冻」后再换页');
+    return;
+  }
+  if (!isOutputWindowOpen()) {
+    toastOutputGate('closed', '仅预览 · 观众还看不到 · 按 F 或点「全屏输出」');
+  } else if (isOutputFrozen()) {
+    toastOutputGate('frozen', '观众画面仍冻结 · 点「解冻」后再换页');
+  }
+}
+
 export async function activate(item) {
   if (!item) return false;
   // 音画分离模式：点击音乐只切背景声，绝不抢走当前大屏 PPT/PDF/经文/歌词的焦点
@@ -65,7 +88,9 @@ export async function activate(item) {
     }
     return h.playBgAudioItem(item);
   }
+  warnOutputGates(item);
   walkStart(item);
+  document.dispatchEvent(new CustomEvent('sp:program-activated', { detail: { id: item.id, type: item.type } }));
   const seq = claimOutputSeq();
   h.setActivateSeq(seq);
   h.setActiveItemId(item.id);
@@ -101,8 +126,9 @@ export async function activate(item) {
       throw new Error('未知类型：' + item.type);
     }
     if (seq !== h.getActivateSeq()) return false;
-    // 冻结时预览已更新但扩展屏未换——对 cue 视为未完成
-    if (isOutputFrozen()) return true;
+    // 进条备注闪提示（同条重进不刷）
+    flashItemNote(item);
+    flashStartAt(item);
     return true;
   } catch (err) {
     if (seq === h.getActivateSeq()) toast('播放失败：' + err);
@@ -113,6 +139,31 @@ export async function activate(item) {
       h.syncAudioFloat();
     }
   }
+}
+
+let lastNoteFlashId = '';
+function flashItemNote(item) {
+  const note = (item?.note || '').trim();
+  if (!note || item.id === lastNoteFlashId) return;
+  lastNoteFlashId = item.id;
+  const short = note.length > 40 ? `${note.slice(0, 40)}…` : note;
+  toast(`备注：${short}`, 3200);
+  const el = document.querySelector('.pg-now-note.has-text') || document.getElementById('pg-now-note');
+  if (el) {
+    el.classList.add('is-flash');
+    setTimeout(() => el.classList.remove('is-flash'), 1200);
+  }
+}
+
+let lastStartAtFlashId = '';
+function flashStartAt(item) {
+  if (item?.type !== 'audio') return;
+  const sec = Math.max(0, Number(item.startAt) || 0);
+  if (sec <= 0 || item.id === lastStartAtFlashId) return;
+  lastStartAtFlashId = item.id;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  toast(`从 ${m}:${String(s).padStart(2, '0')} 起播（非曲头）`, 2800);
 }
 
 /** 播放当前条；若还没选则播第一条。音乐正在播时改为暂停/继续 */
@@ -157,6 +208,8 @@ export function programStep(delta) {
     }
   }
   if (next < 0 || next >= ev.items.length) {
+    if (delta > 0) toast('已到末条 · 点指挥条「回第一条」或 Shift+Enter 回上一条', 2600);
+    else toast('已到第一条', 1600);
     return false;
   }
   activate(ev.items[next]);

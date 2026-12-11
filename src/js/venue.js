@@ -107,7 +107,8 @@ async function applyPreset(p) {
   if (fit) fit.value = p.fit || 'contain';
   const chk = $('chk-topmost');
   if (chk) chk.checked = !!p.topmost;
-  toast(`已应用场地方案「${p.name}」`);
+  toast(`已应用场地方案「${p.name}」· 按 F 或点「全屏输出」投到该屏`, 3600);
+  document.dispatchEvent(new CustomEvent('sp:venue-applied', { detail: { name: p.name } }));
 }
 
 function repaint() {

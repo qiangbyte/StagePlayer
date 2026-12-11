@@ -201,22 +201,45 @@ export function initTimers() {
       cdStart.textContent = cdRunning ? '暂停' : '开始';
       cdStart.classList.toggle('active', cdRunning);
     }
+    const onAir = getCurrentOutput()?.kind === 'countdown';
+    const topOnly = cdRunning && !onAir;
     if (topPill) {
-      const showPill = cdRunning || (remain > 0 && remain !== plannedRemainSec());
+      const paused = !cdRunning && remain > 0 && remain !== plannedRemainSec();
+      const due = !cdRunning && remain === 0 && cdEndAtEpoch > 0;
+      const showPill = cdRunning || paused || due;
       topPill.classList.toggle('hidden', !showPill);
-      topPill.textContent = fmtCountdownClock(remain);
-      topPill.classList.toggle('is-urgent', cdRunning && remain <= 60);
+      const clock = fmtCountdownClock(remain);
+      topPill.textContent = cdRunning
+        ? (topOnly ? `顶栏 · ${clock}` : clock)
+        : due
+          ? '到点 · 点开场'
+          : (paused ? `已暂停 · ${clock}` : clock);
+      topPill.classList.toggle('is-urgent', (cdRunning && remain <= 60) || due);
+      topPill.classList.toggle('is-top-only', topOnly);
+      topPill.classList.toggle('is-paused', paused);
+      topPill.classList.toggle('is-due', due);
+      topPill.title = due
+        ? '倒计时已到 · 单击推开场页 / 播第一条 · Shift+单击打开设置'
+        : paused
+          ? '倒计时已暂停 · 单击继续 · Shift+单击打开设置'
+          : topOnly
+            ? '仅顶栏倒数 · 单击暂停/继续 · Shift+单击打开设置投屏'
+            : (onAir
+              ? '大屏倒计时中 · 单击暂停/继续 · Shift+单击打开设置'
+              : '聚会倒计时 · 单击暂停/继续 · Shift+单击打开设置');
     }
     if (topBtn) {
       topBtn.classList.toggle('is-cd-running', cdRunning);
+      topBtn.classList.toggle('is-top-only', topOnly);
       topBtn.title = cdRunning
-        ? `聚会倒计时进行中：剩余 ${fmtCountdownClock(remain)}（点击打开设置 / Alt+T）`
+        ? (topOnly
+          ? `仅顶栏倒数中：剩 ${fmtCountdownClock(remain)}（大屏未投；点开可投屏 / Alt+T）`
+          : `大屏倒计时进行中：剩余 ${fmtCountdownClock(remain)}（点击打开设置 / Alt+T）`)
         : '打开聚会倒计时设置与投屏（Alt+T）';
     }
     if (statusEl) {
-      const onAir = getCurrentOutput()?.kind === 'countdown';
       if (cdRunning) {
-        statusEl.textContent = `${onAir ? '大屏倒计时中' : '顶部倒计时中'} · 剩 ${fmtCountdownClock(remain)}`;
+        statusEl.textContent = `${onAir ? '大屏倒计时中' : '顶部倒计时中（未投大屏）'} · 剩 ${fmtCountdownClock(remain)}`;
       } else if (remain === 0) {
         statusEl.textContent = '已归零';
       } else {
@@ -287,10 +310,11 @@ export function initTimers() {
       if (rem === 0) {
         cdRunning = false;
         cdEndAtPerf = 0;
+        if (!cdEndAtEpoch) cdEndAtEpoch = Date.now();
         stopTick();
         syncTopbarAndStatus();
         syncPreviewAndLiveOutput(false);
-        toast('⏰ 聚会倒计时时间到！', 6000);
+        toast('⏰ 聚会倒计时时间到！点顶栏「到点 · 点开场」可推开场页', 6000);
       }
     }, 200);
     return true;
@@ -326,7 +350,11 @@ export function initTimers() {
         cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
         saveCfg(cfg);
       }
-      startCountdown({ pushScreen: false, fresh: cdRemain <= 0 });
+      const ok = startCountdown({ pushScreen: false, fresh: cdRemain <= 0 });
+      if (ok && getCurrentOutput()?.kind !== 'countdown' && !lsGet('sp.cd.topOnlyTipSeen', false)) {
+        lsSet('sp.cd.topOnlyTipSeen', true);
+        toast('仅在顶栏倒数 · 投大屏请点「倒计时」→「开启并投屏」', 3200);
+      }
     }
   });
 
@@ -475,6 +503,36 @@ export function initTimers() {
     else openModal();
   });
 
+  // 顶栏倒计时 pill：单击暂停/继续；Shift+单击打开设置（与 Alt+T 同入口）
+  topPill?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (e.shiftKey) {
+      if (modalOpen) closeModal();
+      else openModal();
+      return;
+    }
+    if (cdRunning) {
+      pauseCountdown();
+      toast('倒计时已暂停 · 再点继续', 1800);
+      return;
+    }
+    if (cdRemain <= 0) {
+      // 归零：一键推开场页；若无开场则尝试播节目单第一条
+      cdEndAtEpoch = 0;
+      syncTopbarAndStatus();
+      const lobbyBtn = $('pg-lobby-push') || $('pg-lobby-push2');
+      if (lobbyBtn) {
+        lobbyBtn.click();
+        toast('已推送开场页', 2200);
+        return;
+      }
+      document.dispatchEvent(new CustomEvent('sp:countdown-due-go'));
+      return;
+    }
+    const ok = startCountdown({ pushScreen: false, fresh: false });
+    if (ok) toast('倒计时继续', 1400);
+  });
+
   $('cd-modal-x')?.addEventListener('click', closeModal);
   $('cd-modal-close')?.addEventListener('click', closeModal);
   modal?.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
@@ -614,7 +672,47 @@ export function initTimers() {
   });
   modalResetBtn?.addEventListener('click', () => resetCountdown());
 
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  /** 把倒计时目标同步到节目单开场页，复用到点自动开演 */
+  function syncProgramLobbyAutostart() {
+    const chk = $('cd-autostart-program');
+    if (!chk?.checked) return;
+    const dateEl = $('pg-lobby-date');
+    const timeEl = $('pg-lobby-time');
+    const autoEl = $('pg-lobby-autostart');
+    let end;
+    if (cfg.mode === 'target') {
+      const [hh, mm] = String(cfg.targetTime || '09:00').split(':').map((x) => parseInt(x, 10) || 0);
+      end = new Date();
+      end.setHours(hh, mm, 0, 0);
+      if (end.getTime() <= Date.now()) end.setDate(end.getDate() + 1);
+    } else {
+      end = new Date(Date.now() + Math.max(1, Number(cfg.minutes) || 10) * 60 * 1000);
+    }
+    if (dateEl) {
+      dateEl.value = `${end.getFullYear()}-${pad2(end.getMonth() + 1)}-${pad2(end.getDate())}`;
+      dateEl.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (timeEl) {
+      timeEl.value = `${pad2(end.getHours())}:${pad2(end.getMinutes())}`;
+      timeEl.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (autoEl) {
+      autoEl.checked = true;
+      autoEl.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    toast('已同步到节目单「开场页」· 到点将自动开演', 2800);
+  }
+
+  $('cd-autostart-program')?.addEventListener('change', () => {
+    if ($('cd-autostart-program')?.checked) syncProgramLobbyAutostart();
+  });
+
   $('cd-modal-only-start')?.addEventListener('click', () => {
+    syncProgramLobbyAutostart();
     if (startCountdown({ pushScreen: false, fresh: true })) {
       toast('已开启顶部倒计时');
       closeModal();
@@ -622,6 +720,7 @@ export function initTimers() {
   });
 
   $('cd-modal-go')?.addEventListener('click', () => {
+    syncProgramLobbyAutostart();
     if (startCountdown({ pushScreen: true, fresh: true })) {
       toast('已开启聚会倒计时并投屏（点击任意 PPT/歌词即可直接换页）', 4000);
       closeModal();

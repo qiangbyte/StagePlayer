@@ -1,7 +1,7 @@
 // 演前一键自检：缺失文件、扩展屏、声卡、存储、ffmpeg、跟词模型、输出窗
 
 import { esc, invoke, lsApproxBytes, toast } from './util.js';
-import { getCurrentProgramEvent } from './program.js';
+import { getCurrentProgramEvent, focusFirstMissingProgramItem } from './program.js';
 import { refreshMediaExists } from './media-index.js';
 
 function badgeHtml(level) {
@@ -59,7 +59,10 @@ export async function runPreShowCheck() {
       rows.push({
         level: 'err',
         title: `发现 ${missing.length} 个缺失文件`,
-        detail: `${names}${missing.length > 5 ? ` 等共 ${missing.length} 个` : ''}（请重新导入或用整场包还原）`,
+        detail: `${names}${missing.length > 5 ? ` 等共 ${missing.length} 个` : ''}（请点「重选/替换」或用整场包还原）`,
+        action: 'focus-missing',
+        actionLabel: '定位第一条缺失',
+        missingId: missing[0]?.path || '',
       });
     }
   } else {
@@ -77,6 +80,8 @@ export async function runPreShowCheck() {
         level: 'warn',
         title: '未检测到扩展屏',
         detail: '当前仅检测到主显示器，请确认 HDMI / 矩阵线已接好并设为「扩展模式」',
+        action: 'settings-display',
+        actionLabel: '打开投屏设置',
       });
     }
   } else {
@@ -142,6 +147,8 @@ export async function runPreShowCheck() {
         level: 'warn',
         title: '输出窗口未打开',
         detail: '请点「全屏输出」投到扩展屏，否则观众看不到画面',
+        action: 'fullscreen',
+        actionLabel: '全屏输出 (F)',
       });
     }
   } else {
@@ -173,13 +180,14 @@ export async function runPreShowCheck() {
       <div class="sp-modal-title">🩺 演前一键自检</div>
       <div class="pop-tip" style="margin:0 0 10px;font-size:12.5px;color:${hasErr ? '#f87171' : hasWarn ? '#fbbf24' : '#3dd55f'}">${esc(summary)}</div>
       <div style="display:flex;flex-direction:column;gap:8px">
-        ${rows.map((r) => `
+        ${rows.map((r, i) => `
           <div style="padding:8px 10px;border-radius:8px;background:var(--c-16161a);border:1px solid var(--c-2c2c34)">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--c-f2f2f6)">
               <span>${esc(r.title)}</span>
               ${badgeHtml(r.level)}
             </div>
             <div style="margin-top:3px;font-size:11.5px;color:var(--c-9a9aa6);word-break:break-all">${esc(r.detail)}</div>
+            ${r.action ? `<div style="margin-top:8px"><button type="button" class="mini-btn primary" data-preshow-act="${esc(r.action)}" data-idx="${i}">${esc(r.actionLabel || '去处理')}</button></div>` : ''}
           </div>`).join('')}
       </div>
       <div class="sp-modal-actions" style="margin-top:14px">
@@ -194,12 +202,37 @@ export async function runPreShowCheck() {
     close();
     runPreShowCheck();
   });
+  mask.querySelectorAll('[data-preshow-act]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const act = btn.getAttribute('data-preshow-act');
+      close();
+      if (act === 'fullscreen') {
+        document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
+      } else if (act === 'settings-display') {
+        document.getElementById('btn-settings')?.click();
+        setTimeout(() => document.querySelector('[data-pop-tab="display"]')?.click(), 40);
+      } else if (act === 'remote') {
+        document.getElementById('btn-settings')?.click();
+        setTimeout(() => {
+          document.querySelector('[data-pop-tab="audio"]')?.click();
+          document.querySelector('[data-lan-scene="phone"]')?.click();
+        }, 40);
+      } else if (act === 'focus-missing') {
+        document.querySelector('.tab[data-module="program"]')?.click();
+        setTimeout(() => {
+          try { focusFirstMissingProgramItem(); } catch { /* ignore */ }
+        }, 60);
+      }
+    });
+  });
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
   document.body.appendChild(mask);
 }
 
 export function initPreShowCheck() {
-  document.getElementById('pg-preshow-check')?.addEventListener('click', () => {
+  const run = () => {
     runPreShowCheck().catch((err) => toast('自检失败：' + (err?.message || err)));
-  });
+  };
+  document.getElementById('pg-preshow-check')?.addEventListener('click', run);
+  document.getElementById('pg-preshow-check-quick')?.addEventListener('click', run);
 }

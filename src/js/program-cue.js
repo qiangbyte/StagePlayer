@@ -1,13 +1,13 @@
 // 节目单 · 定时开播：设定开播时刻、列表倒计时、到点自动播放
 
 import { toast, esc } from './util.js';
-import { isOutputFrozen } from './output-main.js';
+import { isOutputFrozen, isOutputWindowOpen } from './output-main.js';
 
 // 由 program.js 注入的宿主回调（避免与 program.js 循环引用）
-let activate, curEvent, renderItems, save;
+let activate, curEvent, renderItems, save, updateNowBar;
 
 export function bindCueHost(h) {
-  ({ activate, curEvent, renderItems, save } = h);
+  ({ activate, curEvent, renderItems, save, updateNowBar } = h);
 }
 
 let cueFiring = false;
@@ -28,7 +28,7 @@ function tomorrowStr() {
 }
 
 /** 节目开播时间点 → 毫秒时间戳 */
-function cueStartAtMs(item) {
+export function cueStartAtMs(item) {
   if (!item?.cueTime) return 0;
   const date = item.cueDate || todayStr();
   const [y, m, d] = date.split('-').map(Number);
@@ -37,13 +37,73 @@ function cueStartAtMs(item) {
   return new Date(y, m - 1, d, parts[0] || 0, parts[1] || 0, parts[2] || 0, 0).getTime();
 }
 
-function fmtCueClock(sec) {
+export function fmtCueClock(sec) {
   if (!isFinite(sec) || sec < 0) sec = 0;
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = Math.floor(sec % 60);
   if (h > 0) return `${h}:${pad2(m)}:${pad2(s)}`;
   return `${m}:${pad2(s)}`;
+}
+
+/** 指挥条用：最近一条未触发的定时开播摘要；无则返回 null */
+export function nextCueSummary(ev) {
+  const items = Array.isArray(ev?.items) ? ev.items : [];
+  const now = Date.now();
+  let best = null;
+  let bestAt = Infinity;
+  let bestIdx = -1;
+  items.forEach((it, idx) => {
+    if (!it?.cueTime || it.cueFired) return;
+    const at = cueStartAtMs(it);
+    if (!at || at < now - 1000) return;
+    if (at < bestAt) {
+      best = it;
+      bestAt = at;
+      bestIdx = idx;
+    }
+  });
+  if (!best) return null;
+  const remain = Math.max(0, Math.ceil((bestAt - now) / 1000));
+  const tod = todayStr();
+  const date = best.cueDate || tod;
+  const dayTag = date > tod ? '明日' : (date < tod ? date.slice(5) : '');
+  const hhmm = String(best.cueTime).slice(0, 5);
+  return {
+    item: best,
+    index: bestIdx,
+    remain,
+    label: `⏰ 下一定时 #${bestIdx + 1} ${best.name || '未命名'} · ${dayTag ? dayTag + ' ' : ''}${hhmm}（还有 ${fmtCueClock(remain)}）`,
+  };
+}
+
+/** 到点仍未成功开播（冻结重试 / 失败重试）→ 指挥条粘性 chip */
+export function stuckCueSummary(ev) {
+  const items = Array.isArray(ev?.items) ? ev.items : [];
+  const now = Date.now();
+  let best = null;
+  let bestIdx = -1;
+  let overdue = 0;
+  items.forEach((it, idx) => {
+    if (!it?.cueTime || it.cueFired) return;
+    const at = cueStartAtMs(it);
+    if (!at) return;
+    const late = Math.floor((now - at) / 1000);
+    if (late < 2) return;
+    if (!best || late > overdue) {
+      best = it;
+      bestIdx = idx;
+      overdue = late;
+    }
+  });
+  if (!best) return null;
+  const why = isOutputFrozen() ? '冻结中' : (best._cueRetryAt ? '重试中' : '未开播');
+  return {
+    item: best,
+    index: bestIdx,
+    overdue,
+    label: `⏰ 定时卡住 #${bestIdx + 1} · ${why} · 点开播`,
+  };
 }
 
 /** 时间选择器弹窗（含快捷延后芯片 + 清除） */
@@ -162,15 +222,32 @@ function ensureCueWarnBar() {
   bar.setAttribute('role', 'status');
   bar.innerHTML = `
     <span class="cue-warn-text"></span>
+    <button type="button" class="mini-btn primary" data-act="now">立刻开播</button>
     <button type="button" class="mini-btn" data-act="delay">+1 分钟</button>
     <button type="button" class="mini-btn danger" data-act="cancel">取消本次</button>`;
-  bar.addEventListener('click', (e) => {
+  bar.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn || !cueWarnItemId) return;
     const ev = curEvent();
     const item = ev?.items?.find((i) => i.id === cueWarnItemId);
     if (!item) { bar.classList.add('hidden'); return; }
-    if (btn.dataset.act === 'delay') {
+    if (btn.dataset.act === 'now') {
+      bar.classList.add('hidden');
+      toast(`立刻开播：${item.name || '本条'}`, 2200);
+      try {
+        const ok = await activate(item);
+        if (ok) {
+          item.cueFired = true;
+          delete item._cueRetryAt;
+          delete item._cueFrozenTip;
+          save({ soft: true });
+          renderItems({ soft: true });
+          syncCueCountdowns();
+        }
+      } catch (err) {
+        toast('立刻开播失败：' + (err?.message || err));
+      }
+    } else if (btn.dataset.act === 'delay') {
       const nextMs = Math.max(Date.now(), cueStartAtMs(item)) + 60 * 1000;
       const d = new Date(nextMs);
       item.cueDate = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
@@ -277,6 +354,7 @@ export async function tickCueAutoPlay() {
       if (!it._cueFrozenTip) {
         it._cueFrozenTip = true;
         toast('输出已冻结：定时到点但扩展屏未换页，解冻后将自动重试', 5000);
+        try { updateNowBar?.(); } catch { /* ignore */ }
       }
       continue;
     }
@@ -290,12 +368,19 @@ export async function tickCueAutoPlay() {
         delete it._cueFrozenTip;
         save({ soft: true });
         syncCueCountdowns();
+        if (!isOutputWindowOpen()) {
+          document.dispatchEvent(new CustomEvent('sp:offline-fire', {
+            detail: { label: '定时已触发 · 未投屏 · 按 F' },
+          }));
+        }
       } else if (ok && isOutputFrozen()) {
         it._cueRetryAt = now + 2000;
         toast('输出冻结中，扩展屏未更新，解冻后重试', 4000);
+        try { updateNowBar?.(); } catch { /* ignore */ }
       } else {
         it._cueRetryAt = now + 3000;
         toast(`定时开播失败，将稍后重试：${it.name}`, 4000);
+        try { updateNowBar?.(); } catch { /* ignore */ }
       }
     } finally {
       cueFiring = false;
