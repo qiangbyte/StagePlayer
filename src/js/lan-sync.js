@@ -9,6 +9,7 @@ import {
   setOutputBlack,
   getCurrentOutput,
   isOutputBlack,
+  isOutputFrozen,
 } from './output-main.js';
 import { exportShowPackToPath, importShowPackFromPath } from './program-io.js';
 import { getCurrentProgramEvent, appendImportedProgramEvent } from './program.js';
@@ -446,7 +447,7 @@ function itemToChromaSeed(it) {
 
 let masterBroadcastSeq = 0;
 
-async function broadcastOutputFromMaster(payload) {
+async function broadcastOutputFromMaster(payload, { force = false } = {}) {
   if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
   const seq = ++masterBroadcastSeq;
   // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
@@ -465,11 +466,15 @@ async function broadcastOutputFromMaster(payload) {
     if (seq !== masterBroadcastSeq) return;
     const nextSeed = itemToChromaSeed(peekNextChromaSource());
     const nextChroma = nextSeed ? toChromaSubtitlePayload(nextSeed, false) : null;
+    const frozen = isOutputFrozen();
     const msg = JSON.stringify({
       type: 'output',
       payload: wire,
       nextChroma,
       chromaKey: '#00b140',
+      // 镜像从机跟随「现场大屏」：冻结时不换画面；绿幕从机仍用 payload 翻字
+      frozen,
+      force: !!force,
     });
     await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: true, black: null });
   } catch { /* ignore */ }
@@ -811,11 +816,12 @@ function connectSlave() {
         markSubCleared(false);
         paintUi();
       }
-      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
-      // 预热：后台把下一条绿幕帧再推一次到隐藏层不现实；这里只缓存，切到空页时可用
-      if (cfg.slaveMode === 'chroma' && nextChromaReady && !subCleared) {
-        // nextChromaReady 已缓存，等下一次空窗/切歌时由 apply 路径消费
+      // 镜像热备 = 跟现场大屏：主控冻结时保持最后一帧；绿幕直播字幕仍继续跟字
+      if (cfg.slaveMode === 'mirror' && msg.frozen && !msg.force) {
+        return;
       }
+      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+      // 预热：nextChromaReady 已缓存，等下一次空窗/切歌时由 apply 路径消费
       return;
     }
     if (msg.type === 'clear-sub') {
@@ -1135,12 +1141,19 @@ export function initLanSync() {
     document.querySelector('[data-pop-tab="audio"]')?.click();
   });
 
-  // 监听主控输出与黑屏事件，实时推送给已连接从机
-  document.addEventListener('sp:output-pushed', (e) => {
+  // 内容变化始终推给从机（含主控冻结时）：绿幕要跟字；镜像从机按 frozen 丢弃
+  document.addEventListener('sp:output-changed', (e) => {
     broadcastOutputFromMaster(e.detail);
   });
   document.addEventListener('sp:output-black-change', (e) => {
     broadcastBlackFromMaster(!!e.detail);
+  });
+  document.addEventListener('sp:output-freeze-change', (e) => {
+    if (cfg.role !== 'master' || !masterStatus.running) return;
+    // 解冻时强制补发当前帧，让镜像从机与大屏对齐
+    if (!e?.detail?.frozen) {
+      broadcastOutputFromMaster(getCurrentOutput(), { force: true });
+    }
   });
 
   // 监听后端上报的从机连接数变化

@@ -375,6 +375,8 @@ export function pushToOutput(payload, seq) {
     lastVideoReport = null;
   }
   renderCurrent();
+  // 内容意图始终广播：直播绿幕从机即使主控「冻结」大屏也要跟着翻字
+  emitBus('sp:output-changed', payload);
   if (!frozen) {
     emit(OUTPUT_EVENT, payload);
     emitBus('sp:output-pushed', payload);
