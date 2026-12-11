@@ -808,7 +808,7 @@ $logDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $logDir) {{ $logDir = Join-Path $env:TEMP 'StagePlayer-Update' }}
 $log = Join-Path $logDir 'apply-update.log'
 function Log([string]$m) {{
-  try {{ Add-Content -LiteralPath $log -Value ('[{0}] {1}' -f (Get-Date -Format o), $m) -Encoding UTF8 }} catch {{}}
+  try {{ Add-Content -LiteralPath $log -Value (('[' + (Get-Date -Format o) + '] ') + $m) -Encoding UTF8 }} catch {{}}
 }}
 Log 'ps script start'
 $cfgPath = Join-Path $logDir 'apply-update-{pid}.json'
