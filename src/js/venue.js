@@ -30,38 +30,41 @@ export function monitorSigOf(m) {
   };
 }
 
-/** 解析投屏目标：显式指定 → 按特征匹配上次/方案显示器 → 旧序号回退 → 第一块扩展屏 → 主屏 */
+/** 解析投屏目标：显式指定 → 只要有扩展屏就优先扩展屏（多扩展屏按上次特征匹配）→ 无扩展屏时回退主屏 */
 export function resolveTargetMonitor(monitors, preferred = undefined) {
   if (!Array.isArray(monitors) || !monitors.length) return null;
   if (preferred !== undefined && preferred !== null) {
     if (monitors.some((m) => m.index === preferred)) return preferred;
   }
+  const exts = monitors.filter((m) => !m.is_primary);
   const sig = lsGet('sp.output.monitorSig', null);
-  if (sig && typeof sig === 'object') {
-    const exact = monitors.find((m) =>
-      (sig.name || '') === (m.name || '')
-      && Number(sig.width) === Number(m.width)
-      && Number(sig.height) === Number(m.height)
-      && !!sig.isPrimary === !!m.is_primary
-    );
-    if (exact) return exact.index;
-    if (sig.name) {
-      const byName = monitors.find((m) => m.name === sig.name);
-      if (byName) return byName.index;
-    }
-    if (sig.width && sig.height) {
-      const bySize = monitors.find((m) =>
-        Number(m.width) === Number(sig.width)
-        && Number(sig.height) === Number(sig.height)
-        && !!m.is_primary === !!sig.isPrimary
+
+  // 存在扩展屏时：一律优先投扩展屏，避免之前在「复制/单屏」下存过主屏导致切扩展后仍投到主屏
+  if (exts.length) {
+    if (sig && typeof sig === 'object' && !sig.isPrimary) {
+      const exact = exts.find((m) =>
+        (sig.name || '') === (m.name || '')
+        && Number(sig.width) === Number(m.width)
+        && Number(sig.height) === Number(m.height)
       );
-      if (bySize) return bySize.index;
+      if (exact) return exact.index;
+      if (sig.name) {
+        const byName = exts.find((m) => m.name === sig.name);
+        if (byName) return byName.index;
+      }
+      if (sig.width && sig.height) {
+        const bySize = exts.find((m) =>
+          Number(m.width) === Number(sig.width)
+          && Number(m.height) === Number(sig.height)
+        );
+        if (bySize) return bySize.index;
+      }
     }
+    const leg = lsGet('sp.output.monitor', null);
+    if (leg !== null && exts.some((m) => m.index === leg)) return leg;
+    return exts[0].index;
   }
-  const leg = lsGet('sp.output.monitor', null);
-  if (leg !== null && monitors.some((m) => m.index === leg)) return leg;
-  const ext = monitors.find((m) => !m.is_primary);
-  if (ext) return ext.index;
+
   return monitors[0].index;
 }
 

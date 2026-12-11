@@ -13,27 +13,135 @@ pub struct MonitorInfo {
     pub is_primary: bool,
 }
 
-fn collect_monitors(app: &AppHandle) -> Result<Vec<(MonitorInfo, tauri::Monitor)>, String> {
+#[cfg(windows)]
+fn enumerate_monitors_win32() -> Vec<MonitorInfo> {
+    use std::ffi::c_void;
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    const MDT_EFFECTIVE_DPI: u32 = 0;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    type MonitorEnumProc = unsafe extern "system" fn(
+        hmonitor: *mut c_void,
+        hdc: *mut c_void,
+        lprect: *mut Rect,
+        lparam: isize,
+    ) -> i32;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const Rect,
+            lpfn_enum: MonitorEnumProc,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfoExW) -> i32;
+    }
+
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: *mut c_void,
+            dpi_type: u32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn enum_cb(
+        hmonitor: *mut c_void,
+        _hdc: *mut c_void,
+        _lprect: *mut Rect,
+        lparam: isize,
+    ) -> i32 {
+        let out = &mut *(lparam as *mut Vec<MonitorInfo>);
+        let mut mi = MonitorInfoExW {
+            cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+            sz_device: [0u16; 32],
+        };
+        if GetMonitorInfoW(hmonitor, &mut mi) != 0 {
+            let w = (mi.rc_monitor.right - mi.rc_monitor.left).max(0) as u32;
+            let h = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(0) as u32;
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let scale = if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+                dpi_x as f64 / 96.0
+            } else {
+                1.0
+            };
+            let end = mi.sz_device.iter().position(|&c| c == 0).unwrap_or(mi.sz_device.len());
+            let name = String::from_utf16_lossy(&mi.sz_device[..end]);
+            out.push(MonitorInfo {
+                index: out.len(),
+                name,
+                x: mi.rc_monitor.left,
+                y: mi.rc_monitor.top,
+                width: w,
+                height: h,
+                scale_factor: scale,
+                is_primary: (mi.dw_flags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+
+    let mut list: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            enum_cb,
+            (&mut list as *mut Vec<MonitorInfo>) as isize,
+        );
+    }
+    list
+}
+
+fn collect_monitors(app: &AppHandle) -> Result<Vec<MonitorInfo>, String> {
+    #[cfg(windows)]
+    {
+        let live = enumerate_monitors_win32();
+        if !live.is_empty() {
+            return Ok(live);
+        }
+    }
     let monitors = app.available_monitors().map_err(|e| e.to_string())?;
     let primary = app.primary_monitor().ok().flatten();
     Ok(monitors
         .into_iter()
         .enumerate()
-        .map(|(i, m)| {
-            let info = MonitorInfo {
-                index: i,
-                name: m.name().cloned().unwrap_or_default(),
-                x: m.position().x,
-                y: m.position().y,
-                width: m.size().width,
-                height: m.size().height,
-                scale_factor: m.scale_factor(),
-                is_primary: primary
-                    .as_ref()
-                    .map(|p| p.name() == m.name() && p.position() == m.position())
-                    .unwrap_or(false),
-            };
-            (info, m)
+        .map(|(i, m)| MonitorInfo {
+            index: i,
+            name: m.name().cloned().unwrap_or_default(),
+            x: m.position().x,
+            y: m.position().y,
+            width: m.size().width,
+            height: m.size().height,
+            scale_factor: m.scale_factor(),
+            is_primary: primary
+                .as_ref()
+                .map(|p| p.name() == m.name() && p.position() == m.position())
+                .unwrap_or(false),
         })
         .collect())
 }
@@ -76,8 +184,8 @@ pub async fn open_output_window(
             .skip_taskbar(false);
 
     if let Some(idx) = monitor_index {
-        if let Some((info, m)) = collect_monitors(&app)?.into_iter().find(|(i, _)| i.index == idx) {
-            let scale = m.scale_factor();
+        if let Some(info) = collect_monitors(&app)?.into_iter().find(|i| i.index == idx) {
+            let scale = if info.scale_factor > 0.0 { info.scale_factor } else { 1.0 };
             // 创建参数使用逻辑像素
             let lx = info.x as f64 / scale;
             let ly = info.y as f64 / scale;
@@ -232,13 +340,10 @@ pub async fn set_output_always_on_top(app: AppHandle, on_top: bool) -> Result<()
     Ok(())
 }
 
-/// 枚举所有显示器
+/// 枚举所有显示器（Windows 实时直查 EnumDisplayMonitors，热切复制→扩展立即可见）
 #[tauri::command]
 pub async fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
-    Ok(collect_monitors(&app)?
-        .into_iter()
-        .map(|(info, _)| info)
-        .collect())
+    collect_monitors(&app)
 }
 
 /// 将输出窗口放置到指定显示器（fullscreen=true 时铺满该屏）
@@ -348,30 +453,40 @@ fn place_on_monitor(
         .get_webview_window("output")
         .ok_or("请先打开输出窗口")?;
     let list = collect_monitors(app)?;
-    let (info, m) = list
+    let info = list
         .into_iter()
-        .find(|(i, _)| i.index == index)
+        .find(|i| i.index == index)
         .ok_or("显示器不存在")?;
-
-    let pos = m.position();
-    let size = m.size();
 
     let _ = win.set_fullscreen(false);
     let _ = win.set_decorations(false);
     let _ = win.unmaximize();
 
     // Windows 多屏：先挪到监视器内一点，再贴齐原点，促使 DWM 认屏
-    let _ = win.set_position(PhysicalPosition::new(pos.x + 8, pos.y + 8));
+    let _ = win.set_position(PhysicalPosition::new(info.x + 8, info.y + 8));
     let _ = win.set_size(PhysicalSize::new(
-        size.width.saturating_sub(16).max(320),
-        size.height.saturating_sub(16).max(240),
+        info.width.saturating_sub(16).max(320),
+        info.height.saturating_sub(16).max(240),
     ));
-    let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
-    let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+    let _ = win.set_position(PhysicalPosition::new(info.x, info.y));
+    let _ = win.set_size(PhysicalSize::new(info.width, info.height));
     win.show().map_err(|e| e.to_string())?;
     if focus {
         let _ = win.set_focus();
     }
 
     Ok(info)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_enumerate_monitors_returns_live_displays() {
+        let list = enumerate_monitors_win32();
+        assert!(!list.is_empty(), "should detect at least one active monitor");
+        assert!(list.iter().all(|m| m.width > 0 && m.height > 0 && m.scale_factor > 0.0));
+        assert!(list.iter().any(|m| m.is_primary));
+    }
 }

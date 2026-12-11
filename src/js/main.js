@@ -412,20 +412,71 @@ function initSettings() {
     }
   });
 
-  async function refreshMonitors() {
+  let lastMonitorSig = '';
+  let monitorPollTimer = 0;
+
+  async function refreshMonitors({ manual = false, forceDom = false } = {}) {
     try {
       const monitors = await invoke('list_monitors');
+      const prevCount = cachedMonitors.length;
       cachedMonitors = monitors;
       const target = resolveTargetMonitor(monitors);
-      selMonitor.innerHTML = monitors.map((m) => {
-        const sizeTxt = `${m.width}×${m.height}`;
-        const tag = m.is_primary ? '主屏' : '扩展屏';
-        const star = target !== null && m.index === target ? ' ✔ 当前投屏' : '';
-        return `<option value="${m.index}">${m.index + 1}. ${tag} ${m.name ? m.name + ' ' : ''}${sizeTxt}${star}</option>`;
-      }).join('');
-      if (target !== null) selMonitor.value = String(target);
+      const sig = `${target ?? ''}|${monitors.map((m) => `${m.index}:${m.name}:${m.x},${m.y},${m.width}x${m.height}:${m.is_primary ? 1 : 0}`).join(';')}`;
+      if (forceDom || sig !== lastMonitorSig || !selMonitor.options.length) {
+        const hadPrev = lastMonitorSig !== '';
+        lastMonitorSig = sig;
+        selMonitor.innerHTML = monitors.map((m) => {
+          const sizeTxt = `${m.width}×${m.height}`;
+          const tag = m.is_primary ? '主屏' : '扩展屏';
+          const star = target !== null && m.index === target ? ' ✔ 当前投屏' : '';
+          return `<option value="${m.index}">${m.index + 1}. ${tag} ${m.name ? m.name + ' ' : ''}${sizeTxt}${star}</option>`;
+        }).join('');
+        if (target !== null) selMonitor.value = String(target);
+        if (hadPrev && monitors.length > prevCount && !manual) {
+          const extN = monitors.filter((m) => !m.is_primary).length;
+          toast(`检测到新显示器（共 ${monitors.length} 块${extN ? `，含 ${extN} 块扩展屏` : ''}），已自动更新列表`, 3200);
+        }
+      }
+      if (manual) {
+        const extN = monitors.filter((m) => !m.is_primary).length;
+        toast(`已刷新：检测到 ${monitors.length} 块显示器${extN ? `（含 ${extN} 块扩展屏）` : '（当前仅主屏，请确认系统已设为扩展模式）'}`, 2800);
+      }
     } catch { /* ignore */ }
   }
+
+  $('btn-refresh-monitors')?.addEventListener('click', () => refreshMonitors({ manual: true, forceDom: true }));
+
+  // 切换 Win+P（复制→扩展）或插拔 HDMI 后，窗口重新获焦/尺寸变化/设置弹窗打开时自动刷新显示器列表
+  const syncMonitorPolling = () => {
+    const isDisplayOpen = !pop.classList.contains('hidden')
+      && !pop.querySelector('.pop-pane[data-pop-pane="display"]')?.classList.contains('hidden');
+    if (isDisplayOpen && !monitorPollTimer) {
+      monitorPollTimer = setInterval(() => {
+        if (pop.classList.contains('hidden')) {
+          clearInterval(monitorPollTimer);
+          monitorPollTimer = 0;
+          return;
+        }
+        // 下拉框正聚焦操作时不强刷 DOM，仅在列表变化时更新
+        refreshMonitors();
+      }, 2500);
+    } else if (!isDisplayOpen && monitorPollTimer) {
+      clearInterval(monitorPollTimer);
+      monitorPollTimer = 0;
+    }
+  };
+  const origPopObserver = new MutationObserver(syncMonitorPolling);
+  origPopObserver.observe(pop, { attributes: true, attributeFilter: ['class'] });
+  const displayPaneEl = pop.querySelector('.pop-pane[data-pop-pane="display"]');
+  if (displayPaneEl) origPopObserver.observe(displayPaneEl, { attributes: true, attributeFilter: ['class'] });
+
+  let focusMonTimer = 0;
+  const scheduleMonitorRefresh = () => {
+    clearTimeout(focusMonTimer);
+    focusMonTimer = setTimeout(() => refreshMonitors(), 350);
+  };
+  window.addEventListener('focus', scheduleMonitorRefresh);
+  window.addEventListener('resize', scheduleMonitorRefresh);
 
   async function refreshAudioDevices() {
     try {
