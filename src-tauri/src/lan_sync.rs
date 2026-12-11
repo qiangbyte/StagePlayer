@@ -42,6 +42,8 @@ const BEACON_MAGIC: &str = "STAGEPLAYER_LAN_V1";
 pub struct LanSyncStatus {
     pub running: bool,
     pub ip: String,
+    /// 本机可用局域网 IP 候选（已过滤虚拟网卡 / 未连通网卡），便于核对扫错网卡
+    pub ip_candidates: Vec<String>,
     pub port: u16,
     pub pin: String,
     pub name: String,
@@ -120,7 +122,15 @@ fn detect_lan_ip() -> String {
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
+fn lan_ip_candidates() -> Vec<String> {
+    crate::remote::ip_candidates()
+        .into_iter()
+        .filter(|ip| ip != "127.0.0.1")
+        .collect()
+}
+
 fn build_status(guard: &Option<ActiveServer>) -> LanSyncStatus {
+    let candidates = lan_ip_candidates();
     match guard {
         Some(srv) => {
             let (has_pack, pack_name, pack_size) = match srv.ctx.pack_slot.lock().as_ref() {
@@ -130,6 +140,7 @@ fn build_status(guard: &Option<ActiveServer>) -> LanSyncStatus {
             LanSyncStatus {
                 running: true,
                 ip: srv.ip.clone(),
+                ip_candidates: candidates,
                 port: srv.port,
                 pin: srv.pin.clone(),
                 name: srv.name.clone(),
@@ -141,7 +152,8 @@ fn build_status(guard: &Option<ActiveServer>) -> LanSyncStatus {
         }
         None => LanSyncStatus {
             running: false,
-            ip: detect_lan_ip(),
+            ip: candidates.first().cloned().unwrap_or_else(|| "127.0.0.1".into()),
+            ip_candidates: candidates,
             port: 0,
             pin: String::new(),
             name: default_host_name(),
@@ -422,26 +434,43 @@ pub async fn lan_sync_start_master(
             .await;
     });
 
-    // 2. 启动 UDP 广播信标（每 2 秒向局域网宣告本机主控地址，供从机免手输 IP 自动发现）
-    let beacon_payload = serde_json::json!({
-        "magic": BEACON_MAGIC,
-        "name": host_name,
-        "ip": ip,
-        "port": bound_port,
-        "hasPin": !clean_pin.is_empty(),
-        "version": env!("CARGO_PKG_VERSION"),
-    })
-    .to_string();
+    // 2. UDP 广播信标：每秒宣告；多网卡时按每张卡各自 IP 绑定发送，避免扫到断开网卡的旧静态 IP
+    let beacon_ips = {
+        let mut ips = lan_ip_candidates();
+        if !ips.iter().any(|x| x == &ip) {
+            ips.insert(0, ip.clone());
+        }
+        if ips.is_empty() {
+            ips.push(ip.clone());
+        }
+        ips
+    };
+    let beacon_name = host_name.clone();
+    let beacon_has_pin = !clean_pin.is_empty();
     tokio::spawn(async move {
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-            return;
-        };
-        let _ = sock.set_broadcast(true);
         let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), UDP_DISCOVER_PORT);
-        let bytes = beacon_payload.as_bytes();
         while !beacon_stop.load(Ordering::Relaxed) {
-            let _ = sock.send_to(bytes, dest);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            for adv_ip in &beacon_ips {
+                let payload = serde_json::json!({
+                    "magic": BEACON_MAGIC,
+                    "name": beacon_name,
+                    "ip": adv_ip,
+                    "port": bound_port,
+                    "hasPin": beacon_has_pin,
+                    "version": env!("CARGO_PKG_VERSION"),
+                })
+                .to_string();
+                let bind_addr = format!("{adv_ip}:0");
+                if let Ok(sock) = UdpSocket::bind(&bind_addr) {
+                    let _ = sock.set_broadcast(true);
+                    let _ = sock.send_to(payload.as_bytes(), dest);
+                } else if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                    // 绑定具体网卡失败时退回通配，仍发一遍
+                    let _ = sock.set_broadcast(true);
+                    let _ = sock.send_to(payload.as_bytes(), dest);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
 
@@ -567,14 +596,15 @@ pub fn lan_sync_stage_pack(
     })
 }
 
-/// 监听局域网 UDP 广播（2.2 秒），自动发现同一局域网内的主控机
+/// 监听局域网 UDP 广播（约 3.5 秒），自动发现同一局域网内的主控机
 #[tauri::command]
 pub async fn lan_sync_discover() -> Result<Vec<LanPeer>, String> {
     tokio::task::spawn_blocking(|| {
         let sock = UdpSocket::bind(("0.0.0.0", UDP_DISCOVER_PORT))
-            .map_err(|e| format!("无法监听局域网发现端口 {UDP_DISCOVER_PORT}：{e}"))?;
+            .map_err(|e| format!("无法监听局域网发现端口 {UDP_DISCOVER_PORT}：{e}（请关掉本机另一份演出播放器，或检查防火墙 UDP {UDP_DISCOVER_PORT}）"))?;
         let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-        let deadline = Instant::now() + Duration::from_millis(2200);
+        // 主控每秒广播；听 3.5 秒可至少吃到 2～3 帧，避免错过
+        let deadline = Instant::now() + Duration::from_millis(3500);
         let mut peers: HashMap<String, LanPeer> = HashMap::new();
         let mut buf = [0u8; 2048];
         while Instant::now() < deadline {
@@ -587,16 +617,21 @@ pub async fn lan_sync_discover() -> Result<Vec<LanPeer>, String> {
                     if port == 0 {
                         continue;
                     }
+                    // 关键：用 UDP 包实际来源 IP（可达），不要信标里可能写错的断开网卡静态 IP
+                    let src_ip = from.ip().to_string();
                     let reported_ip = v
                         .get("ip")
                         .and_then(|s| s.as_str())
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    let ip = if reported_ip.is_empty() || reported_ip == "127.0.0.1" {
-                        from.ip().to_string()
-                    } else {
+                    let ip = if src_ip.is_empty() || src_ip == "127.0.0.1" {
+                        if reported_ip.is_empty() {
+                            continue;
+                        }
                         reported_ip
+                    } else {
+                        src_ip
                     };
                     let key = format!("{ip}:{port}");
                     peers.insert(

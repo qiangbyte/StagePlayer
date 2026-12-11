@@ -600,7 +600,11 @@ function paintUi() {
   }
   if (masterStat) {
     masterStat.textContent = masterStatus.running
-      ? `运行中 · ${masterStatus.ip}:${masterStatus.port}${masterStatus.pin ? ` · 配对码 ${masterStatus.pin}` : ' · 无配对码'} · 已连 ${masterStatus.clients} 台从机`
+      ? `运行中 · ${masterStatus.ip}:${masterStatus.port}${masterStatus.pin ? ` · 配对码 ${masterStatus.pin}` : ' · 无配对码'} · 已连 ${masterStatus.clients} 台从机${
+        Array.isArray(masterStatus.ipCandidates) && masterStatus.ipCandidates.length > 1
+          ? ` · 本机网卡 ${masterStatus.ipCandidates.join(' / ')}`
+          : ''
+      }`
       : '未开启（开启后同局域网另一台电脑可自动发现并跟随翻页）';
   }
 
@@ -869,13 +873,13 @@ async function discoverPeers() {
   if (btn) btn.disabled = true;
   if (box) {
     box.classList.remove('hidden');
-    box.innerHTML = '<div class="pop-tip" style="margin:4px 0">正在扫描同一局域网内的主控机（约 2 秒）…</div>';
+    box.innerHTML = '<div class="pop-tip" style="margin:4px 0">正在扫描同一 Wi‑Fi/局域网主控机（约 3～4 秒）…</div>';
   }
   try {
     const peers = await invoke('lan_sync_discover');
     if (!box) return;
     if (!peers || !peers.length) {
-      box.innerHTML = '<div class="pop-tip" style="margin:4px 0">未扫描到主控机（请确认主控机已开启「局域网主控」，或手动输入 IP）</div>';
+      box.innerHTML = '<div class="pop-tip" style="margin:4px 0">未扫描到主控机。请确认：①主控已点「开启主控服务」②两台连同一 Wi‑Fi（不要访客网络）③防火墙允许 UDP 19829 / TCP 19830；也可把主控「运行中」后面的局域网 IP 手动填到下面。</div>';
       return;
     }
     box.innerHTML = '';

@@ -199,17 +199,38 @@ fn list_adapter_ipv4() -> Vec<Ipv4Addr> {
         if GetAdaptersAddresses(family, flags, None, Some(head), &mut size) != ERROR_SUCCESS {
             return Vec::new();
         }
+        use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
         let mut out = Vec::new();
         let mut cur = head;
         while !cur.is_null() {
             let adapter = &*cur;
-            // 跳过 Hyper-V / WSL / 虚拟机网卡，避免二维码扫到主机虚拟交换机地址
+            // 未连通网卡（已拔网线但仍留着静态 IP）绝不能当局域网地址
+            if adapter.OperStatus != IfOperStatusUp {
+                cur = adapter.Next;
+                continue;
+            }
+            // 跳过 Hyper-V / WSL / 虚拟机网卡，避免扫到主机虚拟交换机地址
             let desc = wide_to_string(adapter.Description);
             let friendly = wide_to_string(adapter.FriendlyName);
             let blob = format!("{desc} {friendly}").to_ascii_lowercase();
-            let virtual_nic = ["hyper-v", "vethernet", "wsl", "virtualbox", "vmware", "tailscale", "bluetooth", "loopback"]
-                .iter()
-                .any(|k| blob.contains(k));
+            let virtual_nic = [
+                "hyper-v",
+                "vethernet",
+                "wsl",
+                "virtualbox",
+                "vmware",
+                "tailscale",
+                "bluetooth",
+                "loopback",
+                "vpn",
+                "tap-windows",
+                "wireguard",
+                "clash",
+                "meta",
+            ]
+            .iter()
+            .any(|k| blob.contains(k));
             if virtual_nic {
                 cur = adapter.Next;
                 continue;
@@ -266,12 +287,34 @@ fn list_adapter_ipv4() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
+fn probe_outbound_ipv4() -> Option<Ipv4Addr> {
+    // UDP connect 不发包，只问系统「走哪张网卡出去」——优先真实默认路由
+    for dest in ["192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80", "1.1.1.1:80", "8.8.8.8:80"] {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            if s.connect(dest).is_ok() {
+                if let Ok(addr) = s.local_addr() {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if prefer_lan_v4(v4) {
+                            return Some(v4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn ip_candidates() -> Vec<String> {
     let mut out = Vec::new();
+    // 默认路由出口 IP 放第一（多网卡时最可能是手机/从机所在局域网）
+    if let Some(primary) = probe_outbound_ipv4() {
+        push_ip(&mut out, IpAddr::V4(primary));
+    }
     for ip in list_adapter_ipv4() {
         push_ip(&mut out, IpAddr::V4(ip));
     }
-    // UDP 探测兜底（无网卡枚举或结果为空时）；过滤 Fake-IP
+    // 枚举仍为空时再用 UDP 探测兜底
     if out.is_empty() {
         for dest in ["192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80", "8.8.8.8:80"] {
             if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
