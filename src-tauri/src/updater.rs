@@ -748,12 +748,8 @@ fn download_and_verify(
 }
 
 #[cfg(windows)]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-#[cfg(windows)]
 fn launch_inplace_swap_and_restart(cur_exe: &Path, new_exe: &Path) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
@@ -769,78 +765,139 @@ fn launch_inplace_swap_and_restart(cur_exe: &Path, new_exe: &Path) -> Result<(),
 
     let script_dir = std::env::temp_dir().join("StagePlayer-Update");
     let _ = fs::create_dir_all(&script_dir);
-    let script_path = script_dir.join(format!("apply-update-{pid}.ps1"));
 
-    // 严格等待旧进程完全退出并释放文件锁 → 原地覆盖当前 exe（绝不触碰同目录 data）→ 失败自动回滚 → 原目录拉起新程序
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$targetPid = {pid}
-$curExe = {cur_exe}
-$newExe = {new_exe}
-$oldExe = {old_exe}
-$curDir = {cur_dir}
-$selfScript = {self_script}
+    // 脚本本身只用 ASCII；中文路径一律走环境变量（避免 PS5.1 读无 BOM UTF-8 乱码导致「下载成功但不替换」）
+    // 流程：等旧进程退出 → 等文件解锁 → 备份为 .old → Copy 覆盖 → 原目录重启 → 清理
+    let script = r#"
+$ErrorActionPreference = 'Continue'
+$logDir = Join-Path $env:TEMP 'StagePlayer-Update'
+if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+$log = Join-Path $logDir 'apply-update.log'
+function Log([string]$m) {
+  try { Add-Content -LiteralPath $log -Value ('[{0}] {1}' -f (Get-Date -Format o), $m) -Encoding UTF8 } catch {}
+}
+$targetPid = 0
+[void][int]::TryParse($env:SP_UPD_PID, [ref]$targetPid)
+$curExe = $env:SP_UPD_CUR
+$newExe = $env:SP_UPD_NEW
+$oldExe = $env:SP_UPD_OLD
+$curDir = $env:SP_UPD_DIR
+Log ("begin pid=$targetPid cur=$curExe new=$newExe")
+if (-not $curExe -or -not $newExe) { Log 'missing env paths'; exit 1 }
+if (-not (Test-Path -LiteralPath $newExe)) { Log 'new exe missing'; exit 2 }
 
-# 1. 等待旧主程序退出（最多 20 秒）
-for ($i = 0; $i -lt 80; $i++) {{
-  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
+# 1) 等旧主程序退出（最多 45 秒）
+for ($i = 0; $i -lt 180; $i++) {
+  if ($targetPid -le 0) { break }
+  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
   Start-Sleep -Milliseconds 250
-}}
-Start-Sleep -Milliseconds 300
+}
+Start-Sleep -Milliseconds 800
 
-# 2. 原地替换：先备份旧 exe 为 .old，再将 .new 移入原位（最多重试 20 次应对杀软短时占用）
+# 2) 等文件锁释放（杀软/索引器常见）
+function Test-FileFree([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return $true }
+  try {
+    $fs = [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None')
+    $fs.Close()
+    return $true
+  } catch { return $false }
+}
+for ($i = 0; $i -lt 80; $i++) {
+  if ((Test-FileFree $curExe) -and (Test-FileFree $newExe)) { break }
+  Start-Sleep -Milliseconds 250
+}
+
+# 3) 原地替换（Copy 兼容跨盘；失败回滚 .old）
 $swapped = $false
-for ($try = 0; $try -lt 20; $try++) {{
-  try {{
-    if (Test-Path -LiteralPath $oldExe) {{ Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path -LiteralPath $curExe) {{ Move-Item -LiteralPath $curExe -Destination $oldExe -Force }}
-    Move-Item -LiteralPath $newExe -Destination $curExe -Force
+for ($try = 0; $try -lt 40; $try++) {
+  try {
+    if (Test-Path -LiteralPath $oldExe) { Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $curExe) {
+      Move-Item -LiteralPath $curExe -Destination $oldExe -Force
+    }
+    Copy-Item -LiteralPath $newExe -Destination $curExe -Force
+    Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $curExe)) { throw 'copy produced no target' }
     $swapped = $true
+    Log ("swapped ok try=$try size=" + (Get-Item -LiteralPath $curExe).Length)
     break
-  }} catch {{
-    # 若旧文件已被移走但新文件未移入，先回滚
-    if ((-not (Test-Path -LiteralPath $curExe)) -and (Test-Path -LiteralPath $oldExe)) {{
+  } catch {
+    Log ("try=$try fail: $($_.Exception.Message)")
+    if ((-not (Test-Path -LiteralPath $curExe)) -and (Test-Path -LiteralPath $oldExe)) {
       Move-Item -LiteralPath $oldExe -Destination $curExe -Force -ErrorAction SilentlyContinue
-    }}
-    Start-Sleep -Milliseconds 300
-  }}
-}}
+    }
+    Start-Sleep -Milliseconds 400
+  }
+}
 
-# 3. 无论是否替换成功，都在原目录重新启动程序（保证同目录 data 正常加载）
-if (Test-Path -LiteralPath $curExe) {{
-  Start-Process -FilePath $curExe -WorkingDirectory $curDir
-}}
+# 4) 最后兜底：直接覆盖写入（不先挪走）
+if (-not $swapped) {
+  try {
+    Copy-Item -LiteralPath $newExe -Destination $curExe -Force
+    $swapped = Test-Path -LiteralPath $curExe
+    Log ("fallback copy swapped=$swapped")
+  } catch {
+    Log ("fallback fail: $($_.Exception.Message)")
+  }
+}
 
-# 4. 清理旧备份与临时脚本
-Start-Sleep -Seconds 2
-if ($swapped -and (Test-Path -LiteralPath $oldExe)) {{
+# 5) 原目录拉起（优先已替换的 cur；失败则临时启动 .new）
+$launch = $null
+if (Test-Path -LiteralPath $curExe) { $launch = $curExe }
+elseif (Test-Path -LiteralPath $newExe) { $launch = $newExe }
+if ($launch) {
+  try {
+    Start-Process -FilePath $launch -WorkingDirectory $curDir
+    Log ("started $launch swapped=$swapped")
+  } catch {
+    Log ("start fail: $($_.Exception.Message)")
+  }
+} else {
+  Log 'no file to start'
+}
+
+Start-Sleep -Seconds 3
+if ($swapped -and (Test-Path -LiteralPath $oldExe)) {
   Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
-}}
-Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
-"#,
-        pid = pid,
-        cur_exe = ps_single_quote(&cur_exe.to_string_lossy()),
-        new_exe = ps_single_quote(&new_exe.to_string_lossy()),
-        old_exe = ps_single_quote(&old_exe.to_string_lossy()),
-        cur_dir = ps_single_quote(&cur_dir.to_string_lossy()),
-        self_script = ps_single_quote(&script_path.to_string_lossy()),
+}
+"#;
+
+    // PowerShell -EncodedCommand 需要 UTF-16LE Base64，彻底避开脚本文件编码问题
+    let encoded = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<u8>>(),
     );
 
-    fs::write(&script_path, script.as_bytes())
-        .map_err(|e| format!("无法写入更新脚本：{e}"))?;
+    // 同时落一份带 BOM 的 .ps1，便于人工排查；真正执行走 EncodedCommand + 环境变量路径
+    let script_path = script_dir.join(format!("apply-update-{pid}.ps1"));
+    let mut bom_script = vec![0xEFu8, 0xBB, 0xBF];
+    bom_script.extend(script.as_bytes());
+    let _ = fs::write(&script_path, &bom_script);
 
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
             "-ExecutionPolicy",
             "Bypass",
-            "-File",
+            "-EncodedCommand",
+            &encoded,
         ])
-        .arg(&script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .env("SP_UPD_PID", pid.to_string())
+        .env("SP_UPD_CUR", cur_exe.as_os_str())
+        .env("SP_UPD_NEW", new_exe.as_os_str())
+        .env("SP_UPD_OLD", old_exe.as_os_str())
+        .env("SP_UPD_DIR", cur_dir.as_os_str())
+        .creation_flags(
+            CREATE_NO_WINDOW
+                | DETACHED_PROCESS
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_BREAKAWAY_FROM_JOB,
+        )
         .spawn()
         .map_err(|e| format!("无法启动原地更新脚本：{e}"))?;
     Ok(())
@@ -855,7 +912,8 @@ fn launch_installer_and_quit_prep(setup_path: &Path, target_dir: Option<&Path>) 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let mut cmd = Command::new(setup_path);
-    // NSIS 支持 /D=<安装目录>（必须作为最后一个参数且不带引号）
+    // 静默安装；/D= 必须是最后一个参数且不带引号
+    cmd.arg("/S");
     if let Some(dir) = target_dir {
         cmd.arg(format!("/D={}", dir.display()));
     }
@@ -961,10 +1019,10 @@ pub async fn updater_download_and_apply(
         launch_inplace_swap_and_restart(&cur_exe, &target)?;
     }
 
-    // 稍等前端提示后退出，立即释放旧 exe 文件锁让替换脚本接管
+    // 稍等前端提示与替换脚本拉起后再退出，释放旧 exe 文件锁
     let app_exit = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
         app_exit.exit(0);
     });
     Ok(())
