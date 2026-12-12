@@ -421,14 +421,17 @@ export function armVideoSeekGuard(ms = 500) {
 export function sendVideoControl(action, value, opts = {}) {
   if (!frozen && !opts.localOnly) emit('output:video', { action, value });
 
-  // 乐观更新时钟，节目单页 / 输出预览倒计时立即跟上
+  // 乐观更新时钟，节目单页 / 输出预览倒计时立即跟上；
+  // 播/停同样加短守卫，防止大屏刚发出的旧 paused 状态回报把刚按下的「继续播放」打回暂停造成卡顿
   if (action === 'play') {
     setVideoClock({ playing: true, ended: false });
+    if (!opts.localOnly) armVideoSeekGuard(450);
   } else if (action === 'pause') {
     if (videoClock.playing) {
       videoClock.t += (performance.now() - videoClock.at) / 1000;
     }
     setVideoClock({ t: videoClock.t, playing: false });
+    if (!opts.localOnly) armVideoSeekGuard(450);
   } else if (action === 'seek' && typeof value === 'number' && Number.isFinite(value)) {
     setVideoClock({ t: value });
     if (!opts.localOnly) armVideoSeekGuard(550);

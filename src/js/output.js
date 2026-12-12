@@ -72,8 +72,16 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!bar || !txt) return;
     bar.classList.toggle('hidden', !p.on);
     if (!p.on) return;
-    txt.textContent = String(p.text || '');
-    bar.classList.toggle('is-scroll', p.scroll !== false);
+    const text = String(p.text || '');
+    txt.textContent = text;
+    bar.dataset.size = ['normal', 'large', 'xl'].includes(p.size) ? p.size : 'large';
+    bar.dataset.pos = p.pos === 'top' ? 'top' : 'bottom';
+    const scrollOn = p.scroll !== false;
+    bar.classList.toggle('is-scroll', scrollOn);
+    if (scrollOn) {
+      const sec = Math.max(16, Math.min(34, Math.round(14 + text.length * 0.38)));
+      bar.style.setProperty('--notice-dur', `${sec}s`);
+    }
   });
   await reg('output:freeze', (e) => {
     frozen = !!e.payload?.frozen;

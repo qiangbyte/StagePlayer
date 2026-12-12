@@ -9708,39 +9708,67 @@ html[data-low-spec="1"] * {
   z-index: 9200;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 12px 24px;
-  background: rgba(12, 16, 28, .92);
-  border-top: 3px solid #f59e0b;
-  color: #ffffff;
-  font-size: clamp(24px, 3.2vh, 42px);
-  font-weight: 700;
+  gap: 0.35em;
+  padding: 0.22em 0.45em;
+  background: rgba(8, 12, 22, .96);
+  border-top: 5px solid #f59e0b;
+  box-shadow: 0 -12px 36px rgba(0, 0, 0, .72);
+  color: #fffef8;
+  font-size: clamp(68px, 10.5vh, 150px);
+  font-weight: 900;
+  line-height: 1.16;
+  letter-spacing: .03em;
+  text-shadow: 0 3px 14px rgba(0, 0, 0, .82);
   pointer-events: none;
+}
+#output-notice[data-pos="top"] {
+  top: 0;
+  bottom: auto;
+  border-top: none;
+  border-bottom: 5px solid #f59e0b;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .72);
+}
+#output-notice[data-size="normal"] {
+  font-size: clamp(52px, 7.8vh, 110px);
+}
+#output-notice[data-size="large"] {
+  font-size: clamp(68px, 10.5vh, 150px);
+}
+#output-notice[data-size="xl"] {
+  font-size: clamp(84px, 13.5vh, 196px);
 }
 #output-notice.hidden { display: none !important; }
 .out-notice-badge {
   flex: none;
-  padding: 4px 14px;
-  border-radius: 6px;
+  padding: 0.14em 0.38em;
+  border-radius: 0.18em;
   background: #f59e0b;
   color: #111827;
-  font-size: .78em;
-  font-weight: 800;
-  letter-spacing: .08em;
+  font-size: .58em;
+  font-weight: 900;
+  letter-spacing: .06em;
+  text-shadow: none;
 }
 .out-notice-marquee {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: center;
 }
 .out-notice-text {
   display: inline-block;
+  white-space: normal;
+  word-break: break-word;
+}
+#output-notice.is-scroll .out-notice-marquee {
   white-space: nowrap;
+  text-align: left;
 }
 #output-notice.is-scroll .out-notice-text {
+  white-space: nowrap;
   padding-left: 100%;
-  animation: outNoticeScroll 18s linear infinite;
+  animation: outNoticeScroll var(--notice-dur, 18s) linear infinite;
 }
 @keyframes outNoticeScroll {
   0% { transform: translateX(0); }

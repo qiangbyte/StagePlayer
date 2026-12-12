@@ -2,7 +2,7 @@
 
 import { toast, convertFileSrc } from './util.js';
 import {
-  pushToOutput, claimOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput,
+  pushToOutput, claimOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput, getLiveVideoProgress,
 } from './output-main.js';
 import {
   playByPath as audioPlay,
@@ -46,9 +46,11 @@ export function syncPlayGoBtn() {
   const activeId = h.getActiveItemId();
   const item = h.curEvent()?.items.find((i) => i.id === activeId);
   const snap = getAudioSnapshot();
-  const live = item?.type === 'audio' && snap.path === item.path && snap.playing;
+  const vLive = item?.type === 'video' ? getLiveVideoProgress() : null;
+  const live = (item?.type === 'audio' && snap.path === item.path && snap.playing)
+    || !!(vLive && vLive.path === item.path && vLive.playing);
   go.textContent = live ? '⏸' : '▶';
-  go.title = live ? '暂停（G / 空格）；连按 G 两次重新播放' : '播放当前（G）；连按两次重新播放';
+  go.title = live ? '暂停（G / 空格）；连按 G 两次重新播放' : '播放当前（G / 空格）；连按 G 两次重新播放';
   go.classList.toggle('is-pause', live);
 }
 

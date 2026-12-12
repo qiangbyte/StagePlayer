@@ -459,7 +459,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.83</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.84</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -1828,6 +1828,19 @@
             <option value="0">一直显示（手动关闭）</option>
           </select>
           <label class="check"><input type="checkbox" id="notice-scroll" checked /> 横向滚动</label>
+        </div>
+        <div class="pop-row" style="margin-top:8px">
+          <label for="notice-size">字号大小</label>
+          <select id="notice-size" style="flex:1">
+            <option value="normal">大号（约 2.5 倍）</option>
+            <option value="large" selected>超大醒目（默认 · 约 3.2 倍）</option>
+            <option value="xl">巨字满幅（约 4 倍）</option>
+          </select>
+          <label for="notice-pos" style="margin-left:8px">位置</label>
+          <select id="notice-pos" style="width:92px">
+            <option value="bottom" selected>底部</option>
+            <option value="top">顶部</option>
+          </select>
         </div>
         <div class="sp-modal-actions" style="margin-top:14px">
           <button type="button" class="btn danger" id="notice-stop" disabled>关闭通知条</button>

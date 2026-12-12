@@ -1524,9 +1524,8 @@ function initKeyboard() {
           break;
         }
         if (module === 'program') {
-          // 当前是音乐/视频则暂停/继续，否则当作下一条
-          if (programActiveType() === 'audio') toggleAudio();
-          else if (programActiveType() === 'video') toggleVideo();
+          // 当前是音乐/视频则暂停/继续（并刷新指挥条播停态），否则当作下一条
+          if (programActiveType() === 'audio' || programActiveType() === 'video') programGo();
           else programStep(1);
         } else if (module === 'audio') {
           toggleAudio();

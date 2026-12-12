@@ -32,11 +32,17 @@ function cardMostlyVisible(card) {
 
 function teardownThumbLive(v) {
   try {
+    v.muted = true;
     v.pause();
-    v.removeAttribute('src');
-    v.load();
+    v.style.visibility = 'hidden';
   } catch { /* ignore */ }
   v.remove();
+  setTimeout(() => {
+    try {
+      v.removeAttribute('src');
+      v.load();
+    } catch { /* ignore */ }
+  }, 0);
 }
 
 function setThumbLiveSrc(v, path) {
@@ -58,7 +64,7 @@ function ensureThumbLive(thumb, path, live, forceSeek = false) {
     v.className = 'pg-thumb-live';
     v.muted = true;
     v.playsInline = true;
-    v.preload = 'auto';
+    v.preload = 'metadata';
     v.dataset.path = path;
     thumb.appendChild(v);
     setThumbLiveSrc(v, path);
@@ -69,14 +75,32 @@ function ensureThumbLive(thumb, path, live, forceSeek = false) {
   if (!live) return;
   const seeking = isSeekingMedia();
   const t = seeking ? getScrubTargetSec() : (live.t || 0);
-  try {
-    const drift = Math.abs((v.currentTime || 0) - t);
-    if (v.readyState >= 1 && (forceSeek ? drift > 0.08 : drift > 0.45)) {
-      v.currentTime = t;
+  const now = performance.now();
+  const last = v._lastThumbSeekAt || 0;
+  // 播放中静音顺序跟播（丝滑不卡，避免每 0.45s 随机 seek 触发解码风暴），仅大偏差或拖条时纠偏
+  if (live.playing && !seeking) {
+    if (v.paused && v.readyState >= 1) v.play().catch(() => {});
+    if (v.readyState >= 1 && !v.seeking) {
+      const drift = Math.abs((v.currentTime || 0) - t);
+      if ((forceSeek && drift > 0.35) || (drift > 1.5 && now - last > 2000)) {
+        v._lastThumbSeekAt = now;
+        try { v.currentTime = t; } catch { /* ignore */ }
+      }
     }
-  } catch { /* ignore */ }
-  // 卡片缩略图只对帧、不实时播放，避免和大屏抢解码器
-  if (!v.paused) v.pause();
+  } else {
+    if (!v.paused) {
+      try { v.pause(); } catch { /* ignore */ }
+    }
+    if (v.readyState >= 1 && !v.seeking) {
+      const drift = Math.abs((v.currentTime || 0) - t);
+      const minDrift = seeking ? 0.08 : 0.35;
+      const minGap = seeking ? 0 : 280;
+      if (drift > minDrift && now - last >= minGap) {
+        v._lastThumbSeekAt = now;
+        try { v.currentTime = t; } catch { /* ignore */ }
+      }
+    }
+  }
 }
 
 /** 当前视频卡片缩略图改为静音跟播预览（拖进度时也能看见画面） */

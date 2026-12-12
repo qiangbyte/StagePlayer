@@ -1,18 +1,29 @@
 // 大屏临时通知条（挪车 / 静音提醒）：独立覆盖在大屏底部，绝不打断正在播放的 PPT / 视频 / 歌词
 
-import { emit, listen, toast } from './util.js';
+import { emit, listen, lsGet, lsSet, toast } from './util.js';
 
 const $ = (id) => document.getElementById(id);
+
+const LS_NOTICE_SIZE = 'sp.notice.size';
+const LS_NOTICE_POS = 'sp.notice.pos';
 
 let active = false;
 let currentText = '';
 let currentScroll = true;
+let currentSize = lsGet(LS_NOTICE_SIZE, 'large') || 'large';
+let currentPos = lsGet(LS_NOTICE_POS, 'bottom') || 'bottom';
 let hideTimer = 0;
 let hideAt = 0;
 let remainTick = 0;
 
 function payload() {
-  return { on: active, text: currentText, scroll: currentScroll };
+  return {
+    on: active,
+    text: currentText,
+    scroll: currentScroll,
+    size: currentSize,
+    pos: currentPos,
+  };
 }
 
 function remainSecLeft() {
@@ -92,7 +103,7 @@ export function clearNotice(silent = false) {
   if (!silent) toast('已关闭大屏通知条');
 }
 
-export function showNotice(text, { durationSec = 30, scroll = true } = {}) {
+export function showNotice(text, { durationSec = 30, scroll = true, size, pos } = {}) {
   const clean = String(text || '').trim();
   if (!clean) return toast('请输入通知内容');
   clearTimeout(hideTimer);
@@ -100,6 +111,14 @@ export function showNotice(text, { durationSec = 30, scroll = true } = {}) {
   active = true;
   currentText = clean;
   currentScroll = !!scroll;
+  if (size && ['normal', 'large', 'xl'].includes(size)) {
+    currentSize = size;
+    lsSet(LS_NOTICE_SIZE, currentSize);
+  }
+  if (pos && ['bottom', 'top'].includes(pos)) {
+    currentPos = pos;
+    lsSet(LS_NOTICE_POS, currentPos);
+  }
   if (durationSec > 0) {
     hideAt = Date.now() + durationSec * 1000;
     hideTimer = setTimeout(() => {
@@ -135,6 +154,21 @@ export function initNotice() {
   const input = $('notice-text');
   const durSel = $('notice-duration');
   const scrollChk = $('notice-scroll');
+  const sizeSel = $('notice-size');
+  const posSel = $('notice-pos');
+
+  if (sizeSel) sizeSel.value = currentSize;
+  if (posSel) posSel.value = currentPos;
+  sizeSel?.addEventListener('change', () => {
+    currentSize = sizeSel.value || 'large';
+    lsSet(LS_NOTICE_SIZE, currentSize);
+    if (active) pushNotice();
+  });
+  posSel?.addEventListener('change', () => {
+    currentPos = posSel.value || 'bottom';
+    lsSet(LS_NOTICE_POS, currentPos);
+    if (active) pushNotice();
+  });
 
   const closeModal = () => modal?.classList.add('hidden');
 
@@ -162,8 +196,10 @@ export function initNotice() {
     const txt = input?.value?.trim() || '';
     const dur = Number(durSel?.value || 30);
     const sc = scrollChk ? !!scrollChk.checked : true;
+    const sz = sizeSel?.value || currentSize;
+    const ps = posSel?.value || currentPos;
     if (!txt) return toast('请输入通知内容');
-    showNotice(txt, { durationSec: dur, scroll: sc });
+    showNotice(txt, { durationSec: dur, scroll: sc, size: sz, pos: ps });
     closeModal();
   });
 

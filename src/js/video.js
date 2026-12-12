@@ -401,6 +401,11 @@ function clearProg() {
 }
 
 /** 大屏正在播的视频在列表中的下标（与预览选中可不同） */
+function hasOutputVideo() {
+  const out = getCurrentOutput();
+  return out.kind === 'video' && !!out.path;
+}
+
 function outputVideoIndex() {
   const out = getCurrentOutput();
   if (out.kind !== 'video' || !out.path) return -1;
@@ -413,12 +418,13 @@ function userGuardActive() {
 
 /** 输出窗口是否正在播（预览为省解码常暂停，不能只看 preview.paused） */
 function videoIsOutputPlaying() {
-  if (outputVideoIndex() < 0) return false;
+  if (!hasOutputVideo()) return false;
   const live = getLiveVideoProgress();
   // 播完必须视为未在播，否则再点播放会被当成暂停，看起来像没重头
   if (live?.ended || (prog.d > 0 && !prog.playing && prog.t >= prog.d - 0.2)) return false;
   // 用户刚点播/停：以乐观状态为准
   if (userGuardActive()) return lastOutPlaying === true;
+  if (live && live.path === (getCurrentOutput().path || '')) return !!live.playing;
   return prog.playing && prog.path === (getCurrentOutput().path || '');
 }
 
@@ -492,7 +498,7 @@ function pauseOutputAndPreview() {
 
 /** 大屏已有视频时继续播（不重推，避免闪黑；不要求预览选中同一条） */
 function resumeOutputIfCurrent() {
-  if (outputVideoIndex() < 0) return false;
+  if (!hasOutputVideo()) return false;
   const p = readProg();
   const out = getCurrentOutput();
   userCtlAt = performance.now();
@@ -531,7 +537,7 @@ function resumeOutputIfCurrent() {
 
 /** 播放/暂停：优先控大屏（点了下一张卡片时，空格仍停大屏上的片） */
 export function toggleVideo() {
-  if (outputVideoIndex() >= 0) {
+  if (hasOutputVideo()) {
     if (videoIsOutputPlaying()) pauseOutputAndPreview();
     else resumeOutputIfCurrent();
     return;
