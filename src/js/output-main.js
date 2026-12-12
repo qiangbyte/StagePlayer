@@ -450,18 +450,36 @@ export function sendVideoControl(action, value, opts = {}) {
   if (!v) return;
   switch (action) {
     case 'play':
+      if (v.ended || (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 0.35)) {
+        try { v.currentTime = 0; } catch { /* ignore */ }
+      }
+      v.play().catch(() => {});
+      break;
     case 'pause':
       if (!v.paused) v.pause();
       break;
-    case 'restart':
+    case 'restart': {
+      try { v.pause(); } catch { /* ignore */ }
+      let started = false;
+      const go = () => {
+        if (started) return;
+        started = true;
+        v.play().catch(() => {});
+      };
+      v.addEventListener('seeked', go, { once: true });
       try { v.currentTime = 0; } catch { /* ignore */ }
-      if (!v.paused) v.pause();
+      setTimeout(go, 140);
       break;
+    }
     case 'seek':
       if (typeof value === 'number') {
         try { v.currentTime = value; } catch { /* ignore */ }
       }
-      if (!v.paused) v.pause();
+      if (videoClock.playing && !opts.localOnly) {
+        v.play().catch(() => {});
+      } else if (!videoClock.playing && !v.paused) {
+        v.pause();
+      }
       break;
     case 'volume':
       // 预览始终静音，不改预览音量

@@ -25,6 +25,9 @@ let videoSearch = '';
 /** path → 秒 */
 const durCache = new Map();
 let durProbeToken = 0;
+/** path → 封面缩略图 JPEG dataURL */
+const thumbCache = new Map();
+let thumbProbeToken = 0;
 
 const $ = (id) => document.getElementById(id);
 const convertSrc = (p) => window.__TAURI__.core.convertFileSrc(p);
@@ -100,7 +103,9 @@ function warmNext(i) {
 }
 
 function nameOf(p) {
-  return getDisplayName(p, fileName(p).replace(/\.[^.]+$/, ''));
+  const raw = fileName(p).replace(/\.[^.]+$/, '');
+  const clean = raw.replace(/^[0-9a-f]{12,20}_/i, '') || raw;
+  return getDisplayName(p, clean);
 }
 
 function cardLabel(path) {
@@ -193,6 +198,115 @@ function paintCardDuration(path, sec) {
     const el = card.querySelector('.audio-card-dur');
     if (el) el.textContent = fmtTimeLong(sec);
   });
+}
+
+function paintCardThumb(path, url) {
+  const list = $('video-song-list');
+  if (!list || !path || !url) return;
+  list.querySelectorAll('.video-card').forEach((card) => {
+    if (card.dataset.path !== path) return;
+    card.classList.add('has-thumb');
+    let poster = card.querySelector('.video-card-poster');
+    if (!poster) {
+      const body = card.querySelector('.audio-card-body');
+      if (!body) return;
+      poster = document.createElement('div');
+      poster.className = 'video-card-poster';
+      body.insertBefore(poster, body.firstChild);
+    }
+    let img = poster.querySelector('img.video-card-thumb');
+    if (!img) {
+      img = document.createElement('img');
+      img.className = 'video-card-thumb';
+      img.alt = '';
+      img.draggable = false;
+      poster.appendChild(img);
+    }
+    if (img.src !== url) img.src = url;
+  });
+}
+
+/** 回退：通过离屏 <video> 截取首帧（系统壳缩略图不可用时启用） */
+function captureVideoFrameThumb(path) {
+  return new Promise((resolve) => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    let settled = false;
+    const finish = (url) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
+      v.remove();
+      resolve(url || null);
+    };
+    const timer = setTimeout(() => finish(null), 5000);
+    const grab = () => {
+      try {
+        const vw = v.videoWidth || 320;
+        const vh = v.videoHeight || 180;
+        const scale = Math.min(1, 320 / Math.max(vw, vh));
+        const cw = Math.max(1, Math.round(vw * scale));
+        const ch = Math.max(1, Math.round(vh * scale));
+        const c = document.createElement('canvas');
+        c.width = cw;
+        c.height = ch;
+        c.getContext('2d').drawImage(v, 0, 0, cw, ch);
+        finish(c.toDataURL('image/jpeg', 0.78));
+      } catch {
+        finish(null);
+      }
+    };
+    v.addEventListener('seeked', grab, { once: true });
+    v.addEventListener('loadeddata', () => {
+      const d = Number.isFinite(v.duration) ? v.duration : 0;
+      const t = d > 1 ? Math.min(0.5, d * 0.1) : 0;
+      if (t > 0) {
+        try { v.currentTime = t; } catch { grab(); }
+      } else {
+        grab();
+      }
+    }, { once: true });
+    v.addEventListener('error', () => finish(null), { once: true });
+    mediaUrl(path)
+      .then((u) => { if (!settled) v.src = u; })
+      .catch(() => { if (!settled) v.src = convertSrc(path); });
+  });
+}
+
+async function resolveVideoThumb(path) {
+  if (!path) return null;
+  if (thumbCache.has(path)) return thumbCache.get(path);
+  let url = await invoke('make_video_thumb', { path }).catch(() => null);
+  if (!url) url = await captureVideoFrameThumb(path);
+  if (url) {
+    thumbCache.set(path, url);
+    while (thumbCache.size > 160) {
+      thumbCache.delete(thumbCache.keys().next().value);
+    }
+  }
+  return url || null;
+}
+
+function scheduleThumbLoad(paths) {
+  const token = ++thumbProbeToken;
+  const need = (paths || []).filter((p) => p && !thumbCache.has(p));
+  if (!need.length) return;
+  let i = 0;
+  const worker = async () => {
+    while (token === thumbProbeToken && i < need.length) {
+      const p = need[i++];
+      const url = await resolveVideoThumb(p);
+      if (token !== thumbProbeToken) return;
+      if (url) paintCardThumb(p, url);
+    }
+  };
+  setTimeout(() => {
+    worker();
+    if (need.length > 1) worker();
+  }, 0);
 }
 
 function scheduleDurProbe(paths) {
@@ -400,6 +514,14 @@ function resumeOutputIfCurrent() {
   } else {
     sendVideoControl('play');
   }
+  const preview = $('video-preview');
+  if (preview && panelVisible() && outputIsMine()) {
+    preview.muted = true;
+    if (ended) {
+      try { preview.currentTime = 0; } catch { /* ignore */ }
+    }
+    silently(() => preview.play().catch(() => {}));
+  }
   paintFromProg();
   updatePlayBtn();
   paintVideoActive();
@@ -596,15 +718,18 @@ function renderList() {
     const dur = durationOf(it.path);
     const note = getMediaNote(it.path).trim();
     const tip = note ? `${label} · ${note}` : label;
+    const thumbUrl = thumbCache.get(it.path) || '';
     const stateCls = [
       isSel && !isOut ? 'active' : '',
       on ? 'current' : '',
       livePlay ? 'playing' : '',
+      thumbUrl ? 'has-thumb' : '',
     ].filter(Boolean).join(' ');
     return `
     <div class="audio-card video-card ${stateCls}"
          data-i="${idx}" data-path="${esc(it.path)}" title="${esc(tip)}">
       <div class="audio-card-body">
+        <div class="video-card-poster">${thumbUrl ? `<img class="video-card-thumb" src="${thumbUrl}" alt="" draggable="false" />` : ''}</div>
         <div class="audio-card-top">
           <span class="audio-card-vol">🔊 ${vol}</span>
           <div class="audio-card-actions">
@@ -624,6 +749,7 @@ function renderList() {
     </div>`;
   }).join('');
   scheduleDurProbe(items.map((it) => it.path));
+  scheduleThumbLoad(items.map((it) => it.path));
 }
 
 /** 从视频列表移除一个（不删除电脑上的文件） */
@@ -879,31 +1005,43 @@ function syncPreviewToOutput(preview, rep, outPlaying) {
   if (!preview || !rep || current < 0 || videos[current] !== rep.path) return;
   preview.muted = true;
   preview.preload = 'metadata';
-  if (!preview.paused) silently(() => preview.pause());
   // 预览还没切到大屏同片时先对齐 src
   if (preview.dataset.path !== rep.path) {
     preview.dataset.path = rep.path;
     mediaUrl(rep.path)
-      .then((u) => { if (preview.dataset.path === rep.path) preview.src = u; })
-      .catch(() => { if (preview.dataset.path === rep.path) preview.src = convertSrc(rep.path); });
+      .then((u) => {
+        if (preview.dataset.path !== rep.path) return;
+        preview.src = u;
+        if (outPlaying && panelVisible()) silently(() => preview.play().catch(() => {}));
+      })
+      .catch(() => {
+        if (preview.dataset.path !== rep.path) return;
+        preview.src = convertSrc(rep.path);
+        if (outPlaying && panelVisible()) silently(() => preview.play().catch(() => {}));
+      });
     return;
   }
-  if (preview.readyState < 1 || preview.seeking) return;
   const target = Number(rep.t) || 0;
-  const drift = Math.abs((preview.currentTime || 0) - target);
   const now = performance.now();
-  // 播放中用 fastSeek 且每 3.5 秒最多对一次帧，不和大屏抢硬件解码器；暂停时精准对齐
-  if (outPlaying) {
-    if (!(drift > 2.5 && now - lastPreviewSeekAt > 3500)) return;
-    lastPreviewSeekAt = now;
-    try {
-      if (typeof preview.fastSeek === 'function') preview.fastSeek(target);
-      else preview.currentTime = target;
-    } catch { /* ignore */ }
+  // 播放中静音顺序跟播（丝滑 60fps，不触发随机 seek 解码风暴），仅偏差超过 1.5s 才纠偏
+  if (outPlaying && panelVisible()) {
+    if (preview.paused && preview.readyState >= 1) {
+      silently(() => preview.play().catch(() => {}));
+    }
+    if (preview.readyState < 1 || preview.seeking) return;
+    const drift = Math.abs((preview.currentTime || 0) - target);
+    if (drift > 1.5 && now - lastPreviewSeekAt > 2000) {
+      lastPreviewSeekAt = now;
+      try { preview.currentTime = target; } catch { /* ignore */ }
+    }
   } else {
-    if (!(drift > DRIFT_MAX && now - lastPreviewSeekAt > 300)) return;
-    lastPreviewSeekAt = now;
-    try { preview.currentTime = target; } catch { /* ignore */ }
+    if (!preview.paused) silently(() => preview.pause());
+    if (preview.readyState < 1 || preview.seeking) return;
+    const drift = Math.abs((preview.currentTime || 0) - target);
+    if (drift > DRIFT_MAX && now - lastPreviewSeekAt > 300) {
+      lastPreviewSeekAt = now;
+      try { preview.currentTime = target; } catch { /* ignore */ }
+    }
   }
 }
 
@@ -970,8 +1108,14 @@ function pushCurrent(outputSeq, src = null, opts = {}) {
   if (preview) {
     preview.muted = true;
     preview.dataset.path = path;
-    // 预览静音对帧跟播，不本地出声解码抢 CPU
-    silently(() => preview.pause());
+    if (panelVisible()) {
+      if (opts.restart || opts.startAt === 0) {
+        try { preview.currentTime = 0; } catch { /* ignore */ }
+      }
+      silently(() => preview.play().catch(() => {}));
+    } else {
+      silently(() => preview.pause());
+    }
   }
   // 输出回报尚未到达时先乐观标「播放中」，并启动进度时钟
   userCtlAt = performance.now();
@@ -1425,8 +1569,10 @@ export function restartVideo() {
   paintFromProg();
   if (outIdx >= 0 && outIdx === idx) {
     if (preview) {
+      preview.muted = true;
       try { preview.currentTime = 0; } catch { /* ignore */ }
-      silently(() => preview.pause());
+      if (panelVisible()) silently(() => preview.play().catch(() => {}));
+      else silently(() => preview.pause());
     }
     lastOutPlaying = true;
     lastUiPlaying = true;

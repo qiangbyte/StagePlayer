@@ -985,9 +985,46 @@ body.live-locked #btn-close-output {
 .audio-card-paused-badge { background: rgba(var(--r-14281c), .72); }
 .audio-card-playing-badge { background: rgba(10, 80, 36, .78); }
 
-/* 视频卡片：默认紫蓝；当前片（含暂停）绿底+角标，和音频一致，暂停也不会变回默认 */
+/* 视频卡片：展示视频首页封面图 + 可读暗色渐变遮罩；当前片（含暂停）绿边+角标 */
 .video-card .audio-card-body {
+  position: relative;
+  overflow: hidden;
   background: linear-gradient(180deg, #6b5ce7 0%, #4a3db8 100%);
+}
+.video-card-poster {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.video-card-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.video-card.has-thumb .audio-card-body::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(8, 10, 16, .62) 0%, rgba(8, 10, 16, .22) 45%, rgba(8, 10, 16, .82) 100%);
+}
+.video-card.has-thumb .audio-card-top {
+  z-index: 2;
+}
+.video-card.has-thumb .audio-card-name,
+.video-card.has-thumb .audio-card-note,
+.video-card.has-thumb .audio-card-playing-badge,
+.video-card.has-thumb .audio-card-paused-badge {
+  position: relative;
+  z-index: 2;
+}
+.video-card.has-thumb .audio-card-name {
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .85);
 }
 .video-card.active:not(.current) .audio-card-body {
   background: linear-gradient(180deg, #7a6cf0 0%, #5446c4 100%);
@@ -999,6 +1036,9 @@ body.live-locked #btn-close-output {
 .video-card.current .audio-card-body {
   background: linear-gradient(180deg, #3a8f58 0%, #276a3d 100%);
   filter: saturate(.92);
+}
+.video-card.current.has-thumb .audio-card-body::after {
+  background: linear-gradient(180deg, rgba(14, 72, 36, .68) 0%, rgba(10, 16, 14, .24) 45%, rgba(10, 26, 16, .84) 100%);
 }
 .video-card.current.playing {
   box-shadow: 0 0 0 2px #3dd55faa, 0 0 22px rgba(61, 213, 95, .4);

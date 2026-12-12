@@ -426,19 +426,24 @@ export function renderOutput(stage, payload, opts = {}) {
     }
   }
 
-  // 主控右侧「输出预览」：静音跟播 video，同 path 只对帧不重建
+  // 主控右侧「输出预览」：静音流畅跟播，同 path 不重建解码器
   if (kind === 'video' && prev === 'video' && opts.videoPoster) {
     const pv = stage.querySelector('video.out-preview-video');
     if (pv && !pv.error && pv.dataset.path === payload.path) {
-      if (typeof payload.volume === 'number') { /* 预览始终静音 */ }
       const startAt = Number(payload.startAt) || 0;
+      const wantPlay = payload.autoplay !== false;
       if (payload.restart) {
-        try { pv.currentTime = Math.max(0, startAt); } catch { /* ignore */ }
-      } else if (startAt > 0 && Math.abs((pv.currentTime || 0) - startAt) > 0.45) {
-        try { pv.currentTime = startAt; } catch { /* ignore */ }
+        restartVideoEl(pv, Math.max(0, startAt));
+      } else {
+        if (startAt > 0 && Math.abs((pv.currentTime || 0) - startAt) > 1.2) {
+          try { pv.currentTime = startAt; } catch { /* ignore */ }
+        }
+        if (wantPlay) {
+          if (pv.paused || pv.ended) pv.play().catch(() => {});
+        } else if (!pv.paused) {
+          pv.pause();
+        }
       }
-      // 主控预览只对帧，不第二路实时解码，避免和大屏抢硬件解码器
-      if (!pv.paused) pv.pause();
       stage.classList.add('out-stage');
       stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
       setKind(stage, 'video');
@@ -633,29 +638,33 @@ export function renderOutput(stage, payload, opts = {}) {
       setKind(stage, 'video');
       return;
     }
-    // 右侧输出预览：静音跟播（小窗），进度/剩余由输出窗口回报刷新
+    // 右侧输出预览：静音顺序跟播（硬件顺序解码比周期随机 seek 流畅且省算力得多）
     const ph = document.createElement('div');
     ph.className = 'out-video-poster';
     const v = document.createElement('video');
     v.className = 'out-fit out-preview-video';
     v.muted = true;
     v.loop = !!payload.loop;
+    v.autoplay = payload.autoplay !== false;
     v.playsInline = true;
     v.preload = 'metadata';
     v.dataset.path = payload.path || '';
     v.src = payload.src || convertFileSrc(payload.path);
     v.addEventListener('ended', () => {
       if (v.loop) {
-        try { v.currentTime = 0; } catch { /* ignore */ }
+        restartVideoEl(v, 0);
       }
-      if (!v.paused) v.pause();
     });
     if (payload.restart || payload.startAt > 0) {
       v.addEventListener('loadedmetadata', () => {
         try { v.currentTime = payload.restart ? (Number(payload.startAt) || 0) : payload.startAt; } catch { /* ignore */ }
       }, { once: true });
     }
-    // 右侧预览保持暂停，由 paintVideoTime 对帧；不在主控再开一路播放解码
+    if (payload.autoplay !== false) {
+      v.addEventListener('loadeddata', () => {
+        v.play().catch(() => {});
+      }, { once: true });
+    }
     const badge = document.createElement('span');
     badge.className = 'out-video-time';
     badge.textContent = '▶ 输出中';
@@ -760,26 +769,31 @@ export function paintVideoTime(stage, rep, opts = {}) {
     }
   }
   if (opts.badgesOnly) return;
-  // 右侧预览：暂停 + 轻量化对帧。播放中用 fastSeek 并大幅降频（每 3.5 秒最多对一次），
-  // 且绝不叠加进行中的 seeking，彻底消除预览高频随机 seek 抢占硬件解码器导致的卡顿与播停延迟
+  // 右侧预览：播放中静音顺序跟播（丝滑不掉帧），仅偏差超过 1.5s 才纠偏；暂停/播完精准停帧
   const v = stage.querySelector('video.out-preview-video');
   if (!v || rep.error) return;
   if (rep.path && v.dataset.path && v.dataset.path !== rep.path) return;
   try {
-    if (!v.paused) v.pause();
-    if (v.readyState < 1 || v.seeking) return;
-    const drift = Math.abs((v.currentTime || 0) - t);
-    const now = performance.now();
-    const last = v._lastPreviewSeekAt || 0;
     if (rep.paused || rep.ended) {
+      if (!v.paused) v.pause();
+      if (v.readyState < 1 || v.seeking) return;
+      const drift = Math.abs((v.currentTime || 0) - t);
+      const now = performance.now();
+      const last = v._lastPreviewSeekAt || 0;
       if (drift > 0.35 && now - last > 300) {
         v._lastPreviewSeekAt = now;
         v.currentTime = t;
       }
-    } else if (drift > 2.5 && now - last > 3500) {
-      v._lastPreviewSeekAt = now;
-      if (typeof v.fastSeek === 'function') v.fastSeek(t);
-      else v.currentTime = t;
+    } else {
+      if (v.paused && v.readyState >= 1) v.play().catch(() => {});
+      if (v.readyState < 1 || v.seeking) return;
+      const drift = Math.abs((v.currentTime || 0) - t);
+      const now = performance.now();
+      const last = v._lastPreviewSeekAt || 0;
+      if (drift > 1.5 && now - last > 2000) {
+        v._lastPreviewSeekAt = now;
+        v.currentTime = t;
+      }
     }
   } catch { /* ignore */ }
 }
