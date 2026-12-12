@@ -6,7 +6,7 @@ import { pushToOutput, clearOutput, currentOutputSeq, isOutputFrozen } from './o
 import {
   renderDirList, filterByFolder, folderTitle,
   assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
-  getDisplayName, promptRenameMedia, setDisplayName, getViewSize, bindViewZoom,
+  getDisplayName, promptRenameMedia, restoreDocuments, getViewSize, bindViewZoom,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
@@ -36,7 +36,7 @@ const loading = new Map();
 const $ = (id) => document.getElementById(id);
 
 function docItems() {
-  return docs.map((d) => ({ path: d.path, name: d.name }));
+  return docs.map((d, index) => ({ path: d.path, name: d.name, index }));
 }
 
 function visibleDocs() {
@@ -88,7 +88,7 @@ function ensureVisibleDocSelected() {
   }
   const still = currentDoc >= 0 && vis.some((d) => d.path === docs[currentDoc]?.path);
   if (still) return;
-  const i = docs.findIndex((d) => d.path === vis[0].path);
+  const i = vis[0].index;
   if (i >= 0) selectDoc(i).catch(() => {});
 }
 
@@ -108,7 +108,7 @@ function renderDocs() {
   if (sel) {
     sel.innerHTML = vis.length
       ? vis.map((d) => {
-        const i = docs.findIndex((x) => x.path === d.path);
+        const i = d.index;
         const pages = docs[i]?.pdfDoc ? `${docs[i].numPages}页` : '待加载';
         return `<option value="${i}" ${i === currentDoc ? 'selected' : ''}>${esc(d.name)} · ${pages}</option>`;
       }).join('')
@@ -127,7 +127,7 @@ function renderDocs() {
   if (docList) {
     docList.innerHTML = vis.length
       ? vis.map((d) => {
-        const i = docs.findIndex((x) => x.path === d.path);
+        const i = d.index;
         const doc = docs[i];
         const pages = doc?.pdfDoc ? `${doc.numPages}页` : '待加载';
         return `
@@ -171,7 +171,7 @@ function renderGrid(d) {
     num.className = 'thumb-num';
     num.textContent = i + 1;
     cell.appendChild(img);
-    if (d.path) applyOverlayToContainer(cell, mediaPageKey(d.path, i));
+    if (d.path) applyOverlayToContainer(cell, d.path, i);
     cell.appendChild(editBtn);
     cell.appendChild(num);
     grid.appendChild(cell);
@@ -278,22 +278,17 @@ function highlightPdfPage(i) {
 async function renderPageDataUrl(d, pageIndex) {
   const key = pageCacheKey(d.path, pageIndex);
   const cached = pageCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    pageCache.delete(key);
+    pageCache.set(key, cached);
+    return cached;
+  }
   const inflight = pageRendering.get(key);
   if (inflight) return inflight;
   const job = (async () => {
-    const page = await d.pdfDoc.getPage(pageIndex + 1);
-    const base = page.getViewport({ scale: 1 });
-    // 输出足够清晰，比原先 1920×3 轻量，切换更顺
-    const scale = Math.min(1600 / base.width, 2.4);
-    const vp = page.getViewport({ scale });
-    const canvas = document.createElement('canvas');
-    canvas.width = vp.width;
-    canvas.height = vp.height;
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-    releasePage(page);
+    const canvas = await renderPdfCanvas(d.pdfDoc, pageIndex, false);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    rememberPage(d.path, pageIndex, dataUrl);
+    if (d.pdfDoc) rememberPage(d.path, pageIndex, dataUrl);
     return dataUrl;
   })().finally(() => {
     pageRendering.delete(key);
@@ -303,9 +298,9 @@ async function renderPageDataUrl(d, pageIndex) {
 }
 
 /** 串行预热相邻页，避免并发渲染和主页面抢资源 */
-async function warmAdjacentPages(d, pages) {
+async function warmAdjacentPages(d, pages, seq, outSeq) {
   for (const p of pages) {
-    if (docs[currentDoc] !== d) return;
+    if (docs[currentDoc] !== d || seq !== showSeq || outSeq !== currentOutputSeq()) return;
     if (pageCache.has(pageCacheKey(d.path, p))) continue;
     await renderPageDataUrl(d, p).catch(() => {});
   }
@@ -329,7 +324,7 @@ async function showPage(i, opts = {}) {
   const outSeq = opts.outputSeq ?? currentOutputSeq();
   try {
     const dataUrl = await renderPageDataUrl(d, i);
-    if (seq !== showSeq) return false; // 已被更快的下一条取代
+    if (seq !== showSeq || outSeq !== currentOutputSeq() || docs[currentDoc] !== d) return false;
     currentPage = i;
     if (!opts.stay && currentModule() === 'pdf') {
       if (d.thumbs?.length) highlightPdfPage(i);
@@ -351,7 +346,7 @@ async function showPage(i, opts = {}) {
     tipFrozenPdfFlip();
     // 预热相邻页，连按 Enter 更顺
     const warm = [i + 1, i - 1].filter((p) => p >= 0 && p < d.numPages && !pageCache.has(pageCacheKey(d.path, p)));
-    if (warm.length) warmAdjacentPages(d, warm).catch(() => {});
+    if (warm.length) warmAdjacentPages(d, warm, seq, outSeq).catch(() => {});
     return true;
   } catch {
     return false;
@@ -425,7 +420,7 @@ async function editCurrentPage() {
       const ov = getOverride(mediaPageKey(d.path, page));
       if (ov?.pageText != null) return String(ov.pageText);
       try {
-        return await extractPdfPageText(d.path, page);
+        return await getPdfPageText(d.path, page);
       } catch {
         return '';
       }
@@ -646,14 +641,8 @@ export function initPdf() {
   // 启动只恢复路径，点开/节目单需要时再打开（避免全量渲缩略图卡住开场）
   const saved = lsGet(LS_KEY, []);
   if (Array.isArray(saved) && saved.length) {
-    for (const p of saved) {
-      if (typeof p === 'string' && p) {
-        registerStub(p);
-      } else if (p?.path) {
-        registerStub(p.path, p.name);
-        if (p.name) setDisplayName(p.path, p.name);
-      }
-    }
+    // 统一文稿库已同步显示名，旧库只恢复条目，避免覆盖后来改过的名字。
+    docs = restoreDocuments(saved).map((d) => ({ ...d, pdfDoc: null, numPages: 0 }));
     persistPaths();
     renderDocs();
     // 启动不自动打开文档（避免启动即渲全页缩略图导致 OOM）；点左侧列表再加载
@@ -662,7 +651,6 @@ export function initPdf() {
       if (grid) {
         grid.innerHTML = '<div class="empty-tip big">点击左侧文档列表打开预览</div>';
       }
-      toast(`已恢复 ${docs.length} 个 PDF（点左侧打开）`);
     }
   } else {
     renderDocs();
@@ -719,33 +707,62 @@ export async function getPageCount(path) {
   return docs[di].numPages;
 }
 
-/** 把某一页缩略图画进容器（节目单小图/大图） */
-export async function mountPdfPreview(container, path, pageIndex = 0) {
-  if (!container) return false;
+/** 编辑时复用已打开的 PDF，避免另起 Worker 重新下载、解析整本。 */
+export function getPdfPageText(path, pageIndex) {
+  const d = docs.find((doc) => doc.path === path);
+  return extractPdfPageText(path, pageIndex, d?.pdfDoc);
+}
+
+/** 文稿和节目单共用。取消只影响本次缩略图，不中断同页高清输出。 */
+export async function renderPdfThumbnail(path, pageIndex = 0, signal) {
   const di = await openPdf(path);
+  if (signal?.aborted) return null;
   const d = docs[di];
-  if (pageIndex < 0 || pageIndex >= d.numPages) return false;
-  const page = await d.pdfDoc.getPage(pageIndex + 1);
-  const base = page.getViewport({ scale: 1 });
-  const scale = Math.min(320 / base.width, 2.2);
-  const vp = page.getViewport({ scale });
-  const canvas = document.createElement('canvas');
-  canvas.width = vp.width;
-  canvas.height = vp.height;
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-  // 仅释放该页的渲染资源；不 cleanup 整本文档（会导致下一条节目整本重解析：内存抖动 + 并发竞态）
-  releasePage(page);
-  const keep = [...container.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
-  container.innerHTML = '';
+  if (!d?.pdfDoc || d.path !== path || pageIndex < 0 || pageIndex >= d.numPages) return null;
+  return renderPdfCanvas(d.pdfDoc, pageIndex, true, signal);
+}
+
+async function renderPdfCanvas(pdfDoc, pageIndex, thumbnail, signal) {
+  const page = await pdfDoc.getPage(pageIndex + 1);
+  let task;
+  const cancel = () => task.cancel();
+  try {
+    if (signal?.aborted) return null;
+    const base = page.getViewport({ scale: 1 });
+    const scale = thumbnail
+      ? Math.min(320 / base.width, 640 / base.height, 2.2)
+      : Math.min(1600 / base.width, 2.4);
+    const vp = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(vp.width));
+    canvas.height = Math.max(1, Math.round(vp.height));
+    task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
+    signal?.addEventListener('abort', cancel, { once: true });
+    await task.promise;
+    return signal?.aborted ? null : canvas;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    releasePage(page);
+  }
+}
+
+export async function mountPdfPreview(container, path, pageIndex = 0, signal) {
+  if (!container) return false;
+  const canvas = await renderPdfThumbnail(path, pageIndex, signal);
+  if (!canvas || signal?.aborted) return false;
   const wrap = document.createElement('div');
   wrap.className = 'pg-page-stage';
   canvas.className = 'pg-thumb-canvas';
-  canvas.style.width = '100%';
-  canvas.style.height = '100%';
   wrap.appendChild(canvas);
-  container.appendChild(wrap);
+  if (container.classList.contains('thumb-cell')) {
+    // 不移除再插入按钮，避免加载完成时丢失键盘焦点。
+    container.querySelector(':scope > .pg-page-stage')?.remove();
+    container.prepend(wrap);
+  } else {
+    const keep = container.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue');
+    container.replaceChildren(wrap, ...keep);
+  }
   applyOverlayToContainer(wrap, path, pageIndex);
-  for (const node of keep) container.appendChild(node);
   return true;
 }
 
@@ -755,6 +772,10 @@ export async function playPage(path, pageIndex = 0, opts = {}) {
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'pdf' }));
   }
   const di = await openPdf(path);
+  // 旧文档可能比新文档晚打开，不能让它抢占 showSeq 和当前页。
+  if (opts.outputSeq != null && opts.outputSeq !== currentOutputSeq()) {
+    throw new Error('输出已被更新的节目取代');
+  }
   if (opts.stay) {
     currentDoc = di;
     const ok = await showPage(pageIndex, { stay: true, outputSeq: opts.outputSeq });

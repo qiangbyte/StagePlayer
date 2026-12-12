@@ -6,10 +6,10 @@ import { createBlankItem, buildSongBlankSet } from './blank-page.js';
 const $ = (id) => document.getElementById(id);
 
 // 由 program.js 注入的宿主回调（避免与 program.js 循环引用）
-let curEvent, renderItems, save, updateNowBar;
+let curEvent, renderItems, save, updateNowBar, revealProgramItem;
 
 export function bindBlankHost(h) {
-  ({ curEvent, renderItems, save, updateNowBar } = h);
+  ({ curEvent, renderItems, save, updateNowBar, revealProgramItem } = h);
 }
 
 export function hideBlankPanels() {
@@ -50,10 +50,12 @@ function addBlankFromForm() {
   if (!ev) return;
   const f = readBlankForm();
   if (!f.title) {
+    $('pg-blank-title')?.focus();
     toast('请填写主标题 / 歌名');
     return;
   }
   if (f.blankKind === 'lyric' && !f.body) {
+    $('pg-blank-body')?.focus();
     toast('请填写这一段歌词正文');
     return;
   }
@@ -62,6 +64,8 @@ function addBlankFromForm() {
   save();
   renderItems();
   updateNowBar();
+  hideBlankPanels();
+  revealProgramItem(item.id);
   toast(`已加入空白页：${item.name}`);
 }
 
@@ -70,6 +74,7 @@ function addSongSetFromForm() {
   if (!ev) return;
   const title = ($('pg-songset-title')?.value || '').trim();
   if (!title) {
+    $('pg-songset-title')?.focus();
     toast('请填写歌名');
     return;
   }
@@ -89,8 +94,8 @@ function addSongSetFromForm() {
   renderItems();
   updateNowBar();
   toast(`已加入 ${items.length} 页（歌名片 + 歌词）`);
-  $('pg-songset-panel')?.classList.add('hidden');
-  $('pg-add-songset')?.classList.remove('active');
+  hideBlankPanels();
+  if (items.length) revealProgramItem(items[0].id);
 }
 
 async function pickBlankBg(inputId) {
@@ -110,6 +115,18 @@ function clearBlankBg(inputId) {
 }
 
 export function initBlankPanels() {
+  for (const kind of ['blank', 'songset']) {
+    $(`pg-${kind}-panel`)?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hideBlankPanels();
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        if (!e.repeat) $(`pg-${kind}-add`)?.click();
+      }
+    });
+  }
   $('pg-add-blank')?.addEventListener('click', () => {
     const panel = $('pg-blank-panel');
     if (!panel) return;
@@ -118,7 +135,10 @@ export function initBlankPanels() {
     hideBlankPanels();
     panel.classList.toggle('hidden', !show);
     $('pg-add-blank')?.classList.toggle('active', show);
-    if (show) syncBlankKindFields();
+    if (show) {
+      syncBlankKindFields();
+      $('pg-blank-title')?.select();
+    }
   });
   $('pg-add-songset')?.addEventListener('click', () => {
     const panel = $('pg-songset-panel');
@@ -128,6 +148,7 @@ export function initBlankPanels() {
     hideBlankPanels();
     panel.classList.toggle('hidden', !show);
     $('pg-add-songset')?.classList.toggle('active', show);
+    if (show) $('pg-songset-title')?.select();
   });
   $('pg-blank-kind')?.addEventListener('change', syncBlankKindFields);
   $('pg-blank-cancel')?.addEventListener('click', () => {

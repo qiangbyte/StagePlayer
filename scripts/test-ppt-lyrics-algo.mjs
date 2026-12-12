@@ -74,13 +74,14 @@ const withBible = [
 const mixed = groupPptSongs(withBible, { fallbackTitle: '安息日敬拜', category: cat });
 const bible = mixed.filter((s) => s.source === 'ppt-bible');
 console.log('\n--- with bible ---', mixed.map((s) => `${s.source}:${s.title}`));
-const biblePages = bible[0] ? (bible[0].text.match(/^\[V/gm) || []).length : 0;
-if (bible.length !== 1 || !/诗篇/.test(bible[0].title) || biblePages !== 2) {
-  console.error('bible detect failed', bible, 'pages', biblePages);
+const bibleLabels = bible[0]?.text.match(/^\[经文\d*\]$/gm) || [];
+if (bible.length !== 1 || !/诗篇/.test(bible[0].title) || bible[0].pages !== 2
+    || bibleLabels.join(',') !== '[经文1],[经文2]') {
+  console.error('bible detect failed', bible, 'sections', bibleLabels);
   process.exit(1);
 }
 if (mixed.some((s) => s.title === '安息日敬拜')) {
   console.error('orphan fallback song appeared', mixed.map((s) => s.title));
   process.exit(1);
 }
-console.log('bible OK', bible[0].title, 'pages', biblePages);
+console.log('bible OK', bible[0].title, 'pages', bibleLabels.length);

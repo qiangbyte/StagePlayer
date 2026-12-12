@@ -12,9 +12,10 @@ export function renderAudioList(host) {
   const count = $('audio-card-count');
   if (count) count.textContent = `[${items.length}]`;
   if (!items.length) {
-    list.innerHTML = `<div class="empty-tip">此目录暂无歌曲<br/>
-      <button type="button" class="mini-btn primary" id="audio-empty-import" style="margin-top:10px">导入音频</button>
-      <div style="font-size:12px;opacity:.7;margin-top:8px">或切换左侧目录 · 也可直接拖文件进来</div>
+    list.innerHTML = `<div class="empty-tip library-start">
+      <svg class="ui-icon" aria-hidden="true"><use href="#ic-audio"/></svg>
+      <strong>暂无音频</strong><p>拖入音频文件，或切换左侧目录</p>
+      <button type="button" class="mini-btn primary" id="audio-empty-import">导入音频</button>
     </div>`;
     list.querySelector('#audio-empty-import')?.addEventListener('click', () => {
       document.dispatchEvent(new CustomEvent('sp:import-audio'));

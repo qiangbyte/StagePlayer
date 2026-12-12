@@ -1595,6 +1595,19 @@ body.live-locked #btn-close-output {
   height: 100%;
   object-fit: fill;
 }
+.thumb-cell > .pg-page-stage {
+  /* 叠字留在页面内部，页码和编辑按钮始终在上方。 */
+  isolation: isolate;
+}
+.thumb-cell.thumb-failed::after {
+  content: '缩略图加载失败';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: #ccc;
+}
 .thumb-num {
   position: absolute; left: 6px; top: 6px; z-index: 3;
   background: rgba(0,0,0,.65); color: #fff; font-size: 11px;
@@ -2590,9 +2603,9 @@ body.live-locked #btn-close-output {
   background: var(--c-2a3550); border-color: var(--c-3a6fe8);
 }
 .pg-check {
-  position: absolute; left: 8px; bottom: 8px; z-index: 6;
+  flex: none;
   width: 18px; height: 18px; border-radius: 4px;
-  border: 1.5px solid rgba(255,255,255,.7); background: rgba(0,0,0,.45);
+  border: 1px solid var(--muted); background: var(--canvas);
   display: none; align-items: center; justify-content: center;
   color: #fff; font-size: 12px; font-weight: 800; pointer-events: none;
 }
@@ -9850,16 +9863,6 @@ html[data-low-spec="1"] #preview-wrap {
   white-space: nowrap;
   line-height: 1.5;
 }
-.pg-filter-empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 28px 16px;
-  color: var(--c-9a9aa6);
-  font-size: 13px;
-}
-.pg-filter-empty.hidden { display: none !important; }
 .video-convert-pill.is-on {
   color: #fbbf24;
   border-color: rgba(251, 191, 36, 0.5);

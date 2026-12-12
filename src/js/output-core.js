@@ -15,6 +15,8 @@ export const VIDEO_TIME_EVENT = 'output:video-time';
 
 let activeVideo = null;
 let videoSwitchSeq = 0;
+/** 换片缓冲期间收到的播控，swap 后补到新片上，避免暂停打在旧片、新片继续播 */
+let pendingVideoCtrl = null;
 
 function syncPageOverlay(holder, payload) {
   if (!holder) return;
@@ -24,10 +26,47 @@ function syncPageOverlay(holder, payload) {
 
 function unloadVideoEl(v) {
   if (!v) return;
-  try { v.pause(); } catch { /* ignore */ }
-  v.removeAttribute('src');
-  try { v.load(); } catch { /* ignore */ }
+  try {
+    v.muted = true;
+    v.pause();
+    v.style.visibility = 'hidden';
+  } catch { /* ignore */ }
   v.remove();
+  // 延迟一帧释放底层解码器，避免同步 v.load() 阻塞停止指令造成播停延迟
+  setTimeout(() => {
+    try {
+      v.removeAttribute('src');
+      v.load();
+    } catch { /* ignore */ }
+  }, 0);
+}
+
+/** 可靠从头/定点重播：先暂停清缓冲、等 seeked 落地再 play，避免 WebView2 吞掉 currentTime=0 */
+function restartVideoEl(v, t = 0) {
+  if (!v) return;
+  const target = Math.max(0, Number(t) || 0);
+  const doSeekAndPlay = () => {
+    try { v.pause(); } catch { /* ignore */ }
+    let started = false;
+    const go = () => {
+      if (started) return;
+      started = true;
+      v.play().catch(() => {});
+    };
+    if (Math.abs((v.currentTime || 0) - target) < 0.05 && !v.ended) {
+      try { v.currentTime = target; } catch { /* ignore */ }
+      go();
+      return;
+    }
+    v.addEventListener('seeked', go, { once: true });
+    try { v.currentTime = target; } catch { /* ignore */ }
+    setTimeout(go, 140);
+  };
+  if (v.readyState >= 1) {
+    doSeekAndPlay();
+  } else {
+    v.addEventListener('loadedmetadata', doSeekAndPlay, { once: true });
+  }
 }
 
 function stopLobbyTimer(stage = null) {
@@ -41,6 +80,7 @@ function stopLobbyTimer(stage = null) {
 export function stopActiveVideo(stage = null) {
   stopLobbyTimer(stage);
   videoSwitchSeq += 1;
+  pendingVideoCtrl = null;
   const host = stage || activeVideo?.parentElement;
   if (host) {
     host.querySelectorAll('video.out-fit').forEach((v) => unloadVideoEl(v));
@@ -48,6 +88,53 @@ export function stopActiveVideo(stage = null) {
   if (activeVideo && (!stage || stage.contains(activeVideo) || !activeVideo.isConnected)) {
     unloadVideoEl(activeVideo);
     activeVideo = null;
+  }
+}
+
+function stageVideos(stage) {
+  const host = stage || activeVideo?.parentElement;
+  return host ? [...host.querySelectorAll('video.out-fit')] : [];
+}
+
+function liveOutputVideo(stage = null) {
+  const list = stageVideos(stage);
+  if (activeVideo && activeVideo.isConnected && activeVideo.style.opacity !== '0') return activeVideo;
+  const visible = list.filter((v) => v.style.opacity !== '0');
+  return visible[visible.length - 1] || list[list.length - 1] || activeVideo;
+}
+
+function applyVideoCtrl(v, action, value) {
+  if (!v) return;
+  switch (action) {
+    case 'play':
+      if (v.ended || (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 0.35)) {
+        restartVideoEl(v, 0);
+      } else {
+        v.play().catch(() => {});
+      }
+      break;
+    case 'pause':
+      v.pause();
+      break;
+    case 'restart':
+      restartVideoEl(v, typeof value === 'number' && isFinite(value) ? value : 0);
+      break;
+    case 'seek':
+      if (typeof value === 'number' && isFinite(value)) {
+        try { v.currentTime = value; } catch { /* ignore */ }
+      }
+      break;
+    case 'volume':
+      if (typeof value === 'number') v.volume = value;
+      break;
+    case 'loop':
+      v.loop = !!value;
+      if (v.loop && v.ended) {
+        try { v.currentTime = 0; v.play().catch(() => {}); } catch { /* ignore */ }
+      }
+      break;
+    default:
+      break;
   }
 }
 
@@ -345,11 +432,13 @@ export function renderOutput(stage, payload, opts = {}) {
     if (pv && !pv.error && pv.dataset.path === payload.path) {
       if (typeof payload.volume === 'number') { /* 预览始终静音 */ }
       const startAt = Number(payload.startAt) || 0;
-      if (startAt > 0 && Math.abs((pv.currentTime || 0) - startAt) > 0.45) {
+      if (payload.restart) {
+        try { pv.currentTime = Math.max(0, startAt); } catch { /* ignore */ }
+      } else if (startAt > 0 && Math.abs((pv.currentTime || 0) - startAt) > 0.45) {
         try { pv.currentTime = startAt; } catch { /* ignore */ }
       }
-      if (payload.autoplay !== false && pv.paused) pv.play().catch(() => {});
-      if (payload.autoplay === false && !pv.paused) pv.pause();
+      // 主控预览只对帧，不第二路实时解码，避免和大屏抢硬件解码器
+      if (!pv.paused) pv.pause();
       stage.classList.add('out-stage');
       stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
       setKind(stage, 'video');
@@ -552,22 +641,21 @@ export function renderOutput(stage, payload, opts = {}) {
     v.muted = true;
     v.loop = !!payload.loop;
     v.playsInline = true;
-    v.preload = 'auto';
+    v.preload = 'metadata';
     v.dataset.path = payload.path || '';
     v.src = payload.src || convertFileSrc(payload.path);
     v.addEventListener('ended', () => {
       if (v.loop) {
-        try { v.currentTime = 0; v.play().catch(() => {}); } catch { /* ignore */ }
+        try { v.currentTime = 0; } catch { /* ignore */ }
       }
+      if (!v.paused) v.pause();
     });
-    if (payload.startAt > 0) {
+    if (payload.restart || payload.startAt > 0) {
       v.addEventListener('loadedmetadata', () => {
-        try { v.currentTime = payload.startAt; } catch { /* ignore */ }
+        try { v.currentTime = payload.restart ? (Number(payload.startAt) || 0) : payload.startAt; } catch { /* ignore */ }
       }, { once: true });
     }
-    if (payload.autoplay !== false) {
-      v.addEventListener('loadeddata', () => { v.play().catch(() => {}); }, { once: true });
-    }
+    // 右侧预览保持暂停，由 paintVideoTime 对帧；不在主控再开一路播放解码
     const badge = document.createElement('span');
     badge.className = 'out-video-time';
     badge.textContent = '▶ 输出中';
@@ -672,25 +760,26 @@ export function paintVideoTime(stage, rep, opts = {}) {
     }
   }
   if (opts.badgesOnly) return;
-  // 右侧预览静音 video：跟大屏播/停，偏差大时 seek 对齐
+  // 右侧预览：暂停 + 轻量化对帧。播放中用 fastSeek 并大幅降频（每 3.5 秒最多对一次），
+  // 且绝不叠加进行中的 seeking，彻底消除预览高频随机 seek 抢占硬件解码器导致的卡顿与播停延迟
   const v = stage.querySelector('video.out-preview-video');
   if (!v || rep.error) return;
   if (rep.path && v.dataset.path && v.dataset.path !== rep.path) return;
   try {
-    if (rep.ended) {
-      if (!v.paused) v.pause();
-      return;
-    }
-    if (rep.paused) {
-      if (!v.paused) v.pause();
-      if (v.readyState >= 1 && Math.abs((v.currentTime || 0) - t) > 0.25) {
+    if (!v.paused) v.pause();
+    if (v.readyState < 1 || v.seeking) return;
+    const drift = Math.abs((v.currentTime || 0) - t);
+    const now = performance.now();
+    const last = v._lastPreviewSeekAt || 0;
+    if (rep.paused || rep.ended) {
+      if (drift > 0.35 && now - last > 300) {
+        v._lastPreviewSeekAt = now;
         v.currentTime = t;
       }
-      return;
-    }
-    if (v.paused) v.play().catch(() => {});
-    if (v.readyState >= 1 && Math.abs((v.currentTime || 0) - t) > 0.55) {
-      v.currentTime = t;
+    } else if (drift > 2.5 && now - last > 3500) {
+      v._lastPreviewSeekAt = now;
+      if (typeof v.fastSeek === 'function') v.fastSeek(t);
+      else v.currentTime = t;
     }
   } catch { /* ignore */ }
 }
@@ -698,17 +787,32 @@ export function paintVideoTime(stage, rep, opts = {}) {
 /** 输出窗口：把当前视频的实际进度回报给主控（timeupdate 约 4 次/秒） */
 export /** 同 path 视频原地对账：成功返回 true（失败/异况落回全量重建） */
 function updateVideoInPlace(stage, payload) {
-  const v = stage.querySelector('video.out-fit');
+  const v = (activeVideo && stage.contains(activeVideo) && activeVideo.dataset.path === payload.path)
+    ? activeVideo
+    : stage.querySelector('video.out-fit');
   if (!v || v.dataset.path !== payload.path || v.error) return false;
+  activeVideo = v;
   if (typeof payload.volume === 'number') v.volume = payload.volume;
-  // 播放状态对账
+  if (typeof payload.loop === 'boolean') v.loop = payload.loop;
+  const startAt = Number(payload.startAt);
+  // 显式重放：必须从头（或指定点）再播。旧逻辑 startAt>0 才 seek，重推 startAt:0 永远停在当前进度/片尾
+  if (payload.restart) {
+    const t = Number.isFinite(startAt) ? Math.max(0, startAt) : 0;
+    restartVideoEl(v, t);
+    return true;
+  }
   const wantPlay = payload.autoplay !== false;
-  if (wantPlay && v.paused && !v.ended) v.play().catch(() => {});
-  if (!wantPlay && !v.paused) v.pause();
+  if (wantPlay) {
+    if (v.ended) {
+      try { v.currentTime = 0; } catch { /* ignore */ }
+    }
+    if (v.paused || v.ended) v.play().catch(() => {});
+  } else if (!v.paused) {
+    v.pause();
+  }
   // startAt 与当前进度偏差超过阈值才 seek：解冻 / 重推时它通常是迟到的回报进度，
   // 强制 seek 会造成回跳；阈值与主控防抖 DRIFT_MAX 同量级
-  const startAt = Number(payload.startAt) || 0;
-  if (startAt > 0 && Math.abs(v.currentTime - startAt) > 0.45) {
+  if (Number.isFinite(startAt) && startAt > 0 && Math.abs(v.currentTime - startAt) > 0.45) {
     try { v.currentTime = startAt; } catch { /* ignore */ }
   }
   return true;
@@ -733,13 +837,15 @@ function buildVideoEl(payload, opts = {}) {
     }
   });
   if (typeof payload.volume === 'number') v.volume = payload.volume;
-  if (payload.startAt > 0) {
+  if (payload.restart || payload.startAt > 0) {
     v.addEventListener('loadedmetadata', () => {
-      try { v.currentTime = payload.startAt; } catch { /* ignore */ }
+      try { v.currentTime = payload.restart ? (Number(payload.startAt) || 0) : payload.startAt; } catch { /* ignore */ }
     }, { once: true });
   }
   v.addEventListener('loadeddata', () => {
-    if (payload.autoplay !== false) v.play().catch(() => {});
+    if (payload.autoplay === false) return;
+    if (pendingVideoCtrl?.action === 'pause') return;
+    v.play().catch(() => {});
   }, { once: true });
   return v;
 }
@@ -765,6 +871,13 @@ function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
     unloadVideoEl(old);
     nv.style.opacity = '';
     activeVideo = nv;
+    if (pendingVideoCtrl) {
+      applyVideoCtrl(nv, pendingVideoCtrl.action, pendingVideoCtrl.value);
+      if (pendingVideoCtrl.action === 'pause') nv.pause();
+      pendingVideoCtrl = null;
+    } else if (payload.autoplay === false) {
+      nv.pause();
+    }
     if (opts.send) reportVideoTime(stage, payload.path, opts.send);
   };
   if (nv.readyState >= 2) swap();
@@ -820,32 +933,34 @@ export function reportVideoTime(stage, path, send) {
 }
 
 export function controlVideo(action, value) {
-  if (!activeVideo && action !== 'stop') return;
-  switch (action) {
-    case 'play':
-      activeVideo?.play().catch(() => {});
-      break;
-    case 'pause':
-      activeVideo?.pause();
-      break;
-    case 'seek':
-      if (activeVideo && typeof value === 'number' && isFinite(value)) {
-        try { activeVideo.currentTime = value; } catch { /* ignore */ }
+  if (action === 'stop') {
+    stopActiveVideo();
+    return;
+  }
+  const stage = activeVideo?.parentElement || document.getElementById('output-stage');
+  const list = stageVideos(stage);
+  const live = liveOutputVideo(stage);
+  if (!live && action !== 'stop') {
+    pendingVideoCtrl = { action, value };
+    return;
+  }
+  // 暂停必须打到舞台上所有输出 video：换片时旧片已 pause，新片可能仍在播
+  if (action === 'pause') {
+    list.forEach((v) => { try { v.pause(); } catch { /* ignore */ } });
+    if (live) live.pause();
+    pendingVideoCtrl = list.some((v) => v.style.opacity === '0') ? { action, value } : null;
+    return;
+  }
+  pendingVideoCtrl = null;
+  if (action === 'play' || action === 'restart') {
+    list.forEach((v) => {
+      if (v !== live) {
+        try { v.pause(); } catch { /* ignore */ }
       }
-      break;
-    case 'volume':
-      if (activeVideo && typeof value === 'number') activeVideo.volume = value;
-      break;
-    case 'loop':
-      if (activeVideo) {
-        activeVideo.loop = !!value;
-        if (activeVideo.loop && activeVideo.ended) {
-          try { activeVideo.currentTime = 0; activeVideo.play().catch(() => {}); } catch { /* ignore */ }
-        }
-      }
-      break;
-    case 'stop':
-      stopActiveVideo();
-      break;
+    });
+  }
+  applyVideoCtrl(live, action, value);
+  if (list.some((v) => v !== live && v.style.opacity === '0')) {
+    pendingVideoCtrl = { action, value };
   }
 }

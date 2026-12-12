@@ -5,7 +5,8 @@ import { initAudio, toggleAudio, toggleAudioDuck, fadeOutPauseAudio, getAudioSna
 import { initVideo, restartVideo, toggleVideo, nudgeVideoVolume } from './video.js';
 import { initPpt, pptNavigate } from './ppt.js';
 import { initPdf, pdfNavigate } from './pdf.js';
-import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio, setProgramSelectMode } from './program.js';
+import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio, setProgramSelectMode, selectVisiblePrograms, clearProgramFilter } from './program.js';
+import { browseStandby, takeStandby, cancelStandby } from './program-standby.js';
 import { cancelPendingNextAll, getPendingNextAll, toggleSplitAvMode } from './program-audio-dock.js';
 import { initBibleQuick, openBibleQuick, closeBibleQuick, isBibleQuickOpen, bibleQuickNavigate } from './bible-quick.js';
 import { initSpl } from './spl.js';
@@ -53,9 +54,9 @@ window.addEventListener('unhandledrejection', (e) => {
 const MODULES = {
   audio: { listTitle: '目录', importEv: 'sp:import-audio' },
   video: { listTitle: '目录', importEv: 'sp:import-video' },
-  ppt: { listTitle: '目录 · 文稿', importEv: 'sp:import-ppt' },
+  ppt: { listTitle: '文稿库', importEv: 'sp:import-ppt' },
   pdf: { listTitle: '目录 · 文档', importEv: 'sp:import-pdf' },
-  program: { listTitle: '本场演出' },
+  program: { listTitle: '演出列表' },
   lyrics: { listTitle: '歌词库', importEv: 'sp:import-lyrics', noClear: true },
   spl: { listTitle: '声压测量' },
   talk: { listTitle: '讲话记录', noClear: true },
@@ -902,7 +903,7 @@ function isLiveUiBlocking() {
   // 动态确认框等：只认「未 hidden」的 mask。页面里常驻的 notice/countdown 等
   // 也带 .sp-modal-mask，若用 querySelector('.sp-modal-mask') 会永远命中，空格/翻页全废。
   if (document.querySelector('.sp-modal-mask:not(.hidden)')) return true;
-  const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
+  const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-songset-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
   for (const id of inlineIds) {
     const el = $(id);
     if (el && !el.classList.contains('hidden')) return true;
@@ -1121,6 +1122,12 @@ function initUiPopovers() {
     document.querySelectorAll('[data-pg-menu]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
   };
   document.querySelectorAll('[data-pg-menu]').forEach((trigger) => {
+    trigger.setAttribute('aria-controls', `pg-menu-${trigger.dataset.pgMenu}`);
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      if (trigger.getAttribute('aria-expanded') === 'false') trigger.click();
+    });
     trigger.addEventListener('click', (e) => {
       e.stopPropagation();
       const targetId = `pg-menu-${trigger.dataset.pgMenu}`;
@@ -1140,8 +1147,28 @@ function initUiPopovers() {
   document.addEventListener('click', (e) => {
     if (!e.target.closest?.('.pg-menu-wrap')) closePgMenus();
   });
+  document.addEventListener('focusin', (e) => {
+    const trigger = document.querySelector('[data-pg-menu][aria-expanded="true"]');
+    if (trigger && !trigger.closest('.pg-menu-wrap').contains(e.target)) closePgMenus();
+  });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closePgMenus();
+    const trigger = document.querySelector('[data-pg-menu][aria-expanded="true"]');
+    if (!trigger) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closePgMenus();
+      trigger.focus();
+      return;
+    }
+    if (e.target.tagName === 'SELECT' || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const menu = $(trigger.getAttribute('aria-controls'));
+    const items = [...menu.querySelectorAll('button, select')].filter(el => !el.disabled && el.getClientRects().length);
+    if (!items.length) return;
+    e.preventDefault();
+    const i = items.indexOf(document.activeElement);
+    const last = items.length - 1;
+    const next = { Home: 0, End: last, ArrowUp: i <= 0 ? last : i - 1, ArrowDown: i === last ? 0 : i + 1 };
+    items[next[e.key]].focus();
   });
 }
 
@@ -1217,10 +1244,19 @@ function initKeyboard() {
   }).catch(() => {});
 
   document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     // Ctrl+L：切换现场防误触锁（即使光标在输入框中也可随时锁定/解锁）
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
       setLiveLock(!liveLocked);
+      return;
+    }
+    // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
+    if ($('pg-inspect-dialog')?.open) {
+      if (e.key === 'b' || e.key === 'B' || e.key === '.' || e.key === '。') {
+        e.preventDefault();
+        if (!e.repeat) $('btn-black')?.click();
+      }
       return;
     }
     // Ctrl+J：任意模块打开圣经快插（输入框里也能开，方便现场临时插经文）
@@ -1245,6 +1281,42 @@ function initKeyboard() {
     }
     // 正在打字：快捷键全部让开（讲话记录 / 备注 / 搜索框等）
     if (isTyping(active)) return;
+
+    if (module === 'program') {
+      const take = (e.ctrlKey || e.metaKey) && e.key === 'Enter';
+      const browse = e.altKey && ['ArrowUp', 'ArrowDown'].includes(e.key);
+      if (take || browse) {
+        e.preventDefault();
+        if (isLiveUiBlocking() || document.querySelector('[data-pg-menu][aria-expanded="true"]')) return;
+        if (browse) browseStandby(e.key === 'ArrowUp' ? -1 : 1);
+        else if (!e.repeat) takeStandby();
+        return;
+      }
+    }
+
+    // 系统组合键不能落入单键走台分支（例如 Ctrl+F 触发全屏）。
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      if (e.key.toLowerCase() === 'f') {
+        const search = $({ program: 'pg-search', lyrics: 'lyrics-search', audio: 'audio-search',
+          video: 'video-search', talk: 'talk-search' }[module]);
+        if (search && !isLiveUiBlocking()) {
+          e.preventDefault();
+          if (search.closest('#sidebar') && $('app').classList.contains('sidebar-collapsed')) $('sidebar-toggle')?.click();
+          search.focus();
+          search.select();
+        }
+        return;
+      }
+      if (e.key.toLowerCase() === 'a' && module === 'program' && !isLiveUiBlocking()) {
+        e.preventDefault();
+        selectVisiblePrograms();
+        return;
+      }
+    }
+
+    // 打开下拉菜单时，空格、Enter 和方向键只操作菜单。
+    if (module === 'program' && document.querySelector('[data-pg-menu][aria-expanded="true"]')
+        && [' ', 'Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(e.key)) return;
 
     const isSpace = e.key === ' ';
     const isEnter = e.key === 'Enter';
@@ -1560,7 +1632,7 @@ function initKeyboard() {
           break;
         }
         // 3) 节目单内联展开面板
-        const inlinePanels = ['pg-lobby-panel', 'pg-blank-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
+        const inlinePanels = ['pg-lobby-panel', 'pg-blank-panel', 'pg-songset-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
         const openPanel = inlinePanels.map((id) => $(id)).find((el) => el && !el.classList.contains('hidden'));
         if (openPanel) {
           openPanel.classList.add('hidden');
@@ -1574,6 +1646,7 @@ function initKeyboard() {
           toast('已退出多选', 1400);
           break;
         }
+        if (module === 'program' && (cancelStandby() || clearProgramFilter())) break;
         const lyBatchBar = $('lyrics-batch-bar');
         if (lyBatchBar && !lyBatchBar.classList.contains('hidden')) {
           $('lyrics-batch')?.click();

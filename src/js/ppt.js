@@ -1,12 +1,12 @@
 // PPT 播放模块：解析 pptx → 幻灯片网格 → 输出同步
 
 import { pickFiles, esc, fileName, fileExt, invoke, lsGet, lsSet, toast } from './util.js';
-import { pushToOutput, clearOutput, isOutputFrozen } from './output-main.js';
+import { pushToOutput, clearOutput, isOutputFrozen, claimOutputSeq, currentOutputSeq } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import {
   renderDirList, filterByFolder, folderTitle,
   assignPath, assignToSelectedFolder, folderOfPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
-  getDisplayName, promptRenameMedia, setDisplayName, bindViewZoom,
+  getDisplayName, promptRenameMedia, setDisplayName, restoreDocuments, bindViewZoom,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
 import { pushUndo } from './undo.js';
@@ -14,10 +14,12 @@ import { showCtxMenu } from './ctx-menu.js';
 import { uiConfirm } from './ui-dialog.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMedia, ensureLocalMediaMany } from './media-vault.js';
-import { applySlideOverride, slideToPageText } from './page-overrides.js';
+import { applyOverlayToContainer, applySlideOverride, slideToPageText, mediaPageKey } from './page-overrides.js';
+import { observeDocumentThumbs } from './document-thumbs.js';
 import { openPageEditor } from './page-edit.js';
 import {
   getPageCount as pdfGetPageCount,
+  getPdfPageText,
   mountPdfPreview,
   playPage as pdfPlayPage,
 } from './pdf.js';
@@ -45,7 +47,7 @@ function parseOnce(path) {
 }
 
 function docItems() {
-  return docs.map((d) => ({ path: d.path, name: d.name }));
+  return docs.map((d, index) => ({ path: d.path, name: d.name, index }));
 }
 
 function visibleDocs() {
@@ -71,7 +73,7 @@ function ensureVisibleDocSelected() {
   }
   const still = currentDoc >= 0 && vis.some((d) => d.path === docs[currentDoc]?.path);
   if (still) return;
-  const i = docs.findIndex((d) => d.path === vis[0].path);
+  const i = vis[0].index;
   if (i >= 0) selectDoc(i).catch(() => {});
 }
 
@@ -91,7 +93,7 @@ function renderDocs() {
   if (sel) {
     sel.innerHTML = vis.length
       ? vis.map((d) => {
-        const i = docs.findIndex((x) => x.path === d.path);
+        const i = d.index;
         const cnt = docPageCount(docs[i]);
         const pages = cnt ? `${cnt}页` : '待加载';
         const tag = isPdf(docs[i]) ? '[PDF] ' : '';
@@ -112,7 +114,7 @@ function renderDocs() {
   if (docList) {
     docList.innerHTML = vis.length
       ? vis.map((d) => {
-        const i = docs.findIndex((x) => x.path === d.path);
+        const i = d.index;
         const doc = docs[i];
         const cnt = docPageCount(doc);
         const pages = cnt ? `${cnt}页` : '待加载';
@@ -134,74 +136,45 @@ function renderDocs() {
   }
 }
 
-/** 网格重建代数：切文档 / 重渲染时作废还在跑的分帧补渲染 */
-let gridToken = 0;
+let stopThumbs;
+let gridPath;
+let activeCell;
 
-function renderGrid() {
+function renderGrid(error = false) {
   const grid = $('ppt-grid');
   const info = $('ppt-info');
   if (!grid) return;
-  gridToken++;
-  const myToken = gridToken;
-  grid.innerHTML = '';
-  if (currentDoc < 0) {
-    grid.innerHTML = `<div class="empty-tip big">导入 .pptx / .pdf 开始播放<br/>
-      <button type="button" class="mini-btn primary" id="ppt-empty-import" style="margin-top:10px">导入文稿</button>
-      <div style="font-size:12px;opacity:.7;margin-top:8px">侧栏收起时也可从这里导入 · 支持拖入</div>
+  stopThumbs?.();
+  stopThumbs = null;
+  activeCell = null;
+  const cur = docs[currentDoc];
+  if (gridPath !== cur?.path) grid.scrollTop = 0;
+  gridPath = cur?.path;
+  grid.replaceChildren();
+  if (info) info.textContent = '';
+  if (!cur) {
+    grid.innerHTML = `<div class="empty-tip library-start">
+      <svg class="ui-icon" aria-hidden="true"><use href="#ic-document"/></svg>
+      <strong>添加演示文稿</strong><p>拖入 PPTX 或 PDF 文件，点击缩略图即可投屏</p>
+      <button type="button" class="mini-btn primary" id="ppt-empty-import">导入文稿</button>
     </div>`;
     grid.querySelector('#ppt-empty-import')?.addEventListener('click', () => {
       document.dispatchEvent(new CustomEvent('sp:import-ppt'));
     });
-    if (info) info.textContent = '';
     return;
   }
-  const cur = docs[currentDoc];
-  if (isPdf(cur)) {
-    const total = Number(cur.numPages) || 0;
-    if (!total) {
-      grid.innerHTML = '<div class="empty-tip big">正在加载 PDF 文稿…</div>';
-      if (info) info.textContent = '';
-      return;
-    }
-    const cells = Array.from({ length: total }, (_, i) => {
-      const cell = document.createElement('div');
-      cell.className = 'thumb-cell' + (i === currentSlide ? ' active' : '');
-      cell.dataset.i = i;
-      cell.title = '单击投屏';
-      const num = document.createElement('div');
-      num.className = 'thumb-num';
-      num.textContent = i + 1;
-      cell.appendChild(num);
-      grid.appendChild(cell);
-      return cell;
-    });
-    if (info) {
-      info.textContent = currentSlide >= 0 ? `${currentSlide + 1} / ${total}` : `共 ${total} 页`;
-    }
-    let i = 0;
-    const fillPdf = () => {
-      if (myToken !== gridToken) return;
-      for (let k = 0; k < 2 && i < total; k++, i++) {
-        const pageIdx = i;
-        mountPdfPreview(cells[pageIdx], cur.path, pageIdx).catch(() => {});
-      }
-      if (i < total) requestAnimationFrame(fillPdf);
-    };
-    requestAnimationFrame(fillPdf);
+  const total = docPageCount(cur);
+  if (error || !total) {
+    grid.innerHTML = error
+      ? '<div class="empty-tip big">无法打开文稿，点击左侧文稿可重试</div>'
+      : '<div class="empty-tip big">正在加载文稿…</div>';
     return;
   }
-  const { doc } = cur;
-  if (!doc) {
-    grid.innerHTML = '<div class="empty-tip big">正在加载演示文稿…</div>';
-    if (info) info.textContent = '';
-    return;
-  }
-  const r = ratio();
-  const slides = doc.slides;
-  // 先出全部空格子（带页码），100 页文稿点开瞬间不再卡 100-500ms
-  const cells = slides.map((_, i) => {
+
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < total; i++) {
     const cell = document.createElement('div');
-    cell.className = 'thumb-cell' + (i === currentSlide ? ' active' : '');
+    cell.className = 'thumb-cell';
     cell.dataset.i = i;
     cell.title = '单击投屏 · 双击编辑本页文字';
     const editBtn = document.createElement('button');
@@ -212,29 +185,19 @@ function renderGrid() {
     const num = document.createElement('div');
     num.className = 'thumb-num';
     num.textContent = i + 1;
-    cell.appendChild(editBtn);
-    cell.appendChild(num);
-    grid.appendChild(cell);
-    return cell;
-  });
-  if (info) {
-    info.textContent = currentSlide >= 0
-      ? `${currentSlide + 1} / ${slides.length}`
-      : `共 ${slides.length} 页`;
+    cell.append(editBtn, num);
+    fragment.appendChild(cell);
   }
-  // 分帧补渲染：每帧 2 页；切走文稿即止（照抄 pdf.js renderThumbsLazy 的思路）
-  let i = 0;
-  const fill = () => {
-    if (myToken !== gridToken) return;
-    for (let k = 0; k < 2 && i < slides.length; k++, i++) {
-      const canvas = makeSlideCanvas(r);
-      const path = docs[currentDoc]?.path || '';
-      renderSlide(canvas, applySlideOverride(slides[i], path, i));
-      cells[i].insertBefore(canvas, cells[i].firstChild);
-    }
-    if (i < slides.length) requestAnimationFrame(fill);
-  };
-  requestAnimationFrame(fill);
+  grid.appendChild(fragment);
+  highlightSlide(currentSlide);
+  const pdf = isPdf(cur);
+  const r = ratio();
+  stopThumbs = observeDocumentThumbs(grid, (cell, i, signal) => {
+    if (pdf) return mountPdfPreview(cell, cur.path, i, signal);
+    const canvas = makeSlideCanvas(r);
+    renderSlide(canvas, applySlideOverride(cur.doc.slides[i], cur.path, i));
+    cell.prepend(canvas);
+  });
 }
 
 /** 文稿加载过程提示：默认关闭（缩略图本身已能看出进度）；失败仍会提示 */
@@ -291,30 +254,35 @@ async function selectDoc(i) {
   currentDoc = i;
   currentSlide = -1;
   renderDocs();
+  // 解析期间先撤掉上一份的可点击页面，避免误投旧内容。
+  if (!docPageCount(docs[i])) renderGrid();
   try {
     await ensureDocLoaded(i, token);
   } catch (err) {
     if (token !== selectDocToken || docs[currentDoc]?.path !== targetPath) return;
     toast(`解析失败：${fileName(targetPath)} — ${err}`, 6000);
-    renderGrid();
+    renderGrid(true);
     return;
   }
   if (token !== selectDocToken) return;
   const idx = docs.findIndex((d) => d.path === targetPath);
-  if (idx >= 0) currentDoc = idx;
+  if (idx < 0 || docs[currentDoc]?.path !== targetPath) return;
+  currentDoc = idx;
   renderDocs();
-  renderGrid();
+  renderGrid(!docPageCount(docs[idx]));
 }
 
 /** 只改选中态，不重建整页缩略图网格 */
 function highlightSlide(i) {
   const grid = $('ppt-grid');
   const info = $('ppt-info');
-  if (grid) {
-    const cells = grid.querySelectorAll('.thumb-cell');
-    if (!cells.length) return false;
-    cells.forEach((c) => c.classList.toggle('active', +c.dataset.i === i));
-  }
+  if (!grid || gridPath !== docs[currentDoc]?.path) return false;
+  const next = i >= 0 ? grid.children[i] : null;
+  if (i >= 0 && !next?.classList.contains('thumb-cell')) return false;
+  activeCell?.classList.remove('active');
+  activeCell = next;
+  activeCell?.classList.add('active');
+  activeCell?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (info && currentDoc >= 0 && docPageCount(docs[currentDoc]) > 0) {
     const total = docPageCount(docs[currentDoc]);
     info.textContent = i >= 0 ? `${i + 1} / ${total}` : `共 ${total} 页`;
@@ -331,15 +299,19 @@ function tipFrozenPageFlip() {
 }
 
 function goto(i, opts = {}) {
-  if (currentDoc < 0) return false;
+  if (currentDoc < 0 || !Number.isInteger(i)) return false;
   const cur = docs[currentDoc];
   if (isPdf(cur)) {
     const total = Number(cur.numPages) || 0;
     if (i < 0 || i >= total) return false;
     currentSlide = i;
     if (!highlightSlide(i)) renderGrid();
-    pdfPlayPage(cur.path, i, { stay: true, outputSeq: opts.outputSeq }).catch(() => {});
-    tipFrozenPageFlip();
+    const outputSeq = opts.outputSeq ?? claimOutputSeq();
+    pdfPlayPage(cur.path, i, { stay: true, outputSeq }).catch(() => {
+      if (outputSeq === currentOutputSeq() && docs[currentDoc] === cur) {
+        toast(`PDF 第 ${i + 1} 页投屏失败，请重试`, 5000);
+      }
+    });
     return true;
   }
   const doc = cur.doc;
@@ -352,7 +324,7 @@ function goto(i, opts = {}) {
   const slide = applySlideOverride(slides[i], path, i);
   const ok = pushToOutput(
     { kind: 'ppt', slide, index: i, total: slides.length, path, page: i },
-    opts.outputSeq,
+    opts.outputSeq ?? claimOutputSeq(),
   );
   if (ok !== false) tipFrozenPageFlip();
   return ok !== false;
@@ -505,24 +477,21 @@ async function renameCurrentDoc() {
 
 async function editCurrentPage() {
   if (currentDoc < 0) return toast('请先选择文稿');
-  const d = docs[currentDoc];
-  if (!d?.doc) {
-    try { await ensureDocLoaded(currentDoc); } catch (err) {
-      return toast(`无法编辑：${err}`, 5000);
-    }
-  }
+  const path = docs[currentDoc].path;
   const page = currentSlide >= 0 ? currentSlide : 0;
-  const slide = d.doc?.slides?.[page];
-  if (!slide) return toast('请先点选一页');
+  let idx;
+  try { idx = await ensureDocLoaded(currentDoc); } catch (err) {
+    return toast(`无法编辑：${err}`, 5000);
+  }
+  if (idx < 0 || docs[currentDoc]?.path !== path) return;
+  const d = docs[idx];
+  if (page >= docPageCount(d)) return toast('请先点选一页');
+  const pdf = isPdf(d);
   await openPageEditor({
-    kind: 'ppt',
-    path: d.path,
+    kind: pdf ? 'pdf' : 'ppt',
+    path,
     page,
-    loadText: () => slideToPageText(slide),
-    onSaved: () => {
-      renderGrid();
-      goto(page);
-    },
+    loadText: () => pdf ? getPdfPageText(path, page) : slideToPageText(d.doc.slides[page]),
   });
 }
 
@@ -642,11 +611,22 @@ export function initPpt() {
     ]);
   });
 
-  document.addEventListener('sp:page-override-changed', () => {
-    if (currentModule() === 'ppt' && currentDoc >= 0 && docs[currentDoc]?.doc) {
-      renderGrid();
-      if (currentSlide >= 0) goto(currentSlide);
-    }
+  document.addEventListener('sp:page-override-changed', (e) => {
+    const d = docs[currentDoc];
+    if (!d || gridPath !== d.path) return;
+    const key = e.detail?.key;
+    const page = Number(key?.split('#').pop());
+    if (!Number.isInteger(page) || key !== mediaPageKey(d.path, page)) return;
+    // 未挂载的页在滚入时读取最新叠字，无需重建网格或重绘 PDF。
+    const stage = grid.children[page]?.querySelector('.slide-canvas, .pg-page-stage');
+    if (stage) applyOverlayToContainer(stage, d.path, page);
+    if (currentModule() === 'ppt' && currentSlide === page) goto(page);
+  });
+
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail !== 'ppt' || currentDoc < 0 || currentSlide < 0) return;
+    renderDocs();
+    if (!highlightSlide(currentSlide)) renderGrid();
   });
 
   async function importPptPaths(paths) {
@@ -741,13 +721,7 @@ export function initPpt() {
   const legacyPdf = lsGet('sp.pdf.paths', []);
   const merged = [...(Array.isArray(saved) ? saved : []), ...(Array.isArray(legacyPdf) ? legacyPdf : [])];
   if (merged.length) {
-    for (const p of merged) {
-      const pathStr = typeof p === 'string' ? p : p?.path;
-      const nameStr = typeof p === 'string' ? undefined : p?.name;
-      if (!pathStr || docs.some((d) => d.path === pathStr)) continue;
-      registerStub(pathStr, nameStr);
-      if (nameStr) setDisplayName(pathStr, nameStr);
-    }
+    docs = restoreDocuments(merged, { syncLabels: true }).map((d) => ({ ...d, doc: null }));
     persistPaths();
     renderDocs();
     // 启动不自动 parse 第一份（避免启动峰值内存）；点左侧文稿再加载
@@ -757,7 +731,7 @@ export function initPpt() {
       if (grid && currentDoc < 0) {
         grid.innerHTML = '<div class="empty-tip big">点击左侧文稿列表打开预览</div>';
       }
-      toast(`已恢复 ${docs.length} 个 PPT（点左侧打开）`);
+      toast(`已恢复 ${docs.length} 份文稿（点左侧打开）`);
     } else {
       renderGrid();
     }
@@ -789,7 +763,9 @@ export function getPptRemoteState() {
   const docList = docs.map((d, i) => ({ index: i, name: d.name || '未命名文稿' }));
   if (currentDoc < 0 || !docs[currentDoc]) return { docIndex: -1, name: '', page: -1, total: 0, docs: docList, slides: [] };
   const d = docs[currentDoc];
-  const slides = (d.doc?.slides || []).map((s, i) => ({
+  const slides = isPdf(d) ? Array.from({ length: docPageCount(d) }, (_, index) => ({
+    index, raster: '', text: `第 ${index + 1} 页`,
+  })) : (d.doc?.slides || []).map((s, i) => ({
     index: i,
     raster: s?.raster || '',
     text: slidePreviewText(s),
@@ -862,6 +838,9 @@ export async function playPage(path, pageIndex = 0, opts = {}) {
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'ppt' }));
   }
   const di = await loadDoc(path);
+  if (opts.outputSeq != null && opts.outputSeq !== currentOutputSeq()) {
+    throw new Error('输出已被更新的节目取代');
+  }
   const slides = docs[di].doc.slides;
   if (pageIndex < 0 || pageIndex >= slides.length) {
     throw new Error(`页码越界：${pageIndex + 1}`);

@@ -166,11 +166,12 @@ listen(VIDEO_TIME_EVENT, (e) => {
   if (!rep || current.kind !== 'video' || rep.path !== current.path) return;
   const repD = Number(rep.d) || 0;
   const repT = Number(rep.t) || 0;
-  const guarding = performance.now() < seekGuardUntil;
+  const guarding = performance.now() < seekGuardUntil && !rep.ended;
   // 拖进度后大屏旧回报会把时钟拽回去：守卫期内只采纳时长/播放态，不改 t
+  // 播完必须立刻落账，否则重放仍停在片尾
   setVideoClock({
     path: rep.path,
-    t: guarding ? undefined : repT,
+    t: guarding ? undefined : (rep.ended && (repD > 0 || videoClock.d > 0) ? (repD || videoClock.d) : repT),
     d: repD > 0 ? repD : undefined,
     playing: guarding ? undefined : (!rep.paused && !rep.ended),
     ended: guarding ? undefined : !!rep.ended,
@@ -431,6 +432,9 @@ export function sendVideoControl(action, value, opts = {}) {
   } else if (action === 'seek' && typeof value === 'number' && Number.isFinite(value)) {
     setVideoClock({ t: value });
     if (!opts.localOnly) armVideoSeekGuard(550);
+  } else if (action === 'restart') {
+    setVideoClock({ t: 0, playing: true, ended: false });
+    if (!opts.localOnly) armVideoSeekGuard(550);
   } else if (action === 'loop') {
     if (current?.kind === 'video') current.loop = !!value;
     if (value && videoClock.d > 0 && videoClock.t >= videoClock.d - 0.15) {
@@ -445,12 +449,19 @@ export function sendVideoControl(action, value, opts = {}) {
   const v = previewEl?.querySelector('video.out-preview-video');
   if (!v) return;
   switch (action) {
-    case 'play': v.play().catch(() => {}); break;
-    case 'pause': v.pause(); break;
+    case 'play':
+    case 'pause':
+      if (!v.paused) v.pause();
+      break;
+    case 'restart':
+      try { v.currentTime = 0; } catch { /* ignore */ }
+      if (!v.paused) v.pause();
+      break;
     case 'seek':
       if (typeof value === 'number') {
         try { v.currentTime = value; } catch { /* ignore */ }
       }
+      if (!v.paused) v.pause();
       break;
     case 'volume':
       // 预览始终静音，不改预览音量
@@ -462,7 +473,10 @@ export function sendVideoControl(action, value, opts = {}) {
       }
       break;
     case 'stop':
-      try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
+      try { v.muted = true; v.pause(); } catch { /* ignore */ }
+      setTimeout(() => {
+        try { v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
+      }, 0);
       break;
     default: break;
   }

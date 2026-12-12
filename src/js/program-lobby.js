@@ -202,13 +202,13 @@ export function nextLobbySummary(ev) {
     return {
       remain: 0,
       due: true,
-      label: `🚪 开演 ${hhmm} · 已到点${auto}`,
+      label: `${hhmm} 开演 · 已到点${auto}`,
     };
   }
   return {
     remain,
     due: false,
-    label: `🚪 开演 ${hhmm} · 还有 ${fmtTimeLong(remain)}${auto}`,
+    label: `${hhmm} 开演 · 还有 ${fmtTimeLong(remain)}${auto}`,
   };
 }
 

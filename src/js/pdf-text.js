@@ -55,8 +55,8 @@ async function pageTextLayer(page) {
 }
 
 /** 单页抽字（编辑本页用；不做 OCR，扫描页可能为空） */
-export async function extractPdfPageText(path, pageIndex = 0) {
-  const pdf = await loadPdfDoc(path);
+export async function extractPdfPageText(path, pageIndex = 0, openDoc = null) {
+  const pdf = openDoc || await loadPdfDoc(path);
   try {
     const n = Math.max(0, Number(pageIndex) || 0) + 1;
     if (n < 1 || n > (pdf.numPages || 0)) return '';
@@ -67,7 +67,9 @@ export async function extractPdfPageText(path, pageIndex = 0) {
       releasePage(page);
     }
   } finally {
-    try { await pdf.destroy(); } catch { /* ignore */ }
+    if (!openDoc) {
+      try { await pdf.destroy(); } catch { /* ignore */ }
+    }
   }
 }
 

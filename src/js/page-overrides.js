@@ -1,6 +1,6 @@
 // 导入后单页内容覆盖：不改原始 PPT/PDF，按 path#page / item:id 存叠字与字段修正
 
-import { lsGet, lsSet, toast } from './util.js';
+import { lsGetCached, lsSet, toast } from './util.js';
 
 const LS_KEY = 'sp.page.overrides';
 
@@ -18,7 +18,7 @@ export function itemOverrideKey(itemId) {
 }
 
 export function getAllOverrides() {
-  const v = lsGet(LS_KEY, {});
+  const v = lsGetCached(LS_KEY, {});
   return v && typeof v === 'object' ? v : {};
 }
 

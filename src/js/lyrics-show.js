@@ -1062,7 +1062,12 @@ function renderLines() {
   if (!secBar || !box) return;
   if (!song) {
     secBar.innerHTML = '';
-    box.innerHTML = '<div class="empty-tip">从左侧选一首歌，或点「＋新歌」粘贴歌词</div>';
+    box.innerHTML = `<div class="empty-tip library-start">
+      <svg class="ui-icon" aria-hidden="true"><use href="#ic-notes"/></svg>
+      <strong>选择一首歌</strong><p>从左侧歌词库选择，或粘贴歌词创建新歌</p>
+      <button type="button" class="mini-btn primary" id="lshow-create">新建歌词</button>
+    </div>`;
+    $('lshow-create')?.addEventListener('click', () => $('lyrics-new')?.click());
     return;
   }
   secBar.innerHTML = sheet.sections.map((s, i) => {

@@ -300,6 +300,9 @@ function userGuardActive() {
 /** 输出窗口是否正在播（预览为省解码常暂停，不能只看 preview.paused） */
 function videoIsOutputPlaying() {
   if (outputVideoIndex() < 0) return false;
+  const live = getLiveVideoProgress();
+  // 播完必须视为未在播，否则再点播放会被当成暂停，看起来像没重头
+  if (live?.ended || (prog.d > 0 && !prog.playing && prog.t >= prog.d - 0.2)) return false;
   // 用户刚点播/停：以乐观状态为准
   if (userGuardActive()) return lastOutPlaying === true;
   return prog.playing && prog.path === (getCurrentOutput().path || '');
@@ -387,9 +390,16 @@ function resumeOutputIfCurrent() {
     d: p.d || prog.d || durationOf(out.path) || 0,
     playing: true,
   });
-  // 先 play；再同点 seek 踢一脚 timeupdate，避免续播后回报空窗进度不动
-  sendVideoControl('play');
-  if (Number.isFinite(p.t)) sendVideoControl('seek', p.t);
+  const live = getLiveVideoProgress();
+  const dur = p.d || live?.d || durationOf(out.path) || 0;
+  const ended = !!(live?.ended || (dur > 0 && p.t >= dur - 0.5));
+  // 播完再播必须从头；续播只 play，不要紧跟 seek（WebView 里 seek 会卡住一两拍）
+  if (ended) {
+    setProg({ t: 0, playing: true });
+    sendVideoControl('restart');
+  } else {
+    sendVideoControl('play');
+  }
   paintFromProg();
   updatePlayBtn();
   paintVideoActive();
@@ -563,9 +573,10 @@ function renderList() {
   const count = $('video-card-count');
   if (count) count.textContent = `[${items.length}]`;
   if (!items.length) {
-    list.innerHTML = `<div class="empty-tip">此目录暂无视频<br/>
-      <button type="button" class="mini-btn primary" id="video-empty-import" style="margin-top:10px">导入视频</button>
-      <div style="font-size:12px;opacity:.7;margin-top:8px">侧栏收起时也可从这里导入 · 支持拖入</div>
+    list.innerHTML = `<div class="empty-tip library-start">
+      <svg class="ui-icon" aria-hidden="true"><use href="#ic-video"/></svg>
+      <strong>暂无视频</strong><p>拖入视频文件，选中后可在本机预览</p>
+      <button type="button" class="mini-btn primary" id="video-empty-import">导入视频</button>
     </div>`;
     list.querySelector('#video-empty-import')?.addEventListener('click', () => {
       document.dispatchEvent(new CustomEvent('sp:import-video'));
@@ -867,6 +878,7 @@ let lastPreviewSeekAt = 0;
 function syncPreviewToOutput(preview, rep, outPlaying) {
   if (!preview || !rep || current < 0 || videos[current] !== rep.path) return;
   preview.muted = true;
+  preview.preload = 'metadata';
   if (!preview.paused) silently(() => preview.pause());
   // 预览还没切到大屏同片时先对齐 src
   if (preview.dataset.path !== rep.path) {
@@ -876,17 +888,23 @@ function syncPreviewToOutput(preview, rep, outPlaying) {
       .catch(() => { if (preview.dataset.path === rep.path) preview.src = convertSrc(rep.path); });
     return;
   }
-  if (preview.readyState < 1) return;
+  if (preview.readyState < 1 || preview.seeking) return;
   const target = Number(rep.t) || 0;
   const drift = Math.abs((preview.currentTime || 0) - target);
   const now = performance.now();
-  // 播放中约 2 次/秒对帧；暂停时更紧，方便定点查看
-  const due = outPlaying
-    ? (drift > 0.6 || (drift > 0.28 && now - lastPreviewSeekAt > 480))
-    : drift > DRIFT_MAX;
-  if (!due) return;
-  lastPreviewSeekAt = now;
-  try { preview.currentTime = target; } catch { /* ignore */ }
+  // 播放中用 fastSeek 且每 3.5 秒最多对一次帧，不和大屏抢硬件解码器；暂停时精准对齐
+  if (outPlaying) {
+    if (!(drift > 2.5 && now - lastPreviewSeekAt > 3500)) return;
+    lastPreviewSeekAt = now;
+    try {
+      if (typeof preview.fastSeek === 'function') preview.fastSeek(target);
+      else preview.currentTime = target;
+    } catch { /* ignore */ }
+  } else {
+    if (!(drift > DRIFT_MAX && now - lastPreviewSeekAt > 300)) return;
+    lastPreviewSeekAt = now;
+    try { preview.currentTime = target; } catch { /* ignore */ }
+  }
 }
 
 /** 视频面板进度/状态跟随输出窗口（输出窗口是观众看到的，以它为准） */
@@ -894,7 +912,8 @@ function followOutput(rep, preview) {
   const out = getCurrentOutput();
   if (!rep || out.kind !== 'video' || rep.path !== out.path) return;
   const outPlaying = !rep.paused && !rep.ended;
-  const guard = userGuardActive();
+  // 播完回报必须立刻采纳：否则 900ms 防抖会吞掉 ended，界面仍显示在播
+  const guard = userGuardActive() && !rep.ended;
 
   // 校准时钟：用户刚点播/停时，只接受与乐观状态一致的回报，避免过期包把进度打回卡住
   if (guard) {
@@ -938,6 +957,7 @@ function pushCurrent(outputSeq, src = null, opts = {}) {
     loop,
     volume: vol ? +vol.value : 0.9,
     startAt,
+    restart: !!(opts.restart || opts.startAt === 0),
   }, outputSeq) !== false;
   paintVideoLoopBtn();
   if (!ok) return false;
@@ -1410,16 +1430,15 @@ export function restartVideo() {
     }
     lastOutPlaying = true;
     lastUiPlaying = true;
-    sendVideoControl('seek', 0);
-    sendVideoControl('play');
+    sendVideoControl('restart');
     updatePlayBtn();
     paintVideoActive();
   } else {
     if (current !== idx) loadInPreview(idx, false);
     else if (preview) { try { preview.currentTime = 0; } catch { /* ignore */ } }
     mediaUrl(path)
-      .then((src) => pushCurrent(null, src, { startAt: 0 }))
-      .catch(() => pushCurrent(null, null, { startAt: 0 }));
+      .then((src) => pushCurrent(null, src, { startAt: 0, restart: true }))
+      .catch(() => pushCurrent(null, null, { startAt: 0, restart: true }));
   }
   toast('已重新播放');
   return true;
@@ -1437,8 +1456,21 @@ export async function playByPath(path, opts = {}) {
     i = videos.length - 1;
   }
   loadInPreview(i, false);
+  const out = getCurrentOutput();
+  // 同一条已在大屏：直接重头播，避免再走 mediaUrl + 原地重推（startAt:0 会被忽略，看起来像没重放）
+  if (out.kind === 'video' && out.path === path) {
+    userCtlAt = performance.now();
+    lastOutPlaying = true;
+    lastUiPlaying = true;
+    setProg({ path, t: 0, d: durationOf(path) || prog.d || 0, playing: true });
+    sendVideoControl('restart');
+    paintFromProg();
+    updatePlayBtn();
+    paintVideoActive();
+    return true;
+  }
   const src = await mediaUrl(path).catch(() => null);
-  if (pushCurrent(opts.outputSeq, src, { startAt: 0 }) === false) {
+  if (pushCurrent(opts.outputSeq, src, { startAt: 0, restart: true }) === false) {
     throw new Error('输出已被更新的节目取代');
   }
   warmNext(i);

@@ -33,6 +33,29 @@ export function setDisplayName(path, name) {
   return lsSet(LABELS_KEY, labels);
 }
 
+/** 启动时按路径去重，兼容旧版字符串列表。统一文稿库在旧 PDF 库之前，重名时优先。 */
+export function restoreDocuments(entries, { syncLabels = false } = {}) {
+  const labels = lsGet(LABELS_KEY, {}) || {};
+  const seen = new Set();
+  const documents = [];
+  let changed = false;
+  for (const entry of entries) {
+    const path = typeof entry === 'string' ? entry : entry?.path;
+    if (typeof path !== 'string' || !path || seen.has(path)) continue;
+    seen.add(path);
+    const savedName = String(entry?.name || '').trim();
+    const label = String(labels[path] || '').trim();
+    const name = savedName || label || fileName(path).replace(/\.(pptx|pdf)$/i, '');
+    documents.push({ path, name });
+    if (syncLabels && savedName && savedName !== label) {
+      labels[path] = savedName;
+      changed = true;
+    }
+  }
+  if (changed) lsSet(LABELS_KEY, labels);
+  return documents;
+}
+
 /** 媒体备注（音频/视频开播提示等）。用缓存读：renderList 每卡都会查一次 */
 export function getMediaNote(path) {
   if (!path) return '';

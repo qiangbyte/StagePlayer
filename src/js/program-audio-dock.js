@@ -156,7 +156,8 @@ export function paintSplitAvBtn() {
   const btn = h.$('pg-split-av');
   if (btn) {
     btn.classList.toggle('accent', splitAvMode);
-    btn.textContent = splitAvMode ? '🎵 音画分离：开' : '🎵 音画分离';
+    btn.textContent = '音画分离';
+    btn.setAttribute('aria-pressed', String(splitAvMode));
   }
   document.body.classList.toggle('pg-split-av', splitAvMode);
   const showDock = isRightAudioDockActive();

@@ -2,7 +2,7 @@
 
 import { esc, convertFileSrc, invoke } from './util.js';
 import { mountSlidePreview } from './ppt.js';
-import { mountPdfPreview } from './pdf.js';
+import { renderPdfThumbnail } from './pdf.js';
 import { mountBlankPreview } from './blank-page.js';
 import { mountBiblePreview } from './bible-page.js';
 import { mountLyricsPreview } from './lyrics-show-render.js';
@@ -27,16 +27,24 @@ export function bindThumbsHost(h) {
   ({ TYPE_META, curEvent, syncCueCountdowns, syncItemRemain, viewMode } = h);
 }
 
-function thumbCacheKey(item) {
+// 预览须反映正文后半段的修改，又不能把整首歌词写进每张卡片的 data 属性。
+function textStamp(text = '') {
+  if (!text || text.length <= 80) return text;
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  return `${text.length}:${hash >>> 0}`;
+}
+
+export function thumbCacheKey(item) {
   if (item.type === 'blank') {
     return [
       'blank', item.id, item.blankKind, item.title, item.subtitle,
-      (item.body || '').slice(0, 48), item.accent, item.bgPreset, item.bgImage || '',
+      textStamp(item.body), item.accent, item.bgPreset, item.bgImage || '',
     ].join('|');
   }
   if (item.type === 'bible') {
     return [
-      'bible', item.id, item.ref, (item.body || '').slice(0, 48),
+      'bible', item.id, item.ref, textStamp(item.body),
       item.theme || '', item.accent || '',
       item.pageIndex, item.pageTotal,
     ].join('|');
@@ -45,7 +53,7 @@ function thumbCacheKey(item) {
     const bg = item.bg || {};
     return [
       'lyrics', item.id, item.songId || '', item.sectionIndex ?? '', item.name || '',
-      (item.text || '').slice(0, 80), (item.text || '').length,
+      textStamp(item.text),
       bg.mode || '', bg.color || '', bg.image || '', bg.video || '', bg.dim ?? '',
     ].join('|');
   }
@@ -143,7 +151,7 @@ export async function fillItemThumbs() {
       const item = byId.get(id);
       if (!item || thumbReady(el, item)) continue;
       try {
-        await mountItemThumb(el, item, token);
+        await mountItemThumb(el, item, () => token === thumbToken && viewMode() === 'grid');
       } catch {
         if (token !== thumbToken) return;
         restoreThumbFallback(el, item);
@@ -161,24 +169,19 @@ export async function fillItemThumbs() {
 }
 
 function restoreThumbFallback(el, item) {
-  const keep = [...el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
-  el.innerHTML = `<span class="pg-thumb-ph">${TYPE_META[item.type]?.icon || '▪'}</span>`;
-  for (const node of keep) el.appendChild(node);
+  preserveThumbChrome(el, () => {
+    el.innerHTML = `<span class="pg-thumb-ph">${TYPE_META[item.type]?.icon || '▪'}</span>`;
+  });
 }
 
 /** 填充预览时保留角标与悬停操作条 */
 function preserveThumbChrome(el, fillFn) {
-  const keep = [...el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
-  fillFn();
-  for (const node of keep) el.appendChild(node);
-}
-
-function captureThumbChrome(el) {
-  return [...el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
-}
-
-function applyThumbChrome(el, keep) {
-  for (const node of keep) el.appendChild(node);
+  const keep = el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue');
+  try {
+    fillFn();
+  } finally {
+    for (const node of keep) el.appendChild(node);
+  }
 }
 
 function putThumbImage(el, url, alt = '') {
@@ -241,7 +244,6 @@ function audioCueBadge(item) {
 /** 与音乐模块卡片同款：蓝底 + 歌名 + 时长 / 备注 / 起播信息 */
 function mountAudioPreview(el, item) {
   if (!el || !item) return false;
-  const keep = [...el.querySelectorAll('.pg-corner-num, .pg-corner-tag, .pg-hover-bar, .pg-remain, .pg-cue')];
   const title = String(item.name || '').trim()
     || String(item.path || '').split(/[/\\]/).pop()?.replace(/\.[^.]+$/, '')
     || '音频';
@@ -254,7 +256,6 @@ function mountAudioPreview(el, item) {
     ? `🔊 ${Math.round(+item.volume * 100)}%`
     : '🔊 默认';
 
-  el.innerHTML = '';
   const stage = document.createElement('div');
   stage.className = `pg-audio-thumb${loop === 'one' ? ' loop-one' : ''}${loop === 'stop' ? ' loop-stop' : ''}${vocal ? ' vocal-on' : ''}`;
   stage.innerHTML = `
@@ -270,8 +271,7 @@ function mountAudioPreview(el, item) {
     <div class="pg-audio-thumb-foot">
       <span class="pg-audio-thumb-dur mono" data-audio-dur>--</span>
     </div>`;
-  el.appendChild(stage);
-  for (const node of keep) el.appendChild(node);
+  preserveThumbChrome(el, () => el.replaceChildren(stage));
 
   // 异步补时长（与音乐模块一致）
   if (item.path) {
@@ -294,15 +294,21 @@ function mountAudioPreview(el, item) {
   return true;
 }
 
-async function mountItemThumb(el, item, token = thumbToken) {
-  if (!el || !item || token !== thumbToken) return;
+/** 预选区独立于网格渲染队列，列表模式也能使用静态预览。 */
+export async function mountStandbyThumb(el, item) {
+  await mountItemThumb(el, item, () => el.isConnected);
+  return thumbReady(el, item);
+}
+
+async function mountItemThumb(el, item, isCurrent) {
+  if (!el || !item || !isCurrent()) return;
   if (thumbReady(el, item)) return;
   const key = thumbCacheKey(item);
 
   if (item.type === 'image') {
     let url = thumbCache.get(key);
     if (!url) url = await captureImageThumb(item.path);
-    if (token !== thumbToken || viewMode() !== 'grid') return;
+    if (!isCurrent()) return;
     if (url) {
       putThumbImage(el, url, item.name || '');
       el.dataset.thumbKey = key;
@@ -314,7 +320,7 @@ async function mountItemThumb(el, item, token = thumbToken) {
   if (item.type === 'video') {
     let url = thumbCache.get(key);
     if (!url) url = await captureVideoThumb(item.path);
-    if (token !== thumbToken || viewMode() !== 'grid') return;
+    if (!isCurrent()) return;
     if (url) {
       putThumbImage(el, url, item.name || '');
       el.dataset.thumbKey = key;
@@ -387,7 +393,7 @@ async function mountItemThumb(el, item, token = thumbToken) {
       return;
     }
     const ok = await mountSlidePreview(el, item.path, item.page ?? 0);
-    if (token !== thumbToken || viewMode() !== 'grid') return;
+    if (!isCurrent()) return;
     const canvas = el.querySelector('.slide-canvas');
     if (!ok || !canvas) {
       restoreThumbFallback(el, item);
@@ -400,24 +406,14 @@ async function mountItemThumb(el, item, token = thumbToken) {
   if (item.type === 'pdf') {
     let url = thumbCache.get(key);
     if (!url) {
-      const holder = document.createElement('div');
-      holder.style.cssText = 'position:fixed;left:-10000px;top:0;width:320px;height:180px;overflow:hidden;pointer-events:none';
-      document.body.appendChild(holder);
-      try {
-        await mountPdfPreview(holder, item.path, item.page ?? 0);
-        if (token !== thumbToken) return;
-        const canvas = holder.querySelector('canvas');
-        if (canvas) {
-          url = canvas.toDataURL('image/jpeg', 0.72);
-          rememberThumb(key, url);
-        }
-      } finally {
-        holder.remove();
-      }
+      const canvas = await renderPdfThumbnail(item.path, item.page ?? 0);
+      if (!isCurrent()) return;
+      if (!canvas) return restoreThumbFallback(el, item);
+      url = canvas.toDataURL('image/jpeg', 0.72);
+      rememberThumb(key, url);
     }
-    if (token !== thumbToken || viewMode() !== 'grid') return;
-    if (url) {
-      const keep = captureThumbChrome(el);
+    if (!isCurrent()) return;
+    preserveThumbChrome(el, () => {
       el.innerHTML = '';
       const wrap = document.createElement('div');
       wrap.className = 'pg-page-stage';
@@ -429,14 +425,7 @@ async function mountItemThumb(el, item, token = thumbToken) {
       wrap.appendChild(img);
       el.appendChild(wrap);
       applyOverlayToContainer(wrap, item.path, item.page ?? 0);
-      applyThumbChrome(el, keep);
-      el.dataset.thumbKey = key;
-      return;
-    }
-    const keep = captureThumbChrome(el);
-    await mountPdfPreview(el, item.path, item.page ?? 0);
-    if (token !== thumbToken) return;
-    applyThumbChrome(el, keep);
+    });
     el.dataset.thumbKey = key;
     return;
   }

@@ -6,6 +6,7 @@
   <title>StagePlayer 演出播放器</title>
   <link rel="stylesheet" href="css/app.css?v=th1" />
   <link rel="stylesheet" href="css/themes.css?v=th1" />
+  <link rel="stylesheet" href="css/console.css" />
   <script>
     // 首屏前先套上上次选的主题，避免从深色闪到浅色（正式逻辑在 js/theme.js）
     try {
@@ -20,6 +21,19 @@
   </script>
 </head>
 <body>
+  <svg class="console-symbols" aria-hidden="true" width="0" height="0" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="ic-import" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></symbol>
+    <symbol id="ic-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="ic-audio" viewBox="0 0 24 24"><path d="M3 10v4m4-9v14m5-17v20m5-15v10m4-7v4"/></symbol>
+    <symbol id="ic-video" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3z"/></symbol>
+    <symbol id="ic-document" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8m-8 4h5"/></symbol>
+    <symbol id="ic-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 14h2m4 0h2m-8 3h2"/></symbol>
+    <symbol id="ic-notes" viewBox="0 0 24 24"><path d="M6 3h12a2 2 0 0 1 2 2v10l-6 6H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M14 21v-6h6M8 8h8m-8 4h4"/></symbol>
+    <symbol id="ic-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="ic-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1"/></symbol>
+    <symbol id="ic-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="ic-check" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8 12l3 3 5-6"/></symbol>
+  </svg>
   <div id="app">
     <!-- 顶栏：52px 专业演播控台栏 -->
     <header id="topbar">
@@ -27,6 +41,14 @@
         <button type="button" id="btn-rail-toggle" class="btn-icon-top rail-toggle-btn" title="收起/展开左侧模块导航（Alt+N）" aria-label="收起或展开左侧模块导航">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
         </button>
+        <span class="console-brand">
+          <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect width="32" height="32" rx="9" fill="currentColor"/>
+            <path d="M7 13v6m5-11v16" stroke="white" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M17 9.5a1 1 0 0 1 1.55-.83l8.1 6.5a1.05 1.05 0 0 1 0 1.66l-8.1 6.5A1 1 0 0 1 17 22.5z" fill="white"/>
+          </svg>
+          <span>StagePlayer</span>
+        </span>
         <span class="logo-sub" id="topbar-mod-badge">节目单</span>
       </div>
 
@@ -144,7 +166,7 @@
             <div id="settings-pop" class="pop settings-modal-mask hidden" role="dialog" aria-modal="true" aria-label="系统设置">
               <div class="settings-dialog">
                 <div class="settings-dialog-head">
-                  <span class="settings-dialog-title">⚙ 系统设置</span>
+                  <span class="settings-dialog-title">系统设置</span>
                   <button type="button" id="btn-settings-close" class="settings-close-btn" title="关闭设置（Esc）" aria-label="关闭设置">×</button>
                 </div>
                 <div class="pop-tabs" id="settings-tabs" role="tablist">
@@ -437,7 +459,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.81</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.82</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -470,7 +492,7 @@
           <span id="list-title">播放列表</span>
           <span class="side-actions">
             <button id="btn-import" class="mini-btn">导入</button>
-            <button id="btn-clear" class="mini-btn" title="清空当前模块列表（有确认；现场锁开启时禁用）">清空列表</button>
+            <button id="btn-clear" class="mini-btn" title="清空当前模块列表（有确认；现场锁开启时禁用）">清空</button>
             <button type="button" id="sidebar-toggle" class="side-toggle" title="收起左侧列表栏（Alt+S）">◂</button>
           </span>
         </div>
@@ -781,7 +803,7 @@
                     <span class="vol-wrap">🔊 <input type="range" id="video-volume" min="0" max="1" step="0.01" value="0.9" /></span>
                   </div>
                   <div class="video-remain-row">
-                    <span class="video-remain-label">还有多久播完</span>
+                    <span class="video-remain-label">剩余时间</span>
                     <span class="mono video-remain" id="video-remain" title="剩余播放时间">--:--</span>
                   </div>
                   <div class="video-monitor-actions">
@@ -1023,9 +1045,9 @@
         <!-- 节目单：一场演出的时间轴 -->
         <div class="panel" data-module="program" id="panel-program">
           <div class="pg-showbar">
-            <button class="ctrl-btn" id="pg-prev" title="上一条并播放（Shift+Enter）">⏮</button>
+            <button class="ctrl-btn" id="pg-prev" aria-label="上一条" title="上一条并播放（Shift+Enter）"><svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M3 3h2v14H3zM16 3v14L6 10z"/></svg></button>
             <button class="ctrl-btn big" id="pg-go" title="播/停当前（G）；连按 G 两次重播">▶</button>
-            <button class="ctrl-btn" id="pg-next" title="下一条并播放（Enter）">⏭</button>
+            <button class="ctrl-btn" id="pg-next" aria-label="下一条" title="下一条并播放（Enter）"><svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M15 3h2v14h-2zM4 3v14l10-7z"/></svg></button>
             <div id="pg-now" class="pg-now">
               <span class="pg-now-empty">按演出顺序编排 · Enter 下一条并播放 · G 播/停</span>
             </div>
@@ -1041,9 +1063,9 @@
           </div>
           <div class="panel-toolbar pg-toolbar-clean" id="pg-toolbar">
             <div class="pg-tool-group pg-tool-primary" id="pg-tool-primary">
-              <button class="mini-btn primary" id="pg-add-mixed" title="一次多选，按文件顺序加入">＋混排</button>
+              <button class="mini-btn primary" id="pg-add-mixed" title="混排导入，按文件顺序加入"><svg class="ui-icon" aria-hidden="true"><use href="#ic-import"/></svg>导入</button>
               <div class="pg-menu-wrap">
-                <button type="button" class="mini-btn pg-menu-trigger" data-pg-menu="add" title="按类型添加节目">＋添加 ▾</button>
+                <button type="button" class="mini-btn pg-menu-trigger" data-pg-menu="add" title="按类型添加节目">添加 ▾</button>
                 <div class="pg-menu hidden" id="pg-menu-add">
                   <button type="button" class="pg-menu-item" id="pg-add-audio">♪ 添加音乐</button>
                   <button type="button" class="pg-menu-item" id="pg-add-video">▶ 添加视频</button>
@@ -1057,12 +1079,12 @@
               </div>
             </div>
             <div class="pg-view-seg" role="group" aria-label="视图">
-              <button type="button" class="pg-view-btn" id="pg-view-list" title="列表模式">列表</button>
-              <button type="button" class="pg-view-btn" id="pg-view-grid" title="缩略图模式">缩略图</button>
+              <button type="button" class="pg-view-btn" id="pg-view-list" title="列表模式" aria-label="列表模式"><svg class="ui-icon" aria-hidden="true"><use href="#ic-list"/></svg><span>列表</span></button>
+              <button type="button" class="pg-view-btn" id="pg-view-grid" title="缩略图模式" aria-label="缩略图模式"><svg class="ui-icon" aria-hidden="true"><use href="#ic-grid"/></svg><span>缩略图</span></button>
             </div>
-            <button type="button" class="mini-btn" id="pg-select-mode" title="多选：点选 / Ctrl 点选 / Shift 连选，可批量移动或删除">多选</button>
+            <button type="button" class="mini-btn" id="pg-select-mode" aria-pressed="false" title="点选节目，Shift 连选，Ctrl+A 全选当前结果">多选</button>
             <div class="pg-sel-inline hidden" id="pg-sel-bar">
-              <span id="pg-sel-count" class="pg-sel-count">已选 0</span>
+              <span id="pg-sel-count" class="pg-sel-count" role="status">已选 0</span>
               <button type="button" class="mini-btn" id="pg-select-all" title="全选本场节目">全选</button>
               <button type="button" class="mini-btn" id="pg-move-sel" title="把所选节目移到指定位置">移到…</button>
               <button type="button" class="mini-btn danger" id="pg-del-sel" title="删除所选节目">删除</button>
@@ -1070,7 +1092,7 @@
             </div>
             <span class="grow"></span>
             <div class="pg-tool-group pg-tool-secondary" id="pg-tool-secondary">
-              <input type="search" id="pg-search" class="pg-search" placeholder="筛选…" title="按节目名称、备注或类型快速过滤（不影响原序号）" />
+              <input type="search" id="pg-search" class="pg-search" placeholder="筛选节目" aria-label="筛选节目" aria-controls="pg-items" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索名称、备注、类型或 #序号，↑↓ 浏览，Enter 定位（不播放）" />
               <button type="button" class="mini-btn pg-chip pg-split-chip" id="pg-split-av" title="音画分离（背景音乐模式，快捷键 Alt+V）：点音乐只在后台播放不抢大屏">音画分离</button>
               <button type="button" class="mini-btn pg-chip" id="pg-lobby-toggle" title="开场页：到点大屏倒计时，可自动播节目单第一条">开场页</button>
               <div class="pg-menu-wrap">
@@ -1099,6 +1121,11 @@
                 </div>
               </div>
             </div>
+          </div>
+          <div class="pg-filter-state hidden" id="pg-filter-state">
+            <span id="pg-filter-count" role="status"></span>
+            <span id="pg-filter-hint"></span>
+            <button type="button" class="mini-btn" id="pg-filter-clear" title="清除筛选（Esc）">清除筛选</button>
           </div>
           <div class="panel-toolbar rename-row hidden" id="pg-rename-row">
             <input type="text" id="pg-rename-input" class="rename-input" placeholder="演出名称" />
@@ -1139,7 +1166,7 @@
             <div class="pg-blank-actions">
               <span class="hint-inline" id="pg-blank-hint">画幅 2048×896 · 无背景图时自动生成底</span>
               <button type="button" class="mini-btn" id="pg-blank-cancel">收起</button>
-              <button type="button" class="mini-btn primary" id="pg-blank-add">加入节目单</button>
+              <button type="button" class="mini-btn primary" id="pg-blank-add" title="加入节目单并定位（Ctrl+Enter）">加入节目单</button>
             </div>
           </div>
           <div class="pg-songset-panel hidden" id="pg-songset-panel">
@@ -1170,7 +1197,7 @@
             <div class="pg-blank-actions">
               <span class="hint-inline">将生成：1 张歌名片 + 若干歌词页</span>
               <button type="button" class="mini-btn" id="pg-songset-cancel">收起</button>
-              <button type="button" class="mini-btn primary" id="pg-songset-add">生成并加入</button>
+              <button type="button" class="mini-btn primary" id="pg-songset-add" title="生成并定位到第一页（Ctrl+Enter）">生成并加入</button>
             </div>
           </div>
           <div class="pg-bible-panel hidden" id="pg-bible-panel">
@@ -1247,15 +1274,47 @@
           <div id="pg-items" class="pg-items">
             <div class="empty-tip big">先「混排导入」按顺序加入本场节目</div>
           </div>
+          <section class="standby hidden" id="pg-standby" aria-label="预选节目">
+            <button type="button" class="standby-frame" id="pg-inspect" aria-label="放大预选画面" title="放大查看静态预览">
+              <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 4H4v5M15 4h5v5M4 15v5h5m11-5v5h-5"/></svg>
+            </button>
+            <div class="standby-info" aria-live="polite" aria-atomic="true">
+              <span id="pg-standby-meta"></span>
+              <strong id="pg-standby-title"></strong>
+              <span id="pg-standby-note"></span>
+            </div>
+            <div class="standby-actions">
+              <button type="button" id="pg-standby-prev" aria-label="预选上一条" title="预选上一条（Alt+↑）">‹</button>
+              <button type="button" id="pg-standby-next" aria-label="预选下一条" title="预选下一条（Alt+↓）">›</button>
+            </div>
+            <button type="button" id="pg-standby-take" aria-keyshortcuts="Control+Enter">播放预选<small>Ctrl + Enter</small></button>
+            <button type="button" id="pg-standby-cancel" title="取消预选（Esc）" aria-label="取消预选">×</button>
+          </section>
+          <dialog id="pg-inspect-dialog" aria-labelledby="pg-inspect-title">
+            <header>
+              <span>静态预览</span><strong id="pg-inspect-title"></strong>
+              <button type="button" id="pg-inspect-prev" class="mini-btn" aria-label="预览上一条" title="预览上一条（←）">←</button>
+              <button type="button" id="pg-inspect-next" class="mini-btn" aria-label="预览下一条" title="预览下一条（→）">→</button>
+              <button type="button" id="pg-inspect-close" class="mini-btn" autofocus>关闭 Esc</button>
+            </header>
+            <div class="standby-frame" id="pg-inspect-frame"></div>
+            <p id="pg-inspect-note"></p>
+          </dialog>
           <div class="pg-zoom-bar" id="pg-zoom-bar">
             <span class="pg-zoom-label">预览大小</span>
+            <button type="button" class="mini-btn pg-zoom-preset" data-zoom="0" title="按可用宽度自动排列卡片">自动</button>
             <button type="button" class="mini-btn pg-zoom-preset" data-zoom="180">密</button>
             <button type="button" class="mini-btn pg-zoom-preset" data-zoom="260">中</button>
             <button type="button" class="mini-btn pg-zoom-preset" data-zoom="340">大</button>
-            <input type="range" id="pg-zoom" min="140" max="420" step="4" value="260" title="像右侧输出预览一样放大缩小卡片" />
+            <input type="range" id="pg-zoom" min="140" max="420" step="4" value="260" aria-label="手动调整节目卡片宽度" title="拖动可手动调整卡片宽度" />
             <span class="pg-zoom-val mono" id="pg-zoom-val">260</span>
           </div>
-          <div class="hint">拖滑条缩放缩略图（与右侧预览同比例）· 悬停卡片可操作 · 单击即可播放</div>
+          <div class="hint program-keys" aria-label="常用快捷键">
+            <button type="button" id="pg-standby-mode" role="switch" aria-checked="false" title="开启后点节目卡片先预选，Ctrl+Enter 确认播放。也可按住 Alt 单击临时预选。">单击预选</button>
+            <span><kbd>G</kbd> 播放 / 暂停</span><span><kbd>Enter</kbd> 下一条</span><span><kbd>F</kbd> 全屏输出</span><span><kbd>B</kbd> 黑屏</span>
+            <span class="select-key"><kbd>Shift</kbd> 连选</span><span class="select-key"><kbd>Ctrl+A</kbd> 全选结果</span><span class="select-key"><kbd>Esc</kbd> 完成</span>
+            <button type="button" class="mini-btn" id="pg-preshow-check-quick" title="检查媒体文件、扩展屏和声卡"><svg class="ui-icon" aria-hidden="true"><use href="#ic-check"/></svg>演前自检</button>
+          </div>
         </div>
 
         <!-- 讲话记录：日期 / 主题 / 姓名 + 实时识别保存 -->
@@ -1558,7 +1617,7 @@
               <div class="spl-curve-wrap">
                 <canvas id="spl-curve" width="1200" height="480"></canvas>
               </div>
-              <p class="spl-hint">对数横轴 20 Hz–20 kHz · 纵轴 dB SPL（已加校准偏移）。可用粉噪/现场声看相对频响；完整扫频平响后续再加。</p>
+              <p class="spl-hint">横轴为对数频率（20 Hz–20 kHz），纵轴为校准后的声压级（dB SPL）。</p>
             </div>
 
             <div class="spl-side-col">
@@ -1607,7 +1666,7 @@
       <div class="split-handle" id="split-preview" title="拖动调整右侧预览宽度（双击恢复默认）" aria-hidden="true"></div>
       <aside id="preview">
         <div class="preview-head">
-          <span class="preview-head-title">输出预览</span>
+          <span class="preview-head-title"><svg class="ui-icon" aria-hidden="true"><use href="#ic-monitor"/></svg>输出预览</span>
           <span id="onair-badge" class="onair-badge is-off" title="扩展屏实时状态">
             <i class="onair-dot" aria-hidden="true"></i>
             <span id="onair-text">未投屏</span>
@@ -1620,6 +1679,7 @@
         </div>
         <div id="preview-wrap">
           <div id="preview-stage"></div>
+          <div class="monitor-idle" aria-hidden="true"><svg class="ui-icon"><use href="#ic-monitor"/></svg>等待播放</div>
           <div id="preview-notice-bar" class="preview-notice-bar hidden"></div>
         </div>
         <button type="button" id="preview-next" class="preview-next hidden" title="点击播放下一条节目（Enter）">
@@ -1628,8 +1688,8 @@
         </button>
         <section class="stage-notes" id="stage-notes" aria-label="演出备忘">
           <div class="stage-notes-head">
-            <span>演出备忘</span>
-            <button type="button" class="stage-note-add" id="stage-note-add">＋ 添加一行</button>
+            <span><svg class="ui-icon" aria-hidden="true"><use href="#ic-notes"/></svg>演出备忘</span>
+            <button type="button" class="stage-note-add" id="stage-note-add"><svg class="ui-icon" aria-hidden="true"><use href="#ic-plus"/></svg>添加备忘</button>
           </div>
           <div class="stage-note-list" id="stage-note-list"></div>
         </section>
@@ -1916,6 +1976,10 @@
         <div class="sp-kb-grid">
           <div class="sp-kb-group">
             <div class="sp-kb-head">节目单与大屏</div>
+            <div class="sp-kb-row" data-kb-mod="program"><span><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span>筛选名称、备注、类型或 #序号，↑↓ 浏览，Enter 仅定位</span></div>
+            <div class="sp-kb-row" data-kb-mod="program"><span><kbd>Alt</kbd>+单击 / <kbd>Alt</kbd>+<kbd>↑↓</kbd></span><span>预选节目，不影响当前播放</span></div>
+            <div class="sp-kb-row" data-kb-mod="program"><span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> / <kbd>Esc</kbd></span><span>播放预选 / 取消预选</span></div>
+            <div class="sp-kb-row" data-kb-mod="program"><span><kbd>Ctrl</kbd>+<kbd>A</kbd></span><span>全选当前结果，Shift 连选，Esc 退出多选</span></div>
             <div class="sp-kb-row" data-kb-mod="program"><span><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></span><span>下一条并播放 / 上一条并播放</span></div>
             <div class="sp-kb-row" data-kb-mod="*"><span><kbd>Alt</kbd>+<kbd>V</kbd></span><span>开关音画分离模式（节目单后台播乐）</span></div>
             <div class="sp-kb-row" data-kb-mod="*"><span><kbd>[</kbd> / <kbd>]</kbd> / <kbd>\</kbd></span><span>背景音乐：上一首 / 下一首 / 播停</span></div>

@@ -75,12 +75,8 @@ function ensureThumbLive(thumb, path, live, forceSeek = false) {
       v.currentTime = t;
     }
   } catch { /* ignore */ }
-  // 拖进度时暂停跟播解码，只 seek 看帧，更跟手
-  if (seeking || !live.playing) {
-    if (!v.paused) v.pause();
-  } else if (v.paused) {
-    v.play().catch(() => {});
-  }
+  // 卡片缩略图只对帧、不实时播放，避免和大屏抢解码器
+  if (!v.paused) v.pause();
 }
 
 /** 当前视频卡片缩略图改为静音跟播预览（拖进度时也能看见画面） */

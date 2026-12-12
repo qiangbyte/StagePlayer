@@ -56,6 +56,7 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
     });
 
     const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -63,7 +64,9 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
       } else if (e.key === 'Enter') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        submit();
+        if (e.repeat) return;
+        if (document.activeElement === cancelBtn) cancel();
+        else if (!danger || document.activeElement === okBtn) submit();
       }
     };
     document.addEventListener('keydown', onKey, true);
@@ -74,7 +77,7 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
         inputEl.focus();
         inputEl.select();
       } else {
-        okBtn?.focus();
+        (danger ? cancelBtn : okBtn)?.focus();
       }
     });
   });

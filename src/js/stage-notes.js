@@ -64,7 +64,7 @@ function render() {
   const list = $('stage-note-list');
   if (!list) return;
   if (!notes.length) {
-    list.innerHTML = '<div class="stage-notes-empty">点击“＋ 添加一行”记录上台时间、流程或提醒</div>';
+    list.innerHTML = '<div class="stage-notes-empty"><svg class="ui-icon" aria-hidden="true"><use href="#ic-notes"/></svg>暂无备忘<span>在这里记录上台时间或流程提醒</span></div>';
     paintCollapsedNotesBtn();
     return;
   }

@@ -36,6 +36,7 @@ import {
 import { bindBlankHost, hideBlankPanels, initBlankPanels } from './program-blank.js';
 import { bindBibleHost, initBiblePanel } from './program-bible.js';
 import { bindThumbsHost, cancelThumbs, fillItemThumbs } from './program-thumbs.js';
+import { initStandby, standbyOnClick, previewProgram, cancelStandby, syncStandby } from './program-standby.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
@@ -58,7 +59,7 @@ import {
 import { bindLivePreviewHost, syncCardLivePreview } from './program-live-preview.js';
 import {
   bindActivateHost, activate, programGo as activateProgramGo, programStep as activateProgramStep,
-  syncPlayGoBtn,
+  syncPlayGoBtn, programStepIndex,
 } from './program-activate.js';
 
 export { stepBgAudio, toggleBgAudio } from './program-audio-dock.js';
@@ -86,12 +87,9 @@ let insertAtMode = (() => {
 })();
 const _savedView = lsGet(LS_VIEW, 'grid');
 let viewMode = _savedView === 'list' ? 'list' : 'grid';
-function initialCardZoom() {
-  const z = Number(lsGet(LS_ZOOM, 260));
-  if (!z || z < 140) return 260;
-  return Math.min(420, Math.max(140, z));
-}
-let cardZoom = initialCardZoom();
+// 0 为自动排布，已有的手动宽度继续按像素使用。
+const savedZoom = Number(lsGet(LS_ZOOM, 0));
+let cardZoom = savedZoom >= 140 ? Math.min(420, savedZoom) : 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -313,18 +311,12 @@ export function programNeighbors() {
   const ev = curEvent();
   if (!ev?.items?.length) return { prev: null, next: null, total: 0 };
   const idx = activeIndex();
-  const total = ev.items.length;
-  if (idx < 0) {
-    return {
-      prev: null,
-      next: programItemBrief(ev.items[0], 1),
-      total,
-    };
-  }
+  const prev = programStepIndex(ev.items, idx, -1);
+  const next = programStepIndex(ev.items, idx, 1);
   return {
-    prev: idx > 0 ? programItemBrief(ev.items[idx - 1], idx) : null,
-    next: idx < total - 1 ? programItemBrief(ev.items[idx + 1], idx + 2) : null,
-    total,
+    prev: prev < 0 ? null : programItemBrief(ev.items[prev], prev + 1),
+    next: next < 0 ? null : programItemBrief(ev.items[next], next + 1),
+    total: ev.items.length,
   };
 }
 
@@ -464,9 +456,10 @@ export function initProgram() {
     paintBgAudioCards,
     $,
   });
-  bindBlankHost({ curEvent, renderItems, save, updateNowBar });
+  bindBlankHost({ curEvent, renderItems, save, updateNowBar, revealProgramItem });
   bindBibleHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindThumbsHost({ TYPE_META, curEvent, syncCueCountdowns, syncItemRemain, viewMode: () => viewMode });
+  initStandby({ curEvent, activate, types: TYPE_META });
   bindCueHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindLobbyHost({ activate, curEvent, save });
   if (!events.length) {
@@ -804,20 +797,13 @@ export function initProgram() {
   }
   $('pg-select-mode')?.addEventListener('click', () => setSelectMode(!selectMode));
   $('pg-sel-done')?.addEventListener('click', () => setSelectMode(false));
-  $('pg-select-all')?.addEventListener('click', () => {
-    const items = curEvent()?.items || [];
-    if (!items.length) return;
-    if (selectedIds.size === items.length) selectedIds.clear();
-    else items.forEach((it) => selectedIds.add(it.id));
-    syncSelectionUi();
-  });
+  $('pg-select-all')?.addEventListener('click', () => selectVisiblePrograms(true));
   $('pg-move-sel')?.addEventListener('click', () => moveSelectedItems());
   $('pg-del-sel')?.addEventListener('click', () => deleteSelectedItems());
   $('pg-clear-items')?.addEventListener('click', () => clearAllItems());
 
   const zoom = $('pg-zoom');
   if (zoom) {
-    zoom.value = String(cardZoom);
     zoom.addEventListener('input', () => setCardZoom(+zoom.value));
   }
   document.querySelectorAll('.pg-zoom-preset').forEach((btn) => {
@@ -1028,6 +1014,7 @@ export function initProgram() {
 
   // 双击左上角序号 → 快速改播放顺序
   $('pg-items').addEventListener('dblclick', (e) => {
+    if (selectMode || document.body.classList.contains('live-locked')) return;
     const numEl = e.target.closest('.pg-corner-num, .pg-num');
     if (!numEl) return;
     e.preventDefault();
@@ -1054,10 +1041,14 @@ export function initProgram() {
       e.stopPropagation();
       e.preventDefault();
       if (!selectMode) setSelectMode(true);
-      toggleSelectItem(item.id, { range: e.shiftKey, additive: e.ctrlKey || e.metaKey || selectMode });
+      if (selectMode) toggleSelectItem(item.id, e.shiftKey);
       return;
     }
 
+    if (e.altKey && !btn) {
+      previewProgram(item.id);
+      return;
+    }
     // 单击序号不播放（留给双击改序）
     if (numEl) {
       e.stopPropagation();
@@ -1130,8 +1121,9 @@ export function initProgram() {
       }
       return;
     }
-    // 点缩略图或卡片空白处播放；点文字标题也可
-    activate(item);
+    // 预选模式仅改变卡片单击；明确的播放控件和走台键保留原语义。
+    if (standbyOnClick()) previewProgram(item.id);
+    else activate(item);
   });
 
   $('program-events').addEventListener('click', async (e) => {
@@ -1177,10 +1169,7 @@ export function initProgram() {
   fillLobbyForm();
   syncLobbyRemain();
 
-  $('pg-search')?.addEventListener('input', (e) => {
-    pgSearch = e.target.value || '';
-    applyProgramFilter();
-  });
+  bindProgramSearch();
   $('preview-next')?.addEventListener('click', () => {
     programStep(1);
   });
@@ -1501,17 +1490,22 @@ function moveItemToIndex(from, to) {
 }
 
 function setSelectMode(on) {
+  if (on && document.body.classList.contains('live-locked')) {
+    toast('请先解除现场锁再多选');
+    return;
+  }
   selectMode = !!on;
+  if (selectMode) cancelStandby();
   if (!selectMode) {
     selectedIds.clear();
     lastSelectAnchorId = null;
   }
   $('pg-select-mode')?.classList.toggle('is-on', selectMode);
+  $('pg-select-mode')?.setAttribute('aria-pressed', String(selectMode));
   $('pg-sel-bar')?.classList.toggle('hidden', !selectMode);
   $('pg-toolbar')?.classList.toggle('is-selecting', selectMode);
   $('pg-items')?.classList.toggle('select-mode', selectMode);
   syncSelectionUi();
-  if (selectMode) toast('多选已开：点选 / Ctrl / Shift · Esc 完成', 2800);
 }
 
 /** 供主键盘 Esc 等入口退出多选 */
@@ -1519,22 +1513,35 @@ export function setProgramSelectMode(on) {
   setSelectMode(!!on);
 }
 
-function toggleSelectItem(id, { range = false, additive = true } = {}) {
-  const items = curEvent()?.items || [];
-  if (!items.some((it) => it.id === id)) return;
+function visibleProgramIds() {
+  return [...document.querySelectorAll('#pg-items > .pg-item:not(.pg-filtered-out)')].map(row => row.dataset.id);
+}
+
+export function selectVisiblePrograms(toggle = false) {
+  const ids = visibleProgramIds();
+  if (!ids.length) return;
+  if (!selectMode) setSelectMode(true);
+  if (!selectMode) return;
+  const clear = toggle && ids.every(id => selectedIds.has(id));
+  selectedIds.clear();
+  lastSelectAnchorId = null;
+  if (!clear) ids.forEach(id => selectedIds.add(id));
+  syncSelectionUi();
+}
+
+function toggleSelectItem(id, range) {
   if (range && lastSelectAnchorId) {
-    const a = items.findIndex((it) => it.id === lastSelectAnchorId);
-    const b = items.findIndex((it) => it.id === id);
+    const ids = visibleProgramIds();
+    const a = ids.indexOf(lastSelectAnchorId);
+    const b = ids.indexOf(id);
     if (a >= 0 && b >= 0) {
-      if (!additive) selectedIds.clear();
       const lo = Math.min(a, b);
       const hi = Math.max(a, b);
-      for (let i = lo; i <= hi; i++) selectedIds.add(items[i].id);
+      for (let i = lo; i <= hi; i++) selectedIds.add(ids[i]);
       syncSelectionUi();
       return;
     }
   }
-  if (!additive) selectedIds.clear();
   if (selectedIds.has(id)) selectedIds.delete(id);
   else selectedIds.add(id);
   lastSelectAnchorId = id;
@@ -1542,15 +1549,25 @@ function toggleSelectItem(id, { range = false, additive = true } = {}) {
 }
 
 function syncSelectionUi() {
+  const visible = new Set(visibleProgramIds());
+  // 搜索、切场和删除后不保留不可见的选择，批量操作只影响屏幕上的结果。
+  for (const id of selectedIds) if (!visible.has(id)) selectedIds.delete(id);
+  if (!visible.has(lastSelectAnchorId)) lastSelectAnchorId = null;
   const n = selectedIds.size;
   const countEl = $('pg-sel-count');
-  if (countEl) countEl.textContent = n > 0 ? `已选 ${n}` : '已选 0';
+  if (countEl) countEl.textContent = `已选 ${n}`;
   document.querySelectorAll('#pg-items .pg-item').forEach((row) => {
     row.classList.toggle('is-selected', selectedIds.has(row.dataset.id));
   });
-  const has = n > 0;
-  $('pg-move-sel')?.classList.toggle('disabled', !has);
-  $('pg-del-sel')?.classList.toggle('disabled', !has);
+  const all = $('pg-select-all');
+  if (all) {
+    all.disabled = !visible.size;
+    all.textContent = n && n === visible.size ? '取消全选' : '全选';
+    all.title = `${all.textContent}当前显示的 ${visible.size} 条节目`;
+  }
+  for (const id of ['pg-move-sel', 'pg-del-sel']) {
+    if ($(id)) $(id).disabled = !n;
+  }
 }
 
 function selectedItemsInOrder() {
@@ -1558,77 +1575,76 @@ function selectedItemsInOrder() {
   return items.filter((it) => selectedIds.has(it.id));
 }
 
+// 只还原本次操作涉及的位置，保留用户在撤销前新加的节目和对其他条目的编辑。
+function rememberBatch(label, ev, picked, moved = false) {
+  const eventId = ev.id;
+  const ids = new Set(picked.map(item => item.id));
+  const slots = [];
+  ev.items.forEach((item, index) => {
+    if (ids.has(item.id)) slots.push({ index, item });
+  });
+  pushUndo(label, () => {
+    const target = events.find(event => event.id === eventId);
+    if (!target) return;
+    const current = new Map(target.items.map(item => [item.id, item]));
+    const rest = target.items.filter(item => !ids.has(item.id));
+    const restored = [];
+    let i = 0;
+    for (const { index, item } of slots) {
+      while (i < rest.length && restored.length < index) restored.push(rest[i++]);
+      if (current.has(item.id)) restored.push(current.get(item.id));
+      else if (!moved) restored.push(item);
+    }
+    target.items = restored.concat(rest.slice(i));
+    save();
+  });
+}
+
 async function moveSelectedItems() {
   const ev = curEvent();
-  if (!ev?.items?.length) return;
   const picked = selectedItemsInOrder();
-  if (!picked.length) {
-    toast('请先点选要移动的节目');
-    return;
-  }
-  const total = ev.items.length;
-  const v = await uiPrompt(
-    `批量移动 ${picked.length} 条\n输入目标位置（1–${total}，将插入到该位置）`,
+  if (!picked.length) return;
+  const last = ev.items.length - picked.length + 1;
+  const value = await uiPrompt(
+    `将选中的 ${picked.length} 条连续排列，保留相对顺序。\n移动后，第一条的位置（1–${last}）`,
     '1',
     { title: '批量移动节目' },
   );
-  if (v === null) return;
-  const n = parseInt(String(v).trim(), 10);
-  if (!Number.isFinite(n) || n < 1 || n > total) {
-    toast(`请输入 1–${total} 之间的整数`);
+  if (value === null || ev !== curEvent() || !selectMode) return;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > last) {
+    toast(`请输入 1–${last} 之间的整数`);
     return;
   }
-  const ids = new Set(picked.map((it) => it.id));
-  const moving = [];
-  const rest = [];
-  for (const it of ev.items) {
-    if (ids.has(it.id)) moving.push(it);
-    else rest.push(it);
+  const ids = new Set(picked.map(item => item.id));
+  const next = ev.items.filter(item => !ids.has(item.id));
+  next.splice(n - 1, 0, ...picked);
+  if (next.every((item, index) => item === ev.items[index])) {
+    toast('节目已在该位置');
+    return;
   }
-  let insertAt = Math.max(0, Math.min(rest.length, n - 1));
-  // 目标按「原列表序号」理解：若目标落在被移走条目之后，需按剩余列表校正
-  const beforeCount = ev.items.slice(0, n - 1).filter((it) => !ids.has(it.id)).length;
-  insertAt = beforeCount;
-  rest.splice(insertAt, 0, ...moving);
-  ev.items = rest;
+  rememberBatch(`移动 ${picked.length} 条节目`, ev, picked, true);
+  ev.items = next;
   save();
-  renderItems({ soft: false });
-  updateNowBar();
-  syncSelectionUi();
-  toast(`已将 ${moving.length} 条移到第 ${insertAt + 1} 位起`);
+  revealProgramRow($('pg-items')?.querySelector('.pg-item.is-selected'));
 }
 
 async function deleteSelectedItems() {
   const ev = curEvent();
-  if (!ev?.items?.length) return;
   const picked = selectedItemsInOrder();
-  if (!picked.length) {
-    toast('请先点选要删除的节目');
-    return;
-  }
-  if (!(await uiConfirm(`确定删除所选 ${picked.length} 条节目？`, { title: '批量删除节目', okText: '删除', danger: true }))) return;
-  const ids = new Set(picked.map((it) => it.id));
-  const removed = picked.slice();
-  const snap = ev.items.slice();
-  ev.items = ev.items.filter((it) => !ids.has(it.id));
+  if (!picked.length) return;
+  const names = picked.slice(0, 3).map(item => item.name || item.title || '未命名').join('、');
+  const preview = picked.length > 3 ? names + '…' : names;
+  const ok = await uiConfirm(`确定删除所选 ${picked.length} 条节目？\n${preview}\n只从节目单移除，保留原文件。`, {
+    title: '批量删除节目', okText: '删除', danger: true,
+  });
+  if (!ok || ev !== curEvent() || !selectMode) return;
+  const ids = new Set(picked.map(item => item.id));
+  rememberBatch(`批量删除 ${picked.length} 条节目`, ev, picked);
+  ev.items = ev.items.filter(item => !ids.has(item.id));
   if (ids.has(activeItemId)) activeItemId = null;
   selectedIds.clear();
   save();
-  renderItems({ soft: false });
-  updateNowBar();
-  syncAudioBar();
-  syncSelectionUi();
-  const evId = ev.id;
-  pushUndo(`批量删除 ${removed.length} 条节目`, () => {
-    const target = events.find((x) => x.id === evId);
-    if (!target) return;
-    target.items = snap;
-    save();
-    renderItems({ soft: false });
-    updateNowBar();
-    syncAudioBar();
-  });
-  toast(`已删除 ${removed.length} 条`);
 }
 
 async function clearAllItems() {
@@ -1638,27 +1654,13 @@ async function clearAllItems() {
     return;
   }
   const n = ev.items.length;
-  if (!(await uiConfirm(`清空本场全部 ${n} 条节目？\n（活动结束后常用；可用撤销找回）`, { title: '清空本场节目', okText: '清空', danger: true }))) return;
-  const snap = ev.items.slice();
-  const evId = ev.id;
+  if (!(await uiConfirm(`清空本场全部 ${n} 条节目？\n清空后可按 Ctrl+Z 撤销。`, { title: '清空本场节目', okText: '清空', danger: true }))) return;
+  if (ev !== curEvent() || document.body.classList.contains('live-locked')) return;
+  rememberBatch(`清空本场 ${n} 条节目`, ev, ev.items);
   ev.items = [];
   activeItemId = null;
   selectedIds.clear();
   save();
-  renderItems({ soft: false });
-  updateNowBar();
-  syncAudioBar();
-  syncSelectionUi();
-  pushUndo(`清空本场 ${n} 条节目`, () => {
-    const target = events.find((x) => x.id === evId);
-    if (!target) return;
-    target.items = snap;
-    save();
-    renderItems({ soft: false });
-    updateNowBar();
-    syncAudioBar();
-  });
-  toast(`已清空 ${n} 条节目`);
 }
 
 /** 解析「导入插到哪」：返回 splice 下标；ask 时可能取消返回 null */
@@ -1757,9 +1759,10 @@ let missingPaintToken = 0;
 function paintProgramMissing() {
   const box = $('pg-items');
   if (!box) return;
+  const byId = new Map((curEvent()?.items || []).map(item => [item.id, item]));
   box.querySelectorAll('.pg-item').forEach((row) => {
     const id = row.dataset.id;
-    const it = curEvent()?.items?.find((x) => x.id === id);
+    const it = byId.get(id);
     const path = it?.path;
     const miss = !!(path && getMediaMeta(path)?.exists === false);
     row.classList.toggle('is-missing', miss);
@@ -1790,6 +1793,7 @@ function scheduleProgramMissingCheck() {
     refreshMediaExists(paths).then(() => {
       if (token !== missingPaintToken) return;
       paintProgramMissing();
+      syncStandby();
       updateNowBar();
     }).catch(() => {});
   };
@@ -2049,68 +2053,91 @@ export function programInsertItems(items, { play = false, focus = true } = {}) {
   return { ok: true, items, eventName: ev.name || '本场演出', index: at + 1 };
 }
 
-let pgSearch = '';
+let filterEventId = null;
+let searchResults = [];
+let searchCursor = -1;
 
-function ensureFilterEmptyEl() {
-  let el = $('pg-filter-empty');
-  if (el) return el;
-  const box = $('pg-items');
-  if (!box?.parentElement) return null;
-  el = document.createElement('div');
-  el.id = 'pg-filter-empty';
-  el.className = 'pg-filter-empty hidden';
-  el.innerHTML = '<span class="pg-filter-empty-text"></span><button type="button" class="mini-btn primary" id="pg-filter-clear">清除筛选</button>';
-  box.parentElement.insertBefore(el, box);
-  el.querySelector('#pg-filter-clear')?.addEventListener('click', () => {
-    const inp = $('pg-search');
-    if (inp) inp.value = '';
-    pgSearch = '';
+function bindProgramSearch() {
+  const input = $('pg-search');
+  input.addEventListener('input', () => {
     applyProgramFilter();
-    inp?.focus();
+    $('pg-items').scrollTop = 0;
   });
-  return el;
+  $('pg-filter-clear').addEventListener('click', () => clearProgramFilter());
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (!['Escape', 'Enter', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.key === 'Escape') {
+      clearProgramFilter();
+      input.blur();
+      return;
+    }
+    if (!searchResults.length) return;
+    if (e.key === 'Enter') {
+      const target = searchResults[Math.max(0, searchCursor)];
+      clearProgramFilter();
+      revealProgramRow(target);
+      return;
+    }
+    searchResults[searchCursor]?.classList.remove('search-current');
+    const n = searchResults.length;
+    searchCursor = e.key === 'ArrowDown' ? (searchCursor + 1) % n
+      : (searchCursor <= 0 ? n - 1 : searchCursor - 1);
+    const row = searchResults[searchCursor];
+    row.classList.add('search-current');
+    row.scrollIntoView({ block: 'nearest' });
+    $('pg-filter-count').textContent = `${searchCursor + 1} / ${n} · ${row.querySelector('.pg-name')?.textContent || ''}`;
+  });
 }
 
-/** 按名称 / 备注 / 类型快速过滤节目单（不改动原序号与缩略图缓存） */
+export function clearProgramFilter() {
+  const input = $('pg-search');
+  if (!input?.value) return false;
+  input.value = '';
+  applyProgramFilter();
+  return true;
+}
+
+/** 筛选不改动节目顺序、当前播放或缩略图缓存。 */
 function applyProgramFilter() {
   const box = $('pg-items');
-  if (!box) return;
-  const q = pgSearch.trim().toLowerCase();
+  const input = $('pg-search');
   const ev = curEvent();
-  const byId = new Map((ev?.items || []).map((i) => [i.id, i]));
-  let visible = 0;
-  box.querySelectorAll(':scope > .pg-item').forEach((row) => {
-    if (!q) {
-      row.classList.remove('pg-filtered-out');
-      visible += 1;
-      return;
-    }
-    const it = byId.get(row.dataset.id);
-    if (!it) {
-      row.classList.add('pg-filtered-out');
-      return;
-    }
-    const label = TYPE_META[it.type]?.label || '';
-    const hay = `${it.name || ''} ${it.note || ''} ${label}`.toLowerCase();
-    const hit = hay.includes(q);
+  if (!box || !input) return;
+  const items = ev?.items || [];
+  if (filterEventId !== ev?.id || !items.length) input.value = '';
+  filterEventId = ev?.id;
+  const q = input.value.trim().toLowerCase();
+  const number = /^#\d+$/.test(q) ? Number(q.slice(1)) : null;
+  searchResults[searchCursor]?.classList.remove('search-current');
+  searchCursor = -1;
+  searchResults = [];
+  box.querySelectorAll(':scope > .pg-item').forEach((row, index) => {
+    const it = items[index];
+    const hit = !q || (number !== null ? index + 1 === number :
+      [it?.name, it?.title, it?.note, TYPE_META[it?.type]?.label, it?.type]
+        .some(value => value && String(value).toLowerCase().includes(q)));
     row.classList.toggle('pg-filtered-out', !hit);
-    if (hit) visible += 1;
+    if (q && hit) searchResults.push(row);
   });
-  const empty = ensureFilterEmptyEl();
-  if (empty) {
-    const show = !!q && visible === 0 && (ev?.items?.length || 0) > 0;
-    empty.classList.toggle('hidden', !show);
-    const txt = empty.querySelector('.pg-filter-empty-text');
-    if (txt && show) txt.textContent = `无匹配「${pgSearch.trim()}」`;
+  $('pg-filter-state').classList.toggle('hidden', !q);
+  if (q) {
+    $('pg-filter-count').textContent = searchResults.length
+      ? `匹配 ${searchResults.length} / ${items.length} 条` : '没有匹配的节目';
+    $('pg-filter-hint').textContent = searchResults.length
+      ? '↑↓ 浏览 · Enter 定位，不播放' : '试试节目名称、备注或 #序号';
   }
+  if (selectMode) syncSelectionUi();
+  syncStandby();
 }
 
-function updatePreviewNext(ev, idx) {
+function updatePreviewNext(ev, nextIdx) {
   const wrap = $('preview-next');
   const txt = $('preview-next-text');
   if (!wrap || !txt) return;
   const items = ev?.items || [];
-  const nextIdx = idx < 0 ? 0 : idx + 1;
   const next = items[nextIdx];
   if (!next) {
     wrap.classList.add('hidden');
@@ -2186,22 +2213,17 @@ function updateNowBar() {
     });
     $('pg-now-end')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const first = ev?.items?.[0];
+      const first = ev.items[programStepIndex(ev.items, -1, 1)];
       if (first) activate(first);
       else toast('节目单为空');
     });
   };
   if (!ev?.items.length) {
     now.innerHTML = `<div class="pg-now-main">
-        <span class="pg-now-empty">还没有节目 · 按演出顺序一次加齐</span>
-        <button type="button" class="mini-btn primary" id="pg-now-import">混排导入</button>
+        <span class="pg-now-empty">等待播放</span>
         ${tallyHtml}
       </div>
       <div class="pg-now-sub">${lobbyHtml}${cueHtml}</div>`;
-    $('pg-now-import')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      $('pg-add-mixed')?.click();
-    });
     bindNowChips();
     updatePreviewNext(ev, -1);
     document.dispatchEvent(new CustomEvent('sp:onair-refresh'));
@@ -2209,17 +2231,18 @@ function updateNowBar() {
   }
   const idx = activeIndex();
   const total = ev.items.length;
-  updatePreviewNext(ev, idx);
+  const nextIdx = programStepIndex(ev.items, idx, 1);
+  const next = ev.items[nextIdx];
+  updatePreviewNext(ev, nextIdx);
   if (idx < 0) {
-    const first = ev.items[0];
     now.innerHTML = `<div class="pg-now-main">
         <span class="pg-now-meta">共 ${total} 条</span>
-        <span class="pg-now-title">准备就绪 · Enter 开始第 1 条</span>
+        <span class="pg-now-title">${next ? `准备就绪 · Enter 开始第 ${nextIdx + 1} 条` : '音画分离 · 请直接选择背景音乐'}</span>
         ${tallyHtml}
       </div>
       <div class="pg-now-sub">
         ${walkHtml}${remainHtml}
-        <button type="button" class="pg-now-next" id="pg-now-next" title="点击播放第 1 条（Enter）">NEXT · #1 ${esc(first?.name || '未命名')}</button>
+        ${next ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击开始播放（Enter）">NEXT · #${nextIdx + 1} ${esc(next.name || '未命名')}</button>` : ''}
         ${lobbyHtml}${cueHtml}
       </div>`;
     bindNowChips();
@@ -2228,7 +2251,6 @@ function updateNowBar() {
   }
   const it = ev.items[idx];
   const meta = TYPE_META[it.type] || { label: '?', color: '#888' };
-  const next = ev.items[idx + 1];
   const pageHint = (it.type === 'ppt' || it.type === 'pdf') && it.pages
     ? ` · ${ (it.page ?? 0) + 1}/${it.pages}`
     : it.type === 'blank'
@@ -2295,7 +2317,7 @@ function updateNowBar() {
     <div class="pg-now-sub">
       ${walkHtml}${remainHtml}
       ${next
-        ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击播放下一条（Enter）">NEXT · #${idx + 2} ${esc(next.name)}</button>`
+        ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击播放下一条（Enter）">NEXT · #${nextIdx + 1} ${esc(next.name)}</button>`
         : `<button type="button" class="pg-now-next is-end" id="pg-now-end" title="已到末条：点此回第一条 / 右键开场页">已结束 · 回第一条</button>`}
       ${startAtHtml}${nextAllHtml}${offlineHtml}${lastPageHtml}${lyricsHtml}${loopHtml}${modeHtml}${notesHtml}
       ${noteText ? `<span class="pg-now-note has-text" title="${esc(noteText)}">${esc(noteText)}</span>` : ''}
@@ -2374,7 +2396,7 @@ function renderEvents() {
   }
   box.innerHTML = events.map((e) => `
     <div class="file-item ${e.id === currentId ? 'active' : ''}" data-id="${esc(e.id)}">
-      <span class="fi-icon">📅</span>
+      <svg class="ui-icon" aria-hidden="true"><use href="#ic-calendar"/></svg>
       <span class="fi-name" title="${esc(e.name)}">${esc(e.name)}</span>
       <span class="fi-badge">${(e.items || []).length}项</span>
       <button type="button" class="fi-del" data-act="del" title="删除本场演出">✕</button>
@@ -2396,35 +2418,37 @@ function setViewMode(mode) {
 }
 
 function syncViewToggle() {
-  $('pg-view-list')?.classList.toggle('active', viewMode === 'list');
-  $('pg-view-grid')?.classList.toggle('active', viewMode === 'grid');
+  for (const mode of ['list', 'grid']) {
+    const button = $('pg-view-' + mode);
+    button?.classList.toggle('active', viewMode === mode);
+    button?.setAttribute('aria-pressed', String(viewMode === mode));
+  }
   const bar = $('pg-zoom-bar');
   if (bar) bar.classList.toggle('hidden', viewMode === 'list');
-  const zoom = $('pg-zoom');
-  if (zoom) zoom.value = String(cardZoom);
-  const val = $('pg-zoom-val');
-  if (val) val.textContent = String(cardZoom);
 }
 
 function setCardZoom(v) {
-  cardZoom = Math.min(420, Math.max(140, Number(v) || 260));
+  cardZoom = v === 0 ? 0 : Math.min(420, Math.max(140, Number(v) || 260));
   lsSet(LS_ZOOM, cardZoom);
-  const zoom = $('pg-zoom');
-  if (zoom) zoom.value = String(cardZoom);
   applyCardZoom();
 }
 
 function applyCardZoom() {
   const box = $('pg-items');
   if (!box) return;
-  // 卡片实际宽度 = 滑条值，整体像右侧预览一样变大变小
-  box.style.setProperty('--pg-card-w', `${cardZoom}px`);
+  box.classList.toggle('auto-size', !cardZoom);
+  box.style.setProperty('--pg-card-w', `${cardZoom || 260}px`);
+  const zoom = $('pg-zoom');
+  if (zoom) {
+    zoom.value = String(cardZoom || 260);
+    zoom.setAttribute('aria-valuetext', cardZoom ? `${cardZoom} 像素` : '自动');
+  }
   const val = $('pg-zoom-val');
-  if (val) val.textContent = String(cardZoom);
-  const nearest = [180, 260, 340].reduce((a, b) =>
-    (Math.abs(b - cardZoom) < Math.abs(a - cardZoom) ? b : a), 260);
+  if (val) val.textContent = cardZoom ? String(cardZoom) : '自动';
   document.querySelectorAll('.pg-zoom-preset').forEach((btn) => {
-    btn.classList.toggle('active', +btn.dataset.zoom === nearest && Math.abs(nearest - cardZoom) < 12);
+    const active = Math.abs(+btn.dataset.zoom - cardZoom) < 12;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
 }
 
@@ -2610,7 +2634,6 @@ function itemRowHtml(it, i, state, isGrid) {
         <span class="pg-thumb-ph">${meta.icon || '▪'}</span>
         <span class="pg-corner-num" title="双击改顺序">${i + 1}</span>
         <span class="pg-corner-tag" style="color:${meta.color}">${meta.label}${pageBadge ? ' · ' + esc(pageBadge) : ''}</span>
-        <span class="pg-check" title="多选"></span>
         <div class="pg-hover-bar">
           <button type="button" data-op="play" class="primary" title="播放">▶ 播放</button>
           ${editBtn}
@@ -2624,6 +2647,7 @@ function itemRowHtml(it, i, state, isGrid) {
       </div>
       <div class="pg-caption">
         <div class="pg-caption-row">
+          <span class="pg-check" aria-hidden="true"></span>
           <span class="pg-name">${esc(shortName)}</span>
           ${remainSlot}
           ${cueSlot}
@@ -2637,6 +2661,7 @@ function itemRowHtml(it, i, state, isGrid) {
 
   return `
   <div class="pg-item ${state}" data-id="${it.id}">
+    <span class="pg-check" aria-hidden="true"></span>
     <span class="pg-num" title="双击改顺序">${i + 1}</span>
     <span class="pg-type-badge" style="background:${meta.color}22;color:${meta.color};border-color:${meta.color}55">${meta.label}</span>
     <div class="pg-main">
@@ -2875,9 +2900,17 @@ function jumpToOutlineGroup(g, playFirst = false) {
     const it = ev?.items?.find((x) => x.id === firstId);
     if (it) activate(it);
   }
-  const card = $('pg-items')?.querySelector(`.pg-item[data-id="${CSS.escape(firstId)}"]`);
+  revealProgramItem(firstId);
+}
+
+function revealProgramItem(id) {
+  clearProgramFilter();
+  revealProgramRow($('pg-items')?.querySelector(`.pg-item[data-id="${CSS.escape(id)}"]`));
+}
+
+function revealProgramRow(card) {
   if (card) {
-    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
     card.classList.remove('pg-item-jump-flash');
     void card.offsetWidth;
     card.classList.add('pg-item-jump-flash');
@@ -2895,7 +2928,7 @@ function renderProgramOutline(ev) {
   const groups = buildProgramOutline(items);
   if (countEl) countEl.textContent = `${groups.length} 组`;
   if (!groups.length) {
-    box.innerHTML = '<div class="empty-tip" style="font-size:11.5px;padding:12px 6px">导入 PPT / PDF / 歌词 / 音视频后，这里会显示完整目录，支持按住上下拖动调序或右键管理</div>';
+    box.innerHTML = '<div class="empty-tip"><svg class="ui-icon" aria-hidden="true"><use href="#ic-list"/></svg>添加节目后，可在这里<br>拖动调整顺序</div>';
     return;
   }
 
@@ -3051,13 +3084,34 @@ function renderItems(opts = {}) {
   syncViewToggle();
   if (!ev || !items.length) {
     cancelThumbs();
-    box.innerHTML = `<div class="empty-tip big">
-      按演出时间顺序添加节目<br/>
-      <span style="font-size:13px;opacity:.8">或直接把音乐/图片/视频/PPT/PDF 拖进这里</span><br/>
-      <button type="button" class="mini-btn primary" id="pg-empty-import" style="margin-top:10px">混排导入</button>
-      <div style="font-size:12px;opacity:.7;margin-top:8px">上台前可点工具栏「🩺 演前自检」检查缺文件与扩展屏</div>
-    </div>`;
+    box.innerHTML = `<section class="program-start">
+      <svg class="media-stack" viewBox="0 0 192 100" fill="none" aria-hidden="true">
+        <g transform="rotate(-14 57 58)">
+          <rect x="21" y="27" width="65" height="54" rx="9" fill="var(--stack-left)" stroke="var(--stack-left-edge)"/>
+          <path d="M34 58v-7m6 14V44m6 29V36m6 29V44m6 16V49" stroke="var(--stack-left-edge)" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <g transform="rotate(14 136 58)">
+          <rect x="106" y="27" width="65" height="54" rx="9" fill="var(--stack-right)" stroke="var(--stack-right-edge)"/>
+          <path d="M130 43h27m-27 10h27m-27 10h20" stroke="var(--stack-right-edge)" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <rect x="56" y="15" width="80" height="65" rx="11" fill="var(--sheet)" stroke="var(--link)"/>
+        <rect x="63" y="22" width="66" height="42" rx="5" fill="var(--primary)"/>
+        <path d="M91 35a1.2 1.2 0 0 1 1.8-1l13 8a1.2 1.2 0 0 1 0 2l-13 8a1.2 1.2 0 0 1-1.8-1z" fill="white"/>
+        <path d="M66 72h60" stroke="var(--line)" stroke-width="3" stroke-linecap="round"/>
+        <path d="M66 72h21" stroke="var(--link)" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="88" cy="72" r="3" fill="var(--link)"/>
+      </svg>
+      <h2>添加第一个节目</h2>
+      <p>拖入音频、视频、图片、PPT 或 PDF，按演出顺序排列</p>
+      <div class="start-actions">
+        <button type="button" class="btn primary" id="pg-empty-import"><svg class="ui-icon" aria-hidden="true"><use href="#ic-import"/></svg>导入文件</button>
+        <button type="button" class="btn" id="pg-empty-blank"><svg class="ui-icon" aria-hidden="true"><use href="#ic-plus"/></svg>新建空白页</button>
+      </div>
+    </section>`;
     $('pg-empty-import')?.addEventListener('click', () => $('pg-add-mixed')?.click());
+    $('pg-empty-blank')?.addEventListener('click', () => $('pg-add-blank')?.click());
+    if (selectMode) setSelectMode(false);
+    applyProgramFilter();
     syncPlayGoBtn();
     return;
   }
@@ -3102,7 +3156,6 @@ function renderItems(opts = {}) {
   syncItemRemain();
   syncCueCountdowns();
   syncPlayGoBtn();
-  syncSelectionUi();
   applyProgramFilter();
   paintProgramMissing();
   scheduleProgramMissingCheck();

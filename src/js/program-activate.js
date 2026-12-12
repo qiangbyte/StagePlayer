@@ -2,14 +2,14 @@
 
 import { toast, convertFileSrc } from './util.js';
 import {
-  pushToOutput, claimOutputSeq, isOutputFrozen, isOutputWindowOpen,
+  pushToOutput, claimOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput,
 } from './output-main.js';
 import {
   playByPath as audioPlay,
   getAudioSnapshot,
   toggleAudio,
 } from './audio.js';
-import { playByPath as videoPlay } from './video.js';
+import { playByPath as videoPlay, toggleVideo } from './video.js';
 import { playPage as pptPlayPage } from './ppt.js';
 import { playPage as pdfPlayPage } from './pdf.js';
 import { blankToOutputPayload } from './blank-page.js';
@@ -187,8 +187,25 @@ export function programGo() {
       return true;
     }
   }
+  if (item.type === 'video') {
+    const out = getCurrentOutput();
+    if (out.kind === 'video' && out.path === item.path) {
+      toggleVideo();
+      syncPlayGoBtn();
+      syncItemRemain();
+      return true;
+    }
+  }
   activate(item);
   return true;
+}
+
+/** 指挥条、遥控预告和实际切换共用同一套顺序。-1 表示该方向没有可切换的节目。 */
+export function programStepIndex(items, index, delta, split = h.getSplitAvMode()) {
+  if (!delta) return -1;
+  let next = index + delta;
+  while (split && items[next]?.type === 'audio') next += Math.sign(delta);
+  return items[next] ? next : -1;
 }
 
 /** 上一条 / 下一条并立即播放（演出走台核心；音画分离开启时自动跳过音频条） */
@@ -199,16 +216,11 @@ export function programStep(delta) {
     return false;
   }
   const activeId = h.getActiveItemId();
-  let idx = activeId ? ev.items.findIndex((i) => i.id === activeId) : -1;
-  if (idx < 0) idx = delta > 0 ? -1 : 0;
-  let next = idx + delta;
-  if (h.getSplitAvMode()) {
-    while (next >= 0 && next < ev.items.length && ev.items[next].type === 'audio') {
-      next += delta > 0 ? 1 : -1;
-    }
-  }
-  if (next < 0 || next >= ev.items.length) {
-    if (delta > 0) toast('已到末条 · 点指挥条「回第一条」或 Shift+Enter 回上一条', 2600);
+  const idx = activeId ? ev.items.findIndex((i) => i.id === activeId) : -1;
+  const next = programStepIndex(ev.items, idx, delta);
+  if (next < 0) {
+    if (idx < 0 && delta > 0 && h.getSplitAvMode()) toast('本场只有背景音乐，请直接选择音乐播放');
+    else if (delta > 0) toast('已到末条 · 点指挥条「回第一条」或 Shift+Enter 回上一条', 2600);
     else toast('已到第一条', 1600);
     return false;
   }
