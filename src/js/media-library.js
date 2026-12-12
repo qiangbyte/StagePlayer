@@ -238,6 +238,13 @@ export function assignPath(kind, path, folderId) {
   return true;
 }
 
+/** 若当前正处于某个自定义目录（非「全部」「未分类」），将导入的文件直接归入该目录 */
+export function assignToSelectedFolder(kind, path) {
+  const sel = getSelectedFolder(kind);
+  if (!path || !sel || sel === ALL || sel === UNCAT) return false;
+  return assignPath(kind, path, sel);
+}
+
 export function folderOfPath(kind, path) {
   return load(kind).assign[path] || null;
 }

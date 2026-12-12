@@ -201,15 +201,16 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
   }
   let meta = fs::metadata(&src).map_err(|e| format!("读取文件信息失败：{e}"))?;
   // 按内容指纹（大小 + 头尾各 64KB 哈希）去重：同一文件换目录/换 U 盘再次导入不重复占磁盘
-  let key = {
+  let fingerprint = |p: &std::path::Path| -> Option<(u64, String)> {
     use std::io::{Seek, SeekFrom};
-    let len = meta.len();
+    let m = fs::metadata(p).ok()?;
+    let len = m.len();
     let mut hasher = Sha256::new();
     hasher.update(len.to_le_bytes());
-    let mut f = fs::File::open(&src).map_err(|e| format!("打开源文件失败：{e}"))?;
+    let mut f = fs::File::open(p).ok()?;
     let mut head = vec![0u8; (64 * 1024usize).min(len as usize)];
     if !head.is_empty() {
-      let n = f.read(&mut head).map_err(|e| format!("读取源文件失败：{e}"))?;
+      let n = f.read(&mut head).ok()?;
       hasher.update(&head[..n]);
     }
     if len > 64 * 1024 {
@@ -221,8 +222,9 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
         }
       }
     }
-    format!("{:x}", hasher.finalize())
+    Some((len, format!("{:x}", hasher.finalize())))
   };
+  let (src_len, key) = fingerprint(&src).ok_or_else(|| "读取源文件失败".to_string())?;
   let short = &key[..16];
   let raw_name = src
     .file_name()
@@ -239,14 +241,45 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
   let safe = if safe.trim().is_empty() { "file".into() } else { safe };
   let dir = media_root.join(&kind);
   fs::create_dir_all(&dir).map_err(|e| format!("创建素材目录失败：{e}"))?;
-  let dest = dir.join(format!("{short}_{safe}"));
-  if dest.is_file() {
-    if dest.metadata().map(|m| m.len() == meta.len()).unwrap_or(false) {
-      return Ok(dest.to_string_lossy().into_owned());
+
+  // 兼容旧版带 16 位哈希前缀的已存文件：若内容相同直接复用
+  let legacy = dir.join(format!("{short}_{safe}"));
+  if legacy.is_file() && legacy.metadata().map(|m| m.len() == src_len).unwrap_or(false) {
+    return Ok(legacy.to_string_lossy().into_owned());
+  }
+
+  // 新规则：直接保留原文件名；同名同内容去重复用，同名不同内容在末尾加 _1、_2… 顺延
+  let (stem, ext) = match safe.rfind('.') {
+    Some(dot) if dot > 0 && dot + 1 < safe.len() => (&safe[..dot], Some(&safe[dot + 1..])),
+    _ => (safe.as_str(), None),
+  };
+  let mut dest = dir.join(&safe);
+  let mut seq: u32 = 0;
+  loop {
+    if !dest.exists() {
+      break;
+    }
+    if dest.is_file() {
+      if let Some((dlen, dkey)) = fingerprint(&dest) {
+        if dlen == src_len && dkey == key {
+          return Ok(dest.to_string_lossy().into_owned());
+        }
+      }
+    }
+    seq += 1;
+    let next_name = match ext {
+      Some(e) => format!("{stem}_{seq}.{e}"),
+      None => format!("{stem}_{seq}"),
+    };
+    dest = dir.join(next_name);
+    if seq > 9999 {
+      dest = dir.join(format!("{stem}_{short}.{}", ext.unwrap_or("bin")));
+      break;
     }
   }
+  let _ = meta;
   // 大文件边读边写到临时文件再原子改名，避免中断留下半截损坏素材
-  let tmp = dir.join(format!("{short}_{safe}.part"));
+  let tmp = dir.join(format!(".{short}_{seq}.part"));
   let copy_res = (|| -> Result<(), String> {
     use std::io::Write;
     let mut from = fs::File::open(&src).map_err(|e| format!("打开源文件失败：{e}"))?;

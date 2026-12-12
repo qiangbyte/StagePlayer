@@ -708,6 +708,33 @@ export function initProgram() {
     });
   });
 
+  // 音频库「右键替换音频文件」后，同步更新所有节目单中引用该音频的条目
+  document.addEventListener('sp:replace-audio-path', (e) => {
+    const d = e.detail || {};
+    const { oldPath, newPath, newName } = d;
+    if (!oldPath || !newPath) return;
+    let updatedEvents = 0;
+    for (const ev of events) {
+      if (!Array.isArray(ev.items) || !ev.items.length) continue;
+      let evChanged = false;
+      for (const it of ev.items) {
+        if (it && it.type === 'audio' && it.path === oldPath) {
+          it.path = newPath;
+          if (newName) it.name = newName;
+          evChanged = true;
+        }
+      }
+      if (evChanged) updatedEvents += 1;
+    }
+    d.updatedEvents = updatedEvents;
+    if (!updatedEvents) return;
+    save();
+    renderEvents();
+    renderItems({ soft: false });
+    if (getSplitAvMode()) renderBgAudioDock();
+    updateNowBar();
+  });
+
   $('pg-new').addEventListener('click', () => {
     const ev = { id: genId(), name: `演出 ${events.length + 1}`, items: [], lobby: defaultLobby(`演出 ${events.length + 1}`) };
     events.push(ev);

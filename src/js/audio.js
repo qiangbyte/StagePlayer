@@ -23,7 +23,7 @@ import { loadLyricsFor, activeLyricIndex } from './lyrics.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, listFolders, getSelectedFolder, getLib, folderOfPath, saveLib, FOLDER_ALL, FOLDER_UNCAT,
+  assignPath, assignToSelectedFolder, listFolders, getSelectedFolder, getLib, folderOfPath, saveLib, FOLDER_ALL, FOLDER_UNCAT,
   getDisplayName, setDisplayName, promptRenameMedia, bindViewZoom, getViewSize, setViewSize,
   getMediaNote, setMediaNote, uncatLabelOf,
   promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
@@ -2032,6 +2032,7 @@ export function initAudio() {
   bindAudioListInteractions(list, {
     onContextMenuItems: (path) => [
       { label: '加入节目单', action: () => requestAddToProgram([path], 'audio') },
+      { label: '替换音频文件…', action: () => replaceAudioItem(path) },
       { sep: true },
       ...buildMoveFolderMenuItems('audio', path, () => renderList()),
       { sep: true },
@@ -2412,6 +2413,68 @@ export function initAudio() {
   });
 
   /** 把音频路径写入音乐库（按钮导入 / 拖放共用）；非音频会被跳过；会先复制进应用库 */
+  async function replaceAudioItem(oldPath) {
+    if (!oldPath) return;
+    if (document.body.classList.contains('live-locked')) {
+      toast('已开启现场防误触锁：请先解锁再替换音频');
+      return;
+    }
+    const picked = await pickFiles([{ name: '音频', extensions: AUDIO_EXT }], '选择新的音频文件替换');
+    if (!picked.length) return;
+    const files = await ensureLocalMediaMany([picked[0]], 'audio');
+    const newPath = files[0];
+    if (!newPath) return;
+    if (newPath === oldPath) {
+      toast('所选音频与当前文件相同');
+      return;
+    }
+    const oldFolder = folderOfPath('audio', oldPath);
+    const oldNote = getMediaNote(oldPath);
+    const oldDisp = getDisplayName(oldPath, '');
+    const newBase = fileName(newPath).replace(/\.[^.]+$/, '');
+    const oldBase = fileName(oldPath).replace(/\.[^.]+$/, '');
+    const keepCustomName = oldDisp && oldDisp !== oldBase;
+
+    const ok = updateLibrary((items) => {
+      const idx = items.findIndex((i) => i.path === oldPath);
+      if (idx < 0) return;
+      // 若新文件已在库中，先移除重复项再原地替换，保留原顺序
+      const dupIdx = items.findIndex((i, k) => k !== idx && i.path === newPath);
+      if (dupIdx >= 0) items.splice(dupIdx, 1);
+      const targetIdx = items.findIndex((i) => i.path === oldPath);
+      if (targetIdx >= 0) {
+        items[targetIdx] = {
+          ...items[targetIdx],
+          path: newPath,
+          name: keepCustomName ? oldDisp : newBase,
+        };
+      }
+    });
+    if (!ok) {
+      toast('替换失败：无法保存曲库');
+      return;
+    }
+    if (oldFolder) assignPath('audio', newPath, oldFolder);
+    if (oldNote && !getMediaNote(newPath)) setMediaNote(newPath, oldNote);
+    if (keepCustomName) setDisplayName(newPath, oldDisp);
+
+    if (selectedSongPath === oldPath) selectedSongPath = newPath;
+    if (currentPath === oldPath) {
+      const wasPlaying = playing;
+      await loadFile(newPath, wasPlaying);
+    }
+
+    const detail = { oldPath, newPath, newName: keepCustomName ? oldDisp : newBase, updatedEvents: 0 };
+    document.dispatchEvent(new CustomEvent('sp:replace-audio-path', { detail }));
+    renderList();
+    toast(
+      detail.updatedEvents
+        ? `已替换为「${newBase}」，并同步更新 ${detail.updatedEvents} 个节目单`
+        : `已替换为「${newBase}」`,
+      3600,
+    );
+  }
+
   async function importAudioPaths(paths) {
     const raw = (paths || []).filter((p) => AUDIO_EXT.includes(fileExt(p)));
     const skipped = (paths || []).length - raw.length;
@@ -2422,10 +2485,15 @@ export function initAudio() {
     const files = await ensureLocalMediaMany(raw, 'audio');
     if (!files.length) return 0;
     let added = 0;
+    let movedToDir = 0;
     const ok = updateLibrary((items) => {
       for (const f of files) {
-        if (items.some((i) => i.path === f)) continue;
+        if (items.some((i) => i.path === f)) {
+          if (assignToSelectedFolder('audio', f)) movedToDir++;
+          continue;
+        }
         items.push({ id: genId(), type: 'audio', path: f, name: fileName(f).replace(/\.[^.]+$/, '') });
+        assignToSelectedFolder('audio', f);
         added++;
       }
     });
@@ -2436,7 +2504,7 @@ export function initAudio() {
     renderList();
     const tip = added
       ? `已添加 ${added} 首到音乐库（已存应用目录）`
-      : '这些歌已在音乐库里';
+      : (movedToDir ? `已归入当前目录（${movedToDir} 首）` : '这些歌已在音乐库里');
     toast(skipped ? `${tip}（跳过 ${skipped} 个非音频）` : tip);
     if (!currentPath) {
       const first = eventAudioItems()[0];

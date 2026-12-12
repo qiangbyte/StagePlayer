@@ -24,27 +24,8 @@ export function paintAudioSongActive(host) {
     row.classList.toggle('playing', isPlaying);
     const volInfo = cardVolLabel(path);
     row.classList.toggle('has-vol-preset', volInfo.preset);
-    let stateBadge = row.querySelector('.audio-card-paused-badge, .audio-card-playing-badge');
-    if (on) {
-      const cls = playing ? 'audio-card-playing-badge' : 'audio-card-paused-badge';
-      const text = playing ? '播放中' : '已暂停';
-      if (!stateBadge) {
-        stateBadge = document.createElement('div');
-        stateBadge.className = cls;
-        stateBadge.textContent = text;
-        const body = row.querySelector('.audio-card-body');
-        const name = body?.querySelector('.audio-card-name');
-        if (body && name) body.insertBefore(stateBadge, name);
-        else body?.appendChild(stateBadge);
-      } else if (!stateBadge.classList.contains(cls)) {
-        stateBadge.className = cls;
-        stateBadge.textContent = text;
-      } else if (stateBadge.textContent !== text) {
-        stateBadge.textContent = text;
-      }
-    } else if (stateBadge) {
-      stateBadge.remove();
-    }
+    const stateBadge = row.querySelector('.audio-card-paused-badge, .audio-card-playing-badge');
+    if (stateBadge) stateBadge.remove();
     const volEl = row.querySelector('.audio-card-vol');
     if (volEl) {
       if (volEl.textContent !== volInfo.text) volEl.textContent = volInfo.text;

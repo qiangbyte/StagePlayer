@@ -5,7 +5,7 @@ import { pushToOutput, clearOutput, isOutputFrozen } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, folderOfPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
+  assignPath, assignToSelectedFolder, folderOfPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, setDisplayName, bindViewZoom,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
@@ -664,7 +664,10 @@ export function initPpt() {
     let added = 0;
     let replaced = 0;
     for (const f of files) {
-      if (docs.some((d) => d.path === f)) continue;
+      if (docs.some((d) => d.path === f)) {
+        assignToSelectedFolder('ppt', f);
+        continue;
+      }
       const base = cleanDocBaseName(f);
       const sameNameDoc = base
         ? docs.find((d) => cleanDocBaseName(d.path) === base || cleanDocBaseName(d.name) === base)
@@ -680,6 +683,7 @@ export function initPpt() {
         }
       }
       registerStub(f);
+      assignToSelectedFolder('ppt', f);
       added++;
     }
     persistPaths();

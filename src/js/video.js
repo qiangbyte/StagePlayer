@@ -11,7 +11,7 @@ import {
 } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
+  assignPath, assignToSelectedFolder, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, bindViewZoom, getMediaNote, setMediaNote,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
@@ -1334,15 +1334,22 @@ export function initVideo() {
     const files = await ensureLocalMediaMany(raw, 'video');
     if (!files.length) return 0;
     let added = 0;
+    let movedToDir = 0;
     for (const f of files) {
-      if (videos.includes(f)) continue;
+      if (videos.includes(f)) {
+        if (assignToSelectedFolder('video', f)) movedToDir++;
+        continue;
+      }
       videos.push(f);
+      assignToSelectedFolder('video', f);
       added++;
     }
     lsSet(LS_KEY, videos);
     renderList();
     if (current < 0 && videos.length) loadInPreview(0, false);
-    const tip = added ? `已添加 ${added} 个到视频库（已存应用目录）` : '这些视频已在库里';
+    const tip = added
+      ? `已添加 ${added} 个到视频库（已存应用目录）`
+      : (movedToDir ? `已归入当前目录（${movedToDir} 个）` : '这些视频已在库里');
     toast(skipped ? `${tip}（跳过 ${skipped} 个非视频）` : tip);
     return added;
   }

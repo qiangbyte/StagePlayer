@@ -31,6 +31,16 @@ const LS_MIC_CH = 'sp.lyrics.micChannel';
 const LS_MIC_REF = 'sp.lyrics.refChannel';
 const LS_CAT_COLLAPSE = 'sp.lyrics.catCollapsed';
 const DEFAULT_CAT = '未分类';
+/** 记录当前所在分类，新建/导入/搜歌谱默认归入当前分类而非落到未分类 */
+let currentActiveCat = '';
+function resolveDefaultImportCat() {
+  if (currentActiveCat && currentActiveCat !== DEFAULT_CAT) return currentActiveCat;
+  if (song) {
+    const c = songCategory(song);
+    if (c && c !== DEFAULT_CAT) return c;
+  }
+  return DEFAULT_CAT;
+}
 
 const $ = (id) => document.getElementById(id);
 const genId = () => 'ly' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -1226,7 +1236,7 @@ function newSong(title = '新歌', text = '', extra = {}) {
     lyricist: extra.lyricist || '',
     singer: extra.singer || '',
     source: extra.source || '',
-    category: extra.category || DEFAULT_CAT,
+    category: extra.category || resolveDefaultImportCat(),
   };
   songs.unshift(s);
   saveSongs();
@@ -1608,7 +1618,7 @@ export function addLyricSongs(list) {
         title: it.title,
         text: it.text,
         bg: it.bg,
-        category: it.category || DEFAULT_CAT,
+        category: it.category || resolveDefaultImportCat(),
         hymnal: it.hymnal || '',
         lyricist: it.lyricist || '',
         singer: it.singer || '',
@@ -1876,7 +1886,9 @@ export function initLyricsShow() {
     const head = e.target.closest('[data-cat-toggle]');
     if (head) {
       e.preventDefault();
-      toggleCatOpen(head.getAttribute('data-cat-toggle') || '');
+      const cat = head.getAttribute('data-cat-toggle') || '';
+      currentActiveCat = cat;
+      toggleCatOpen(cat);
       return;
     }
     const check = e.target.closest('.fi-check');
