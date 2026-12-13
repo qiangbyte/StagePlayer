@@ -18,7 +18,7 @@ import { initTheme } from './theme.js';
 import { initStageNotes } from './stage-notes.js';
 import {
   setPreviewEl, getCurrentOutput, pushFitMode, pushTransitionMode, toggleBlack, isOutputBlack,
-  setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, resyncOutput, setOutputAspect,
+  setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, pushAudioOutputDevice, resyncOutput, setOutputAspect,
   noteOutputWindowOpen, getOutputFrozenElapsedSec, getOutputBlackElapsedSec, formatOutputGateElapsed,
 } from './output-main.js';
 import { appLog, invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
@@ -484,7 +484,11 @@ function initSettings() {
   window.addEventListener('focus', scheduleMonitorRefresh);
   window.addEventListener('resize', scheduleMonitorRefresh);
 
-  async function refreshAudioDevices() {
+  let lastAudioNames = null;
+  let lastAudioDefault = '';
+  let lastAudioMissing = false;
+
+  async function refreshAudioDevices({ autoDetect = false, manual = false } = {}) {
     try {
       const devices = await invoke('list_audio_output_devices');
       // 声卡按名称记（插拔 USB 声卡后序号会变）；旧版只存了序号的，这里换成名称
@@ -498,11 +502,34 @@ function initSettings() {
           lsSet('sp.audio.device', null);
         }
       }
-      const missing = savedName && !devices.some((d) => d.name === savedName);
+      const missing = !!(savedName && !devices.some((d) => d.name === savedName));
       selDevice.innerHTML = '<option value="">系统默认</option>' + devices.map((d) =>
         `<option value="${escAttr(d.name)}">${escAttr(d.name)}${d.is_default ? '（系统默认）' : ''}</option>`
       ).join('') + (missing ? `<option value="${escAttr(savedName)}">${escAttr(savedName)}（未连接，暂用系统默认）</option>` : '');
       selDevice.value = savedName || '';
+
+      const curNames = new Set(devices.map((d) => d.name));
+      const curDef = devices.find((d) => d.is_default)?.name || '';
+      if (autoDetect && lastAudioNames) {
+        const added = [...curNames].filter((n) => !lastAudioNames.has(n));
+        if (savedName && lastAudioMissing && !missing) {
+          $('btn-device-fallback-pill')?.classList.remove('is-on');
+          pushAudioOutputDevice(savedName);
+          document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
+          toast(`音频设备「${savedName}」已重新连接并自动切回`, 3600);
+        } else if (!savedName && curDef && curDef !== lastAudioDefault) {
+          pushAudioOutputDevice('');
+          document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
+          toast(`检测到新默认音频输出「${curDef}」，已自动切换（无需重启）`, 3800);
+        } else if (added.length) {
+          toast(`检测到新音频设备「${added[0]}」，可在设置 → 音频与联动直接切换（无需重启）`, 4200);
+        }
+      } else if (manual) {
+        toast(`已刷新音频输出设备（共 ${devices.length} 个）`, 2000);
+      }
+      lastAudioNames = curNames;
+      lastAudioDefault = curDef;
+      lastAudioMissing = missing;
     } catch { /* ignore */ }
   }
 
@@ -510,14 +537,29 @@ function initSettings() {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
   }
 
-  $('btn-refresh-devices').addEventListener('click', refreshAudioDevices);
+  $('btn-refresh-devices').addEventListener('click', () => refreshAudioDevices({ manual: true }));
 
   selDevice.addEventListener('change', () => {
     const v = selDevice.value;
     lsSet('sp.audio.deviceName', v === '' ? null : v);
     lsSet('sp.audio.device', null);
+    pushAudioOutputDevice(v);
     document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
   });
+
+  // 场地方案切换等其他入口改动声卡时，一并热同步到输出窗口视频声卡
+  document.addEventListener('sp:audio-device-changed', () => {
+    pushAudioOutputDevice(lsGet('sp.audio.deviceName', null) || '');
+  });
+
+  // 插入 3.5mm 音频线 / USB 声卡 / HDMI 音频实时热插拔检测，无需重启软件
+  let audioHotplugTimer = 0;
+  const scheduleAudioDeviceRefresh = () => {
+    clearTimeout(audioHotplugTimer);
+    audioHotplugTimer = setTimeout(() => refreshAudioDevices({ autoDetect: true }), 450);
+  };
+  navigator.mediaDevices?.addEventListener?.('devicechange', scheduleAudioDeviceRefresh);
+  window.addEventListener('focus', scheduleAudioDeviceRefresh);
 
   $('btn-apply-monitor').addEventListener('click', async () => {
     const idx = parseInt(selMonitor.value, 10);

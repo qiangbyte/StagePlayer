@@ -285,12 +285,18 @@ export function pushLowSpecMode(on) {
 }
 
 /** 解冻 / 重同步前把视频 payload 对到输出窗口的实际进度：
- * 冻结期间大屏视频仍在播，直接重发原始 payload 会回跳到当初推送的时刻重播 */
+ * 冻结期间大屏视频仍在播，直接重发原始 payload 会回跳到当初推送的时刻重播；
+ * 同时去掉 restart 标记并尊重当前暂停态，避免暂停中重连/解冻意外自动起播 */
 function liveVideoPayload() {
   if (current.kind !== 'video') return current;
   const live = getLiveVideoProgress();
-  if (!live || !(live.t > 0)) return current;
-  return { ...current, startAt: live.t, autoplay: !!live.playing };
+  if (!live) return { ...current, restart: false };
+  return {
+    ...current,
+    startAt: Math.max(0, Number(live.t) || 0),
+    autoplay: !!live.playing,
+    restart: false,
+  };
 }
 
 export function setOutputFrozen(v) {
@@ -388,9 +394,19 @@ export function pushToOutput(payload, seq) {
 /** 强制把当前内容同步到输出窗口（打开窗口后调用） */
 export function resyncOutput() {
   emit(OUTPUT_EVENT, liveVideoPayload());
-  emit('output:config', { fitMode: fitMode(), transition: transitionMode(), lowSpec: isLowSpecMode() });
+  emit('output:config', {
+    fitMode: fitMode(),
+    transition: transitionMode(),
+    lowSpec: isLowSpecMode(),
+    audioDeviceName: lsGet('sp.audio.deviceName', null) || '',
+  });
   emit('output:freeze', { frozen });
   emit('output:black', { black: blacked });
+}
+
+/** 实时推送所选声卡到输出窗口（视频音频热切无需重启） */
+export function pushAudioOutputDevice(name) {
+  emit('output:config', { audioDeviceName: String(name || '') });
 }
 
 /** 推送适配模式设置到输出窗口 */
@@ -451,21 +467,28 @@ export function sendVideoControl(action, value, opts = {}) {
 
   const v = previewEl?.querySelector('video.out-preview-video');
   if (!v) return;
+  const bumpPvGen = () => {
+    v._playGen = (v._playGen || 0) + 1;
+    return v._playGen;
+  };
   switch (action) {
     case 'play':
+      bumpPvGen();
       if (v.ended || (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 0.35)) {
         try { v.currentTime = 0; } catch { /* ignore */ }
       }
       v.play().catch(() => {});
       break;
     case 'pause':
+      bumpPvGen();
       if (!v.paused) v.pause();
       break;
     case 'restart': {
+      const gen = bumpPvGen();
       try { v.pause(); } catch { /* ignore */ }
       let started = false;
       const go = () => {
-        if (started) return;
+        if (started || !v.isConnected || v._playGen !== gen) return;
         started = true;
         v.play().catch(() => {});
       };
@@ -475,6 +498,7 @@ export function sendVideoControl(action, value, opts = {}) {
       break;
     }
     case 'seek':
+      bumpPvGen();
       if (typeof value === 'number') {
         try { v.currentTime = value; } catch { /* ignore */ }
       }
@@ -494,6 +518,7 @@ export function sendVideoControl(action, value, opts = {}) {
       }
       break;
     case 'stop':
+      bumpPvGen();
       try { v.muted = true; v.pause(); } catch { /* ignore */ }
       setTimeout(() => {
         try { v.removeAttribute('src'); v.load(); } catch { /* ignore */ }

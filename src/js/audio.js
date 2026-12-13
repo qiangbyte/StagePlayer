@@ -1898,7 +1898,11 @@ export function initAudio() {
 
   // 切换声卡：与正常起播同一路径（含已生成的伴奏 wav）
   document.addEventListener('sp:audio-device-changed', async () => {
-    if (!currentPath) return;
+    const devLabel = lsGet(LS_DEVICE_NAME, null) || '系统默认';
+    if (!currentPath) {
+      toast(`已切换音频输出到「${devLabel}」（无需重启，播放即生效）`);
+      return;
+    }
     try {
       const st = await invoke('audio_state');
       const loaded = st.exists && isEnginePath(st.path);

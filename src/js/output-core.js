@@ -1,5 +1,6 @@
 // 输出内容核心：渲染任意输出载荷（主控预览 & 输出窗口共用）
 
+import { lsGet } from './util.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import { convertFileSrc, fmtTimeLong } from './util.js';
 import { renderBlankInto } from './blank-page.js';
@@ -17,6 +18,61 @@ let activeVideo = null;
 let videoSwitchSeq = 0;
 /** 换片缓冲期间收到的播控，swap 后补到新片上，避免暂停打在旧片、新片继续播 */
 let pendingVideoCtrl = null;
+/** 输出窗口视频音频目标声卡名（空字符串 = 系统默认），通过 setSinkId 实时热切无需重启 */
+let preferredAudioDeviceName = '';
+try { preferredAudioDeviceName = String(lsGet('sp.audio.deviceName', '') || ''); } catch { /* ignore */ }
+
+async function resolveSinkIdByName(name) {
+  const target = String(name || '').trim();
+  if (!target) return '';
+  if (!navigator.mediaDevices?.enumerateDevices) return '';
+  try {
+    const list = await navigator.mediaDevices.enumerateDevices();
+    const outs = list.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+    if (!outs.length) return '';
+    const norm = (s) => String(s || '').replace(/^(default|默认)\s*[-–—]\s*/i, '').trim().toLowerCase();
+    const want = norm(target);
+    const exact = outs.find((d) => norm(d.label) === want);
+    if (exact) return exact.deviceId;
+    const partial = outs.find((d) => {
+      const lbl = norm(d.label);
+      return lbl && (lbl.includes(want) || want.includes(lbl));
+    });
+    return partial ? partial.deviceId : '';
+  } catch {
+    return '';
+  }
+}
+
+async function applyVideoSink(v, name = preferredAudioDeviceName) {
+  if (!v || v.muted || typeof v.setSinkId !== 'function') return;
+  try {
+    const sinkId = await resolveSinkIdByName(name);
+    if (!v.isConnected) return;
+    if (v.sinkId !== sinkId) await v.setSinkId(sinkId);
+  } catch { /* 浏览器无权限或设备刚拔出时静默回退默认 */ }
+}
+
+/** 实时热切换输出窗口视频的音频输出设备（无需重启、不中断画面） */
+export async function setOutputAudioDevice(name = '') {
+  preferredAudioDeviceName = String(name || '').trim();
+  const stage = activeVideo?.parentElement || document.getElementById('output-stage');
+  const vids = stage ? [...stage.querySelectorAll('video.out-fit')] : [];
+  if (activeVideo && !vids.includes(activeVideo)) vids.push(activeVideo);
+  for (const v of vids) {
+    await applyVideoSink(v, preferredAudioDeviceName);
+  }
+}
+
+if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+  let sinkHotplugTimer = 0;
+  navigator.mediaDevices.addEventListener('devicechange', () => {
+    clearTimeout(sinkHotplugTimer);
+    sinkHotplugTimer = setTimeout(() => {
+      setOutputAudioDevice(preferredAudioDeviceName).catch(() => {});
+    }, 500);
+  });
+}
 
 function syncPageOverlay(holder, payload) {
   if (!holder) return;
@@ -24,8 +80,16 @@ function syncPageOverlay(holder, payload) {
   if (payload?.overlay?.text) mountTextOverlay(holder, payload.overlay);
 }
 
+function bumpPlayGen(v) {
+  if (!v) return 0;
+  const next = (v._playGen || 0) + 1;
+  v._playGen = next;
+  return next;
+}
+
 function unloadVideoEl(v) {
   if (!v) return;
+  bumpPlayGen(v);
   try {
     v.muted = true;
     v.pause();
@@ -41,15 +105,17 @@ function unloadVideoEl(v) {
   }, 0);
 }
 
-/** 可靠从头/定点重播：先暂停清缓冲、等 seeked 落地再 play，避免 WebView2 吞掉 currentTime=0 */
+/** 可靠从头/定点重播：带世代守卫（防重播后立即暂停/切走被旧回调复活），等 seeked 落地再 play */
 function restartVideoEl(v, t = 0) {
   if (!v) return;
+  const gen = bumpPlayGen(v);
   const target = Math.max(0, Number(t) || 0);
   const doSeekAndPlay = () => {
+    if (!v.isConnected || v._playGen !== gen) return;
     try { v.pause(); } catch { /* ignore */ }
     let started = false;
     const go = () => {
-      if (started) return;
+      if (started || !v.isConnected || v._playGen !== gen) return;
       started = true;
       v.play().catch(() => {});
     };
@@ -110,10 +176,12 @@ function applyVideoCtrl(v, action, value) {
       if (v.ended || (Number.isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 0.35)) {
         restartVideoEl(v, 0);
       } else {
+        bumpPlayGen(v);
         v.play().catch(() => {});
       }
       break;
     case 'pause':
+      bumpPlayGen(v);
       v.pause();
       break;
     case 'restart':
@@ -851,12 +919,16 @@ function buildVideoEl(payload, opts = {}) {
     }
   });
   if (typeof payload.volume === 'number') v.volume = payload.volume;
+  if (!opts.muted) applyVideoSink(v, preferredAudioDeviceName);
+  const initGen = bumpPlayGen(v);
   if (payload.restart || payload.startAt > 0) {
     v.addEventListener('loadedmetadata', () => {
+      if (!v.isConnected || v._playGen !== initGen) return;
       try { v.currentTime = payload.restart ? (Number(payload.startAt) || 0) : payload.startAt; } catch { /* ignore */ }
     }, { once: true });
   }
   v.addEventListener('loadeddata', () => {
+    if (!v.isConnected || v._playGen !== initGen) return;
     if (payload.autoplay === false) return;
     if (pendingVideoCtrl?.action === 'pause') return;
     v.play().catch(() => {});
@@ -960,8 +1032,8 @@ export function controlVideo(action, value) {
   }
   // 暂停必须打到舞台上所有输出 video：换片时旧片已 pause，新片可能仍在播
   if (action === 'pause') {
-    list.forEach((v) => { try { v.pause(); } catch { /* ignore */ } });
-    if (live) live.pause();
+    list.forEach((v) => { bumpPlayGen(v); try { v.pause(); } catch { /* ignore */ } });
+    if (live) { bumpPlayGen(live); live.pause(); }
     pendingVideoCtrl = list.some((v) => v.style.opacity === '0') ? { action, value } : null;
     return;
   }

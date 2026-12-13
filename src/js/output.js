@@ -2,6 +2,7 @@
 
 import {
   OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode, applyTransitionMode,
+  setOutputAudioDevice,
 } from './output-core.js';
 import { appLog, listen, emit, invoke, lsGet, esc } from './util.js';
 
@@ -60,6 +61,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (typeof e.payload?.lowSpec === 'boolean') {
       document.documentElement.toggleAttribute('data-low-spec', e.payload.lowSpec);
     }
+    if (typeof e.payload?.audioDeviceName === 'string') {
+      setOutputAudioDevice(e.payload.audioDeviceName).catch(() => {});
+    }
   });
   await reg('output:black', (e) => {
     const on = !!e.payload?.black;
@@ -73,15 +77,20 @@ window.addEventListener('DOMContentLoaded', async () => {
     bar.classList.toggle('hidden', !p.on);
     if (!p.on) return;
     const text = String(p.text || '');
+    const changed = txt.textContent !== text;
     txt.textContent = text;
     bar.dataset.size = ['normal', 'large', 'xl'].includes(p.size) ? p.size : 'large';
     bar.dataset.pos = p.pos === 'top' ? 'top' : 'bottom';
     const scrollOn = p.scroll !== false;
-    bar.classList.toggle('is-scroll', scrollOn);
     if (scrollOn) {
       const sec = Math.max(16, Math.min(34, Math.round(14 + text.length * 0.38)));
       bar.style.setProperty('--notice-dur', `${sec}s`);
+      if (changed && bar.classList.contains('is-scroll')) {
+        bar.classList.remove('is-scroll');
+        void bar.offsetWidth;
+      }
     }
+    bar.classList.toggle('is-scroll', scrollOn);
   });
   await reg('output:freeze', (e) => {
     frozen = !!e.payload?.frozen;

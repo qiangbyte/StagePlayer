@@ -105,7 +105,11 @@ function ensureThumbLive(thumb, path, live, forceSeek = false) {
 
 /** 当前视频卡片缩略图改为静音跟播预览（拖进度时也能看见画面） */
 export function syncCardLivePreview(force = false) {
-  if (getViewMode() !== 'grid') {
+  if (
+    getViewMode() !== 'grid'
+    || document.hidden
+    || document.documentElement.hasAttribute('data-low-spec')
+  ) {
     document.querySelectorAll('video.pg-thumb-live').forEach(teardownThumbLive);
     return;
   }
