@@ -3789,6 +3789,40 @@ button.pg-now-next:hover { color: var(--c-d8d8de); text-decoration: underline; }
   cursor: pointer; text-align: left; font-size: 12.5px; font-weight: 600;
 }
 #lyrics-songs .lyrics-cat-head:hover { background: var(--c-2a2a30); }
+#lyrics-songs .lyrics-cat-head.is-active {
+  background: color-mix(in srgb, var(--c-3a6fe8) 14%, transparent);
+  color: var(--c-e8e8ec);
+}
+#lyrics-songs .lyrics-cat-node.drag-over > .lyrics-cat-head {
+  background: color-mix(in srgb, var(--c-3a6fe8) 24%, transparent);
+  box-shadow: inset 2px 0 0 var(--c-3a6fe8);
+}
+#lyrics-songs .lyrics-cat-empty {
+  display: block; width: calc(100% - 20px); margin: 2px 8px 4px 12px;
+  padding: 6px 8px; border: 1px dashed color-mix(in srgb, var(--c-8a8a94) 38%, transparent);
+  border-radius: 6px; background: transparent; color: var(--c-8a8a94);
+  font-size: 11.5px; text-align: left; cursor: pointer;
+}
+#lyrics-songs .lyrics-cat-empty:hover {
+  border-color: color-mix(in srgb, var(--c-3a6fe8) 65%, transparent);
+  color: var(--c-d8d8de);
+  background: color-mix(in srgb, var(--c-3a6fe8) 8%, transparent);
+}
+.lyrics-cat-pills {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; max-height: 120px; overflow-y: auto;
+}
+.lyrics-cat-pill {
+  padding: 3px 9px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  border: 1px solid var(--c-2c2c30); background: transparent; color: var(--c-d8d8de);
+}
+.lyrics-cat-pill:hover {
+  border-color: var(--c-3a6fe8);
+  background: color-mix(in srgb, var(--c-3a6fe8) 12%, transparent);
+}
+.lyrics-cat-pill.active {
+  border-color: var(--c-3a6fe8);
+  background: color-mix(in srgb, var(--c-3a6fe8) 22%, transparent);
+}
 #lyrics-songs .lyrics-cat-caret {
   flex: 0 0 1em; font-size: 10px; color: var(--c-8a8a94);
 }

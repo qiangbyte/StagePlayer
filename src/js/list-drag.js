@@ -4,9 +4,9 @@
 
 /**
  * @param {HTMLElement} list
- * @param {{ cardSelector: string, onReorder: (src: string, target: string, where: 'before'|'after') => void, dataKey?: 'path'|'id', disabled?: () => boolean }} opts
+ * @param {{ cardSelector: string, onReorder: (src: string, target: string, where: 'before'|'after') => void, dataKey?: 'path'|'id', disabled?: () => boolean, dropSelector?: string, onDrop?: (src: string, dropEl: Element) => void }} opts
  */
-export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', disabled } = {}) {
+export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', disabled, dropSelector, onDrop } = {}) {
   if (!list) return { consumeClickIfDragged: () => false };
 
   const readKey = (el) => (dataKey === 'id' ? el?.dataset?.id : el?.dataset?.path) || null;
@@ -28,8 +28,8 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
   let justDragged = false;
 
   const clearMark = () => {
-    list.querySelectorAll('.drag-before, .drag-after').forEach((el) => {
-      el.classList.remove('drag-before', 'drag-after');
+    list.querySelectorAll('.drag-before, .drag-after, .drag-over').forEach((el) => {
+      el.classList.remove('drag-before', 'drag-after', 'drag-over');
     });
   };
 
@@ -52,7 +52,8 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
         started = true;
         card.classList.add('dragging');
       }
-      const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(cardSelector);
+      const hitEl = document.elementFromPoint(ev.clientX, ev.clientY);
+      const over = hitEl?.closest(cardSelector);
       clearMark();
       const overKey = readKey(over);
       if (over && overKey && overKey !== dragKey) {
@@ -61,6 +62,9 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
           ? ev.clientX < rect.left + rect.width / 2
           : ev.clientY < rect.top + rect.height / 2;
         over.classList.add(before ? 'drag-before' : 'drag-after');
+      } else if (dropSelector && onDrop) {
+        const dropEl = hitEl?.closest(dropSelector);
+        if (dropEl && list.contains(dropEl)) dropEl.classList.add('drag-over');
       }
     };
     const finish = (ev) => {
@@ -68,15 +72,18 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       card.classList.remove('dragging');
-      const over = started ? document.elementFromPoint(ev.clientX, ev.clientY)?.closest(cardSelector) : null;
+      const hitEl = started ? document.elementFromPoint(ev.clientX, ev.clientY) : null;
+      const over = hitEl?.closest(cardSelector);
       const mark = over?.classList.contains('drag-before') ? 'before' : 'after';
       const target = readKey(over);
+      const dropEl = (!target && dropSelector && onDrop) ? hitEl?.closest(dropSelector) : null;
       clearMark();
       const src = dragKey;
       dragKey = null;
       if (!started) return; // 没动 = 普通点击
       justDragged = true;   // 随后的 click 让调用方忽略（松手不触发播放）
       if (target && target !== src) onReorder(src, target, mark);
+      else if (dropEl && list.contains(dropEl)) onDrop(src, dropEl);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', finish);

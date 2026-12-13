@@ -31,11 +31,23 @@ const LS_MIC_NAME = 'sp.lyrics.micDeviceName';
 const LS_MIC_CH = 'sp.lyrics.micChannel';
 const LS_MIC_REF = 'sp.lyrics.refChannel';
 const LS_CAT_COLLAPSE = 'sp.lyrics.catCollapsed';
+const LS_CATS = 'sp.lyrics.cats';
 const DEFAULT_CAT = '未分类';
 /** 记录当前所在分类，新建/导入/搜歌谱默认归入当前分类而非落到未分类 */
 let currentActiveCat = '';
+function activeCategory() {
+  const cats = allCategories();
+  if (currentActiveCat && cats.includes(currentActiveCat)) return currentActiveCat;
+  if (song) {
+    const c = songCategory(song);
+    if (cats.includes(c)) return c;
+  }
+  return cats[0] || '';
+}
 function resolveDefaultImportCat() {
-  if (currentActiveCat && currentActiveCat !== DEFAULT_CAT) return currentActiveCat;
+  if (currentActiveCat && currentActiveCat !== DEFAULT_CAT && allCategories().includes(currentActiveCat)) {
+    return currentActiveCat;
+  }
   if (song) {
     const c = songCategory(song);
     if (c && c !== DEFAULT_CAT) return c;
@@ -80,6 +92,11 @@ let filter = '';
 let selectedIds = new Set();
 let batchMode = false;
 let collapsedCats = new Set((lsGet(LS_CAT_COLLAPSE, []) || []).filter(Boolean));
+let customCats = new Set(
+  (lsGet(LS_CATS, []) || [])
+    .map((c) => String(c || '').trim())
+    .filter((c) => c && c !== DEFAULT_CAT),
+);
 
 /** 自动播放：优先语音跟词（FunASR-Nano 歌词模型）；失败则回退字数/时间轴 */
 let autoPlay = !!lsGet(LS_AUTO, false);
@@ -128,6 +145,7 @@ function loadSong(s, at = -1) {
   if (s && libSong(s.id)) {
     curId = s.id;
     lsSet(LS_CUR, curId);
+    currentActiveCat = songCategory(s);
   }
   renderList();
   renderEditor();
@@ -962,6 +980,10 @@ function saveCollapsedCats() {
   lsSet(LS_CAT_COLLAPSE, [...collapsedCats]);
 }
 
+function saveCustomCats() {
+  lsSet(LS_CATS, [...customCats]);
+}
+
 function isCatOpen(cat) {
   // 搜索时强制展开，方便看匹配结果
   if (filter.trim()) return true;
@@ -989,6 +1011,10 @@ function collapseAllCats() {
 
 function allCategories() {
   const set = new Set();
+  for (const c of customCats) {
+    const name = String(c || '').trim();
+    if (name && name !== DEFAULT_CAT) set.add(name);
+  }
   for (const s of songs) set.add(songCategory(s));
   return [...set].sort((a, b) => {
     if (a === DEFAULT_CAT) return 1;
@@ -1061,20 +1087,41 @@ function songRowHtml(s) {
     </div>`;
 }
 
+function paintCatFoot() {
+  const act = activeCategory();
+  const hasAny = allCategories().length > 0;
+  const ren = $('lyrics-cat-rename');
+  const del = $('lyrics-cat-del');
+  if (ren) {
+    ren.disabled = !hasAny;
+    ren.title = act ? `重命名分类「${act}」（也可右键 / 双击分类）` : '重命名当前分类';
+  }
+  if (del) {
+    del.disabled = !hasAny;
+    del.title = act ? `删除整个分类「${act}」及类内歌曲（可撤销，也可右键分类）` : '删除整个当前分类';
+  }
+}
+
 function renderList() {
   const box = $('lyrics-songs');
   if (!box) return;
   paintBatchBar();
+  paintCatFoot();
   const q = filter.trim().toLowerCase();
+  const allCats = allCategories();
   const matched = songs.filter((s) => songMatchesFilter(s, q));
-  if (!matched.length) {
-    if (songs.length) {
-      box.innerHTML = `<div class="empty-tip">没有匹配的歌</div>`;
+  const cats = q
+    ? allCats.filter((c) => matched.some((s) => songCategory(s) === c) || c.toLowerCase().includes(q))
+    : allCats;
+  if (!cats.length) {
+    if (songs.length || customCats.size) {
+      box.innerHTML = `<div class="empty-tip">没有匹配的歌或分类</div>`;
     } else {
       box.innerHTML = `<div class="empty-tip">歌词库还是空的<br/>
         <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px">
           <button type="button" class="mini-btn primary" id="lyrics-empty-import">导入 PPT…</button>
           <button type="button" class="mini-btn" id="lyrics-empty-new">＋ 新歌</button>
+          <button type="button" class="mini-btn" id="lyrics-empty-cat">＋ 新建分类</button>
         </div>
         <div style="font-size:12px;opacity:.7;margin-top:8px">敬拜拆歌请用「导入 PPT」· 按页播请去文稿模块</div>
       </div>`;
@@ -1084,22 +1131,29 @@ function renderList() {
       box.querySelector('#lyrics-empty-new')?.addEventListener('click', () => {
         $('lyrics-new')?.click();
       });
+      box.querySelector('#lyrics-empty-cat')?.addEventListener('click', () => {
+        createCategory();
+      });
     }
     return;
   }
-  const cats = allCategories().filter((c) => matched.some((s) => songCategory(s) === c));
+  const actCat = activeCategory();
   box.innerHTML = cats.map((cat) => {
     const kids = matched.filter((s) => songCategory(s) === cat);
     const open = isCatOpen(cat);
+    const isAct = cat === actCat;
+    const bodyHtml = kids.length
+      ? kids.map(songRowHtml).join('')
+      : `<button type="button" class="lyrics-cat-empty" data-cat-new-song="${esc(cat)}" title="点击在此分类新建歌曲，或直接将其他歌曲拖到此处">暂无歌曲 · 点此新建或拖歌到此</button>`;
     return `
       <div class="lyrics-cat-node ${open ? 'is-open' : 'is-closed'}" data-cat="${esc(cat)}">
-        <button type="button" class="lyrics-cat-head" data-cat-toggle="${esc(cat)}" title="展开 / 收起">
+        <button type="button" class="lyrics-cat-head ${isAct ? 'is-active' : ''}" data-cat-toggle="${esc(cat)}" title="展开 / 收起 · 双击改名 · 右键管理分类">
           <span class="lyrics-cat-caret" aria-hidden="true">${open ? '▼' : '▶'}</span>
           <span class="lyrics-cat-name">${esc(cat)}</span>
           <span class="lyrics-cat-count mono">${kids.length}</span>
         </button>
         <div class="lyrics-cat-body" ${open ? '' : 'hidden'}>
-          ${kids.map(songRowHtml).join('')}
+          ${bodyHtml}
         </div>
       </div>`;
   }).join('');
@@ -1369,6 +1423,15 @@ async function setSongCategory(s, cat) {
   if (!hit) return;
   hit.category = name;
   hit.updatedAt = Date.now();
+  if (name !== DEFAULT_CAT) {
+    customCats.add(name);
+    saveCustomCats();
+  }
+  if (collapsedCats.has(name)) {
+    collapsedCats.delete(name);
+    saveCollapsedCats();
+  }
+  currentActiveCat = name;
   saveSongs();
   syncSongToScoreCache(hit);
   if (song?.id === hit.id) song = hit;
@@ -1414,8 +1477,41 @@ function reorderSongs(srcId, targetId, where) {
   renderList();
 }
 
+async function createCategory() {
+  const v = await uiPrompt('新分类名称（如：主日敬拜 / 赞美诗 / 圣诞节）', '', {
+    title: '新建分类',
+    placeholder: '输入分类名称',
+    okText: '新建',
+  });
+  if (v == null) return null;
+  const name = String(v).trim();
+  if (!name) {
+    toast('分类名称不能为空');
+    return null;
+  }
+  if (name === DEFAULT_CAT) {
+    toast(`「${DEFAULT_CAT}」是默认分类，请换一个名称`);
+    return null;
+  }
+  const existed = allCategories().includes(name);
+  customCats.add(name);
+  saveCustomCats();
+  collapsedCats.delete(name);
+  saveCollapsedCats();
+  currentActiveCat = name;
+  renderList();
+  const node = [...($('lyrics-songs')?.querySelectorAll('.lyrics-cat-node') || [])]
+    .find((el) => el.dataset.cat === name);
+  node?.scrollIntoView({ block: 'nearest' });
+  toast(existed
+    ? `分类「${name}」已存在，已为你选中`
+    : `已新建分类「${name}」，可点「＋新歌」或把歌拖进来`);
+  return name;
+}
+
 async function renameCategory(oldName) {
-  const from = String(oldName || '').trim() || DEFAULT_CAT;
+  const from = String(oldName || '').trim() || activeCategory();
+  if (!from) return toast('当前没有可重命名的分类');
   const v = await uiPrompt('分类名称', from === DEFAULT_CAT ? '' : from, {
     title: '重命名分类',
     placeholder: DEFAULT_CAT,
@@ -1433,15 +1529,93 @@ async function renameCategory(oldName) {
       n += 1;
     }
   }
+  const hadCustom = customCats.delete(from);
+  if (to !== DEFAULT_CAT && (hadCustom || n > 0)) customCats.add(to);
+  saveCustomCats();
   if (collapsedCats.has(from)) {
     collapsedCats.delete(from);
     collapsedCats.add(to);
     saveCollapsedCats();
   }
+  if (currentActiveCat === from) currentActiveCat = to;
   saveSongs();
   if (song && songCategory(song) === to) song = libSong(song.id) || song;
   renderList();
-  toast(n ? `已将 ${n} 首归到「${to}」` : '该分类下没有歌');
+  toast(n ? `已将「${from}」的 ${n} 首歌归到「${to}」` : `已重命名为「${to}」`);
+}
+
+async function deleteCategory(rawCat) {
+  const cat = String(rawCat || '').trim() || activeCategory();
+  if (!cat) return toast('当前没有可删除的分类');
+  const isDefault = cat === DEFAULT_CAT;
+  const removedWithIndex = [];
+  songs.forEach((s, idx) => {
+    if (songCategory(s) === cat) removedWithIndex.push({ s, idx });
+  });
+  const list = removedWithIndex.map((x) => x.s);
+  const isEmpty = list.length === 0;
+
+  if (isEmpty && isDefault) {
+    return toast(`「${DEFAULT_CAT}」中没有歌曲`);
+  }
+  const msg = isEmpty
+    ? `删除空分类「${cat}」？`
+    : isDefault
+      ? `清空「${DEFAULT_CAT}」中的全部 ${list.length} 首歌曲？\n（删除后可撤销，AI 已做好的仍可在搜歌谱里找回）`
+      : `删除整个分类「${cat}」及其中全部 ${list.length} 首歌曲？\n（删除后可撤销，AI 已做好的仍可在搜歌谱里找回）`;
+  const ok = await uiConfirm(msg, {
+    title: isEmpty ? '删除空分类' : (isDefault ? '清空未分类' : '删除整个分类'),
+    okText: isEmpty ? '删除' : `删除全部 ${list.length} 首`,
+    danger: true,
+  });
+  if (!ok) return;
+
+  const hadCustom = customCats.has(cat);
+  const wasCollapsed = collapsedCats.has(cat);
+  const prevActiveCat = currentActiveCat;
+  const prevCurSongId = song?.id || null;
+
+  list.forEach(syncSongToScoreCache);
+  customCats.delete(cat);
+  saveCustomCats();
+  if (collapsedCats.delete(cat)) saveCollapsedCats();
+  if (currentActiveCat === cat) currentActiveCat = '';
+
+  if (list.length) {
+    await deleteSongsByIds(list.map((s) => s.id));
+  } else {
+    renderList();
+  }
+
+  toast(isEmpty
+    ? `已删除空分类「${cat}」`
+    : isDefault
+      ? `已清空「${DEFAULT_CAT}」全部 ${list.length} 首歌`
+      : `已删除分类「${cat}」（共 ${list.length} 首歌）`);
+
+  pushUndo(
+    isEmpty ? `删除分类「${cat}」` : `删除分类「${cat}」（${list.length} 首）`,
+    () => {
+      if (hadCustom) {
+        customCats.add(cat);
+        saveCustomCats();
+      }
+      if (wasCollapsed) {
+        collapsedCats.add(cat);
+        saveCollapsedCats();
+      }
+      for (const { s, idx } of removedWithIndex) {
+        if (!libSong(s.id)) {
+          songs.splice(Math.min(idx, songs.length), 0, s);
+        }
+      }
+      saveSongs();
+      currentActiveCat = prevActiveCat || cat;
+      const restoredCur = prevCurSongId ? libSong(prevCurSongId) : null;
+      if (restoredCur) loadSong(restoredCur);
+      else renderList();
+    },
+  );
 }
 
 function applyScorePayloadToSong(s, payload) {
@@ -2147,13 +2321,56 @@ export function initLyricsShow() {
       return;
     }
     const cur = songCategory(s);
-    const v = await uiPrompt('分类名称（如：赞美诗 / 敬拜 / 儿童）', cur === DEFAULT_CAT ? '' : cur, {
-      title: '设置分类',
-      placeholder: DEFAULT_CAT,
-      okText: '保存',
+    const cats = allCategories();
+    const picked = await new Promise((resolve) => {
+      const mask = document.createElement('div');
+      mask.className = 'sp-modal-mask';
+      mask.setAttribute('role', 'dialog');
+      mask.setAttribute('aria-modal', 'true');
+      mask.innerHTML = `
+        <div class="sp-modal-card" style="width:min(420px,92vw)">
+          <div class="sp-modal-title">设置分类</div>
+          <div class="sp-modal-msg">输入新分类名称，或直接点下方已有分类：</div>
+          <input type="text" class="sp-modal-input" id="ly-cat-input" value="${esc(cur === DEFAULT_CAT ? '' : cur)}" placeholder="${esc(DEFAULT_CAT)}" />
+          ${cats.length ? `<div class="lyrics-cat-pills">${cats.map((c) => `<button type="button" class="lyrics-cat-pill ${c === cur ? 'active' : ''}" data-pick-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>` : ''}
+          <div class="sp-modal-actions" style="margin-top:14px">
+            <button type="button" class="btn" data-role="cancel">取消</button>
+            <button type="button" class="btn primary" data-role="ok">保存</button>
+          </div>
+        </div>`;
+      const inp = mask.querySelector('#ly-cat-input');
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        document.removeEventListener('keydown', onKey, true);
+        mask.remove();
+        resolve(val);
+      };
+      const onKey = (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); finish(null); }
+        else if (ev.key === 'Enter' && document.activeElement === inp) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          finish(inp.value);
+        }
+      };
+      mask.querySelector('[data-role="cancel"]')?.addEventListener('click', () => finish(null));
+      mask.querySelector('[data-role="ok"]')?.addEventListener('click', () => finish(inp?.value ?? ''));
+      mask.querySelectorAll('[data-pick-cat]').forEach((btn) => {
+        btn.addEventListener('click', () => finish(btn.dataset.pickCat || DEFAULT_CAT));
+      });
+      mask.addEventListener('click', (ev) => { if (ev.target === mask) finish(null); });
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(mask);
+      requestAnimationFrame(() => {
+        inp?.focus();
+        inp?.select();
+      });
     });
-    if (v == null) return;
-    await setSongCategory(s, v);
+    if (picked == null) return;
+    await setSongCategory(s, picked);
     toast(`已设为「${songCategory(libSong(s.id) || s)}」`);
   }
 
@@ -2174,10 +2391,27 @@ export function initLyricsShow() {
     cardSelector: '.file-item',
     dataKey: 'id',
     onReorder: (src, target, where) => reorderSongs(src, target, where),
+    dropSelector: '.lyrics-cat-node',
+    onDrop: (srcId, catNode) => {
+      const targetCat = catNode?.dataset?.cat;
+      const srcSong = libSong(srcId);
+      if (!targetCat || !srcSong || songCategory(srcSong) === targetCat) return;
+      setSongCategory(srcSong, targetCat);
+      toast(`已将「${srcSong.title || '未命名'}」移入「${targetCat}」`);
+    },
   });
 
   $('lyrics-songs')?.addEventListener('click', (e) => {
     if (lyricsDragCtl.consumeClickIfDragged()) return;
+    const emptyBtn = e.target.closest('[data-cat-new-song]');
+    if (emptyBtn) {
+      e.preventDefault();
+      const cat = emptyBtn.getAttribute('data-cat-new-song') || DEFAULT_CAT;
+      currentActiveCat = cat;
+      newSong('新歌', '', { category: cat });
+      $('lshow-title')?.select();
+      return;
+    }
     const head = e.target.closest('[data-cat-toggle]');
     if (head) {
       e.preventDefault();
@@ -2215,16 +2449,38 @@ export function initLyricsShow() {
     const head = e.target.closest('.lyrics-cat-head');
     if (head) {
       const cat = head.getAttribute('data-cat-toggle') || DEFAULT_CAT;
-      const catCount = songs.filter((s) => songCategory(s) === cat).length;
-      showCtxMenu(e, [
+      currentActiveCat = cat;
+      renderList();
+      const catSongs = songs.filter((s) => songCategory(s) === cat);
+      const catCount = catSongs.length;
+      const isDefault = cat === DEFAULT_CAT;
+      const menu = [
         {
-          label: `整类加入节目单（共 ${catCount} 首）`,
-          action: () => addCategoryToProgram(cat),
+          label: '在此分类新建歌曲',
+          action: () => {
+            currentActiveCat = cat;
+            newSong('新歌', '', { category: cat });
+            $('lshow-title')?.select();
+          },
         },
         {
-          label: `整类生成字幕投屏（共 ${catCount} 首）…`,
-          action: () => openSubtitleGenDialog(songs.filter((s) => songCategory(s) === cat), cat),
+          label: '新建分类…',
+          action: () => createCategory(),
         },
+      ];
+      if (catCount > 0) {
+        menu.push(
+          {
+            label: `整类加入节目单（共 ${catCount} 首）`,
+            action: () => addCategoryToProgram(cat),
+          },
+          {
+            label: `整类生成字幕投屏（共 ${catCount} 首）…`,
+            action: () => openSubtitleGenDialog(catSongs, cat),
+          },
+        );
+      }
+      menu.push(
         {
           label: isCatOpen(cat) ? '收起此类' : '展开此类',
           action: () => toggleCatOpen(cat),
@@ -2241,12 +2497,45 @@ export function initLyricsShow() {
           label: '全部收起',
           action: () => collapseAllCats(),
         },
-      ]);
+      );
+      if (!(isDefault && catCount === 0)) {
+        menu.push({
+          label: catCount === 0
+            ? '删除空分类'
+            : isDefault
+              ? `清空未分类（共 ${catCount} 首）…`
+              : `删除整个分类（共 ${catCount} 首）…`,
+          danger: true,
+          action: () => deleteCategory(cat),
+        });
+      }
+      showCtxMenu(e, menu);
       return;
     }
     const it = e.target.closest('.file-item');
     const s = it && libSong(it.dataset.id);
-    if (!s) return;
+    if (!s) {
+      const emptyBtn = e.target.closest('[data-cat-new-song]');
+      const emptyCat = emptyBtn?.getAttribute('data-cat-new-song') || '';
+      const blankMenu = [{ label: '新建分类…', action: () => createCategory() }];
+      if (emptyCat) {
+        blankMenu.unshift({
+          label: `在「${emptyCat}」新建歌曲`,
+          action: () => {
+            currentActiveCat = emptyCat;
+            newSong('新歌', '', { category: emptyCat });
+            $('lshow-title')?.select();
+          },
+        });
+        blankMenu.push({
+          label: `删除空分类「${emptyCat}」`,
+          danger: true,
+          action: () => deleteCategory(emptyCat),
+        });
+      }
+      showCtxMenu(e, blankMenu);
+      return;
+    }
     showCtxMenu(e, [
       {
         label: '加入节目单',
@@ -2429,6 +2718,9 @@ export function initLyricsShow() {
     openSubtitleGenDialog([song]);
   });
   $('lyrics-cat-edit')?.addEventListener('click', () => promptCategory(song || null));
+  $('lyrics-cat-add')?.addEventListener('click', () => createCategory());
+  $('lyrics-cat-rename')?.addEventListener('click', () => renameCategory(activeCategory()));
+  $('lyrics-cat-del')?.addEventListener('click', () => deleteCategory(activeCategory()));
   $('lyrics-new')?.addEventListener('click', () => {
     newSong();
     $('lshow-title')?.select();

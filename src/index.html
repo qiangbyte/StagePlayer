@@ -459,7 +459,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.88</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.89</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -568,6 +568,11 @@
             <button type="button" class="mini-btn primary" id="lyrics-batch-done" title="退出批量（Esc）">完成 Esc</button>
           </div>
           <div id="lyrics-songs" class="file-list"></div>
+          <div class="dir-foot">
+            <button type="button" class="mini-btn" id="lyrics-cat-add" title="新建歌词分类（也可右键分类）">＋分类</button>
+            <button type="button" class="mini-btn" id="lyrics-cat-rename" title="重命名当前分类（也可右键 / 双击分类）">改名</button>
+            <button type="button" class="mini-btn danger" id="lyrics-cat-del" title="删除整个当前分类及类内歌曲（可撤销，也可右键分类）">删分类</button>
+          </div>
         </div>
         <div id="talk-list-wrap" class="file-list-wrap talk-list-wrap" style="display:none">
           <div class="lyrics-list-head">
