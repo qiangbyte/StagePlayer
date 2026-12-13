@@ -47,7 +47,7 @@ const cat = '20261205安息日敬拜（现场）';
 const songs = groupPptSongs(entries, { fallbackTitle: '安息日敬拜', category: cat });
 console.log('\n--- songs ---');
 for (const s of songs) {
-  const pages = (s.text.match(/^\[V/gm) || []).length;
+  const pages = (s.text.match(/^\[(?:V\d*|C)\]/gm) || []).length;
   console.log(`* ${s.title} / ${s.singer || '-'} / ${pages} pages / cat=${s.category} / ${s.source}`);
 }
 
@@ -57,7 +57,7 @@ const ok = expect.length === got.length && expect.every((t, i) => got[i] === t)
   && songs.every((s) => s.category === cat);
 console.log('\nPASS', ok, '\nexpected', expect, '\ngot', got);
 if (!ok) process.exit(1);
-const pages = songs.map((s) => (s.text.match(/^\[V/gm) || []).length);
+const pages = songs.map((s) => (s.text.match(/^\[(?:V\d*|C)\]/gm) || []).length);
 if (JSON.stringify(pages) !== JSON.stringify([4, 2, 3, 6])) {
   console.error('page counts wrong', pages);
   process.exit(1);
@@ -85,3 +85,60 @@ if (mixed.some((s) => s.title === '安息日敬拜')) {
   process.exit(1);
 }
 console.log('bible OK', bible[0].title, 'pages', bibleLabels.length);
+
+// 28 页真实教会敬拜 PPT 回归（无标点赞美诗 + 经文夹歌 + 2页跨页经文末页写出处 + 末尾空Logo页）
+const wm = ['杭州·美丽洲基督教会', 'HANGZHOU·MEILIZHOU', 'CHURCH'];
+const church28 = [
+  [...wm, '当希律王的时候，耶稣生在犹太的伯利恒。有几个博士从东方来到耶路撒冷，说：“那生下来作犹太人之王的在哪里？我们在东方看见他的星，特来拜他。”', '马太福音 2:1-2 和合本'],
+  [...wm, '圣诞佳音歌'],
+  [...wm, '天使初报 圣诞佳音', '先向田间 贫苦牧人', '牧人正当 看守羊群', '严冬方冷 长夜已深'],
+  [...wm, '欢欣 欢欣', '欢欣 欢欣', '天国君王今日降生'],
+  [...wm, '牧人抬头 见一景星', '远在东方 灿烂晶明', '发出奇光 照耀世尘', '不分昼夜 光彩永恒'],
+  [...wm, '欢欣 欢欣', '欢欣 欢欣', '天国君王今日降生'],
+  [...wm, '博士三人 因见星光', '远道而来 离别家乡', '专心一意 寻求君王', '追随景星 不问路长'],
+  [...wm, '欢欣 欢欣', '欢欣 欢欣', '天国君王今日降生'],
+  [...wm, '景星导引 渡漠越荒', '到伯利恒 停留其上', '景星射照 马棚光芒', '婴孩耶稣 马槽为床'],
+  [...wm, '欢欣 欢欣', '欢欣 欢欣', '天国君王今日降生'],
+  [...wm, '博士三人 大家走进', '屈膝敬拜 虔诚虚心', '敬将礼物 奉献尊君', '乳香没药 又有黄金'],
+  [...wm, '耶稣说：“你们说我是谁？”西门彼得回答说：“你是基督，是永生神的儿子。”耶稣对他说：“西门巴约拿，你是有福的！因为这不是属血肉的指示你的，乃是我在天上的父指示的。', '马太福音 16:15-17 和合本'],
+  [...wm, '祂是耶稣'],
+  [...wm, '无人能看见天父', '只有耶稣将父表明出来', '耶稣是永生神儿子', '大卫子孙是永远的君王'],
+  [...wm, '祂曾创造他是神的荣耀', '发出光辉是神本体的真像', '祂用权能命令拖住万有', '祂是耶稣是永远的君王'],
+  [...wm, '耶稣哦耶稣', '耶稣基督是主', '耶稣哦耶稣', '耶稣圣名是我永远依靠。'],
+  [...wm, '因此，我在父面前屈膝，求他按着他丰盛的荣耀，藉着他的灵，叫你们心里的力量刚强起来，使基督因你们的信，住在你们心里，叫你们的爱心有根有基，能以和众圣徒一同明白基督的爱是何等长阔高深，并知道这爱是过于人所能测度的，便叫神一切所充满的，充满了你们。', '-- 以弗所书 3:14,16-19'],
+  [...wm, '再充满我'],
+  [...wm, '愿我心成为你圣灵的圣殿', '愿我灵感到你拥抱的温暖', '愿我成为一个圣洁的居所', '让你圣灵乐意居住'],
+  [...wm, '主我渴望更认识你荣耀', '主我向你献上赞美的祭', '求你再一次', '用圣灵充满这殿'],
+  [...wm, '我感谢那给我力量的我们主基督耶稣，因他以我有忠心，派我服侍他。我从前是亵渎神的，逼迫人的，侮慢人的；然而我还蒙了怜悯，因我是不信不明白的时候而做的。并且我主的恩是格外丰盛，使我在基督耶稣里有信心和爱心。“基督耶稣降世，为要拯救罪人。”这话是可信的，是十分可佩服的。'],
+  [...wm, '在罪人中我是个罪魁。然而，我蒙了怜悯，是因耶稣基督要在我这罪魁身上显明他一切的忍耐，给后来信他得永生的人作榜样。但愿尊贵、荣耀归与那不能朽坏、不能看见、永世的君王、独一的神，直到永永远远。阿们！', '-- 提摩太前书 1:12-17'],
+  [...wm, '近主十架'],
+  [...wm, '我心依傍主十架 在彼有生命泉', '基督宝血已流出 洗我万众罪愆', '十字架 十字架 永是我的荣耀', '我众罪都洗清洁 惟靠耶稣宝血'],
+  [...wm, '十架旁我信虽小 救主总不丢弃', '他赐下圣灵亮光 照我昏昧心里', '十字架 十字架 永是我的荣耀', '我众罪都洗清洁 惟靠耶稣宝血'],
+  [...wm, '十架旁我祈求主 默念羔羊宏恩', '每日不论往何处 靠主十架指引', '十字架 十字架 永是我的荣耀', '我众罪都洗清洁 惟靠耶稣宝血'],
+  [...wm, '十架旁我心仰望 时刻儆醒祈祷', '敬虔等候主再来 同得天上荣耀', '十字架 十字架 永是我的荣耀', '我众罪都洗清洁 惟靠耶稣宝血'],
+  [...wm],
+].map((lines, i) => ({ lines: normalizeSlideLines(lines), slide: { index: i } }));
+
+const res28 = groupPptSongs(church28, { fallbackTitle: '圣诞敬拜', category: '圣诞敬拜' });
+const summary28 = res28.map((s) => `${s.source}:${s.title}(${s.pages})`);
+console.log('\n--- 28-slide real worship PPT ---', summary28);
+const expect28 = [
+  'ppt-bible:马太福音 2:1-2 和合本(1)',
+  'ppt:圣诞佳音歌(9)',
+  'ppt-bible:马太福音 16:15-17 和合本(1)',
+  'ppt:祂是耶稣(3)',
+  'ppt-bible:以弗所书 3:14,16-19(1)',
+  'ppt:再充满我(2)',
+  'ppt-bible:提摩太前书 1:12-17(2)',
+  'ppt:近主十架(4)',
+];
+if (JSON.stringify(summary28) !== JSON.stringify(expect28)) {
+  console.error('28-slide worship PPT mismatch!\nexpected:', expect28, '\ngot:', summary28);
+  process.exit(1);
+}
+const chorusCnt = (res28[1].text.match(/^\[C\]$/gm) || []).length;
+if (chorusCnt !== 4) {
+  console.error('Expected 4 [C] chorus blocks in 圣诞佳音歌, got', chorusCnt);
+  process.exit(1);
+}
+console.log('28-slide real worship PPT PASS (4 songs + 4 scriptures, 4 [C] choruses detected)');

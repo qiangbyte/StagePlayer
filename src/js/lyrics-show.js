@@ -13,6 +13,7 @@ import { showCtxMenu } from './ctx-menu.js';
 import { ensureLocalMedia } from './media-vault.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { runScoreSearchToSong } from './score-search-ui.js';
+import { reformatScoreLyrics } from './score-lyrics-format.js';
 import { upsertScoreCache } from './score-cache.js';
 import { bindCardDrag } from './list-drag.js';
 import { openMediaBgPicker } from './media-bg-picker.js';
@@ -1365,6 +1366,172 @@ function applyScorePayloadToSong(s, payload) {
   return hit;
 }
 
+const LS_SUB_STYLE = 'sp.lyrics.subStyle';
+const LS_SUB_LINES = 'sp.lyrics.subLines';
+
+/** 根据一首或一整类诗歌，一键生成字幕版（支持 1/2/4 句分页、直播绿幕 / 纯黑底字幕 / 保留背景并立即投屏） */
+function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
+  const list = (targetSongs || []).filter((s) => s && s.id);
+  if (!list.length) return toast('请先选择一首诗歌');
+  const isSingle = list.length === 1;
+  const firstSong = list[0];
+  const savedStyle = lsGet(LS_SUB_STYLE, 'chroma') || 'chroma';
+  const savedLines = String(lsGet(LS_SUB_LINES, 2) ?? 2);
+
+  const mask = document.createElement('div');
+  mask.className = 'sp-modal-mask';
+  mask.setAttribute('role', 'dialog');
+  mask.setAttribute('aria-modal', 'true');
+  const titleTxt = isSingle
+    ? `根据「${firstSong.title || '当前诗歌'}」生成字幕投屏`
+    : `整类生成字幕投屏（${scopeLabel || `共 ${list.length} 首`}）`;
+
+  mask.innerHTML = `
+    <div class="sp-modal-card" style="width:min(460px,92vw)">
+      <div class="sp-modal-title">🎬 ${esc(titleTxt)}</div>
+      <div class="sp-modal-msg">自动按主歌/副歌重排每页句数，生成干净的投屏字幕版。</div>
+      <div class="pop-row" style="margin-top:8px">
+        <label for="subgen-style" style="min-width:72px">字幕样式</label>
+        <select id="subgen-style" style="flex:1">
+          <option value="chroma">🟢 直播绿幕底部字幕（OBS / 导播台抠像）</option>
+          <option value="black">⬛ 纯黑底底部字幕（黑底叠加 / 副屏）</option>
+          <option value="keep">🎨 保留原背景（仅按句数重排分页）</option>
+        </select>
+      </div>
+      <div class="pop-row" style="margin-top:8px">
+        <label for="subgen-lines" style="min-width:72px">每页句数</label>
+        <select id="subgen-lines" style="flex:1">
+          <option value="2">2 句 / 页（直播字幕推荐）</option>
+          <option value="1">1 句 / 页（单行大字幕）</option>
+          <option value="4">4 句 / 页（现场主屏标准）</option>
+          <option value="0">保持原分段不拆页</option>
+        </select>
+      </div>
+      <div class="pop-row" style="margin-top:8px">
+        <label for="subgen-mode" style="min-width:72px">保存方式</label>
+        <select id="subgen-mode" style="flex:1">
+          <option value="copy">另存为字幕版（归入「字幕 · 原分类」，不改原歌）</option>
+          ${isSingle ? '<option value="inplace">直接应用到当前诗歌</option>' : ''}
+        </select>
+      </div>
+      <div class="pop-row" style="margin-top:10px">
+        <label class="check"><input type="checkbox" id="subgen-push" checked /> 生成后立即投屏</label>
+      </div>
+      <div class="sp-modal-actions" style="margin-top:14px">
+        <button type="button" class="btn" data-role="cancel">取消</button>
+        <button type="button" class="btn primary" data-role="ok">生成字幕</button>
+      </div>
+    </div>`;
+
+  const selStyle = mask.querySelector('#subgen-style');
+  const selLines = mask.querySelector('#subgen-lines');
+  const selMode = mask.querySelector('#subgen-mode');
+  const chkPush = mask.querySelector('#subgen-push');
+  if (selStyle) selStyle.value = ['chroma', 'black', 'keep'].includes(savedStyle) ? savedStyle : 'chroma';
+  if (selLines) selLines.value = ['0', '1', '2', '4'].includes(savedLines) ? savedLines : '2';
+
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    mask.remove();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); }
+  };
+
+  mask.querySelector('[data-role="cancel"]')?.addEventListener('click', close);
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+
+  mask.querySelector('[data-role="ok"]')?.addEventListener('click', () => {
+    const subStyle = selStyle?.value || 'chroma';
+    const pageLines = Number(selLines?.value ?? 2);
+    const saveMode = selMode?.value || 'copy';
+    const pushNow = !!chkPush?.checked;
+    lsSet(LS_SUB_STYLE, subStyle);
+    lsSet(LS_SUB_LINES, pageLines);
+
+    const makeBgFor = (origBg) => {
+      if (subStyle === 'chroma') {
+        return { ...defaultLshowBg(), mode: 'chroma', color: '#00b140', anim: false, dim: 0 };
+      }
+      if (subStyle === 'black') {
+        return { ...defaultLshowBg(), mode: 'chroma', color: '#000000', anim: false, dim: 0 };
+      }
+      return origBg ? { ...origBg } : defaultLshowBg();
+    };
+    const isBottomSub = subStyle === 'chroma' || subStyle === 'black';
+
+    let resultFirst = null;
+    if (isSingle && saveMode === 'inplace') {
+      const hit = libSong(firstSong.id);
+      if (hit) {
+        hit.text = reformatScoreLyrics(hit.text || '', {
+          pageLines,
+          liveChroma: isBottomSub,
+          title: hit.title || '',
+          lyricist: hit.lyricist || '',
+          singer: hit.singer || '',
+        });
+        hit.bg = makeBgFor(hit.bg);
+        hit.updatedAt = Date.now();
+        saveSongs();
+        resultFirst = hit;
+      }
+    } else {
+      const created = [];
+      for (const src of list) {
+        const rawCat = songCat(src);
+        const targetCat = rawCat.startsWith('字幕 · ') ? rawCat : `字幕 · ${rawCat}`;
+        if (collapsedCats.has(targetCat)) {
+          collapsedCats.delete(targetCat);
+          saveCollapsedCats();
+        }
+        const formatted = reformatScoreLyrics(src.text || '', {
+          pageLines,
+          liveChroma: isBottomSub,
+          title: src.title || '',
+          lyricist: src.lyricist || '',
+          singer: src.singer || '',
+        });
+        created.push({
+          title: src.title || '未命名',
+          text: formatted,
+          bg: makeBgFor(src.bg),
+          category: targetCat,
+          lyricist: src.lyricist || '',
+          singer: src.singer || '',
+          hymnal: src.hymnal || '',
+          source: isBottomSub ? 'subtitle' : (src.source || 'subtitle'),
+        });
+      }
+      const added = addLyricSongs(created);
+      resultFirst = added[0] || null;
+    }
+
+    if (style.view !== 'page') {
+      setStyle(MODES.page);
+      const modeEl = $('lshow-mode');
+      if (modeEl) modeEl.value = 'page';
+    }
+    if (resultFirst) {
+      loadSong(resultFirst);
+      // 跳过封面页直接选中第一段正文方便立刻投屏字幕
+      const firstBody = sheet.lines.findIndex((ln) => !ln.isCover);
+      if (firstBody >= 0) curLine = firstBody;
+      paintLines(true);
+      renderMini();
+      if (pushNow) push();
+    }
+    close();
+    const linesDesc = pageLines === 0 ? '原分段' : `${pageLines} 句/页`;
+    toast(isSingle
+      ? `已生成字幕投屏（${linesDesc}）${pushNow ? '并已推到大屏' : ''}`
+      : `已批量生成 ${list.length} 首字幕（${linesDesc}）`, 4000);
+  });
+
+  document.addEventListener('keydown', onKey, true);
+  document.body.appendChild(mask);
+}
+
 async function openScoreEditor(forUpdate = false) {
   const current = forUpdate && song && libSong(song.id)
     ? {
@@ -1932,6 +2099,10 @@ export function initLyricsShow() {
           action: () => addCategoryToProgram(cat),
         },
         {
+          label: `整类生成字幕投屏（共 ${catCount} 首）…`,
+          action: () => openSubtitleGenDialog(songs.filter((s) => songCat(s) === cat), cat),
+        },
+        {
           label: isCatOpen(cat) ? '收起此类' : '展开此类',
           action: () => toggleCatOpen(cat),
         },
@@ -1959,6 +2130,13 @@ export function initLyricsShow() {
         action: () => {
           loadSong(s);
           addToProgram();
+        },
+      },
+      {
+        label: '根据诗歌生成字幕投屏…',
+        action: () => {
+          loadSong(s);
+          openSubtitleGenDialog([s]);
         },
       },
       {
@@ -2122,6 +2300,10 @@ export function initLyricsShow() {
       toast('已开启直播绿幕（纯绿 #00b140 + 底部字幕，供 OBS/导播台抠像）');
     }
     $('lshow-chroma-toggle')?.blur();
+  });
+  $('lshow-gen-sub')?.addEventListener('click', () => {
+    if (!song || !libSong(song.id)) return toast('请先选择一首诗歌');
+    openSubtitleGenDialog([song]);
   });
   $('lyrics-cat-edit')?.addEventListener('click', () => promptCategory(song || null));
   $('lyrics-new')?.addEventListener('click', () => {

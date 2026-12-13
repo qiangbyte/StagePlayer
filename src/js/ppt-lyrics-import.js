@@ -142,19 +142,45 @@ function lyricScore(lines) {
   if (punct) score += Math.min(6, punct * 2);
   if (avg >= 14) score += 3;
   if (ls.some((l) => l.length >= 16)) score += 3;
-  if (ls.length >= 3) score += 2;
+  if (ls.length >= 2 && text.length >= 14) score += 2;
+  if (ls.length >= 3 && text.length >= 18) score += 2;
   if (text.length > 40) score += 3;
   return score;
 }
 
+/** 像长篇经文正文（标点密集、字数多），用于识别「第1页没写出处、第2页才写出处」的跨页经文 */
+function looksLikeBibleProse(lines) {
+  const ls = (lines || []).map((l) => String(l || '').trim()).filter(Boolean);
+  if (!ls.length) return false;
+  const text = ls.join('');
+  const prosePunct = (text.match(/[，。；：！？“”‘’]/g) || []).length;
+  return text.length >= 36 && prosePunct >= 4;
+}
+
+/** 前瞻 1~2 页：本页是密集散文段落且紧接其后的页含经文出处 → 本页属于该经文的第 1 页 */
+function looksLikeBibleLeadIn(list, idx) {
+  const cur = list[idx]?.lines;
+  if (!looksLikeBibleProse(cur)) return false;
+  for (let d = 1; d <= 2; d++) {
+    const nb = list[idx + d]?.lines;
+    if (!nb?.length) break;
+    if (looksLikeBibleSlide(nb)) return true;
+    if (!looksLikeBibleProse(nb)) break;
+  }
+  return false;
+}
+
 /**
- * 歌名页：有所属歌手；或短标题且夹在歌词之间
+ * 歌名页：有所属歌手；或短标题且后面紧跟歌词页（兼容无标点传统赞美诗与经文后的歌名页）
  */
 export function looksLikeTitleSlide(lines, prevLines, nextLines) {
   if (isSongTitleSlide(lines)) return true;
-  if (looksLikeBibleSlide(lines)) return false;
+  if (looksLikeBibleSlide(lines) || looksLikeBibleProse(lines)) return false;
   const body = (lines || []).filter((l) => l && !isArtistLine(l));
   if (!body.length || body.length > 4) return false;
+  // 含重复行（如「欢欣 欢欣 / 欢欣 欢欣」）或 3 行以上均为完整句（每行 >= 4 字）：一定是歌词/副歌，不是折行歌名
+  if (body.length >= 2 && new Set(body).size < body.length) return false;
+  if (body.length >= 3 && body.every((l) => l.length >= 4)) return false;
   const title = joinTitleLines(body);
   if (!title || title.length > 22) return false;
   if (/[，。！？；、,…]/.test(title)) return false;
@@ -162,10 +188,16 @@ export function looksLikeTitleSlide(lines, prevLines, nextLines) {
   if (body.filter((l) => l.length >= 8).length >= 2) return false;
   if (lyricScore(lines) >= 5) return false;
 
-  const nextLyric = nextLines && lyricScore(nextLines) >= 4;
-  const prevLyric = prevLines && lyricScore(prevLines) >= 4;
-  if (nextLyric && (prevLyric || !prevLines?.length)) return true;
-  if (!prevLines?.length && nextLyric && title.length <= 20) return true;
+  const nextClean = (nextLines || []).filter((l) => l && !isArtistLine(l));
+  const nextTextLen = nextClean.join('').length;
+  const nextLyric = nextClean.length >= 2 && (lyricScore(nextLines) >= 4 || nextTextLen >= 14);
+  if (!nextLyric) return false;
+
+  // 单行短歌名（如「圣诞佳音歌」「祂是耶稣」「再充满我」「近主十架」）+ 下页即多行歌词：直接判定为歌名页
+  if (body.length === 1 && title.length >= 2 && title.length <= 18) return true;
+
+  const prevLyric = prevLines && (lyricScore(prevLines) >= 4 || looksLikeBibleSlide(prevLines));
+  if (prevLyric || !prevLines?.length) return true;
   return false;
 }
 
@@ -199,7 +231,7 @@ export function looksLikeBibleContinue(lines) {
 export function bibleTitleFromPages(pages) {
   for (const body of pages || []) {
     for (const ln of String(body || '').split(/\n/)) {
-      const t = ln.trim();
+      const t = ln.trim().replace(/^[-–—~～·•\s]+/, '').trim();
       if (!t) continue;
       if (BIBLE_MARK_RE.test(t)) continue;
       if (BIBLE_HEAD_RE.test(t) || BIBLE_REF_RE.test(` ${t}`)) return t.replace(/\s+/g, ' ');
@@ -255,10 +287,26 @@ function pagesToLyricText(title, singer, pages, { bible = false } = {}) {
     ? buildCoverPage({ title })
     : buildCoverPage({ title, singer });
   const parts = [cover, ''];
+  // 同一首歌内重复出现 >= 2 次的段落自动标 [C] 副歌，其余按顺序标 [V1][V2]...
+  const normKey = (s) => String(s || '').replace(/[\s　，。！？；、,.!?]+/g, '').trim();
+  const freq = new Map();
+  if (!bible && pages.length > 2) {
+    for (const body of pages) {
+      const k = normKey(body);
+      if (k) freq.set(k, (freq.get(k) || 0) + 1);
+    }
+  }
+  let vNo = 0;
   pages.forEach((body, i) => {
-    const tag = bible
-      ? (pages.length > 1 ? `[经文${i + 1}]` : '[经文]')
-      : (pages.length > 1 ? `[V${i + 1}]` : '[V]');
+    let tag;
+    if (bible) {
+      tag = pages.length > 1 ? `[经文${i + 1}]` : '[经文]';
+    } else if (!bible && pages.length > 2 && (freq.get(normKey(body)) || 0) >= 2) {
+      tag = '[C]';
+    } else {
+      vNo += 1;
+      tag = pages.length > 1 ? `[V${vNo}]` : '[V]';
+    }
     parts.push(tag);
     parts.push(String(body || '').trim());
     parts.push('');
@@ -274,7 +322,7 @@ export function categoryFromPptName(name) {
     .trim() || '敬拜PPT';
 }
 
-/** 过滤每页重复出现的水印/教会名/Logo 文案（出现于 >= 40% 页面且 >= 3 页） */
+/** 过滤每页重复出现的水印/教会名/Logo 文案（出现于 >= 35% 页面且 >= 3 页） */
 function stripRepeatedWatermarkLines(entries) {
   const nonEmpty = (entries || []).filter((e) => e?.lines?.length);
   if (nonEmpty.length < 4) return entries;
@@ -283,7 +331,7 @@ function stripRepeatedWatermarkLines(entries) {
     const uniq = new Set(e.lines.map((l) => l.trim()).filter(Boolean));
     for (const s of uniq) freq.set(s, (freq.get(s) || 0) + 1);
   }
-  const threshold = Math.max(3, Math.ceil(nonEmpty.length * 0.4));
+  const threshold = Math.max(3, Math.ceil(nonEmpty.length * 0.35));
   const watermarks = new Set();
   for (const [s, cnt] of freq.entries()) {
     if (cnt >= threshold && s.length <= 40 && !/[，。！？；]/.test(s)) {
@@ -299,21 +347,26 @@ function stripRepeatedWatermarkLines(entries) {
 
 /**
  * 检测「每页第一行重复带歌名」的直播字幕 PPT 形态：
- * 例如连续多页都是 [歌名, 歌词行1, 歌词行2]（末尾可能有一页仅 [歌名]）
+ * 例如连续相邻多页都是 [歌名, 不同歌词行...]（严格排除重复副歌，如「欢欣 欢欣」隔页重复）
  */
 function detectRunningHeaderTitle(lines, allEntries, idx) {
   if (!lines || lines.length < 2) return null;
   const head = lines[0].trim();
   if (!head || head.length > 18 || /[，。！？；、,…]/.test(head)) return null;
   if (looksLikeBibleSlide([head]) || isArtistLine(head)) return null;
-  // 看前后相邻 1~2 页是否也以同一个短标题开头
-  let matches = 0;
-  for (let d = -2; d <= 2; d++) {
-    if (d === 0) continue;
+  // 若首行与第二行相同（如「欢欣 欢欣 / 欢欣 欢欣」），这是重复唱词而非页眉歌名
+  if (lines[1] && lines[1].trim() === head) return null;
+  const myBody = lines.slice(1).join('\n').trim();
+  // 只看紧邻前后 1 页（不跨页，避免把 V1-C-V2-C 副歌误当页眉），且正文内容必须不同
+  let diffBodyMatches = 0;
+  for (const d of [-1, 1]) {
     const nb = allEntries[idx + d]?.lines;
-    if (nb?.length && nb[0].trim() === head) matches += 1;
+    if (!nb || nb.length < 2) continue;
+    if (nb[0].trim() !== head) continue;
+    const nbBody = nb.slice(1).join('\n').trim();
+    if (nbBody && nbBody !== myBody) diffBodyMatches += 1;
   }
-  return matches >= 1 ? head : null;
+  return diffBodyMatches >= 1 ? head : null;
 }
 
 /**
@@ -394,16 +447,30 @@ export function groupPptSongs(entries, opts = {}) {
     };
   };
 
+  // 统计完全相同的页面出现次数：同一 PPT 里反复出现 >= 2 次且不含「所属歌手」的页面必为副歌，绝不当作歌名页
+  const slideSig = (ls) => (ls || []).join('\n').replace(/[\s　]+/g, '').trim();
+  const slideFreq = new Map();
+  for (const e of list) {
+    const k = slideSig(e.lines);
+    if (k) slideFreq.set(k, (slideFreq.get(k) || 0) + 1);
+  }
+
   for (let i = 0; i < list.length; i++) {
     const { lines, slide } = list[i];
     const prev = i > 0 ? list[i - 1].lines : null;
     const next = i + 1 < list.length ? list[i + 1].lines : null;
 
+    const bibleDirect = looksLikeBibleSlide(lines);
+    const bibleLeadIn = !bibleDirect && looksLikeBibleLeadIn(list, i);
     const bibleHere = cur?.kind === 'bible'
-      ? looksLikeBibleContinue(lines)
-      : looksLikeBibleSlide(lines);
+      ? (bibleDirect || bibleLeadIn || looksLikeBibleContinue(lines))
+      : (bibleDirect || bibleLeadIn);
     if (bibleHere) {
-      if (cur?.kind !== 'bible') startBible(slide);
+      // 上一段经文已含完整出处，而当前页是另一处新经文：先结算上一段
+      const curHasRef = cur?.kind === 'bible' && bibleTitleFromPages(cur.pages) !== '经文';
+      if (cur?.kind !== 'bible' || (curHasRef && (bibleDirect || bibleLeadIn))) {
+        startBible(slide);
+      }
       cur.pages.push(lines.join('\n'));
       if (slide) cur.pageSlides.push(slide);
       continue;
@@ -428,7 +495,8 @@ export function groupPptSongs(entries, opts = {}) {
       continue;
     }
 
-    if (looksLikeTitleSlide(lines, prev, next)) {
+    const isRepeatedSlide = (slideFreq.get(slideSig(lines)) || 0) >= 2 && !isSongTitleSlide(lines);
+    if (!isRepeatedSlide && looksLikeTitleSlide(lines, prev, next)) {
       startSong(titleFromSlide(lines), extractArtist(lines), slide);
       continue;
     }
