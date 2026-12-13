@@ -1458,7 +1458,13 @@ function initKeyboard() {
       if (k === 's') { e.preventDefault(); $('sidebar-toggle')?.click(); return; }
       if (k === 'p') { e.preventDefault(); $('preview-toggle')?.click(); return; }
       if (k === 't') { e.preventDefault(); $('btn-timers-toggle')?.click(); return; }
-      if (k === 'k') { e.preventDefault(); $('btn-lan-clear-sub')?.click(); return; }
+      if (k === 'k') {
+        e.preventDefault();
+        const lanClear = $('btn-lan-clear-sub');
+        if (lanClear && !lanClear.classList.contains('hidden')) lanClear.click();
+        else document.dispatchEvent(new CustomEvent('sp:lyrics-clear-text'));
+        return;
+      }
       if (k === 'o') { e.preventDefault(); openNoticeModal(); return; }
       if (k === 'd') { e.preventDefault(); toggleAudioDuck(); return; }
       if (k === 'v') { e.preventDefault(); toggleSplitAvMode(); return; }
