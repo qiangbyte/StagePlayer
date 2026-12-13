@@ -75,6 +75,7 @@ let song = null;
 let sheet = { lines: [], times: [], secOf: [], sections: [] };
 let active = 0;
 let textCleared = false;
+let clearedRestorePayload = null;
 let filter = '';
 let selectedIds = new Set();
 let batchMode = false;
@@ -196,18 +197,26 @@ function emptyLyricsPayload(bgSource) {
       lineHeight: style.lineHeight,
       textColor: style.textColor || '#ffffff',
       chromaBox: false,
+      chromaBottom: Number.isFinite(+style.chromaBottom) ? +style.chromaBottom : 4.5,
       valign: 'center',
       textFx: style.textFx || 'depth',
     },
   };
 }
 
-function toggleClearLyricsText() {
+function toggleClearLyricsText({ fromShortcut = false } = {}) {
   const curOut = getCurrentOutput();
+  const onLyricsTab = document.querySelector('.tab.active')?.dataset.module === 'lyrics';
   if (!textCleared) {
+    // 快捷键 Alt+K 保护：若当前大屏在放 PPT / 视频且不在歌词页，绝不误覆盖正在播放的 PPT / 视频
+    if (fromShortcut && !onLyricsTab && curOut?.kind !== 'lyricshow') {
+      toast('当前大屏不是字幕画面（如需黑屏请按 B）', 2200);
+      return false;
+    }
     const bg = (curOut?.kind === 'lyricshow' && curOut?.bg)
       ? curOut.bg
       : (song?.bg || lastBg());
+    clearedRestorePayload = curOut?.kind === 'lyricshow' ? { ...curOut } : null;
     textCleared = true;
     pushToOutput(emptyLyricsPayload(bg), claimOutputSeq());
     paintClearTextBtn();
@@ -217,9 +226,17 @@ function toggleClearLyricsText() {
     toast(isGreen ? '已清除字幕（保持纯绿幕 · 翻页自动恢复）' : '已清除字幕（保留当前背景 · 翻页自动恢复）', 2600);
     return true;
   }
+  const restore = clearedRestorePayload;
+  clearedRestorePayload = null;
   textCleared = false;
   paintClearTextBtn();
-  if (song && sheet.lines.length) {
+  if (restore && restore.kind === 'lyricshow' && Array.isArray(restore.lines) && restore.lines.length) {
+    // 优先精准恢复清字前的大屏字幕（兼容从节目单投出的歌词卡）
+    pushToOutput(restore, claimOutputSeq());
+    paintLines();
+    renderMini();
+    toast('已恢复字幕显示', 1800);
+  } else if (song && sheet.lines.length) {
     push();
     paintLines();
     renderMini();
@@ -259,6 +276,7 @@ function payload() {
       lineHeight: style.lineHeight,
       textColor: style.textColor || '#ffffff',
       chromaBox: !!style.chromaBox,
+      chromaBottom: Number.isFinite(+style.chromaBottom) ? +style.chromaBottom : 4.5,
       valign: ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center',
       textFx: ['depth', 'stroke', 'band', 'glow'].includes(style.textFx) ? style.textFx : 'depth',
     },
@@ -704,6 +722,7 @@ function push(seq) {
   }
   if (textCleared) {
     textCleared = false;
+    clearedRestorePayload = null;
     paintClearTextBtn();
   }
   if (active < 0) {
@@ -717,6 +736,7 @@ function go(i, { send = true, fromAuto = false } = {}) {
   if (!sheet.lines.length) return false;
   if (textCleared) {
     textCleared = false;
+    clearedRestorePayload = null;
     paintClearTextBtn();
   }
   active = Math.min(Math.max(0, i), sheet.lines.length - 1);
@@ -1284,7 +1304,10 @@ function setBg(patch) {
   song = libSong(song.id) || { ...song, bg };
   renderEditor();
   renderMini();
-  if (wasLive) push();
+  if (wasLive) {
+    if (textCleared) pushToOutput(payload(), claimOutputSeq());
+    else push();
+  }
 }
 
 function paintTextColorUi() {
@@ -1305,7 +1328,10 @@ function setStyle(patch) {
   if ('textColor' in patch) paintTextColorUi();
   paintLines();
   renderMini();
-  if (wasLive) push();
+  if (wasLive) {
+    if (textCleared) pushToOutput(payload(), claimOutputSeq());
+    else push();
+  }
   document.dispatchEvent(new CustomEvent('sp:lshow-style-change', { detail: style }));
 }
 
@@ -1559,6 +1585,7 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
       }
     } else {
       const created = [];
+      const updated = [];
       for (const src of list) {
         const rawCat = songCategory(src);
         const targetCat = rawCat.startsWith('字幕 · ') ? rawCat : `字幕 · ${rawCat}`;
@@ -1573,19 +1600,34 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
           lyricist: src.lyricist || '',
           singer: src.singer || '',
         });
-        created.push({
-          title: src.title || '未命名',
-          text: formatted,
-          bg: makeBgFor(src.bg),
-          category: targetCat,
-          lyricist: src.lyricist || '',
-          singer: src.singer || '',
-          hymnal: src.hymnal || '',
-          source: isBottomSub ? 'subtitle' : (src.source || 'subtitle'),
-        });
+        const titleStr = src.title || '未命名';
+        const nextBg = makeBgFor(src.bg);
+        // 若目标字幕分类里已有同名歌，原地更新，避免反复调句数/样式时生成一堆重复副本
+        const existing = songs.find((x) => songCategory(x) === targetCat && (x.title || '') === titleStr);
+        if (existing) {
+          existing.text = formatted;
+          existing.bg = nextBg;
+          existing.updatedAt = Date.now();
+          updated.push(existing);
+        } else {
+          created.push({
+            title: titleStr,
+            text: formatted,
+            bg: nextBg,
+            category: targetCat,
+            lyricist: src.lyricist || '',
+            singer: src.singer || '',
+            hymnal: src.hymnal || '',
+            source: isBottomSub ? 'subtitle' : (src.source || 'subtitle'),
+          });
+        }
       }
-      const added = addLyricSongs(created);
-      resultFirst = added[0] || null;
+      const added = created.length ? addLyricSongs(created) : [];
+      if (updated.length) {
+        saveSongs();
+        renderList();
+      }
+      resultFirst = added[0] || updated[0] || null;
     }
 
     if (style.view !== 'page') {
@@ -2423,8 +2465,18 @@ export function initLyricsShow() {
     toggleClearLyricsText();
     $('lshow-clear-text')?.blur();
   });
-  document.addEventListener('sp:lyrics-clear-text', () => {
-    toggleClearLyricsText();
+  document.addEventListener('sp:lyrics-clear-text', (e) => {
+    toggleClearLyricsText({ fromShortcut: !!e?.detail?.fromShortcut });
+  });
+  // 大屏被其他模块（PPT/视频/节目单等）接管时，自动复位清字按钮状态
+  document.addEventListener('sp:output-changed', (e) => {
+    const p = e?.detail;
+    if (!textCleared) return;
+    if (!p || p.kind !== 'lyricshow' || (Array.isArray(p.lines) && p.lines.length > 0)) {
+      textCleared = false;
+      clearedRestorePayload = null;
+      paintClearTextBtn();
+    }
   });
   $('lshow-auto')?.addEventListener('click', () => { setAutoPlay(!autoPlay); });
   $('lshow-auto-mic-dev')?.addEventListener('change', async () => {

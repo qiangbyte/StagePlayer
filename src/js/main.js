@@ -1462,7 +1462,7 @@ function initKeyboard() {
         e.preventDefault();
         const lanClear = $('btn-lan-clear-sub');
         if (lanClear && !lanClear.classList.contains('hidden')) lanClear.click();
-        else document.dispatchEvent(new CustomEvent('sp:lyrics-clear-text'));
+        else document.dispatchEvent(new CustomEvent('sp:lyrics-clear-text', { detail: { fromShortcut: true } }));
         return;
       }
       if (k === 'o') { e.preventDefault(); openNoticeModal(); return; }

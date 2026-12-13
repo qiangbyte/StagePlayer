@@ -41,6 +41,30 @@ function buildCoverLines({ title = '', lyricist = '', singer = '', composer = ''
  * - liveChroma: true 时去掉简谱与署名（仅保留歌名封面 + 干净唱词 + 原主副歌标签）
  * - 自动合并相邻相同标签（如 AI 拆出来的连续 [V]+[V]），再按 pageLines 干净分页，永不跨主副歌混拼
  */
+/** 长经文/散文单行按标点拆成易读的字幕短句（约 18~26 字一行） */
+function splitLongSubtitleLine(line, maxLen = 26) {
+  const s = String(line || '').trim();
+  if (!s || s.length <= maxLen + 6) return [s];
+  // 含中文句读才拆，避免把本身已排好的长歌词硬断
+  if (!/[，。！？；：]/.test(s)) return [s];
+  const parts = s.split(/(?<=[。！？；，：])/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length <= 1) return [s];
+  const lines = [];
+  let buf = '';
+  for (const p of parts) {
+    if (!buf) {
+      buf = p;
+    } else if ((buf + p).length <= maxLen) {
+      buf += p;
+    } else {
+      lines.push(buf);
+      buf = p;
+    }
+  }
+  if (buf) lines.push(buf);
+  return lines.length ? lines : [s];
+}
+
 export function reformatScoreLyrics(rawText, {
   pageLines = 4,
   liveChroma = false,
@@ -96,7 +120,13 @@ export function reformatScoreLyrics(rawText, {
       continue;
     }
     if (!cur) ensureSection(null);
-    cur.items.push({ text: t, jp: liveChroma ? null : pendingJp });
+    if (liveChroma && perPage > 0 && perPage <= 2) {
+      for (const seg of splitLongSubtitleLine(t, 26)) {
+        cur.items.push({ text: seg, jp: null });
+      }
+    } else {
+      cur.items.push({ text: t, jp: liveChroma ? null : pendingJp });
+    }
     pendingJp = null;
   }
 
