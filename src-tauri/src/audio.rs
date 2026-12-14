@@ -342,12 +342,33 @@ impl AudioHandle {
     }
 }
 
-/// 打开输出设备。返回 (stream, handle, 是否回落到了系统默认)。
+/// 解析当前请求实际会落到的物理设备名（用于检测 USB/HDMI 拔出或系统默认设备切换）
+fn resolve_target_device_name(dev: &DeviceReq) -> Option<String> {
+    let host = cpal::default_host();
+    if let Some(name) = &dev.name {
+        if let Ok(list) = output_devices(&host) {
+            if list.into_iter().any(|d| d.name().map(|n| n == *name).unwrap_or(false)) {
+                return Some(name.clone());
+            }
+        }
+    } else if let Some(idx) = dev.index {
+        if let Ok(list) = output_devices(&host) {
+            if let Some(d) = list.into_iter().nth(idx) {
+                if let Ok(n) = d.name() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    host.default_output_device().and_then(|d| d.name().ok())
+}
+
+/// 打开输出设备。返回 (stream, handle, 是否回落到了系统默认, 实际打开的设备名)。
 /// 指定的声卡找不到 / 打不开时回落默认设备，而不是整场放不出声。
-fn open_stream(dev: &DeviceReq) -> Result<(OutputStream, OutputStreamHandle, bool), String> {
+fn open_stream(dev: &DeviceReq) -> Result<(OutputStream, OutputStreamHandle, bool, Option<String>), String> {
+    let host = cpal::default_host();
     let wanted = dev.name.is_some() || dev.index.is_some();
     if wanted {
-        let host = cpal::default_host();
         let found = output_devices(&host).ok().and_then(|list| match &dev.name {
             Some(name) => list
                 .into_iter()
@@ -355,14 +376,16 @@ fn open_stream(dev: &DeviceReq) -> Result<(OutputStream, OutputStreamHandle, boo
             None => dev.index.and_then(|i| list.into_iter().nth(i)),
         });
         if let Some(d) = found {
+            let actual = d.name().ok();
             if let Ok((s, h)) = OutputStream::try_from_device(&d) {
-                return Ok((s, h, false));
+                return Ok((s, h, false, actual));
             }
         }
     }
+    let def_name = host.default_output_device().and_then(|d| d.name().ok());
     let (s, h) =
         OutputStream::try_default().map_err(|e| format!("无法打开默认音频设备: {e}"))?;
-    Ok((s, h, wanted))
+    Ok((s, h, wanted, def_name))
 }
 
 type Decoded = rodio::source::SamplesConverter<SymFileSource, f32>;
@@ -446,11 +469,17 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
     let mut stream: Option<OutputStream> = None;
     let mut handle: Option<OutputStreamHandle> = None;
     let mut bound_device: Option<DeviceReq> = None;
+    let mut bound_actual_name: Option<String> = None;
     let mut sink: Option<Sink> = None;
     let mut current_path: Option<String> = None;
     let mut vocal_flag: Option<Arc<AtomicBool>> = None;
-    // 重启时从共享状态恢复用户音量
-    let mut last_volume = f32::from_bits(vol_store.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    // 重启时从共享状态恢复用户音量（拦截 NaN / Inf）
+    let raw_init_vol = f32::from_bits(vol_store.load(Ordering::Relaxed));
+    let mut last_volume = if raw_init_vol.is_finite() {
+        raw_init_vol.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     // 解码器预定位后，Sink 内部计时从 0 起，需加上此前缀偏移
     let mut position_offset: f64 = 0.0;
 
@@ -492,8 +521,10 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                     // 先把新文件打开、定位好：文件丢失 / 格式不支持时，正在放的歌继续放
                     let (src, mut offset) = open_source(&path, at)?;
                     if let Some(v) = volume {
-                        last_volume = v.clamp(0.0, 1.0);
-                        vol_store.store(last_volume.to_bits(), Ordering::Relaxed);
+                        if v.is_finite() {
+                            last_volume = v.clamp(0.0, 1.0);
+                            vol_store.store(last_volume.to_bits(), Ordering::Relaxed);
+                        }
                     }
                     if let Some(old) = sink.take() {
                         fade_out(&old);
@@ -501,14 +532,18 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                     current_path = None;
                     vocal_flag = None;
                     position_offset = 0.0;
-                    // 同声卡复用 OutputStream，避免每次点播放都重新打开设备（卡顿主因之一）
-                    if handle.is_none() || bound_device.as_ref() != Some(&device) {
+                    // 同声卡复用 OutputStream，但先检查目标物理设备是否被拔出或系统默认设备已热切
+                    let expected_actual = resolve_target_device_name(&device);
+                    let device_changed = bound_device.as_ref() != Some(&device)
+                        || (expected_actual.is_some() && bound_actual_name != expected_actual);
+                    if handle.is_none() || device_changed {
                         handle = None;
                         stream = None;
-                        let (s, h, fell_back) = open_stream(&device)?;
+                        let (s, h, fell_back, actual_name) = open_stream(&device)?;
                         stream = Some(s);
                         handle = Some(h);
                         bound_device = Some(device.clone());
+                        bound_actual_name = actual_name;
                         if fell_back {
                             let label = device
                                 .name
@@ -526,10 +561,11 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                         // 旧输出流句柄可能因热插拔/睡眠失效：重开输出流再试一次
                         handle = None;
                         stream = None;
-                        let (s, h, fell_back) = open_stream(&device)?;
+                        let (s, h, fell_back, actual_name) = open_stream(&device)?;
                         stream = Some(s);
                         handle = Some(h);
                         bound_device = Some(device.clone());
+                        bound_actual_name = actual_name;
                         if fell_back {
                             let label = device
                                 .name
@@ -592,6 +628,9 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                 // 保留 stream/handle，下次播放更顺
             }
             AudioCmd::Volume(v) => {
+                if !v.is_finite() {
+                    continue;
+                }
                 last_volume = v.clamp(0.0, 1.0);
                 vol_store.store(last_volume.to_bits(), Ordering::Relaxed);
                 // 暂停中保持 0，续播时再渐起到目标
@@ -602,7 +641,7 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                 }
             }
             AudioCmd::Seek { t, reply } => {
-                let target = t.max(0.0);
+                let target = if t.is_finite() { t.max(0.0) } else { 0.0 };
                 let path = current_path.clone();
                 let cancel = vocal_flag
                     .as_ref()
@@ -610,19 +649,28 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                     .unwrap_or(false);
                 let was_paused = sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
                 let res = if let Some(path) = path {
+                    // 设备被拔出/默认声卡切换后，rodio::Sink::try_seek 会因回调停止而永久死锁，
+                    // 先检查当前绑定的物理设备是否仍在，不在则直接走重开设备路径
+                    let dev_req = bound_device.clone().unwrap_or_default();
+                    let cur_actual = resolve_target_device_name(&dev_req);
+                    let device_stale = cur_actual.is_some() && bound_actual_name != cur_actual;
                     // 跳转前渐弱，跳完再渐起，避免爆破音
-                    if let Some(sk) = sink.as_ref() {
-                        fade_out(sk);
+                    if !device_stale {
+                        if let Some(sk) = sink.as_ref() {
+                            fade_out(sk);
+                        }
                     }
                     // 1) 原地 try_seek（Symphonia 通常数毫秒）
                     let mut ok = false;
-                    if let Some(sk) = sink.as_ref() {
-                        if sk.try_seek(Duration::from_secs_f64(target)).is_ok() {
-                            position_offset = 0.0;
-                            if !was_paused {
-                                ramp(sk, 0.0, last_volume, FADE_MS);
+                    if !device_stale {
+                        if let Some(sk) = sink.as_ref() {
+                            if sk.try_seek(Duration::from_secs_f64(target)).is_ok() {
+                                position_offset = 0.0;
+                                if !was_paused {
+                                    ramp(sk, 0.0, last_volume, FADE_MS);
+                                }
+                                ok = true;
                             }
-                            ok = true;
                         }
                     }
                     if ok {
@@ -632,25 +680,39 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                         match open_source(&path, target) {
                             Err(e) => {
                                 // 文件读不了：原 sink 还在就恢复音量继续放
-                                if let Some(sk) = sink.as_ref() {
-                                    if !was_paused {
-                                        ramp(sk, 0.0, last_volume, FADE_MS);
+                                if !device_stale {
+                                    if let Some(sk) = sink.as_ref() {
+                                        if !was_paused {
+                                            ramp(sk, 0.0, last_volume, FADE_MS);
+                                        }
                                     }
                                 }
                                 Err(e)
                             }
                             Ok((src, offset)) => {
                                 sink = None;
+                                if device_stale {
+                                    handle = None;
+                                    stream = None;
+                                }
                                 let mut built = handle
                                     .as_ref()
                                     .ok_or_else(|| "音频输出未就绪".to_string())
                                     .and_then(|h| make_sink(h, src, cancel));
                                 if built.is_err() {
                                     // 设备句柄失效：重开设备后再试一次
-                                    let dev = bound_device.clone().unwrap_or_default();
-                                    built = open_stream(&dev).and_then(|(s, h, _)| {
+                                    built = open_stream(&dev_req).and_then(|(s, h, fell_back, actual_name)| {
                                         stream = Some(s);
                                         handle = Some(h);
+                                        bound_actual_name = actual_name;
+                                        if fell_back {
+                                            let label = dev_req
+                                                .name
+                                                .clone()
+                                                .or(dev_req.index.map(|i| format!("第 {} 个声卡", i + 1)))
+                                                .unwrap_or_default();
+                                            let _ = app.emit("sp-audio-device-fallback", label);
+                                        }
                                         let (src2, _) = open_source(&path, target)?;
                                         make_sink(handle.as_ref().unwrap(), src2, cancel)
                                     });

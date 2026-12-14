@@ -46,16 +46,17 @@ pub async fn pick_save_path(
         let exts: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();
         builder = builder.add_filter("文件", &exts);
     }
-    // 该版本插件没有阻塞式保存 API：用回调 + 通道等待用户选择
-    let (tx, rx) = std::sync::mpsc::channel();
+    // 用 tokio::sync::oneshot 异步等待回调，绝不阻塞 Tokio 工作线程长达 10 分钟
+    let (tx, rx) = tokio::sync::oneshot::channel();
     builder.save_file(move |f| {
         let _ = tx.send(f);
     });
     // 对话框可以合法开很久（用户慢慢浏览目录），给足 10 分钟；
-    // 回调因插件 / 窗口异常不触发时不至于永久占住 async worker
-    let picked = rx
-        .recv_timeout(std::time::Duration::from_secs(600))
-        .map_err(|_| "保存对话框超时关闭".to_string())?;
+    // 回调因插件 / 窗口异常不触发时不至于永久挂起
+    let picked = tokio::time::timeout(std::time::Duration::from_secs(600), rx)
+        .await
+        .map_err(|_| "保存对话框超时关闭".to_string())?
+        .map_err(|_| "保存对话框异常关闭".to_string())?;
     let picked = picked.map(|f| f.to_string());
     if let Some(p) = &picked {
         approved.approve(PathBuf::from(p));
@@ -73,18 +74,21 @@ pub async fn copy_file(
     dst: String,
 ) -> Result<u64, String> {
     approved.check(&dst)?;
-    let cache = app
+    let cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|e| e.to_string())?
         .join("stem-instrumental");
-    let cache = std::fs::canonicalize(&cache).map_err(|e| e.to_string())?;
-    let src_c = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
-    if !src_c.starts_with(&cache) {
-        return Err("只能导出伴奏缓存文件".into());
-    }
-    let n = std::fs::copy(&src_c, &dst).map_err(|e| e.to_string())?;
-    Ok(n)
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = std::fs::canonicalize(&cache_dir).map_err(|e| e.to_string())?;
+        let src_c = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
+        if !src_c.starts_with(&cache) {
+            return Err("只能导出伴奏缓存文件".into());
+        }
+        std::fs::copy(&src_c, &dst).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 写文本文件（导出节目单）：目标必须是保存对话框里选的路径
@@ -143,10 +147,14 @@ pub async fn read_show_file(app: AppHandle, path: String) -> Result<String, Stri
 /// 返回其中实际存在的文件（保持原顺序）；用于找歌词、检查导入节目单的媒体是否在本机
 #[tauri::command]
 pub async fn existing_files(paths: Vec<String>) -> Vec<String> {
-    paths
-        .into_iter()
-        .filter(|p| std::path::Path::new(p).is_file())
-        .collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter(|p| std::path::Path::new(p).is_file())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// 把外部文件复制进应用数据目录 media/{kind}/，避免源文件被误删后播不了。
@@ -324,21 +332,12 @@ pub fn media_library_dir(app: AppHandle) -> Result<String, String> {
 }
 
 /// 程序根目录旁的便携 data/（与 PerfectCast 一致：data/image、data/video）
-/// 优先 exe 同级 data/；不可写时回退到 AppData/data
+/// 复用 store::portable_dir() 的 OnceLock 缓存，消除并发 .sp_write_probe 冲突导致素材分裂
 pub fn portable_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-  if let Ok(exe) = std::env::current_exe() {
-    if let Some(parent) = exe.parent() {
-      let dir = parent.join("data");
-      if std::fs::create_dir_all(&dir).is_ok() {
-        let probe = dir.join(".sp_write_probe");
-        if std::fs::write(&probe, b"ok").is_ok() {
-          let _ = std::fs::remove_file(&probe);
-          std::fs::create_dir_all(dir.join("image")).ok();
-          std::fs::create_dir_all(dir.join("video")).ok();
-          return Ok(dir);
-        }
-      }
-    }
+  if let Some(dir) = crate::store::portable_dir() {
+    std::fs::create_dir_all(dir.join("image")).ok();
+    std::fs::create_dir_all(dir.join("video")).ok();
+    return Ok(dir);
   }
   let dir = app
     .path()

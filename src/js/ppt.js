@@ -655,7 +655,7 @@ export function initPpt() {
       if (sameNameDoc) {
         const ok = await uiConfirm(
           `文稿库中已有同名文件「${sameNameDoc.name || fileName(sameNameDoc.path)}」。\n是否直接覆盖替换旧文件，并同步更新所有已加入的节目单？\n（点「取消」则作为新文件另存一份）`,
-          '检测到同名文稿',
+          { title: '检测到同名文稿', okText: '覆盖替换' },
         );
         if (ok) {
           const done = await replaceDocByPath(sameNameDoc.path, f, { alreadyLocal: true });

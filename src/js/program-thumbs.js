@@ -442,13 +442,22 @@ async function mountItemThumb(el, item, isCurrent) {
       if (durEl && (!durEl.textContent || durEl.textContent === '--') && item.path) {
         const a = new Audio();
         a.preload = 'metadata';
-        a.src = convertFileSrc(item.path);
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          clearTimeout(timer);
+          try { a.removeAttribute('src'); a.load(); } catch { /* ignore */ }
+        };
+        const timer = setTimeout(cleanup, 6000);
         a.addEventListener('loadedmetadata', () => {
           try {
             if (Number.isFinite(a.duration) && a.duration > 0) durEl.textContent = fmtAudioHms(a.duration);
           } catch { /* ignore */ }
-          try { a.removeAttribute('src'); a.load(); } catch { /* ignore */ }
+          cleanup();
         }, { once: true });
+        a.addEventListener('error', cleanup, { once: true });
+        a.src = convertFileSrc(item.path);
       }
       return;
     }

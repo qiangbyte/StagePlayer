@@ -196,7 +196,18 @@ export async function runPreShowCheck() {
       </div>
     </div>`;
 
-  const close = () => mask.remove();
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      close();
+    }
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    mask.remove();
+  };
+  document.addEventListener('keydown', onKey, true);
   mask.querySelector('[data-role="ok"]')?.addEventListener('click', close);
   mask.querySelector('[data-role="rerun"]')?.addEventListener('click', () => {
     close();

@@ -157,7 +157,7 @@ function pickTargetProgramEvent({ title = '选择要加入的节目单', exclude
     });
     mask.querySelector('[data-role="new"]')?.addEventListener('click', async () => {
       const defName = `演出 ${events.length + 1}`;
-      const raw = await uiPrompt('新建节目单并加入', defName, '输入新节目单名称');
+      const raw = await uiPrompt('新建节目单并加入', defName, { title: '新建节目单', placeholder: '输入新节目单名称' });
       const name = (raw || '').trim();
       if (!name) return;
       const ev = { id: genId(), name, items: [], lobby: defaultLobby(name) };
@@ -659,9 +659,13 @@ export function initProgram() {
               type: newType,
               path: newPath,
               page: p,
+              pages: newPages,
               name: newPages > 1 ? `${fallbackBase} · P${p + 1}/${newPages}` : fallbackBase,
             };
             if (prev?.note) item.note = prev.note;
+            if (prev?.cueTime) item.cueTime = prev.cueTime;
+            if (prev?.cueDate) item.cueDate = prev.cueDate;
+            if (prev?.cueFired) item.cueFired = prev.cueFired;
             if (prev?.cue) item.cue = { ...prev.cue };
             replacedBlock.push(item);
           }
@@ -2809,8 +2813,9 @@ function moveOutlineGroup(fromIdx, toIdx, placeAfter = false) {
   save();
   renderItems();
   updateNowBar();
+  const targetEvId = ev.id;
   pushUndo(`调整「${moved.title}」顺序`, () => {
-    const cur = curEvent();
+    const cur = events.find((x) => x.id === targetEvId);
     if (!cur) return;
     cur.items = snap;
     save();
@@ -2833,8 +2838,9 @@ function removeOutlineGroup(groupIdx) {
   renderEvents();
   renderItems();
   updateNowBar();
+  const targetEvId = ev.id;
   pushUndo(`移除「${g.title}」（${g.count} 项）`, () => {
-    const cur = curEvent();
+    const cur = events.find((x) => x.id === targetEvId);
     if (!cur) return;
     cur.items = snap;
     save();

@@ -175,10 +175,14 @@ function extractPptSubtitleLines(slide) {
   return out;
 }
 
+function readLyricsStyle() {
+  return lsGet('sp.lyrics.style', null) || lsGet('sp.lshow.style', {}) || {};
+}
+
 /** 把主控推送的任意载荷转换为「直播绿幕下三分之一字幕」载荷 */
 function toChromaSubtitlePayload(p, isBlack) {
   if (isBlack || !p || !p.kind) return makeEmptyChromaPayload();
-  const savedStyle = lsGet('sp.lshow.style', {}) || {};
+  const savedStyle = readLyricsStyle();
   const textColor = /^#[0-9a-fA-F]{6}$/.test(String(savedStyle.textColor || '')) ? savedStyle.textColor : '#ffffff';
   const chromaLayout = ['pair', 'stack', 'single'].includes(savedStyle.chromaLayout) ? savedStyle.chromaLayout : 'pair';
   const baseStyle = {
@@ -1007,7 +1011,7 @@ export function initLanSync() {
   $('btn-lan-pull-pack')?.addEventListener('click', pullShowPackFromMaster);
 
   // 同步当前绿幕字号滑条初值
-  const savedStyle = lsGet('sp.lshow.style', {}) || {};
+  const savedStyle = readLyricsStyle();
   const initScale = Number(savedStyle.scale) || 1;
   const initBottom = Number.isFinite(+savedStyle.chromaBottom) ? +savedStyle.chromaBottom : 4.5;
   if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(initScale);
@@ -1026,8 +1030,8 @@ export function initLanSync() {
 
   // B 机实时调节绿幕字幕字号、距底高度与颜色（原地更新 CSS 变量，零闪动）
   const updateChromaStyle = (patch) => {
-    const cur = { ...(lsGet('sp.lshow.style', {}) || {}), ...patch };
-    lsSet('sp.lshow.style', cur);
+    const cur = { ...readLyricsStyle(), ...patch };
+    lsSet('sp.lyrics.style', cur);
     if (patch.scale != null) {
       if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(patch.scale);
       if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = Number(patch.scale).toFixed(2);
@@ -1072,13 +1076,13 @@ export function initLanSync() {
       if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = Number(st.scale).toFixed(2);
     }
     if (cfg.role === 'slave' && cfg.slaveMode === 'chroma' && slaveConnected && !slavePaused && pendingRemoteOutput) {
-      const cur = lsGet('sp.lshow.style', {}) || {};
+      const cur = readLyricsStyle();
       const next = { ...cur };
       if (st.scale != null) next.scale = +st.scale;
       if (st.textColor) next.textColor = st.textColor;
       if (st.font) next.font = st.font;
       if (st.chromaBottom != null) next.chromaBottom = +st.chromaBottom;
-      lsSet('sp.lshow.style', next);
+      lsSet('sp.lyrics.style', next);
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
     }
   });

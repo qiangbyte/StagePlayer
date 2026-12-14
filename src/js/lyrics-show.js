@@ -127,6 +127,16 @@ function lastBg() {
 // ---------- 载入 / 导航 ----------
 
 function loadSong(s, at = -1) {
+  const prevSongId = song?.id || null;
+  const switchingSong = prevSongId !== (s?.id || null);
+  if (switchingSong) {
+    flushPendingTextEdit();
+    // 切歌时若焦点还在标题/正文框，主动同步内容并失焦，避免旧歌输入误覆盖新歌
+    const t = $('lshow-title');
+    const ta = $('lshow-text');
+    if (t && document.activeElement === t) t.blur();
+    if (ta && document.activeElement === ta) ta.blur();
+  }
   song = s;
   sheet = parseLyricSheet(s?.text || '');
   if (!sheet.lines.length) {
@@ -913,14 +923,16 @@ export function getLyricsRemoteState() {
     songs: songList,
     sections: (sheet.sections || []).map((s, i) => ({
       index: i,
-      label: s.label || `段落 ${i + 1}`,
+      label: s.name || s.label || `段落 ${i + 1}`,
       type: s.type || '',
       start: s.start,
     })),
     lines: (sheet.lines || []).map((l, i) => ({
       index: i,
-      text: l.text || '',
-      secLabel: l.secLabel || '',
+      text: typeof l === 'string' ? l : (l?.text || ''),
+      secLabel: (typeof l === 'object' && l?.secLabel)
+        || sheet.sections?.[sheet.secOf?.[i] | 0]?.name
+        || '',
       active: i === active,
     })),
   };
@@ -1334,10 +1346,32 @@ function touchSong(mut) {
 }
 
 let textTimer = 0;
-function onTextInput() {
+let pendingTextSongId = null;
+function flushPendingTextEdit() {
+  if (!textTimer) return;
   clearTimeout(textTimer);
+  textTimer = 0;
+  const targetId = pendingTextSongId;
+  pendingTextSongId = null;
+  const ta = $('lshow-text');
+  if (!targetId || !ta) return;
+  const hit = libSong(targetId);
+  if (!hit) return;
+  hit.text = ta.value;
+  hit.updatedAt = Date.now();
+  saveSongs();
+  syncSongToScoreCache(hit);
+}
+function onTextInput() {
+  const editId = song?.id || null;
+  if (!editId) return;
+  clearTimeout(textTimer);
+  pendingTextSongId = editId;
   textTimer = setTimeout(() => {
-    if (!song) return;
+    textTimer = 0;
+    const targetId = pendingTextSongId;
+    pendingTextSongId = null;
+    if (!targetId || !song || song.id !== targetId) return;
     const wasLive = isLive();
     touchSong((s) => { s.text = $('lshow-text').value; });
     song = libSong(song.id) || song;
@@ -2002,8 +2036,9 @@ export function deleteCurrentLyricSection() {
     if (sheet.lines.length) push();
     else pushToOutput({ kind: 'black' }, claimOutputSeq());
   }
+  const targetSongId = song.id;
   pushUndo(`删除段落「${sec.name || ''}」`, () => {
-    const hit = libSong(song?.id);
+    const hit = libSong(targetSongId);
     if (!hit) return;
     hit.text = snapshot;
     hit.updatedAt = Date.now();
@@ -2070,10 +2105,11 @@ export function addLyricSongs(list) {
       const cover = buildCoverPage({ title: it.title, lyricist: it.lyricist || '', singer: it.singer || '' });
       it.text = `${cover}\n\n${String(it.text).trim()}\n`;
     }
-    let s = songs.find((x) => x.title === it.title && x.text === it.text);
+    const wantCat = String(it.category || '').trim() || resolveDefaultImportCat();
+    let s = songs.find((x) => x.title === it.title && x.text === it.text && songCategory(x) === wantCat);
     if (s) {
       s.bg = it.bg || s.bg;
-      if (it.category) s.category = it.category;
+      if (it.category) s.category = wantCat;
       if (it.hymnal != null) s.hymnal = it.hymnal;
       if (it.lyricist != null) s.lyricist = it.lyricist;
       if (it.singer != null) s.singer = it.singer;
@@ -2685,7 +2721,18 @@ export function initLyricsShow() {
         </div>
         <div class="sp-modal-actions"><button type="button" class="btn" data-role="cancel">取消</button></div>
       </div>`;
-    const close = () => mask.remove();
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        close();
+      }
+    };
+    const close = () => {
+      document.removeEventListener('keydown', onKey, true);
+      mask.remove();
+    };
+    document.addEventListener('keydown', onKey, true);
     mask.querySelector('[data-role="cancel"]')?.addEventListener('click', close);
     mask.querySelector('[data-role="worship"]')?.addEventListener('click', () => { close(); importPptLyricsFiles(); });
     mask.querySelector('[data-role="live"]')?.addEventListener('click', () => { close(); importLivePptLyricsFiles(); });
@@ -2698,7 +2745,8 @@ export function initLyricsShow() {
     document.body.appendChild(mask);
   });
   $('lshow-chroma-toggle')?.addEventListener('click', () => {
-    const curBg = currentBg();
+    if (!song) return toast('请先选一首歌');
+    const curBg = { ...defaultLshowBg(), ...(song.bg || {}) };
     if (curBg.mode === 'chroma') {
       setBg({ mode: 'gradient', color: curBg._prevColor || '#c8902e', anim: true });
       toast('已退出直播绿幕，恢复普通背景');

@@ -30,11 +30,17 @@ async function resolveSinkIdByName(name) {
     const list = await navigator.mediaDevices.enumerateDevices();
     const outs = list.filter((d) => d.kind === 'audiooutput' && d.deviceId);
     if (!outs.length) return '';
+    // 优先匹配物理设备 ID，排除 default / communications 虚拟别名，避免系统默认设备变化时视频音频跳走
+    const physical = outs.filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const pool = physical.length ? physical : outs;
     const norm = (s) => String(s || '').replace(/^(default|默认)\s*[-–—]\s*/i, '').trim().toLowerCase();
     const want = norm(target);
-    const exact = outs.find((d) => norm(d.label) === want);
+    const exact = pool.find((d) => norm(d.label) === want) || outs.find((d) => norm(d.label) === want);
     if (exact) return exact.deviceId;
-    const partial = outs.find((d) => {
+    const partial = pool.find((d) => {
+      const lbl = norm(d.label);
+      return lbl && (lbl.includes(want) || want.includes(lbl));
+    }) || outs.find((d) => {
       const lbl = norm(d.label);
       return lbl && (lbl.includes(want) || want.includes(lbl));
     });
@@ -239,10 +245,10 @@ function updateBlankInPlace(stage, payload) {
 
   if (payload.bgImage) {
     const src = String(payload.bgImage).replace(/\\/g, '/').replace(/"/g, '%22');
+    wrap.style.background = '';
     wrap.style.backgroundImage = `linear-gradient(rgba(6,6,10,.62), rgba(6,6,10,.78)), url("${src}")`;
     wrap.style.backgroundSize = 'cover';
     wrap.style.backgroundPosition = 'center';
-    wrap.style.background = '';
   } else {
     wrap.style.backgroundImage = '';
     wrap.style.background = payload.bg || '';
@@ -971,7 +977,8 @@ function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
   nv.addEventListener('error', () => {
     unloadVideoEl(nv);
     if (seq !== videoSwitchSeq) return;
-    // 新片打不开：撤掉隐藏的新元素，保留旧画面可播
+    // 新片打不开：撤掉隐藏的新元素并清掉缓冲期挂起指令，保留旧画面可播
+    pendingVideoCtrl = null;
     activeVideo = old;
     if (opts.send) {
       opts.send({
@@ -1037,6 +1044,12 @@ export function controlVideo(action, value) {
     pendingVideoCtrl = list.some((v) => v.style.opacity === '0') ? { action, value } : null;
     return;
   }
+  const hasBuffering = list.some((v) => v !== live && v.style.opacity === '0');
+  if (hasBuffering && (action === 'play' || action === 'restart' || action === 'seek')) {
+    // 新片尚在隐藏缓冲中：只把指令记到 pendingVideoCtrl，等新片 loadeddata 切换后直接执行，绝不唤醒旧片
+    pendingVideoCtrl = { action, value };
+    return;
+  }
   pendingVideoCtrl = null;
   if (action === 'play' || action === 'restart') {
     list.forEach((v) => {
@@ -1046,7 +1059,7 @@ export function controlVideo(action, value) {
     });
   }
   applyVideoCtrl(live, action, value);
-  if (list.some((v) => v !== live && v.style.opacity === '0')) {
+  if (hasBuffering) {
     pendingVideoCtrl = { action, value };
   }
 }

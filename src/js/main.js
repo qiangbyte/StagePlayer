@@ -513,10 +513,21 @@ function initSettings() {
       if (autoDetect && lastAudioNames) {
         const added = [...curNames].filter((n) => !lastAudioNames.has(n));
         if (savedName && lastAudioMissing && !missing) {
-          $('btn-device-fallback-pill')?.classList.remove('is-on');
+          const pill = $('btn-device-fallback-pill');
+          pill?.classList.remove('is-on');
+          pill?.classList.add('hidden');
           pushAudioOutputDevice(savedName);
           document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
           toast(`音频设备「${savedName}」已重新连接并自动切回`, 3600);
+        } else if (savedName && !lastAudioMissing && missing) {
+          const pill = $('btn-device-fallback-pill');
+          if (pill) {
+            pill.classList.remove('hidden');
+            pill.classList.add('is-on');
+          }
+          pushAudioOutputDevice('');
+          document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
+          toast(`音频设备「${savedName}」已断开，已临时回落到系统默认输出`, 4200);
         } else if (!savedName && curDef && curDef !== lastAudioDefault) {
           pushAudioOutputDevice('');
           document.dispatchEvent(new CustomEvent('sp:audio-device-changed'));
@@ -1376,19 +1387,22 @@ function initKeyboard() {
       active = document.activeElement;
     }
 
-    // 弹窗 / 内联面板打开时：不吃走台键（Enter / G / 空格 / 翻页），Esc 仍可关面板
-    if (isLiveUiBlocking()) {
-      const blockWalk =
-        isEnter
-        || isSpace
-        || e.key === 'g' || e.key === 'G'
-        || e.key === 'PageDown' || e.key === 'PageUp'
-        || e.key === 'ArrowRight' || e.key === 'ArrowLeft'
-        || e.key === 'ArrowUp' || e.key === 'ArrowDown';
-      if (blockWalk && e.key !== 'Escape') {
-        e.preventDefault();
-        return;
+    // 弹窗 / 内联面板打开时：屏蔽所有非 Esc 的舞台快捷键，避免在弹窗后面误切大屏/黑屏/跳段；
+    // 焦点在弹窗控件内时不阻止默认行为，保证键盘可正常操作按钮/复选框/下拉框。
+    if (isLiveUiBlocking() && e.key !== 'Escape') {
+      const inModal = active?.closest?.(
+        '.sp-modal-mask:not(.hidden), #countdown-modal, #notice-modal, #shortcuts-modal, #settings-pop, #bible-quick-modal, #pg-lobby-panel, #pg-blank-panel, #pg-songset-panel, #pg-bible-panel, #pg-lyrics-panel, #pg-rename-row',
+      );
+      if (!inModal) {
+        const blockWalk =
+          isEnter
+          || isSpace
+          || e.key === 'PageDown' || e.key === 'PageUp'
+          || e.key === 'ArrowRight' || e.key === 'ArrowLeft'
+          || e.key === 'ArrowUp' || e.key === 'ArrowDown';
+        if (blockWalk) e.preventDefault();
       }
+      return;
     }
 
     // 空格是演出主快捷键（暂停音乐 / 换行 / 下一条）：
@@ -1676,6 +1690,17 @@ function initKeyboard() {
         const sp = $('settings-pop');
         if (sp && !sp.classList.contains('hidden')) {
           sp.classList.add('hidden');
+          break;
+        }
+        // 2.5) 动态模态框（导入选择 / 演前自检 / 礼拜日模式 / 字幕生成等），避免 Esc 误触关大屏
+        const dynMasks = [...document.querySelectorAll('.sp-modal-mask:not(.hidden)')].filter(
+          (m) => !['countdown-modal', 'notice-modal', 'shortcuts-modal', 'settings-pop', 'bible-quick-modal'].includes(m.id),
+        );
+        if (dynMasks.length) {
+          const topMask = dynMasks[dynMasks.length - 1];
+          const closeBtn = topMask.querySelector('[data-role="cancel"], [data-role="later"], [data-role="close"], [data-role="ok"]');
+          if (closeBtn) closeBtn.click();
+          else topMask.remove();
           break;
         }
         // 3) 节目单内联展开面板

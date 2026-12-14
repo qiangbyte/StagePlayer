@@ -1,7 +1,7 @@
 //! 讲话记录定稿：热词替换、标点、SenseVoice 离线二遍精修。
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -265,6 +265,53 @@ pub fn split_pcm_chunks(samples: &[f32], sr: u32) -> Vec<Vec<f32>> {
   chunks
 }
 
+/// Windows 下把子进程挂入全局 Job Object（JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE）：
+/// 主程序退出、重启升级或异常崩溃时由内核立即清理所有 lyric-asr-sidecar.exe，杜绝孤儿进程占内存/CPU。
+#[cfg(windows)]
+pub(crate) fn attach_child_to_kill_job(child: &std::process::Child) {
+  use std::os::windows::io::AsRawHandle;
+  use std::sync::OnceLock;
+  use windows::Win32::Foundation::HANDLE;
+  use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+  };
+
+  struct SendHandle(usize);
+  static KILL_JOB: OnceLock<Option<SendHandle>> = OnceLock::new();
+
+  let Some(job) = KILL_JOB.get_or_init(|| unsafe {
+    let Ok(h) = CreateJobObjectW(None, None) else {
+      return None;
+    };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = SetInformationJobObject(
+      h,
+      JobObjectExtendedLimitInformation,
+      &info as *const _ as *const std::ffi::c_void,
+      std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+    );
+    if ok.is_err() {
+      let _ = windows::Win32::Foundation::CloseHandle(h);
+      return None;
+    }
+    Some(SendHandle(h.0 as usize))
+  }) else {
+    return;
+  };
+
+  unsafe {
+    let job_h = HANDLE(job.0 as *mut std::ffi::c_void);
+    let proc_h = HANDLE(child.as_raw_handle());
+    let _ = AssignProcessToJobObject(job_h, proc_h);
+  }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn attach_child_to_kill_job(_child: &std::process::Child) {}
+
 pub(crate) fn spawn_sidecar() -> Result<(std::process::Child, std::process::ChildStdin, BufReader<std::process::ChildStdout>), String> {
   let path = find_asr_sidecar()?;
   let mut cmd = Command::new(&path);
@@ -278,6 +325,7 @@ pub(crate) fn spawn_sidecar() -> Result<(std::process::Child, std::process::Chil
     cmd.creation_flags(CREATE_NO_WINDOW);
   }
   let mut child = cmd.spawn().map_err(|e| format!("启动 sidecar 失败: {e}"))?;
+  attach_child_to_kill_job(&child);
   let Some(child_in) = child.stdin.take() else {
     let _ = child.kill();
     let _ = child.wait();
@@ -313,10 +361,8 @@ impl SidecarGuard {
 
 impl Drop for SidecarGuard {
   fn drop(&mut self) {
-    if let Some(mut s) = self.stdin.take() {
-      let _ = s.write_all(b"STOP");
-      let _ = s.flush();
-    }
+    // 先关闭 stdin 管道再直接 kill+wait，绝不在 Drop 中阻塞写 STOP（sidecar 卡死且管道满时会永久死锁）
+    drop(self.stdin.take());
     let _ = self.child.kill();
     let _ = self.child.wait();
   }

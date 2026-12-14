@@ -185,6 +185,12 @@ fn emit_follow_interrupted() {
 
 /// 保证 sidecar 子进程在任何提前返回/异常分支都被杀掉并 wait() 回收，防止僵尸句柄泄漏
 struct ChildGuard(std::process::Child);
+impl ChildGuard {
+  fn new(child: std::process::Child) -> Self {
+    crate::dictation_polish::attach_child_to_kill_job(&child);
+    Self(child)
+  }
+}
 impl Drop for ChildGuard {
   fn drop(&mut self) {
     let _ = self.0.kill();
@@ -194,6 +200,7 @@ impl Drop for ChildGuard {
 
 pub struct LyricFollowHandle {
   lyric: Mutex<Option<FollowSession>>,
+  lyric_gen: Arc<std::sync::atomic::AtomicU64>,
   dictation: Mutex<Option<FollowSession>>,
   dictation_gen: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -202,6 +209,7 @@ impl LyricFollowHandle {
   pub fn new() -> Self {
     Self {
       lyric: Mutex::new(None),
+      lyric_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
       dictation: Mutex::new(None),
       dictation_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     }
@@ -469,7 +477,7 @@ fn extract_funasr_archive(archive: &Path, dir: &Path) -> Result<(), String> {
     .arg(&staging)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::null());
   #[cfg(windows)]
   {
     use std::os::windows::process::CommandExt;
@@ -550,7 +558,7 @@ pub(crate) fn extract_archive_generic(
     .arg(&staging)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::null());
   #[cfg(windows)]
   {
     use std::os::windows::process::CommandExt;
@@ -966,9 +974,12 @@ pub async fn lyric_follow_start(
     "funasr_nano"
   };
 
+  let my_gen = h.lyric_gen.fetch_add(1, Ordering::SeqCst) + 1;
+  let lyric_gen_ref = Arc::clone(&h.lyric_gen);
+
   if let Some(sess) = h.lyric.lock().take() {
     sess.stop.store(true, Ordering::SeqCst);
-    send_ctrl(&sess.tx, WorkerMsg::Stop);
+    let _ = sess.tx.try_send(WorkerMsg::Stop);
   }
 
   let stop = Arc::new(AtomicBool::new(false));
@@ -1004,7 +1015,7 @@ pub async fn lyric_follow_start(
       }
       let mut child_guard = match cmd.spawn()
       {
-        Ok(c) => ChildGuard(c),
+        Ok(c) => ChildGuard::new(c),
         Err(e) => {
           emit(FollowEvent {
             kind: "error".into(),
@@ -1335,11 +1346,14 @@ pub async fn lyric_follow_start(
         }
       }
 
-      let _ = child_in.write_all(b"STOP");
-      let _ = child_in.flush();
+      // 直接关闭 stdin 再 kill+wait，避免 sidecar 卡死时写 STOP 永久阻塞在满管道上
       drop(child_in);
       let _ = child.kill();
       let _ = child.wait();
+      // 若期间已启动新一轮语音跟词会话，旧会话静默退出，绝不把新会话 UI 冲回 stopped
+      if lyric_gen_ref.load(Ordering::SeqCst) != my_gen {
+        return;
+      }
       // 用户停止 → 正常收尾；否则（sidecar 死亡等）按中断上报，前端会自动续接一次
       if stop_w.load(Ordering::SeqCst) {
         emit(FollowEvent {
@@ -1624,7 +1638,7 @@ pub async fn dictation_start(
         cmd.creation_flags(CREATE_NO_WINDOW);
       }
       let mut child_guard = match cmd.spawn() {
-        Ok(c) => ChildGuard(c),
+        Ok(c) => ChildGuard::new(c),
         Err(e) => {
           emit_dictation(FollowEvent {
             kind: "error".into(),
@@ -1769,7 +1783,7 @@ pub async fn dictation_start(
                 percent: None,
                 busy: false,
               });
-              let _ = child_in.write_all(b"STOP");
+              drop(child_in);
               let _ = child.kill();
               return;
             }
@@ -1982,8 +1996,6 @@ pub async fn dictation_start(
         last_partial.clear();
       }
 
-      let _ = child_in.write_all(b"STOP");
-      let _ = child_in.flush();
       drop(child_in);
       let _ = child.kill();
       let _ = child.wait();

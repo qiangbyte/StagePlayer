@@ -12,7 +12,7 @@ use crate::lyric_follow::{write_audio_frame, write_frame};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
@@ -418,7 +418,16 @@ pub fn run_transcribe(
     .map_err(|e| format!("不支持该音频编码：{e}"))?;
 
   emit(ev("prepare", "启动本地识别引擎…", 0.0));
-  let (mut child, child_in, child_out) = spawn_sidecar()?;
+  let (child, child_in, child_out) = spawn_sidecar()?;
+  // 用 Drop 守卫托管子进程，确保任何错误/取消/panic 都先断管道再 kill+wait，不留僵尸也不在满管道上死锁
+  struct ChildCleanup(std::process::Child);
+  impl Drop for ChildCleanup {
+    fn drop(&mut self) {
+      let _ = self.0.kill();
+      let _ = self.0.wait();
+    }
+  }
+  let _child_guard = ChildCleanup(child);
   let (tx, rx) = mpsc::channel::<Value>();
   std::thread::spawn(move || {
     for line in child_out.lines().flatten() {
@@ -519,10 +528,8 @@ pub fn run_transcribe(
     Ok(())
   })();
 
-  let _ = worker.child_in.write_all(b"STOP");
-  let _ = worker.child_in.flush();
-  let _ = child.kill();
-  let _ = child.wait();
+  drop(worker.child_in);
+  drop(_child_guard);
 
   outcome?;
   Ok(TranscribeResult {

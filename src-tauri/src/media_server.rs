@@ -12,7 +12,6 @@ use axum::{
     Router,
 };
 use base64::Engine as _;
-use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -20,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::sync::OnceCell;
 use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
@@ -34,7 +34,7 @@ struct MediaState {
     blocked_dirs: Vec<PathBuf>,
 }
 
-static SERVER: Mutex<Option<MediaSrv>> = Mutex::new(None);
+static SERVER: OnceCell<MediaSrv> = OnceCell::const_new();
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn normalize_path_key(p: &std::path::Path) -> String {
@@ -55,13 +55,20 @@ fn is_sensitive_config_file(path: &std::path::Path, blocked_dirs: &[PathBuf]) ->
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if lower != "ai.json" && lower != "store.json" {
+    let sensitive_name = lower == "ai.json"
+        || lower == "store.json"
+        || (lower.starts_with("store-") && lower.ends_with(".json"));
+    if !sensitive_name {
         return false;
     }
     let key = normalize_path_key(path);
     blocked_dirs.iter().any(|dir| {
         let dk = normalize_path_key(dir);
-        !dk.is_empty() && key.starts_with(&dk)
+        if dk.is_empty() {
+            return false;
+        }
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        key == dk || key.starts_with(&format!("{dk}{sep}"))
     })
 }
 
@@ -105,15 +112,10 @@ pub async fn media_url(app: tauri::AppHandle, path: String) -> Result<String, St
     if is_sensitive_config_file(std::path::Path::new(&path), &blocked) {
         return Err("不允许通过媒体服务访问配置文件".into());
     }
-    // 初始化不跨 await 持锁（并发首调时后到者让位，避免起两个服务）
-    if SERVER.lock().is_none() {
-        let srv = start_server(blocked).await?;
-        let mut guard = SERVER.lock();
-        if guard.is_none() {
-            *guard = Some(srv);
-        }
-    }
-    let srv = SERVER.lock().as_ref().unwrap().clone();
+    // tokio OnceCell 保证并发首次调用严格只启动一个 Axum 服务，不泄漏多余监听端口
+    let srv = SERVER
+        .get_or_try_init(|| start_server(blocked))
+        .await?;
     let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path.as_bytes());
     Ok(format!("http://127.0.0.1:{}/m/{}?p={}", srv.port, srv.token, enc))
 }

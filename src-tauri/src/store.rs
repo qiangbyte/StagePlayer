@@ -4,8 +4,19 @@
 // localStorage 仍是运行时缓存；写入先 .tmp 再 rename；旧文件定期轮转进 backups/
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use parking_lot::Mutex;
 use tauri::Manager;
+
+/// 串行化 store.json 与转写正文的原子读写，防止 Windows 并发覆盖触发 ERROR_SHARING_VIOLATION 或写花
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tmp_path(dir: &Path, base: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{base}.tmp.{}.{seq}", std::process::id()))
+}
 
 const STORE_FILE: &str = "store.json";
 const BACKUP_DIR: &str = "backups";
@@ -27,12 +38,12 @@ fn exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
-/// 探测目录是否可写（创建 + 写探针文件）
+/// 探测目录是否可写（创建 + 写唯一探针文件，避免并发碰撞）
 fn dir_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(".sp_write_probe");
+    let probe = unique_tmp_path(dir, ".sp_write_probe");
     let ok = std::fs::write(&probe, b"ok").is_ok();
     let _ = std::fs::remove_file(&probe);
     ok
@@ -59,11 +70,24 @@ fn atomic_write(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
     {
         use std::io::Write;
         let mut f = std::fs::File::create(tmp).map_err(|e| format!("写入失败: {e}"))?;
-        f.write_all(bytes).map_err(|e| format!("写入失败: {e}"))?;
-        f.sync_all().map_err(|e| format!("写入失败: {e}"))?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!("写入失败: {e}"));
+        }
     }
-    std::fs::rename(tmp, target).map_err(|e| format!("写入失败: {e}"))?;
-    Ok(())
+    // Windows 杀软/索引器偶尔短暂占用目标文件，短重试可避免误报写入失败
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+    Err(format!("写入失败: {}", last_err.map(|e| e.to_string()).unwrap_or_default()))
 }
 
 fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
@@ -84,7 +108,7 @@ fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
     let src_store = src_dir.join(STORE_FILE);
     if let Ok(bytes) = std::fs::read(&src_store) {
         if is_valid(&String::from_utf8_lossy(&bytes)) {
-            let tmp = dest.join(format!("{STORE_FILE}.tmp"));
+            let tmp = unique_tmp_path(dest, STORE_FILE);
             let _ = atomic_write(&tmp, &dest_store, &bytes);
         }
     }
@@ -204,6 +228,7 @@ fn try_load_from(dir: &Path) -> Option<String> {
 #[tauri::command]
 pub async fn store_load(app: tauri::AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = STORE_LOCK.lock();
         let dir = data_dir(&app)?;
         // 清掉上次崩溃残留的 tmp（无害，但别让它一直躺着）
         let _ = std::fs::remove_file(dir.join(format!("{STORE_FILE}.tmp")));
@@ -215,7 +240,7 @@ pub async fn store_load(app: tauri::AppHandle) -> Result<Option<String>, String>
             if ad != dir {
                 if let Some(s) = try_load_from(&ad) {
                     // 写回安装目录，下次直接用
-                    let tmp = dir.join(format!("{STORE_FILE}.tmp"));
+                    let tmp = unique_tmp_path(&dir, STORE_FILE);
                     let _ = atomic_write(&tmp, &dir.join(STORE_FILE), s.as_bytes());
                     return Ok(Some(s));
                 }
@@ -234,6 +259,7 @@ pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool
         if !is_valid(&json) {
             return Err("数据格式不正确".into());
         }
+        let _guard = STORE_LOCK.lock();
         let dir = data_dir(&app)?;
         let path = dir.join(STORE_FILE);
         if let Ok(old) = std::fs::read(&path) {
@@ -241,10 +267,13 @@ pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool
                 .and_then(|t| t.elapsed().ok())
                 .is_none_or(|age| age >= BACKUP_EVERY);
             if backup.unwrap_or(false) || due {
-                write_backup(&dir, if backup.unwrap_or(false) { "pre" } else { "auto" }, &old)?;
+                // 备份失败仅记日志，绝不阻断主 store.json 写入
+                if let Err(e) = write_backup(&dir, if backup.unwrap_or(false) { "pre" } else { "auto" }, &old) {
+                    eprintln!("[store] backup warning: {e}");
+                }
             }
         }
-        let tmp = dir.join(format!("{STORE_FILE}.tmp"));
+        let tmp = unique_tmp_path(&dir, STORE_FILE);
         atomic_write(&tmp, &path, json.as_bytes())?;
         Ok(())
     })
@@ -295,10 +324,11 @@ pub async fn transcribe_read_text(app: tauri::AppHandle, id: String) -> Result<S
 #[tauri::command]
 pub async fn transcribe_write_text(app: tauri::AppHandle, id: String, text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = STORE_LOCK.lock();
         let path = transcribe_txt_path(&app, &id)?;
         let dir = path.parent().ok_or("路径异常")?.to_path_buf();
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建转写目录失败: {e}"))?;
-        let tmp = dir.join(format!("{id}.txt.tmp"));
+        let tmp = unique_tmp_path(&dir, &format!("{id}.txt"));
         atomic_write(&tmp, &path, text.as_bytes())
     })
     .await

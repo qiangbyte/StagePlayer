@@ -89,20 +89,30 @@ function queueThumbSource(source, seed, pendingFiles, pendingData) {
   return queueThumbFile(s, pendingFiles);
 }
 
+const MAX_VIDEO_THUMB_CACHE = 120;
+function rememberVideoThumb(path, val) {
+  if (videoThumbCache.has(path)) videoThumbCache.delete(path);
+  videoThumbCache.set(path, val);
+  if (videoThumbCache.size > MAX_VIDEO_THUMB_CACHE) {
+    const oldest = videoThumbCache.keys().next().value;
+    if (oldest !== undefined) videoThumbCache.delete(oldest);
+  }
+}
+
 function requestVideoThumbAsync(path) {
   if (!path || !remoteRunning || videoThumbCache.has(path) || videoThumbInflight.has(path)) return;
   videoThumbInflight.add(path);
   invoke('make_video_thumb', { path })
     .then((res) => {
       if (res) {
-        videoThumbCache.set(path, res);
+        rememberVideoThumb(path, res);
         lastState = '';
         pushState();
       } else {
-        videoThumbCache.set(path, '');
+        rememberVideoThumb(path, '');
       }
     })
-    .catch(() => videoThumbCache.set(path, ''))
+    .catch(() => rememberVideoThumb(path, ''))
     .finally(() => videoThumbInflight.delete(path));
 }
 
@@ -115,6 +125,7 @@ function setRemotePolling(running) {
   } else {
     regFiles.clear();
     regData.clear();
+    videoThumbCache.clear();
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;

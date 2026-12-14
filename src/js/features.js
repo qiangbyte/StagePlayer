@@ -179,11 +179,20 @@ function offerSundayOnce() {
         <button type="button" class="btn primary" data-role="sunday">启用礼拜日模式</button>
       </div>
     </div>`;
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      done(false);
+    }
+  };
   const done = (sunday) => {
+    document.removeEventListener('keydown', onKey, true);
     lsSet(LS_PROMPT, true);
     mask.remove();
     if (sunday) applySundayMode(true);
   };
+  document.addEventListener('keydown', onKey, true);
   mask.querySelector('[data-role="later"]')?.addEventListener('click', () => done(false));
   mask.querySelector('[data-role="sunday"]')?.addEventListener('click', () => done(true));
   mask.addEventListener('click', (e) => { if (e.target === mask) done(false); });

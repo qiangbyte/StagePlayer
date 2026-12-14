@@ -159,7 +159,7 @@ pub async fn open_output_window(
     app: AppHandle,
     monitor_index: Option<usize>,
 ) -> Result<(), String> {
-    next_place_gen();
+    let gen = next_place_gen();
     if let Some(win) = app.get_webview_window("output") {
         // 二次打开：先退出残留全屏态再重钉目标屏，避免扩展屏只剩黑桌面+任务栏
         let _ = win.set_fullscreen(false);
@@ -180,7 +180,8 @@ pub async fn open_output_window(
             .decorations(false)
             .theme(Some(tauri::Theme::Dark))
             .background_color(tauri::window::Color(0, 0, 0, 255))
-            .visible(true)
+            // 指定目标屏时先隐藏创建，待物理坐标钉齐后再 show，避免混合 DPI 闪到副屏/主屏
+            .visible(monitor_index.is_none())
             .skip_taskbar(false);
 
     if let Some(idx) = monitor_index {
@@ -211,12 +212,12 @@ pub async fn open_output_window(
     // 创建后再用物理坐标钉死一次，避免 DPI 换算偏差
     if let Some(idx) = monitor_index {
         // 等窗口句柄就绪
-        tauri::async_runtime::spawn_blocking(|| {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-        })
-        .await
-        .ok();
-        let _ = place_on_monitor(&app, idx, false, true);
+        sleep_ms(80).await;
+        if PLACE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            if place_on_monitor(&app, idx, false, true).is_err() {
+                let _ = win.show();
+            }
+        }
     }
     Ok(())
 }
@@ -224,6 +225,8 @@ pub async fn open_output_window(
 /// 切换输出窗口全屏（当前所在屏）
 #[tauri::command]
 pub async fn set_output_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), String> {
+    // 递增代际，防止正在进行的 ensure_fills 在 1.9 秒内把用户刚退出的全屏又拉回去
+    next_place_gen();
     let win = app
         .get_webview_window("output")
         .ok_or("输出窗口未打开")?;
@@ -427,7 +430,20 @@ async fn ensure_fills(app: &AppHandle, index: usize, info: &MonitorInfo, gen: u6
         if window_fills(&win, info) {
             continue;
         }
-        let _ = place_on_monitor(app, index, false, false);
+        // HDMI/LED 瞬断重排时优先按稳定显示器名匹配，绝不因序号漂移把大屏挪到主控屏上
+        let target_idx = collect_monitors(app).ok().and_then(|list| {
+            list.iter()
+                .find(|m| !info.name.is_empty() && m.name == info.name)
+                .map(|m| m.index)
+                .or_else(|| {
+                    list.iter()
+                        .find(|m| m.index == index && m.is_primary == info.is_primary)
+                        .map(|m| m.index)
+                })
+        });
+        if let Some(ti) = target_idx {
+            let _ = place_on_monitor(app, ti, false, false);
+        }
     }
 }
 

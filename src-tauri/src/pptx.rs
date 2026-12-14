@@ -162,6 +162,17 @@ fn prune_media(root: &Path) {
 }
 
 /// 媒体落盘（同版本只写一次）并返回本地路径；
+static PPTX_PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static COM_EXPORT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn is_renderable_pptx_image(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff" | "ico" | "emf" | "wmf"
+    )
+}
+
 /// 图片走 asset 协议：事件推送只带路径，浏览器可缓存解码结果，JS 堆不再常驻 base64
 fn media_src(dir: Option<&Path>, bytes: &[u8], name: &str) -> String {
     if let Some(dir) = dir {
@@ -171,9 +182,14 @@ fn media_src(dir: Option<&Path>, bytes: &[u8], name: &str) -> String {
             .collect();
         let p = dir.join(&safe);
         let ok = p.is_file() || {
-            // 先写临时文件再改名，避免中断留下半截图片被当成完整缓存
-            let tmp = dir.join(format!("{safe}.part"));
-            fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &p).is_ok()
+            // 先写唯一临时文件再改名，避免并发解析撞文件或中断留下半截图片
+            let seq = PPTX_PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!("{safe}.part.{}.{seq}", std::process::id()));
+            let written = fs::write(&tmp, bytes).is_ok() && (fs::rename(&tmp, &p).is_ok() || p.is_file());
+            if !written {
+                let _ = fs::remove_file(&tmp);
+            }
+            written
         };
         if ok {
             return p.to_string_lossy().into_owned();
@@ -781,12 +797,13 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
         slide_targets = names;
     }
 
-    // 收集所有媒体
+    // 收集可渲染图片媒体：跳过内嵌视频/音频（几百 MB 的 .mp4/.wav 解析器不渲染，避免无界读入内存 OOM）
+    const MAX_PPTX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
     let mut media: HashMap<String, String> = HashMap::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().to_string();
-        if name.starts_with("ppt/media/") {
+        if name.starts_with("ppt/media/") && is_renderable_pptx_image(&name) && entry.size() <= MAX_PPTX_IMAGE_BYTES {
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
             let short = name.rsplit('/').next().unwrap_or(&name).to_string();
@@ -1060,6 +1077,9 @@ fn export_slides_with_powerpoint(
     cy: i64,
 ) -> Result<Vec<String>, String> {
     use std::time::{Duration, Instant};
+
+    // 串行化 PowerPoint/WPS COM 导出，避免多份 PPT 并发解析互相覆盖脚本/强关对方 COM 实例
+    let _com_guard = COM_EXPORT_LOCK.lock();
 
     fs::create_dir_all(out_dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
     // 清掉半成品，避免旧碎片混进新缓存
