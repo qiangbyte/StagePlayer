@@ -457,7 +457,7 @@ function openPdf(path) {
   return p;
 }
 
-async function loadPdf(path) {
+async function readPdf(path) {
   let pdfDoc = null;
   const streamUrl = await invoke('media_url', { path }).catch(() => null);
   if (streamUrl) {
@@ -473,6 +473,18 @@ async function loadPdf(path) {
     const data = new Uint8Array(await resp.arrayBuffer());
     pdfDoc = await pdfjsLib.getDocument({ data }).promise;
   }
+  return pdfDoc;
+}
+
+// 找回素材时仅读页数，不向文稿库登记尚未确认的文件。
+export async function inspectPdfPages(path) {
+  const doc = await readPdf(path);
+  try { return doc.numPages; }
+  finally { await doc.destroy(); }
+}
+
+async function loadPdf(path) {
+  const pdfDoc = await readPdf(path);
   const existing = docs.findIndex((d) => d.path === path);
   const keepName = existing >= 0 ? docs[existing].name : defaultDocName(path);
   const entry = {

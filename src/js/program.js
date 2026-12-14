@@ -1,3 +1,4 @@
+import { initShowPlan } from './show-plan.js';
 // 节目单 = 一场演出的时间轴（按顺序混排：音频/视频/图片/PPT页/PDF页，逐条播放）
 
 import {
@@ -36,14 +37,15 @@ import {
 import { bindBlankHost, hideBlankPanels, initBlankPanels } from './program-blank.js';
 import { bindBibleHost, initBiblePanel } from './program-bible.js';
 import { bindThumbsHost, cancelThumbs, fillItemThumbs } from './program-thumbs.js';
-import { initStandby, standbyOnClick, previewProgram, cancelStandby, syncStandby } from './program-standby.js';
+import { resolveShowChanges } from './program-relink.js';
+import { initStandby, sharedStandby, standbyOnClick, previewProgram, cancelStandby, syncStandby } from './program-standby.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
 import {
   bindCueHost, editItemCue, syncCueCountdowns, tickCueAutoPlay, nextCueSummary, stuckCueSummary,
 } from './program-cue.js';
-import { refreshMediaExists, listMissing, getMediaMeta } from './media-index.js';
+import { refreshMediaExists, getMediaMeta } from './media-index.js';
 import {
   bindLobbyHost, tickLobbyAutoStart, defaultLobby, ensureLobby, fillLobbyForm, readLobbyForm,
   syncLobbyRemain, pushLobbyPage, nextLobbySummary,
@@ -58,7 +60,7 @@ import {
 } from './program-tick.js';
 import { bindLivePreviewHost, syncCardLivePreview } from './program-live-preview.js';
 import {
-  bindActivateHost, activate, programGo as activateProgramGo, programStep as activateProgramStep,
+  bindActivateHost, activate, programTransition, clearTransition, programGo as activateProgramGo, programStep as activateProgramStep,
   syncPlayGoBtn, programStepIndex,
 } from './program-activate.js';
 
@@ -288,6 +290,7 @@ function programItemBrief(it, index1based) {
     typeLabel: meta.label || it.type || '',
     note: String(note).trim().slice(0, 60),
     index: index1based || 0,
+    missing: !!it.path && getMediaMeta(it.path)?.exists === false,
   };
 }
 
@@ -324,6 +327,7 @@ export function programNeighbors() {
 export function getProgramRemoteList() {
   const ev = curEvent();
   const aidx = activeIndex();
+  const state = programTransition();
   const items = (ev?.items || []).map((it, i) => {
     const meta = TYPE_META[it.type] || { label: it.type || '?', color: '#9a9aa6' };
     const note = ((it.path ? getMediaNote(it.path) : '') || it.note || '').trim().slice(0, 60);
@@ -341,6 +345,7 @@ export function getProgramRemoteList() {
       previewText: String(it.body || it.text || it.subtitle || it.ref || '').trim().slice(0, 90),
       accent: it.accent || '',
       bgImage: it.bgImage || '',
+      missing: !!it.path && getMediaMeta(it.path)?.exists === false,
       active: it.id === activeItemId,
       done: aidx >= 0 && i < aidx,
     };
@@ -350,6 +355,7 @@ export function getProgramRemoteList() {
     eventId: currentId,
     events: events.map((e) => ({ id: e.id, name: e.name || '未命名演出', count: (e.items || []).length })),
     activeIndex: aidx,
+    transition: state ? { index: state.index, name: state.name, phase: state.phase } : null,
     items,
   };
 }
@@ -377,17 +383,44 @@ export function programActivateById(id, index = null) {
   const ev = curEvent();
   if (!ev?.items?.length) return false;
   let item = id ? ev.items.find((x) => x.id === id) : null;
-  if (!item && Number.isInteger(index) && index >= 0 && index < ev.items.length) {
+  if (!id && Number.isInteger(index) && index >= 0 && index < ev.items.length) {
     item = ev.items[index];
   }
   if (!item) return false;
-  activate(item);
-  emitBus('sp:program-activate', { id: item.id, type: item.type, name: item.name || '' });
+  activate(item).then(ok => {
+    if (ok) emitBus('sp:program-activate', { id: item.id, type: item.type, name: item.name || '' });
+  });
   return true;
 }
 
 export function getCurrentProgramEvent() {
   return curEvent();
+}
+
+export function relinkShowFiles(eventId, matches) {
+  if (!matches.length || curEvent()?.id !== eventId) throw new Error('场次已变动，请重新自检');
+  function write(undo) {
+    if (document.body.classList.contains('live-locked')) throw new Error('现场已锁定，无法修改素材');
+    const ev = events.find(x => x.id === eventId);
+    if (!ev) throw new Error('原场次不存在');
+    const changes = resolveShowChanges(ev, matches, undo);
+    const before = changes.map(c => c.obj[c.field]);
+    changes.forEach(c => { c.obj[c.field] = c.value; });
+    if (!persistEventsToStorage()) {
+      changes.forEach((c, i) => { c.obj[c.field] = before[i]; });
+      throw new Error('未能保存，已恢复原路径，请检查存储空间');
+    }
+    if (ev === curEvent()) {
+      const cue = sharedStandby();
+      if (cue.id && changes.some(c => c.obj.id === cue.id)) cancelStandby();
+    }
+    document.dispatchEvent(new CustomEvent('sp:program-changed', { detail: { source: 'program' } }));
+    if (ev === curEvent() && getSplitAvMode()) renderBgAudioDock();
+    return changes.length;
+  }
+  const count = write(false);
+  pushUndo('更新本场 ' + count + ' 处素材路径', () => write(true));
+  return count;
 }
 
 export function appendImportedProgramEvent(ev) {
@@ -402,6 +435,44 @@ export function appendImportedProgramEvent(ev) {
   updateNowBar();
   syncAudioBar();
   fillLobbyForm();
+}
+
+function bindTransitionNotice() {
+  const bar = $('pg-transition');
+  const retry = bar.querySelector('[data-retry]');
+  const dismiss = bar.querySelector('[data-dismiss]');
+  const paint = () => {
+    const state = programTransition();
+    bar.classList.toggle('hidden', !state);
+    if (!state) return;
+    const loading = state.phase === 'loading';
+    bar.classList.toggle('loading', loading);
+    bar.querySelector('strong').textContent = loading ? '正在准备' : '未切换';
+    const text = bar.querySelector('span');
+    text.textContent = '#' + state.index + ' ' + state.name + (loading ? '' : ' · ' + state.message);
+    text.title = text.textContent;
+    retry.hidden = loading;
+    dismiss.hidden = loading && state.type === 'audio';
+    dismiss.textContent = loading ? '取消切换' : '关闭';
+  };
+  document.addEventListener('sp:program-transition', paint);
+  document.addEventListener('sp:output-changed', () => {
+    // 其它模块已接管输出，移除过期的重试与加载提示。
+    if (programTransition()?.phase !== 'loading') clearTransition();
+  });
+  document.addEventListener('sp:program-changed', () => {
+    if (!programTransition()) clearTransition();
+    paint();
+  });
+  bar.querySelector('[data-locate]').onclick = () => {
+    const state = programTransition();
+    if (state) revealProgramItem(state.id);
+  };
+  retry.onclick = () => {
+    const state = programTransition();
+    if (state?.phase === 'failed') activate(curEvent().items.find(it => it.id === state.id));
+  };
+  dismiss.onclick = clearTransition;
 }
 
 export function initProgram() {
@@ -460,6 +531,7 @@ export function initProgram() {
   bindBibleHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindThumbsHost({ TYPE_META, curEvent, syncCueCountdowns, syncItemRemain, viewMode: () => viewMode });
   initStandby({ curEvent, activate, types: TYPE_META });
+  initShowPlan({ curEvent, activeIndex, save });
   bindCueHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindLobbyHost({ activate, curEvent, save });
   if (!events.length) {
@@ -498,6 +570,8 @@ export function initProgram() {
     if (!$('pg-lobby-panel')?.classList.contains('hidden')) fillLobbyForm();
     syncLobbyRemain();
   });
+
+  bindTransitionNotice();
 
   // 节目单音频播完：按节目单策略（播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目）执行
   document.addEventListener('sp:program-audio-ended', (e) => {
@@ -1030,7 +1104,8 @@ export function initProgram() {
   });
 
   $('pg-items').addEventListener('click', (e) => {
-    if (pgDrag.consumeClickIfDragged()) return;
+    // 滑块和卡片共用委托容器，stopPropagation 无法拦截同一节点的其他监听器。
+    if (e.target.closest('.pg-seek-row') || pgDrag.consumeClickIfDragged()) return;
     const noteEl = e.target.closest('.pg-note');
     const numEl = e.target.closest('.pg-corner-num, .pg-num');
     const btn = e.target.closest('button[data-op]');
@@ -1216,7 +1291,7 @@ function syncAudioBar(forceLabel = false) {
       loopBtn.title = '切换节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目';
     } else if (isVideo) {
       const on = isVideoLoop(item.path);
-      loopBtn.textContent = on ? '↻ 循环中' : '↻ 单曲循环';
+      loopBtn.textContent = on ? '↻ 循环中' : '↻ 视频循环';
       loopBtn.dataset.mode = on ? 'one' : 'none';
       loopBtn.classList.toggle('accent', on);
       loopBtn.title = on ? '当前视频循环播放中（点击关闭）' : '点击开启当前视频循环播放';
@@ -1805,31 +1880,7 @@ function scheduleProgramMissingCheck() {
   else setTimeout(run, 280);
 }
 
-/** 演前自检：定位并高亮第一条缺失素材 */
-export function focusFirstMissingProgramItem() {
-  const ev = curEvent();
-  if (!ev?.items?.length) {
-    toast('当前节目单为空');
-    return false;
-  }
-  const paths = ev.items.map((it) => it.path).filter(Boolean);
-  const missing = listMissing(paths);
-  const missSet = new Set(missing.map((p) => String(p).toLowerCase().replace(/\//g, '\\')));
-  const hit = ev.items.find((it) => it.path && missSet.has(String(it.path).toLowerCase().replace(/\//g, '\\')));
-  if (!hit) {
-    toast('未发现已标记缺失的文件（可先再跑一次演前自检）');
-    return false;
-  }
-  activeItemId = hit.id;
-  renderItems({ soft: true });
-  updateNowBar();
-  const row = document.querySelector(`.pg-item[data-id="${CSS.escape(hit.id)}"]`);
-  row?.classList.add('is-missing-flash');
-  row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  setTimeout(() => row?.classList.remove('is-missing-flash'), 2400);
-  toast(`已定位缺失条目：#${ev.items.indexOf(hit) + 1} ${hit.name || fileName(hit.path)}`, 3200);
-  return true;
-}
+
 
 /** 节目单面板是否可见（列表上的倒计时等仅可见时刷新） */
 function programVisible() {
@@ -2149,6 +2200,9 @@ function updatePreviewNext(ev, nextIdx) {
   }
   const meta = TYPE_META[next.type]?.label || next.type || '';
   const note = (next.note || '').trim();
+  const missing = !!next.path && getMediaMeta(next.path)?.exists === false;
+  wrap.classList.toggle('is-missing', missing);
+  wrap.querySelector('.preview-next-tag').textContent = missing ? '缺失' : 'NEXT';
   txt.textContent = `#${nextIdx + 1} [${meta}] ${next.name || '未命名'}${note ? ' · ' + note : ''}`;
   wrap.title = `下一条：${txt.textContent}（点击切到下一条 / Enter）`;
   wrap.classList.remove('hidden');
@@ -2237,16 +2291,19 @@ function updateNowBar() {
   const total = ev.items.length;
   const nextIdx = programStepIndex(ev.items, idx, 1);
   const next = ev.items[nextIdx];
+  const nextLabel = next?.path && getMediaMeta(next.path)?.exists === false ? '文件缺失' : 'NEXT';
   updatePreviewNext(ev, nextIdx);
   if (idx < 0) {
+    const intro = !next ? '音画分离 · 请直接选择背景音乐' : nextLabel === 'NEXT'
+      ? '准备就绪 · Enter 开始第 ' + (nextIdx + 1) + ' 条' : '首条文件缺失 · 请先自检';
     now.innerHTML = `<div class="pg-now-main">
         <span class="pg-now-meta">共 ${total} 条</span>
-        <span class="pg-now-title">${next ? `准备就绪 · Enter 开始第 ${nextIdx + 1} 条` : '音画分离 · 请直接选择背景音乐'}</span>
+        <span class="pg-now-title">${intro}</span>
         ${tallyHtml}
       </div>
       <div class="pg-now-sub">
         ${walkHtml}${remainHtml}
-        ${next ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击开始播放（Enter）">NEXT · #${nextIdx + 1} ${esc(next.name || '未命名')}</button>` : ''}
+        ${next ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击开始播放（Enter）">${nextLabel} · #${nextIdx + 1} ${esc(next.name || '未命名')}</button>` : ''}
         ${lobbyHtml}${cueHtml}
       </div>`;
     bindNowChips();
@@ -2321,8 +2378,8 @@ function updateNowBar() {
     <div class="pg-now-sub">
       ${walkHtml}${remainHtml}
       ${next
-        ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击播放下一条（Enter）">NEXT · #${nextIdx + 1} ${esc(next.name)}</button>`
-        : `<button type="button" class="pg-now-next is-end" id="pg-now-end" title="已到末条：点此回第一条 / 右键开场页">已结束 · 回第一条</button>`}
+        ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击播放下一条（Enter）">${nextLabel} · #${nextIdx + 1} ${esc(next.name)}</button>`
+        : `<button type="button" class="pg-now-next is-end" id="pg-now-end" title="已到末条：点此回第一条 / 右键开场页">末条 · 回第一条</button>`}
       ${startAtHtml}${nextAllHtml}${offlineHtml}${lastPageHtml}${lyricsHtml}${loopHtml}${modeHtml}${notesHtml}
       ${noteText ? `<span class="pg-now-note has-text" title="${esc(noteText)}">${esc(noteText)}</span>` : ''}
       ${lobbyHtml}${cueHtml}
@@ -2909,7 +2966,7 @@ function jumpToOutlineGroup(g, playFirst = false) {
   revealProgramItem(firstId);
 }
 
-function revealProgramItem(id) {
+export function revealProgramItem(id) {
   clearProgramFilter();
   revealProgramRow($('pg-items')?.querySelector(`.pg-item[data-id="${CSS.escape(id)}"]`));
 }

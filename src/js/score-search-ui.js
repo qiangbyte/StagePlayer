@@ -7,10 +7,13 @@ import { ensureLocalMedia } from './media-vault.js';
 import { ensureCoverPage, defaultLshowBg } from './lyrics-show-render.js';
 import { normalizeJianpuInText, looksLikeJianpuLine, renderJianpuEditorRow } from './jianpu.js';
 import { reformatScoreLyrics } from './score-lyrics-format.js';
-import { uiConfirm } from './ui-dialog.js';
+import { normalizeDbSongText, openExportPptxDialog } from './song-db-ui.js';
+import { uiConfirm, uiPrompt } from './ui-dialog.js';
 
 const LS_SCORE_TPL = 'sp.score.template';
 const LS_SCORE_PAGE_LINES = 'sp.score.pageLines';
+const LS_SONGDB_LANG = 'sp.songdb.lang';
+const LS_SCORE_CAT = 'sp.score.lastCategory';
 
 /** 展示用：本地 path → asset URL；外网 url 原样 */
 function scoreDisplaySrc(scoreOrImg) {
@@ -57,31 +60,36 @@ export function openScoreSearchDialog(opts = {}) {
     mask.innerHTML = `
       <div class="sp-modal-card score-search-card">
         <div class="score-modal-hd">
-          <div class="sp-modal-title">${canUpdate ? '再改歌词 / 搜歌谱' : '搜歌谱生成歌词'}</div>
+          <div class="sp-modal-title">${canUpdate ? '再改歌词 / 搜诗歌' : '搜诗歌 / 歌谱'}</div>
           <div class="score-steps" id="score-steps" aria-label="生成步骤">
-            <span class="score-step active" data-step="1"><i>1</i>搜歌选谱</span>
+            <span class="score-step active" data-step="1"><i>1</i>搜歌选词</span>
             <span class="score-step-sep">›</span>
-            <span class="score-step" data-step="2"><i>2</i>AI 识谱 / 找词</span>
+            <span class="score-step" data-step="2"><i>2</i>排版 / 识谱</span>
             <span class="score-step-sep">›</span>
-            <span class="score-step" data-step="3"><i>3</i>对照精修入库</span>
+            <span class="score-step" data-step="3"><i>3</i>入库 / 生成PPT</span>
           </div>
         </div>
         <div class="score-search-bar">
           <input type="search" class="sp-modal-input score-search-input" id="score-q"
-            placeholder="输入歌名，例如：赞美之泉、奇异恩典" value="${esc(opts.defaultKeyword || opts.currentTitle || '')}" />
-          <button type="button" class="btn primary" data-role="search">搜索歌谱</button>
-          <button type="button" class="btn" data-role="ai-find" title="接口没找到时用 AI 帮找词">AI 找词</button>
+            placeholder="输入歌名、作者/诗本或歌词，例如：赞美之泉、奇异恩典" value="${esc(opts.defaultKeyword || opts.currentTitle || '')}" />
+          <select id="score-db-lang" class="score-tpl-sel" title="本地诗歌库语言">
+            <option value="2">简体</option>
+            <option value="1">繁体</option>
+            <option value="0">简繁</option>
+          </select>
+          <button type="button" class="btn primary" data-role="search">搜索</button>
+          <button type="button" class="btn" data-role="ai-find" title="没找到时用 AI 帮找词">AI 找词</button>
         </div>
         <div class="score-status-row">
-          <div class="score-search-status" id="score-status">本地已做好的版本会自动置顶；支持缩放原谱对照精修</div>
+          <div class="score-search-status" id="score-status">已合并本地诗歌库（3 万+ 首）与在线歌谱：选中即用 4 句/段直接入库或生成 PPT</div>
         </div>
         <div class="score-search-body">
           <div class="score-search-results" id="score-results"></div>
           <div class="score-search-preview is-empty" id="score-preview">
             <div class="score-preview-empty" id="score-preview-empty">
               <div class="score-empty-icon">🎼</div>
-              <div class="score-empty-title">在左侧选择一个歌谱版本</div>
-              <div class="score-empty-sub">支持 Ctrl+滚轮缩放原谱对照、AI 视觉识谱、简谱对齐预览，或直接点上方「AI 找词」</div>
+              <div class="score-empty-title">在左侧选择一首诗歌或歌谱版本</div>
+              <div class="score-empty-sub">本地诗歌库点选即可直接入库（默认 4 句一段）；在线歌谱支持对照原谱 AI 识词精修</div>
             </div>
             <div class="score-preview-pane hidden" id="score-preview-pane">
               <div class="score-preview-hd">
@@ -99,6 +107,13 @@ export function openScoreSearchDialog(opts = {}) {
                     <span id="score-zoom-val" class="mono">100%</span>
                     <button type="button" class="mini-btn" data-zoom="in" title="放大">+</button>
                     <button type="button" class="mini-btn" data-zoom="fit" title="适应宽度">适应</button>
+                    <span class="score-ver-nav hidden" id="score-ver-nav">
+                      <button type="button" class="mini-btn" data-score-ver="-1" title="上一版简谱">◂</button>
+                      <span id="score-ver-label" class="mono">1/1</span>
+                      <button type="button" class="mini-btn" data-score-ver="1" title="下一版简谱">▸</button>
+                    </span>
+                    <button type="button" class="mini-btn accent" data-role="copy-score-img" title="复制当前简谱图片到剪贴板（微信/Word/PPT 直接 Ctrl+V 粘贴）">📋 复制简谱</button>
+                    <button type="button" class="mini-btn" data-role="save-score-img" title="将当前简谱图片保存到本地">💾 保存</button>
                   </div>
                   <img id="score-preview-img" class="score-preview-img hidden" alt="原谱" referrerpolicy="no-referrer" />
                   <div class="score-preview-ph" id="score-preview-ph">
@@ -123,8 +138,9 @@ export function openScoreSearchDialog(opts = {}) {
                     <button type="button" class="mini-btn accent" data-role="ai-run" disabled>✨ AI 识别</button>
                     <div class="score-edit-tabs" role="tablist">
                       <button type="button" class="mini-btn accent" data-ed-mode="edit">编辑</button>
-                      <button type="button" class="mini-btn" data-ed-mode="preview" title="预览简谱与歌词一字一音对齐效果">简谱预览</button>
+                      <button type="button" class="mini-btn" data-ed-mode="preview" title="展示对应的简谱图片（支持一键复制/保存）与歌词预览">简谱预览</button>
                     </div>
+                    <button type="button" class="mini-btn" data-role="copy-lyrics" title="复制当前整理好的歌词文本">📋 复制歌词</button>
                     <span class="score-tools-sep"></span>
                     <button type="button" class="mini-btn" data-insert="[封面]" title="封面首页">[封面]</button>
                     <button type="button" class="mini-btn" data-insert="[V]" title="主歌">[V]</button>
@@ -142,6 +158,10 @@ export function openScoreSearchDialog(opts = {}) {
           </div>
         </div>
         <div class="sp-modal-actions">
+          <label class="score-tpl-wrap" title="选择入库分类（也可直接在下拉中新建分类）">
+            <span>分类</span>
+            <select id="score-category" class="score-tpl-sel" style="max-width:140px"></select>
+          </label>
           <label class="score-tpl-wrap" title="普通投影：保留完整主歌/副歌分段与封面署名；直播绿幕字幕：纯绿幕底部字幕并保留主副歌分段">
             <span>模板</span>
             <select id="score-template" class="score-tpl-sel">
@@ -161,6 +181,7 @@ export function openScoreSearchDialog(opts = {}) {
           </label>
           <label class="check" style="margin-right:auto" title="入库后自动加入当前演出节目单"><input type="checkbox" id="score-add-program" />同时加入节目单</label>
           <button type="button" class="btn" data-role="cancel">取消</button>
+          <button type="button" class="btn" data-role="gen-pptx" disabled title="把当前歌词直接生成 16:9 .pptx">生成 PPT…</button>
           ${canUpdate ? '<button type="button" class="btn" data-role="update" disabled>更新当前歌</button>' : ''}
           <button type="button" class="btn primary" data-role="ok" disabled title="快捷键 Ctrl+Enter">加入为新歌 <kbd>Ctrl+↵</kbd></button>
         </div>
@@ -171,6 +192,11 @@ export function openScoreSearchDialog(opts = {}) {
     let pickSeq = 0;
     let selectedHit = null;
     let generated = null;
+    /** 当前歌自动匹配到的在线简谱列表（支持多版本切换 & 一键复制简谱图片） */
+    let matchedScores = [];
+    let matchedScoreIdx = 0;
+    let matchingScore = false;
+    const scoreMatchCache = new Map();
 
     const qEl = mask.querySelector('#score-q');
     const statusEl = mask.querySelector('#score-status');
@@ -188,9 +214,72 @@ export function openScoreSearchDialog(opts = {}) {
     const zoomBar = mask.querySelector('#score-zoom-bar');
     const zoomVal = mask.querySelector('#score-zoom-val');
     const useWordBtn = mask.querySelector('#score-use-word');
+    const catSel = mask.querySelector('#score-category');
     const tplSel = mask.querySelector('#score-template');
     const pageLinesSel = mask.querySelector('#score-page-lines');
+    const dbLangSel = mask.querySelector('#score-db-lang');
+    const genPptxBtn = mask.querySelector('[data-role="gen-pptx"]');
+    const previewSplit = mask.querySelector('.score-preview-split');
     const metaTitle = mask.querySelector('#score-meta-title');
+
+    // 入库分类选择（支持所有已有分类 + 下拉内直接新建分类）
+    const catList = [];
+    const pushCatOpt = (c) => {
+      const name = String(c || '').trim();
+      if (name && !catList.includes(name)) catList.push(name);
+    };
+    for (const c of (opts.categories || [])) pushCatOpt(c);
+    if (opts.defaultCategory) pushCatOpt(opts.defaultCategory);
+    pushCatOpt('未分类');
+    let lastChosenCat = '';
+    const renderCatOptions = (selectName = '') => {
+      if (!catSel) return;
+      catSel.innerHTML = catList
+        .map((c) => `<option value="${esc(c)}">${esc(c)}</option>`)
+        .join('') + '<option value="__new__">＋ 新建分类…</option>';
+      const savedLast = String(localStorage.getItem(LS_SCORE_CAT) || '').trim();
+      const target = (selectName && catList.includes(selectName))
+        ? selectName
+        : (opts.defaultCategory && opts.defaultCategory !== '未分类' && catList.includes(opts.defaultCategory))
+          ? opts.defaultCategory
+          : (savedLast && catList.includes(savedLast))
+            ? savedLast
+            : (catList[0] || '未分类');
+      catSel.value = target;
+      lastChosenCat = target;
+    };
+    renderCatOptions(opts.defaultCategory || '');
+    catSel?.addEventListener('change', async () => {
+      if (catSel.value !== '__new__') {
+        lastChosenCat = catSel.value;
+        localStorage.setItem(LS_SCORE_CAT, lastChosenCat);
+        return;
+      }
+      const raw = await uiPrompt('新分类名称（如：主日敬拜 / 赞美诗 / 圣诞节）', '', {
+        title: '新建歌词分类',
+        placeholder: '输入分类名称',
+        okText: '新建',
+      });
+      const name = String(raw || '').trim();
+      if (!name || name === '未分类') {
+        catSel.value = lastChosenCat || '未分类';
+        return;
+      }
+      pushCatOpt(name);
+      if (typeof opts.onCreateCategory === 'function') opts.onCreateCategory(name);
+      renderCatOptions(name);
+      localStorage.setItem(LS_SCORE_CAT, name);
+      toast(`已新建并选中分类「${name}」`);
+    });
+
+    if (dbLangSel) {
+      const savedLang = String(localStorage.getItem(LS_SONGDB_LANG) ?? '2');
+      dbLangSel.value = ['0', '1', '2'].includes(savedLang) ? savedLang : '2';
+      dbLangSel.addEventListener('change', () => {
+        localStorage.setItem(LS_SONGDB_LANG, dbLangSel.value);
+        doSearch({ allowEmpty: true });
+      });
+    }
 
     const currentPageLines = () => {
       const v = Number(pageLinesSel?.value ?? 4);
@@ -206,7 +295,8 @@ export function openScoreSearchDialog(opts = {}) {
       const pageLines = currentPageLines();
       previewText.value = reformatScoreLyrics(raw, {
         pageLines,
-        liveChroma,
+        liveChroma: false,
+        composer: parseCoverMetaFromText(raw)?.composer,
         title: meta.title || selectedHit?.title || '',
         lyricist: meta.lyricist || '',
         singer: meta.singer || '',
@@ -268,39 +358,88 @@ export function openScoreSearchDialog(opts = {}) {
     const renderLivePreview = () => {
       if (!livePreview) return;
       const rows = String(previewText.value || '').split(/\r?\n/);
-      const html = [];
-      let pendingJp = null;
-      let idx = 0;
-      for (const raw of rows) {
-        const t = raw.trim();
-        if (!t) {
-          if (pendingJp) {
-            html.push(renderJianpuEditorRow('', pendingJp, idx++));
-            pendingJp = null;
+      const hasInlineJp = rows.some((r) => {
+        const t = r.trim();
+        return t && (t.startsWith('@') || looksLikeJianpuLine(t));
+      });
+      const imgRaw = currentScoreSrc();
+      const imgDisp = imgRaw ? scoreDisplaySrc(imgRaw) : '';
+      const curScore = matchedScores[matchedScoreIdx] || null;
+      const verNavHtml = matchedScores.length > 1
+        ? `<span class="score-ver-nav">
+            <button type="button" class="mini-btn" data-pv-ver="-1" title="上一版简谱">◂</button>
+            <span class="mono">${matchedScoreIdx + 1}/${matchedScores.length}</span>
+            <button type="button" class="mini-btn" data-pv-ver="1" title="下一版简谱">▸</button>
+          </span>`
+        : '';
+
+      const barHtml = `<div class="score-pv-bar">
+        <span class="score-pv-bar-title">${esc(
+          curScore
+            ? `对应简谱：${curScore.title || ''}${curScore.hymnal ? ` · ${curScore.hymnal}` : ''}`
+            : (imgDisp ? '对应简谱原图' : (matchingScore ? '正在自动匹配对应简谱…' : '暂无在线简谱图')),
+        )}</span>
+        <div class="score-pv-bar-acts">
+          ${verNavHtml}
+          ${imgDisp ? '<button type="button" class="mini-btn primary" data-pv-act="copy-img">📋 复制简谱图</button>' : ''}
+          ${imgDisp ? '<button type="button" class="mini-btn" data-pv-act="save-img">💾 保存简谱图</button>' : ''}
+          <button type="button" class="mini-btn" data-pv-act="copy-text">📋 复制歌词</button>
+          ${!imgDisp && !matchingScore ? '<button type="button" class="mini-btn accent" data-pv-act="retry-match">🔍 重新匹配简谱</button>' : ''}
+        </div>
+      </div>`;
+
+      const scoreImgHtml = imgDisp
+        ? `<div class="score-pv-sheet"><img src="${esc(imgDisp)}" alt="对应简谱" referrerpolicy="no-referrer" /></div>`
+        : (matchingScore
+          ? '<div class="score-pv-hint muted">正在从歌谱库自动匹配该首诗歌对应的简谱图片…</div>'
+          : (!hasInlineJp ? '<div class="score-pv-hint muted">暂未搜到该歌在线简谱，可点上方「重新匹配简谱」或右上角「换原谱」导入本地简谱图</div>' : ''));
+
+      const textHtml = [];
+      if (hasInlineJp) {
+        let pendingJp = null;
+        let idx = 0;
+        for (const raw of rows) {
+          const t = raw.trim();
+          if (!t) {
+            if (pendingJp) {
+              textHtml.push(renderJianpuEditorRow('', pendingJp, idx++));
+              pendingJp = null;
+            }
+            textHtml.push('<div class="score-pv-gap"></div>');
+            continue;
           }
-          html.push('<div class="score-pv-gap"></div>');
-          continue;
-        }
-        if (/^\[.+\]$/.test(t)) {
-          if (pendingJp) {
-            html.push(renderJianpuEditorRow('', pendingJp, idx++));
-            pendingJp = null;
+          if (/^\[.+\]$/.test(t)) {
+            if (pendingJp) {
+              textHtml.push(renderJianpuEditorRow('', pendingJp, idx++));
+              pendingJp = null;
+            }
+            textHtml.push(`<div class="score-pv-sec">${esc(t)}</div>`);
+            continue;
           }
-          html.push(`<div class="score-pv-sec">${esc(t)}</div>`);
-          continue;
+          if (t.startsWith('@') || looksLikeJianpuLine(t)) {
+            if (pendingJp) textHtml.push(renderJianpuEditorRow('', pendingJp, idx++));
+            pendingJp = t;
+            continue;
+          }
+          textHtml.push(renderJianpuEditorRow(t, pendingJp, idx++));
+          pendingJp = null;
         }
-        if (t.startsWith('@') || looksLikeJianpuLine(t)) {
-          if (pendingJp) html.push(renderJianpuEditorRow('', pendingJp, idx++));
-          pendingJp = t;
-          continue;
-        }
-        html.push(renderJianpuEditorRow(t, pendingJp, idx++));
-        pendingJp = null;
+        if (pendingJp) textHtml.push(renderJianpuEditorRow('', pendingJp, idx++));
       }
-      if (pendingJp) html.push(renderJianpuEditorRow('', pendingJp, idx++));
-      livePreview.innerHTML = html.length
-        ? html.join('')
-        : '<div class="empty-tip" style="margin:auto">暂无歌词内容可预览</div>';
+
+      livePreview.innerHTML = barHtml + scoreImgHtml + textHtml.join('');
+      livePreview.querySelector('[data-pv-act="copy-img"]')?.addEventListener('click', () => copyCurrentScoreImage());
+      livePreview.querySelector('[data-pv-act="save-img"]')?.addEventListener('click', () => saveCurrentScoreImage());
+      livePreview.querySelector('[data-pv-act="copy-text"]')?.addEventListener('click', () => copyCurrentLyrics());
+      livePreview.querySelector('[data-pv-act="retry-match"]')?.addEventListener('click', () => {
+        const meta = readMeta();
+        if (meta.title) {
+          matchScoreSheetsForSong(meta.title, meta.singer || selectedHit?.hymnal || '', previewText.value || '', meta.lyricist || '', pickSeq, { force: true });
+        }
+      });
+      livePreview.querySelectorAll('[data-pv-ver]').forEach((b) => {
+        b.addEventListener('click', () => stepMatchedScore(Number(b.dataset.pvVer || 0)));
+      });
     };
 
     mask.querySelectorAll('[data-ed-mode]').forEach((b) => {
@@ -359,7 +498,7 @@ export function openScoreSearchDialog(opts = {}) {
       let composer = '';
       while (i < lines.length) {
         const s = lines[i].trim();
-        if (!s) { i += 1; continue; }
+        if (!s) break;
         if (/^[[【(（].*[\]】)）]$/.test(s)) break;
         if (/^(作词|词)[:：]/.test(s)) lyricist = s.replace(/^(作词|词)[:：]\s*/, '');
         else if (/^(原唱|演唱)[:：]/.test(s)) singer = s.replace(/^(原唱|演唱)[:：]\s*/, '');
@@ -373,7 +512,7 @@ export function openScoreSearchDialog(opts = {}) {
     const polishText = (raw, meta = {}, { refreshCover = false } = {}) => {
       let text = String(raw || '').trim();
       if (refreshCover || meta.title) {
-        text = ensureCoverPage(text, { ...meta, refresh: refreshCover || undefined });
+        text = ensureCoverPage(text, { composer: parseCoverMetaFromText(text)?.composer, ...meta, refresh: refreshCover || undefined });
       }
       const jp = normalizeJianpuInText(text);
       return { text: jp.text, warnings: jp.warnings || [] };
@@ -395,10 +534,201 @@ export function openScoreSearchDialog(opts = {}) {
 
     const currentScoreSrc = () => scoreAiSrc(selectedHit?.score || selectedHit?.img || generated?.score || generated?.img || '');
 
+    const paintScoreVerNav = () => {
+      const nav = mask.querySelector('#score-ver-nav');
+      const lbl = mask.querySelector('#score-ver-label');
+      if (!nav || !lbl) return;
+      const show = matchedScores.length > 1;
+      nav.classList.toggle('hidden', !show);
+      if (show) lbl.textContent = `${matchedScoreIdx + 1}/${matchedScores.length}`;
+    };
+
+    const applyMatchedScoreAt = (idx) => {
+      if (!matchedScores.length) return;
+      matchedScoreIdx = ((idx % matchedScores.length) + matchedScores.length) % matchedScores.length;
+      const sc = matchedScores[matchedScoreIdx];
+      if (!sc?.img) return;
+      const scoreObj = { kind: 'image', path: null, url: sc.img };
+      if (selectedHit) {
+        selectedHit.img = sc.img;
+        selectedHit.score = scoreObj;
+      }
+      if (generated) {
+        generated.img = sc.img;
+        generated.score = scoreObj;
+      }
+      paintScoreImage(sc.img, sc.img);
+      paintScoreVerNav();
+      syncActionBtns();
+      if (livePreview && !livePreview.classList.contains('hidden')) renderLivePreview();
+    };
+
+    const stepMatchedScore = (delta) => {
+      if (matchedScores.length < 2) return;
+      applyMatchedScoreAt(matchedScoreIdx + delta);
+      const sc = matchedScores[matchedScoreIdx];
+      if (sc) setStatus(`已切换简谱（${matchedScoreIdx + 1}/${matchedScores.length}）：${sc.title || ''}${sc.hymnal ? ` · ${sc.hymnal}` : ''}`);
+    };
+
+    const copyCurrentLyrics = async () => {
+      const text = String(previewText.value || '').trim();
+      if (!text) return toast('当前没有可复制的歌词');
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('已复制歌词到剪贴板，可直接 Ctrl+V 粘贴');
+      } catch (err) {
+        toast('复制歌词失败：' + (err?.message || err), 4000);
+      }
+    };
+
+    const copyCurrentScoreImage = async () => {
+      const src = currentScoreSrc();
+      if (!src) return toast('当前还没有对应的简谱图片');
+      toast('正在准备简谱图片并写入剪贴板…', 1500);
+      try {
+        const b64 = await invoke('score_fetch_png_base64', { img: src });
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: 'image/png' });
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        toast('✅ 简谱图片已复制！去微信 / Word / PPT 按 Ctrl+V 即可粘贴', 3800);
+      } catch (err) {
+        toast('复制简谱图片失败：' + (err?.message || err), 5000);
+      }
+    };
+
+    const saveCurrentScoreImage = async () => {
+      const src = currentScoreSrc();
+      if (!src) return toast('当前还没有对应的简谱图片');
+      const meta = readMeta();
+      const safe = String(meta.title || selectedHit?.title || '简谱').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || '简谱';
+      try {
+        const destPath = await invoke('pick_save_path', { defaultName: `${safe}_简谱.png`, extensions: ['png', 'jpg'] });
+        if (!destPath) return;
+        await invoke('score_save_image', { img: src, destPath });
+        toast(`已保存简谱图片 → ${destPath}`, 4000);
+      } catch (err) {
+        toast('保存简谱图片失败：' + (err?.message || err), 5000);
+      }
+    };
+
+    /** 计算两段歌词的字词重合度（统一 祢/你、祂/他，用于同名多首歌精准锁定对应简谱） */
+    const normalizeForMatch = (s) => String(s || '')
+      .replace(/[祢妳]/g, '你')
+      .replace(/[祂牠]/g, '他')
+      .replace(/[\s《》「」『』()（）【】[\]·•\-—_,.，。!?！？:：;；"'’”“/\\]/g, '')
+      .toLowerCase();
+
+    const lyricOverlapScore = (songBody, hitWord) => {
+      const a = normalizeForMatch(songBody);
+      const b = normalizeForMatch(hitWord);
+      if (a.length < 6 || b.length < 6) return 0;
+      const grams = new Set();
+      for (let i = 0; i + 3 <= a.length; i += 1) {
+        grams.add(a.slice(i, i + 3));
+        if (grams.size >= 160) break;
+      }
+      if (!grams.size) return 0;
+      let hits = 0;
+      for (const g of grams) {
+        if (b.includes(g)) hits += 1;
+      }
+      const ratio = hits / Math.min(grams.size, 40);
+      return Math.min(600, Math.round(ratio * 600));
+    };
+
+    /** 给本地 songs.db 选中的歌曲自动匹配对应的在线简谱图片（歌词内容指纹 + 歌名 + 作者/编号精准排序） */
+    const matchScoreSheetsForSong = async (title, authorName, lyricBody, extraCredits, seq, { force = false } = {}) => {
+      const key = String(title || '').trim();
+      if (!key) return;
+      matchingScore = true;
+      matchedScores = [];
+      matchedScoreIdx = 0;
+      paintScoreVerNav();
+      if (livePreview && !livePreview.classList.contains('hidden')) renderLivePreview();
+      try {
+        let hits = !force && scoreMatchCache.has(key) ? scoreMatchCache.get(key) : null;
+        if (!hits) {
+          hits = (await invoke('search_song_scores', { keyword: key }).catch(() => [])) || [];
+          scoreMatchCache.set(key, hits);
+        }
+        if (seq !== pickSeq) return;
+        const wantT = normalizeForMatch(key);
+        const wantA = normalizeForMatch(authorName);
+        const creditTokens = String(`${authorName || ''} ${extraCredits || ''}`)
+          .split(/[\s,，、/／·&()（）:：]+/)
+          .map((t) => normalizeForMatch(t))
+          .filter((t) => t.length >= 2);
+        // 抽取诗歌编号（如「359 苏醒」里的 359），同名传统赞美诗最准
+        const numMatch = String(`${title || ''} ${lyricBody || ''}`).slice(0, 40).match(/\b(\d{2,4})\b/);
+        const wantNum = numMatch ? numMatch[1] : '';
+
+        const scored = hits
+          .filter((h) => h && h.img)
+          .map((h) => {
+            const ht = normalizeForMatch(h.title);
+            const ha = normalizeForMatch(h.hymnal);
+            const hw = normalizeForMatch(h.word);
+            let sc = 0;
+            if (ht === wantT) sc += 180;
+            else if (ht.startsWith(wantT) || wantT.startsWith(ht)) sc += 95;
+            else if (ht.includes(wantT) || wantT.includes(ht)) sc += 45;
+
+            // 1) 歌词 3-gram 精准比对（最关键：区分「苏醒·约书亚乐团」和「359 苏醒」）
+            const lyricSc = lyricOverlapScore(lyricBody, h.word);
+            sc += lyricSc;
+
+            // 2) 作者/词曲/诗本匹配
+            if (wantA && (ha.includes(wantA) || wantA.includes(ha) || hw.includes(wantA))) {
+              sc += 140;
+            }
+            for (const tk of creditTokens) {
+              if (tk === wantA) continue;
+              if (ha.includes(tk) || ht.includes(tk) || hw.includes(tk)) {
+                sc += 65;
+                break;
+              }
+            }
+            // 3) 诗本编号匹配（如 359）
+            if (wantNum && (String(h.title || '').includes(wantNum) || String(h.hymnal || '').includes(wantNum) || String(h.word || '').includes(wantNum))) {
+              sc += 150;
+            }
+            return { h, sc, lyricSc };
+          })
+          .filter((x) => x.sc >= 45)
+          .sort((a, b) => b.sc - a.sc);
+
+        matchedScores = scored.map((x) => x.h);
+        matchedScoreIdx = 0;
+        matchingScore = false;
+        if (matchedScores.length) {
+          applyMatchedScoreAt(0);
+          const best = scored[0];
+          const exactTag = best.lyricSc >= 120 ? '（歌词精准吻合）' : '（如非同一首可点 ◂ ▸ 切版）';
+          setStatus(`已载入「${key}」精准歌词 + 自动匹配 ${matchedScores.length} 份简谱${exactTag}`);
+        } else {
+          paintScoreVerNav();
+          if (livePreview && !livePreview.classList.contains('hidden')) renderLivePreview();
+        }
+      } catch {
+        matchingScore = false;
+        if (seq === pickSeq && livePreview && !livePreview.classList.contains('hidden')) renderLivePreview();
+      }
+    };
+
+    mask.querySelector('[data-role="copy-score-img"]')?.addEventListener('click', copyCurrentScoreImage);
+    mask.querySelector('[data-role="save-score-img"]')?.addEventListener('click', saveCurrentScoreImage);
+    mask.querySelector('[data-role="copy-lyrics"]')?.addEventListener('click', copyCurrentLyrics);
+    mask.querySelectorAll('[data-score-ver]').forEach((b) => {
+      b.addEventListener('click', () => stepMatchedScore(Number(b.dataset.scoreVer || 0)));
+    });
+
     const syncActionBtns = () => {
       const hasText = !!(generated || String(previewText.value || '').trim());
       const hasScore = !!currentScoreSrc();
       okBtn.disabled = busy || !hasText;
+      if (genPptxBtn) genPptxBtn.disabled = busy || !hasText;
       if (updateBtn) updateBtn.disabled = busy || !hasText;
       aiFindBtn.disabled = busy;
       searchBtn.disabled = busy;
@@ -432,6 +762,7 @@ export function openScoreSearchDialog(opts = {}) {
       previewLink.removeAttribute('href');
       previewPh?.classList.remove('hidden');
       zoomBar?.classList.add('hidden');
+      previewSplit?.classList.add('is-no-img');
     };
 
     const paintScoreImage = (src, openHref = '') => {
@@ -440,6 +771,7 @@ export function openScoreSearchDialog(opts = {}) {
         clearScoreImage();
         return false;
       }
+      previewSplit?.classList.remove('is-no-img');
       previewPh?.classList.add('hidden');
       previewImg.classList.remove('hidden');
       zoomBar?.classList.remove('hidden');
@@ -561,19 +893,28 @@ export function openScoreSearchDialog(opts = {}) {
 
     const renderHits = (hits) => {
       if (!hits.length) {
-        resultsEl.innerHTML = `<div class="empty-tip">没有找到带歌谱的结果</div>`;
+        resultsEl.innerHTML = `<div class="empty-tip">没有找到匹配的诗歌或歌谱</div>`;
         return;
       }
       resultsEl.innerHTML = hits.map((h, i) => {
         const thumbSrc = h.img ? scoreDisplaySrc(h.img) : '';
+        const badge = h.isSongDb
+          ? ' <em class="score-db-tag">诗歌库</em>'
+          : (h.local ? ' <em class="score-local-tag">已做好</em>' : '');
+        const subText = h.isSongDb
+          ? [h.hymnal || '离线诗歌库', h.preview].filter(Boolean).join(' · ')
+          : (h.local ? (h.hymnal ? `${h.hymnal} · 本地缓存` : '本地缓存') : (h.hymnal || '未知诗本'));
+        const thumbHtml = thumbSrc
+          ? `<img class="score-hit-thumb" src="${esc(thumbSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+          : (h.isSongDb
+            ? `<span class="score-hit-thumb score-hit-thumb-db">词库</span>`
+            : `<span class="score-hit-thumb score-hit-thumb-local">本地</span>`);
         return `
-        <button type="button" class="score-hit ${h.local ? 'is-local' : ''}" data-i="${i}">
-          ${thumbSrc
-            ? `<img class="score-hit-thumb" src="${esc(thumbSrc)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-            : `<span class="score-hit-thumb score-hit-thumb-local">本地</span>`}
+        <button type="button" class="score-hit ${h.local ? 'is-local' : ''} ${h.isSongDb ? 'is-songdb' : ''}" data-i="${i}">
+          ${thumbHtml}
           <span class="score-hit-body">
-            <span class="score-hit-title">${esc(h.title || '未命名')}${h.local ? ' <em class="score-local-tag">已做好</em>' : ''}</span>
-            <span class="score-hit-hymnal">${esc(h.local ? (h.hymnal ? `${h.hymnal} · 本地缓存` : '本地缓存') : (h.hymnal || '未知诗本'))}</span>
+            <span class="score-hit-title">${esc(h.title || '未命名')}${badge}</span>
+            <span class="score-hit-hymnal">${esc(subText)}</span>
           </span>
         </button>`;
       }).join('');
@@ -600,11 +941,57 @@ export function openScoreSearchDialog(opts = {}) {
       });
     };
 
-    const pickHit = (hit, btn) => {
-      pickSeq += 1;
+    const pickHit = async (hit, btn) => {
+      const seq = ++pickSeq;
+      matchedScores = [];
+      matchedScoreIdx = 0;
+      matchingScore = false;
+      paintScoreVerNav();
       resultsEl.querySelectorAll('.score-hit').forEach((el) => el.classList.toggle('active', el === btn));
       selectedHit = hit;
       generated = null;
+      if (hit.isSongDb && hit.songId) {
+        showTextOnly(`${hit.title || '未命名'} · 正在读取歌词…`, '');
+        setStatus('正在从本地诗歌库读取歌词…');
+        syncActionBtns();
+        try {
+          const detail = await invoke('songdb_get', { songId: hit.songId });
+          if (seq !== pickSeq) return;
+          const norm = normalizeDbSongText(detail);
+          const pageLines = currentPageLines();
+          const formatted = reformatScoreLyrics(norm.text, {
+            pageLines,
+            liveChroma: false,
+            title: norm.title,
+            lyricist: norm.lyricist,
+            singer: norm.singer,
+          });
+          fillMeta({ title: norm.title, lyricist: norm.lyricist, singer: norm.singer });
+          generated = {
+            title: norm.title,
+            lyricist: norm.lyricist,
+            singer: norm.singer,
+            text: formatted,
+            hymnal: detail.authorName || hit.hymnal || '诗歌库',
+            img: '',
+            scorePath: null,
+            score: null,
+            source: 'songdb',
+            cues: [],
+          };
+          showTextOnly(`${norm.title} · ${detail.authorName || '诗歌库'}（已按 ${pageLinesLabel(pageLines)} 排好，可直接加入）`, formatted);
+          setStep(3);
+          setStatus(`已载入「${norm.title}」（${pageLinesLabel(pageLines)}），正在后台匹配对应简谱…`);
+          syncActionBtns();
+          // 后台自动匹配在线简谱图：结合歌词正文指纹 + 歌名 + 作者/译词精准锁定同一首歌
+          matchScoreSheetsForSong(norm.title, detail.authorName || '', norm.body || formatted, norm.rawCredits || '', seq);
+        } catch (err) {
+          if (seq !== pickSeq) return;
+          setStatus(`读取歌词失败：${err?.message || err}`, true);
+          syncActionBtns();
+        }
+        return;
+      }
       showScore(hit, hit.imageDataUrl || '');
       if (hit.local && hit.text) {
         // 本地已做好：直接载入可改，可再加入库
@@ -683,7 +1070,7 @@ export function openScoreSearchDialog(opts = {}) {
         }, { refreshCover: true });
         const formattedText = reformatScoreLyrics(polished.text, {
           pageLines: currentPageLines(),
-          liveChroma: tplSel?.value === 'live-chroma',
+          liveChroma: false,
           title: nextHit.title,
           lyricist,
           singer,
@@ -739,17 +1126,18 @@ export function openScoreSearchDialog(opts = {}) {
       }
     };
 
-    const doSearch = async () => {
+    const doSearch = async ({ allowEmpty = false } = {}) => {
       const key = String(qEl.value || '').trim();
-      if (!key) {
-        setStatus('请输入歌名', true);
+      if (!key && !allowEmpty) {
+        setStatus('请输入歌名、作者或歌词关键字', true);
         qEl.focus();
         return;
       }
-      pickSeq += 1;
+      const seq = ++pickSeq;
       selectedHit = null;
       generated = null;
       okBtn.disabled = true;
+      if (genPptxBtn) genPptxBtn.disabled = true;
       aiBtn.disabled = true;
       aiBtn.textContent = 'AI 识别';
       previewWrap.classList.add('is-empty');
@@ -759,51 +1147,87 @@ export function openScoreSearchDialog(opts = {}) {
       previewImg.removeAttribute('src');
       resultsEl.innerHTML = '';
       setBusy(true);
-      setStatus('搜索中…');
+      setStatus(key ? '正在搜索本地诗歌库与在线歌谱…' : '正在加载本地诗歌库…');
+      const dbLang = Number(dbLangSel?.value ?? 2);
       try {
-        const local = searchScoreCache(key).map((c) => ({
-          title: c.title,
-          hymnal: c.hymnal || '',
-          img: c.img || '',
-          text: c.text,
-          score: c.score,
-          cues: c.cues,
-          source: c.source,
-          category: c.category,
-          local: true,
-          cacheId: c.id,
+        const local = key
+          ? searchScoreCache(key).map((c) => ({
+            title: c.title,
+            hymnal: c.hymnal || '',
+            img: c.img || '',
+            text: c.text,
+            score: c.score,
+            cues: c.cues,
+            source: c.source,
+            category: c.category,
+            local: true,
+            cacheId: c.id,
+          }))
+          : [];
+
+        // 本地 songs.db 毫秒检索 + 在线歌谱并发查询（断网时本地诗歌库照常可用）
+        const dbPromise = invoke('songdb_search', {
+          query: key || null,
+          authorId: null,
+          lang: dbLang,
+          searchLyrics: !!key,
+          limit: key ? 60 : 40,
+        }).catch(() => []);
+
+        const remotePromise = key
+          ? invoke('search_song_scores', { keyword: key }).catch(() => [])
+          : Promise.resolve([]);
+
+        const dbRaw = await dbPromise;
+        if (seq !== pickSeq) return;
+        const dbHits = (dbRaw || []).map((r) => ({
+          title: r.name || '未命名',
+          hymnal: r.authorName || '诗歌库',
+          preview: r.preview || '',
+          songId: r.id,
+          img: '',
+          isSongDb: true,
+          source: 'songdb',
         }));
-        let remote = [];
-        try {
-          remote = await invoke('search_song_scores', { keyword: key }) || [];
-        } catch (err) {
-          if (!local.length) throw err;
-          setStatus(`在线搜索失败（${err?.message || err}），仅显示本地已做好的`, true);
+
+        // 在线接口可能超时。先让离线结果可选，选歌或新搜索后丢弃旧响应。
+        if (key) {
+          if (local.length || dbHits.length) renderHits([...local, ...dbHits]);
+          setStatus(`已做好 ${local.length} · 诗歌库 ${dbHits.length} · 正在查询在线歌谱…`);
+          setBusy(false);
         }
-        // 本地优先；同 img 的在线结果仍保留（可重新识别），但排在本地后
+        const remote = await remotePromise;
+        if (seq !== pickSeq || !mask.isConnected) return;
+        if (key && Array.isArray(remote) && remote.length) {
+          scoreMatchCache.set(key, remote);
+        }
+
         const localImgs = new Set(local.map((x) => x.img).filter(Boolean));
-        const merged = [
-          ...local,
-          ...remote.filter((r) => !r.img || !localImgs.has(r.img)),
-        ];
+        const remoteFiltered = (remote || []).filter((r) => !r.img || !localImgs.has(r.img));
+        const merged = [...local, ...dbHits, ...remoteFiltered];
+
         const locN = local.length;
-        const remN = merged.length - locN;
+        const dbN = dbHits.length;
+        const remN = remoteFiltered.length;
         setStatus(
           merged.length
-            ? `本地 ${locN} · 在线 ${remN}：点左侧选版本`
-            : '接口没有找到歌谱，可点「AI 找词」让 GPT 帮整理歌词',
+            ? (key
+              ? `已做好 ${locN} · 诗歌库 ${dbN} · 在线歌谱 ${remN}：点左侧选中即可加入歌词`
+              : `已载入本地诗歌库推荐 ${dbN} 首（输入歌名/作者/歌词可检索全部 3 万+ 首）`)
+            : '没找到匹配诗歌，可点「AI 找词」让 AI 帮整理歌词',
         );
         renderHits(merged);
         if (!merged.length) {
-          resultsEl.innerHTML = `<div class="empty-tip">没有带谱结果。<button type="button" class="mini-btn accent" data-role="ai-find-inline">AI 找词</button></div>`;
+          resultsEl.innerHTML = `<div class="empty-tip">没有找到匹配诗歌。<button type="button" class="mini-btn accent" data-role="ai-find-inline">AI 找词</button></div>`;
           resultsEl.querySelector('[data-role="ai-find-inline"]')?.addEventListener('click', runAiFind);
         }
       } catch (err) {
+        if (seq !== pickSeq) return;
         setStatus(String(err?.message || err || '搜索失败'), true);
         resultsEl.innerHTML = `<div class="empty-tip">搜索失败。<button type="button" class="mini-btn accent" data-role="ai-find-inline">改用 AI 找词</button></div>`;
         resultsEl.querySelector('[data-role="ai-find-inline"]')?.addEventListener('click', runAiFind);
       } finally {
-        setBusy(false);
+        if (seq === pickSeq) setBusy(false);
       }
     };
 
@@ -836,7 +1260,7 @@ export function openScoreSearchDialog(opts = {}) {
         };
         const formattedText = reformatScoreLyrics(polished.text, {
           pageLines: currentPageLines(),
-          liveChroma: tplSel?.value === 'live-chroma',
+          liveChroma: false,
           title,
           lyricist,
           singer,
@@ -876,26 +1300,11 @@ export function openScoreSearchDialog(opts = {}) {
       const meta = readMeta();
       const isLiveChroma = tplSel?.value === 'live-chroma';
       const pageLines = currentPageLines();
-      if (isLiveChroma) {
-        text = reformatScoreLyrics(text, {
-          pageLines,
-          liveChroma: true,
-          title: meta.title || selectedHit?.title || '',
-        });
-        previewText.value = text;
-      } else {
-        const polished = polishText(text, meta, { refreshCover: true });
-        text = reformatScoreLyrics(polished.text, {
-          pageLines,
-          liveChroma: false,
-          title: meta.title || selectedHit?.title || '',
-          lyricist: meta.lyricist || '',
-          singer: meta.singer || '',
-        });
-        previewText.value = text;
-        if (polished.warnings.length) {
-          setStatus(`简谱可能对不齐：${polished.warnings[0]}（仍可入库，建议对照原谱改）`, true);
-        }
+      // 入库始终保留署名和简谱。绿幕内容由展示层生成。
+      const polished = polishText(text, meta, { refreshCover: true });
+      text = polished.text;
+      if (polished.warnings.length) {
+        setStatus(`简谱可能对不齐：${polished.warnings[0]}（仍可入库，建议对照原谱改）`, true);
       }
       const base = generated || {
         title: meta.title,
@@ -911,6 +1320,10 @@ export function openScoreSearchDialog(opts = {}) {
       const score = base.scorePath
         ? { kind: 'image', path: base.scorePath, url: base.img || base.score?.url || '' }
         : (base.score || (base.img ? { kind: 'image', path: null, url: base.img } : null));
+      const chosenCat = (catSel && catSel.value && catSel.value !== '__new__')
+        ? catSel.value
+        : (base.category || '');
+      if (chosenCat) localStorage.setItem(LS_SCORE_CAT, chosenCat);
       const payload = {
         title: meta.title || base.title,
         lyricist: meta.lyricist,
@@ -921,7 +1334,8 @@ export function openScoreSearchDialog(opts = {}) {
         score,
         cues: base.cues || [],
         source: base.source,
-        category: base.category || '',
+        category: chosenCat,
+        layout: { pageLines, subtitle: isLiveChroma },
         bg: isLiveChroma
           ? { ...defaultLshowBg(), mode: 'chroma', color: '#00b140', anim: false, dim: 0 }
           : null,
@@ -988,8 +1402,19 @@ export function openScoreSearchDialog(opts = {}) {
       });
     });
     okBtn.addEventListener('click', () => commit('add'));
+    genPptxBtn?.addEventListener('click', () => {
+      const text = String(previewText.value || '').trim();
+      if (!text) return toast('请先选一首诗歌');
+      const meta = readMeta();
+      openExportPptxDialog([{
+        title: meta.title || selectedHit?.title || '敬拜诗歌',
+        lyricist: meta.lyricist || '',
+        singer: meta.singer || '',
+        text,
+      }], meta.title || selectedHit?.title || '敬拜诗歌');
+    });
     updateBtn?.addEventListener('click', () => commit('update'));
-    searchBtn.addEventListener('click', doSearch);
+    searchBtn.addEventListener('click', () => doSearch());
     qEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1070,7 +1495,7 @@ export function openScoreSearchDialog(opts = {}) {
       }
       qEl.focus();
       qEl.select();
-      if (opts.defaultKeyword && !opts.allowUpdate) doSearch();
+      if (!opts.allowUpdate) doSearch({ allowEmpty: true });
     });
   });
 }
@@ -1091,6 +1516,9 @@ export async function runScoreSearchToSong(addSong, hooks = {}) {
     currentLyricist: current?.lyricist || '',
     currentSinger: current?.singer || '',
     allowUpdate: typeof hooks.updateSong === 'function' && !!current,
+    categories: hooks.categories || [],
+    defaultCategory: hooks.defaultCategory || '',
+    onCreateCategory: hooks.onCreateCategory,
   });
   if (!res) return null;
   if (res.mode === 'update' && typeof hooks.updateSong === 'function') {
@@ -1108,8 +1536,10 @@ export async function runScoreSearchToSong(addSong, hooks = {}) {
     source: res.source || 'ai',
     category: res.category || '',
     bg: res.bg || null,
+    layout: res.layout || null,
   });
   if (res.addToProgram && typeof hooks.addToProgram === 'function') hooks.addToProgram(song);
-  toast(res.hymnal ? `已从「${res.hymnal}」生成「${res.title}」` : `已加入「${res.title}」`);
+  const catTip = res.category ? `到「${res.category}」` : '';
+  toast(res.hymnal ? `已从「${res.hymnal}」加入「${res.title}」${catTip}` : `已加入「${res.title}」${catTip}`);
   return song;
 }

@@ -60,7 +60,7 @@ export function normalizeItem(it) {
       ref,
       refFull: it.refFull || ref,
       body: it.body || '',
-      theme: it.theme || 'ink',
+      theme: it.theme || 'gradient',
       accent: it.accent || '',
       pageIndex: +it.pageIndex || 1,
       pageTotal: +it.pageTotal || 1,

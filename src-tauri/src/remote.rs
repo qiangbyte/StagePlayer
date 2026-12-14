@@ -39,6 +39,9 @@ const ALLOWED_ACTIONS: &[&str] = &[
     "play",
     "switchModule",
     "jumpProgram",
+    "cueProgram",
+    "takeProgram",
+    "cancelProgram",
     "jumpLyricLine",
     "jumpLyricSection",
     "jumpPage",
@@ -78,6 +81,8 @@ struct Shared {
     clients: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>>,
     /// Pad 缩略图白名单：key → 磁盘图片路径（PPT 原稿位图 / 图片文件）
     thumb_files: Mutex<HashMap<String, PathBuf>>,
+    // 慢连接只读取最新帧，避免在控制消息队列中积压图片。
+    preview: tokio::sync::watch::Sender<String>,
     /// Pad 缩略图内存缓存：key → (mime, bytes)（PDF / 视频截帧）
     thumb_data: Mutex<HashMap<String, (String, Vec<u8>)>>,
 }
@@ -368,6 +373,7 @@ pub async fn remote_start(app: AppHandle, st: State<'_, RemoteState>) -> Result<
         next_client_id: AtomicU64::new(1),
         clients: Mutex::new(HashMap::new()),
         thumb_files: Mutex::new(HashMap::new()),
+        preview: tokio::sync::watch::channel(String::new()).0,
         thumb_data: Mutex::new(HashMap::new()),
     });
 
@@ -442,6 +448,19 @@ pub fn remote_status(st: State<'_, RemoteState>) -> RemoteStatus {
     let count = shared.client_count();
     drop(guard);
     status_snapshot(&addr, &code, count)
+}
+
+#[tauri::command]
+pub fn remote_publish_preview(st: State<'_, RemoteState>, revision: u64, frame: String) {
+    if frame.len() > 1024 * 1024 || !frame.starts_with("data:image/jpeg;base64,") {
+        return;
+    }
+    let Some(shared) = st.shared.lock().clone() else { return };
+    if shared.preview.receiver_count() == 0 {
+        return;
+    }
+    let message = serde_json::json!({ "type": "preview", "revision": revision, "frame": frame });
+    let _ = shared.preview.send(message.to_string());
 }
 
 #[tauri::command]
@@ -639,8 +658,10 @@ async fn ws_upgrade(
 }
 
 async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
+    let mut preview = st.shared.preview.subscribe();
     let cid = st.shared.next_client_id.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let _ = tx.send(serde_json::json!({ "type": "hello", "clientId": cid }).to_string());
     let count = {
         let mut map = st.shared.clients.lock();
         map.insert(cid, tx.clone());
@@ -663,7 +684,7 @@ async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
                 match msg {
                     Some(Ok(Message::Text(txt))) => {
                         last_rx = tokio::time::Instant::now();
-                        handle_msg(&st.app, &tx, &txt);
+                        handle_msg(&st.app, &tx, &txt, cid);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {
@@ -674,6 +695,14 @@ async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
             }
             Some(out) = rx.recv() => {
                 if socket.send(Message::text(out)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(()) = preview.changed() => {
+                let frame = preview.borrow_and_update().clone();
+                if !matches!(tokio::time::timeout(
+                    std::time::Duration::from_secs(3), socket.send(Message::text(frame))
+                ).await, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -710,7 +739,7 @@ async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
     }
 }
 
-fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::UnboundedSender<String>, raw: &str) {
+fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::UnboundedSender<String>, raw: &str, cid: u64) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
     match v.get("type").and_then(|x| x.as_str()) {
         Some("key") => {
@@ -729,13 +758,20 @@ fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::UnboundedSender<String>, 
             if !ALLOWED_ACTIONS.contains(&name) {
                 return;
             }
-            let mut payload = serde_json::json!({ "name": name });
+            let mut payload = serde_json::json!({ "name": name, "clientId": cid });
             if name == "switchModule" {
                 let m = v.get("module").and_then(|x| x.as_str()).unwrap_or("");
                 if !ALLOWED_MODULES.contains(&m) {
                     return;
                 }
                 payload["module"] = serde_json::json!(m);
+            } else if matches!(name, "cueProgram" | "takeProgram" | "cancelProgram") {
+                let Some(id) = v.get("id").and_then(|x| x.as_str()) else { return };
+                let Some(event) = v.get("eventId").and_then(|x| x.as_str()) else { return };
+                let Some(version) = v.get("version").and_then(|x| x.as_u64()) else { return };
+                payload["id"] = serde_json::json!(id);
+                payload["eventId"] = serde_json::json!(event);
+                payload["version"] = serde_json::json!(version);
             } else if name == "jumpProgram" {
                 if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
                     payload["id"] = serde_json::json!(id);

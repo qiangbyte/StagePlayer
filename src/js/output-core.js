@@ -62,7 +62,7 @@ async function applyVideoSink(v, name = preferredAudioDeviceName) {
 /** 实时热切换输出窗口视频的音频输出设备（无需重启、不中断画面） */
 export async function setOutputAudioDevice(name = '') {
   preferredAudioDeviceName = String(name || '').trim();
-  const stage = activeVideo?.parentElement || document.getElementById('output-stage');
+  const stage = activeVideo?.parentElement || document.getElementById('output-stage') || document.getElementById('preview-stage');
   const vids = stage ? [...stage.querySelectorAll('video.out-fit')] : [];
   if (activeVideo && !vids.includes(activeVideo)) vids.push(activeVideo);
   for (const v of vids) {
@@ -500,10 +500,14 @@ export function renderOutput(stage, payload, opts = {}) {
     }
   }
 
-  // 主控右侧「输出预览」：静音流畅跟播，同 path 不重建解码器
+  // 主控右侧「输出预览」：未投屏时负责本机播放，投屏后静音跟播，同 path 不重建解码器
   if (kind === 'video' && prev === 'video' && opts.videoPoster) {
     const pv = stage.querySelector('video.out-preview-video');
-    if (pv && !pv.error && pv.dataset.path === payload.path) {
+    if (pv && !pv.error && pv.dataset.path === payload.path &&
+        !(opts.muted && document.documentElement.hasAttribute('data-low-spec'))) {
+      pv.muted = !!opts.muted;
+      if (typeof payload.volume === 'number') pv.volume = payload.volume;
+      pv.loop = !!payload.loop;
       const startAt = Number(payload.startAt) || 0;
       const wantPlay = payload.autoplay !== false;
       if (payload.restart) {
@@ -693,7 +697,7 @@ export function renderOutput(stage, payload, opts = {}) {
 
   if (kind === 'video' && opts.videoPoster) {
     // 低配流畅模式：主控预览不创建第二路 <video> 解码器，仅展示轻量化视频状态卡与实时倒计时
-    if (document.documentElement.hasAttribute('data-low-spec')) {
+    if (opts.muted && document.documentElement.hasAttribute('data-low-spec')) {
       const ph = document.createElement('div');
       ph.className = 'out-video-poster is-low-spec';
       const card = document.createElement('div');
@@ -707,17 +711,20 @@ export function renderOutput(stage, payload, opts = {}) {
       const rem = document.createElement('span');
       rem.className = 'out-video-remain';
       rem.textContent = '剩余 --:--:--';
-      ph.append(card, badge, rem);
+      ph.append(card, videoStatus(badge, rem));
       stage.appendChild(ph);
       setKind(stage, 'video');
       return;
     }
-    // 右侧输出预览：静音顺序跟播（硬件顺序解码比周期随机 seek 流畅且省算力得多）
+    // 右侧输出预览复用同一个解码器，本机播放与投屏跟播仅切换声音归属。
     const ph = document.createElement('div');
     ph.className = 'out-video-poster';
     const v = document.createElement('video');
     v.className = 'out-fit out-preview-video';
-    v.muted = true;
+    // 本机媒体服务和 asset 协议均支持跨域抽帧。
+    if (!payload.src || /^(asset:|https?:\/\/asset\.localhost\/|http:\/\/127\.0\.0\.1:\d+\/m\/)/i.test(payload.src)) v.crossOrigin = 'anonymous';
+    v.muted = !!opts.muted;
+    if (typeof payload.volume === 'number') v.volume = payload.volume;
     v.loop = !!payload.loop;
     v.autoplay = payload.autoplay !== false;
     v.playsInline = true;
@@ -736,7 +743,7 @@ export function renderOutput(stage, payload, opts = {}) {
     }
     if (payload.autoplay !== false) {
       v.addEventListener('loadeddata', () => {
-        v.play().catch(() => {});
+        if (v.isConnected && !v._playGen) v.play().catch(() => {});
       }, { once: true });
     }
     const badge = document.createElement('span');
@@ -745,7 +752,7 @@ export function renderOutput(stage, payload, opts = {}) {
     const rem = document.createElement('span');
     rem.className = 'out-video-remain';
     rem.textContent = '剩余 --:--:--';
-    ph.append(v, badge, rem);
+    ph.append(v, videoStatus(badge, rem));
     stage.appendChild(ph);
     setKind(stage, 'video');
     return;
@@ -804,6 +811,17 @@ export function applyFitMode(stage, mode) {
 }
 
 /** 输出端视频控制 */
+function videoStatus(badge, remain) {
+  const row = document.createElement('div');
+  row.className = 'out-video-status';
+  row.append(badge, remain);
+  return row;
+}
+
+function monitorTime(seconds) {
+  return fmtTimeLong(seconds).replace(/^00:/, '');
+}
+
 /**
  * 更新主控预览上的视频进度角标 + 静音跟播对帧
  * @param {object} [opts]
@@ -827,8 +845,8 @@ export function paintVideoTime(stage, rep, opts = {}) {
     if (rep.error) {
       badge.textContent = `⚠ 大屏无法播放：${rep.error}`;
     } else {
-      const state = rep.ended ? '■ 已播完' : rep.paused ? '⏸ 已暂停' : '▶ 输出中';
-      badge.textContent = `${state} ${fmtTimeLong(t)} / ${fmtTimeLong(d)}`;
+      const state = rep.ended ? '■ 已播完' : rep.paused ? '⏸ 已暂停' : '▶ 播放中';
+      badge.textContent = `${state} ${monitorTime(t)} / ${d > 0 ? monitorTime(d) : '--:--'}`;
     }
   }
   if (remBadge) {
@@ -836,9 +854,7 @@ export function paintVideoTime(stage, rep, opts = {}) {
       remBadge.hidden = true;
     } else {
       remBadge.hidden = false;
-      remBadge.textContent = rep.ended || !(d > 0)
-        ? '剩余 00:00:00'
-        : `剩余 ${fmtTimeLong(remain)}`;
+      remBadge.textContent = !(d > 0) ? '剩余 --:--' : `剩余 ${monitorTime(rep.ended ? 0 : Math.ceil(remain))}`;
       remBadge.classList.toggle('is-ending', d > 0 && remain > 0 && remain <= 30);
     }
   }

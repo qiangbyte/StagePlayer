@@ -78,6 +78,7 @@ export function normalizeCoverSectionText(text) {
   while (i < lines.length) {
     const s = lines[i].trim();
     i += 1;
+    if (!s && title) break;
     if (!s) continue;
     if (/^[[【(（].*[\]】)）]$/.test(s)) {
       i -= 1;
@@ -123,7 +124,7 @@ export function stripCoverPage(text) {
   i += 1;
   while (i < lines.length) {
     const s = lines[i].trim();
-    if (!s) { i += 1; continue; }
+    if (!s) break;
     if (/^[[【(（].*[\]】)）]$/.test(s)) break;
     i += 1;
   }
@@ -149,7 +150,8 @@ const CN_NUM = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8,
 
 /** 段落标记行：[C] 【V2】 [Intro] Chorus: … 返回 { type, name } 或 null */
 export function parseSectionHeader(line) {
-  const s = line.trim();
+  const size = line.trim().match(/^\[经文\d*\]\s*@(\d{2,3})%$/);
+  const s = size ? line.split('@')[0].trim() : line.trim();
   if (!s || s.length > 40) return null;
   // 支持 `[V1]` / `[V] · 1/2` / `主歌：` —— 括号内为标签，后面页码注释可忽略
   const wrapped = s.match(/^[[【(（]\s*([^\]】)）]+?)\s*[\]】)）](?:\s*[·.•\-–—]?\s*[0-9]+(?:\s*\/\s*[0-9]+)?)?\s*$/);
@@ -170,7 +172,7 @@ export function parseSectionHeader(line) {
   const name = def.title
     ? `${def.label}${num ? num : ''} ${def.title}`.trim()
     : `${def.label}${num ? ` ${num}` : ''}`.trim();
-  return { type: def.type, name };
+  return size ? { type: def.type, name, fontPercent: +size[1] } : { type: def.type, name };
 }
 
 const LRC_TAG = /\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
@@ -196,12 +198,13 @@ function parseLrcTimeSec(raw) {
  * jianpu[i]：与 lines[i] 对齐的简谱行（无则 null）
  * 简谱写法：上一行以 @ 开头，或纯简谱记号行
  */
-export function parseLyricSheet(text) {
+export function parseLyricSheet(text, sourceRows = null) {
   const rows = String(text || '').replace(/^﻿/, '').split(/\r?\n/);
   const hasHeaders = rows.some((r) => {
     const t = r.trim();
     if (t.startsWith('@') || looksLikeJianpuLine(t)) return false;
-    return !!parseSectionHeader(t);
+    const head = parseSectionHeader(t);
+    return head && head.type !== 'cover';
   });
   const sections = [];
   const lines = [];
@@ -213,27 +216,33 @@ export function parseLyricSheet(text) {
     cur = { name, type, start: lines.length, end: lines.length, auto: !name };
     sections.push(cur);
   };
-  for (const raw of rows) {
+  let noteRow = null;
+  for (const [rowIndex, raw] of rows.entries()) {
     if (LRC_META.test(raw.trim())) continue;
     const tSec = parseLrcTimeSec(raw);
     LRC_TAG.lastIndex = 0;
     const row = raw.replace(LRC_TAG, '').trim();
     if (!row) {
-      if (!hasHeaders && cur && cur.end > cur.start) cur = null;
+      if (cur && cur.end > cur.start && (!hasHeaders || cur.type === 'cover')) cur = null;
       continue;
     }
     // 简谱行：挂到下一句歌词
     if (row.startsWith('@') || looksLikeJianpuLine(row)) {
+      noteRow = rowIndex;
       pendingJp = stripJianpuPrefix(row);
       continue;
     }
     const head = parseSectionHeader(row);
     if (head) {
       pendingJp = null;
+      noteRow = null;
       open(head.name, head.type);
+      if (head.fontPercent) cur.fontPercent = head.fontPercent;
       continue;
     }
     if (!cur) open(hasHeaders ? '开头' : '', 'verse');
+    sourceRows?.push({ rowIndex, noteRow });
+    noteRow = null;
     lines.push(row);
     times.push(tSec);
     jianpu.push(pendingJp);
@@ -243,12 +252,13 @@ export function parseLyricSheet(text) {
   const secs = sections.filter((s) => s.end > s.start);
 
   if (!hasHeaders) {
+    const body = secs.filter((s) => s.type !== 'cover');
     const sig = (s) => lines.slice(s.start, s.end).join('\n');
     const count = new Map();
-    for (const s of secs) count.set(sig(s), (count.get(sig(s)) || 0) + 1);
+    for (const s of body) count.set(sig(s), (count.get(sig(s)) || 0) + 1);
     const chorusNo = new Map();
     let n = 0;
-    for (const s of secs) {
+    for (const s of body) {
       const k = sig(s);
       if (count.get(k) > 1) {
         if (!chorusNo.has(k)) chorusNo.set(k, chorusNo.size + 1);
@@ -265,7 +275,7 @@ export function parseLyricSheet(text) {
     times,
     jianpu,
     secOf,
-    sections: secs.map(({ name, type, start, end }) => ({ name, type, start, end })),
+    sections: secs.map(({ auto, ...section }) => section),
   };
 }
 

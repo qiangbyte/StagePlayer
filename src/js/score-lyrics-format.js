@@ -42,7 +42,7 @@ function buildCoverLines({ title = '', lyricist = '', singer = '', composer = ''
  * - 自动合并相邻相同标签（如 AI 拆出来的连续 [V]+[V]），再按 pageLines 干净分页，永不跨主副歌混拼
  */
 /** 长经文/散文单行按标点拆成易读的字幕短句（约 18~26 字一行） */
-function splitLongSubtitleLine(line, maxLen = 26) {
+export function splitLongSubtitleLine(line, maxLen = 26) {
   const s = String(line || '').trim();
   if (!s || s.length <= maxLen + 6) return [s];
   // 含中文句读才拆，避免把本身已排好的长歌词硬断
@@ -90,6 +90,10 @@ export function reformatScoreLyrics(rawText, {
   for (const raw of rows) {
     const t = raw.trim();
     if (!t) {
+      if (inCover) {
+        inCover = false;
+        continue;
+      }
       if (!hasExplicitSection && cur && cur.items.length) {
         cur = null;
       }

@@ -7,6 +7,39 @@ const $ = id => document.getElementById(id);
 const MODE_KEY = 'sp.program.standbyOnClick';
 let host;
 let pending = null;
+let version = 0;
+
+function notifyStandby() {
+  version++;
+  document.dispatchEvent(new CustomEvent('sp:standby-changed'));
+}
+
+export function sharedStandby() {
+  const item = selectedItem();
+  return {
+    version,
+    id: item?.id || '',
+    name: item?.name || item?.title || '',
+    owner: item ? pending.owner : '',
+    missing: !!(item?.path && getMediaMeta(item.path)?.exists === false),
+  };
+}
+
+// 校验场次、预选版本和条目。旧平板发来的确认不能切换刚被别人改选的项目。
+export function applyRemoteStandby(cmd) {
+  const ev = host?.curEvent();
+  if (!ev || cmd.eventId !== ev.id || cmd.version !== version) return false;
+  if (cmd.name === 'cueProgram') {
+    if (!ev.items.some(it => it.id === cmd.id)) return false;
+    previewProgram(cmd.id, 'Pad ' + cmd.clientId);
+    return selectedItem()?.id === cmd.id;
+  }
+  if (!cmd.id || selectedItem()?.id !== cmd.id) return false;
+  if (cmd.name === 'cancelProgram') return cancelStandby();
+  if (cmd.name !== 'takeProgram' || sharedStandby().missing) return false;
+  takeStandby();
+  return true;
+}
 let thumb = null;
 let thumbTimer = 0;
 let clickToPreview = lsGet(MODE_KEY, false) === true;
@@ -35,7 +68,7 @@ export function initStandby(options) {
   $('pg-standby-next').addEventListener('click', () => browseStandby(1));
   $('pg-standby-take').addEventListener('click', takeStandby);
   $('pg-standby-cancel').addEventListener('click', cancelStandby);
-  document.addEventListener('sp:program-activated', cancelStandby);
+  document.addEventListener('sp:program-activated', () => { if (!cancelStandby()) notifyStandby(); });
   document.addEventListener('sp:module-change', e => {
     if (e.detail !== 'program') cancelStandby();
   });
@@ -83,6 +116,7 @@ export function cancelStandby() {
   thumb = null;
   $('pg-inspect-dialog').close();
   $('pg-standby').classList.add('hidden');
+  notifyStandby();
   $('pg-items').querySelector('.is-standby')?.classList.remove('is-standby');
   return true;
 }
@@ -129,7 +163,7 @@ export function syncStandby(scroll = false) {
   const missing = item.path && getMediaMeta(item.path)?.exists === false;
   const hint = item.type === 'audio' ? '仅切换声音' : '静态预览 · 点击画面放大';
   const note = missing ? '文件缺失，请先重选文件' : item.note || hint;
-  $('pg-standby-meta').textContent = `预选 · #${index + 1} · ${type}${page}`;
+  $('pg-standby-meta').textContent = `${pending.owner === '主控' ? '' : pending.owner + ' · '}预选 · #${index + 1} · ${type}${page}`;
   $('pg-standby-title').textContent = title;
   $('pg-standby-title').title = title;
   $('pg-standby-note').textContent = note;
@@ -146,10 +180,12 @@ export function syncStandby(scroll = false) {
   if (scroll) row.scrollIntoView({ block: 'nearest' });
 }
 
-export function previewProgram(id) {
+export function previewProgram(id, owner = '主控') {
   if (!host || $('pg-items').classList.contains('select-mode')) return;
-  if (pending?.id !== id) pending = { id, eventId: host.curEvent().id };
+  const changed = pending?.id !== id || pending.owner !== owner;
+  if (changed) pending = { id, eventId: host.curEvent().id, owner };
   syncStandby(true);
+  if (changed && pending) notifyStandby();
 }
 
 export function browseStandby(delta) {

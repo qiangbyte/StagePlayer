@@ -5,6 +5,7 @@ import { getLiveVideoProgress, sendVideoControl, isOutputFrozen } from './output
 import { toast } from './util.js';
 
 let seekingMedia = false;
+let activeSeek = null;
 let seekReleaseTimer = 0;
 let lastScrubEmitAt = 0;
 let scrubTargetSec = 0;
@@ -86,6 +87,7 @@ export function getActiveMediaProgress() {
 }
 
 export function beginMediaSeek(el, e) {
+  activeSeek = el;
   seekingMedia = true;
   clearTimeout(seekReleaseTimer);
   lastScrubEmitAt = 0;
@@ -116,6 +118,7 @@ function hideSeekTipSoon() {
 
 /** 拖动中：只刷本地预览/时钟；视频节流推大屏，避免卡顿和滑块回弹 */
 export function scrubMediaSeek(el) {
+  activeSeek = el;
   seekingMedia = true;
   clearTimeout(seekReleaseTimer);
   const hit = scrubTimeFromEl(el);
@@ -143,16 +146,17 @@ export function scrubMediaSeek(el) {
   if (live.kind === 'video') {
     const now = performance.now();
     // 拖动中优先跟本地预览；隔一会儿才推大屏，手感更稳
-    sendVideoControl('seek', t, { localOnly: true });
-    if (now - lastScrubEmitAt > 140) {
-      lastScrubEmitAt = now;
-      sendVideoControl('seek', t);
-    }
+    const localOnly = now - lastScrubEmitAt <= 140;
+    if (!localOnly) lastScrubEmitAt = now;
+    sendVideoControl('seek', t, { localOnly });
     h.syncCardLivePreview(true);
   }
 }
 
 export async function finishMediaSeek(el) {
+  // 原生 range 的 pointerup 和 change 只提交一次。
+  if (activeSeek !== el) return;
+  activeSeek = null;
   const hit = scrubTimeFromEl(el);
   if (hit) {
     const { live, t } = hit;

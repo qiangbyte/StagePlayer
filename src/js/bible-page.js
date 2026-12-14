@@ -1,7 +1,8 @@
 // 圣经投屏页：2048×896，远距大字 + 引用眉题；一页装不下自动分页
 
 import {
-  ensureBible, getBook, getVerses, formatRef, formatRefFull,
+  ensureBible, getBook, getVerses, getSecondVerses, formatRef, formatRefFull,
+  getCurrentBibleVersionInfo, getSecondBibleVersionInfo,
 } from './bible-data.js';
 import { esc } from './util.js';
 
@@ -11,6 +12,10 @@ export const BIBLE_RATIO = `${BIBLE_W} / ${BIBLE_H}`;
 
 /** 经文投屏预设主题（礼拜大屏高级质感，保留原有 id 兼容旧节目单） */
 export const BIBLE_THEMES = {
+  gradient: {
+    id: 'gradient', label: '渐变', accent: '#bfdefc', fg: '#fff', muted: '#c1d1e7',
+    bg: 'radial-gradient(ellipse at 12% 8%, #235873 0%, transparent 64%), linear-gradient(135deg, #152f50 12%, #172642 58%, #31294c)',
+  },
   ink: {
     id: 'ink', label: '墨金',
     accent: '#e2be76', bg: '#090b10', glow: 'rgba(226, 190, 118, 0.14)', fg: '#f8f5ee', muted: '#b9ae98', light: false,
@@ -34,7 +39,7 @@ export const BIBLE_THEMES = {
 };
 
 export const BIBLE_THEME_LIST = Object.values(BIBLE_THEMES);
-export const DEFAULT_BIBLE_THEME = 'ink';
+export const DEFAULT_BIBLE_THEME = 'gradient';
 
 export function resolveBibleTheme(themeOrItem) {
   const id = typeof themeOrItem === 'string'
@@ -129,7 +134,8 @@ function splitVersePagesWithBudget(verses, charsPerPage = CHARS_PER_PAGE) {
       const room = Math.max(8, budget - chars);
       const prefixCost = firstChunk ? 3 : 0;
       const takeBudget = Math.max(8, room - prefixCost);
-      const take = preferBreak(rest, Math.min(takeBudget, rest.length));
+      // 允许本页多容纳几个收尾字，避免下一页仅剩短句尾。
+      const take = rest.length <= takeBudget + 4 ? rest.length : preferBreak(rest, takeBudget);
       let chunk = rest.slice(0, take).trim();
       rest = rest.slice(take).trim();
       // 禁行首标点：若下一页开头是分号/逗号/句号/右引号等，吸收回当前页末尾
@@ -152,8 +158,17 @@ function splitVersePagesWithBudget(verses, charsPerPage = CHARS_PER_PAGE) {
   return pages.length ? pages : [{ from: 0, to: 0, lines: [] }];
 }
 
+/** 视觉字宽估算：英文/拉丁字母约按半个汉字计，避免 ESV/KJV 切得过碎 */
+function visualLen(s) {
+  let w = 0;
+  for (const ch of String(s || '')) {
+    w += ch.charCodeAt(0) <= 0x7f ? 0.55 : 1;
+  }
+  return Math.ceil(w);
+}
+
 function verseCharTotal(verses) {
-  return (verses || []).reduce((s, v) => s + String(v.text || '').replace(/\s+/g, '').length + 3, 0);
+  return (verses || []).reduce((s, v) => s + visualLen(String(v.text || '').trim()) + 3, 0);
 }
 
 /**
@@ -219,22 +234,111 @@ export function maxBiblePageCount(verses) {
   return Math.max(1, Math.ceil(total / 18));
 }
 
+// 经文卡按歌词的可读行宽分页，保留整词和句尾标点，每页为出处留一行。
+export function lyricVersePages(verses, lineCount = 4, translation = new Map(), scale = 1) {
+  const rows = [];
+  const capacity = Math.max(1, Math.min(5, lineCount - 1, Math.floor(7 / scale) - 1));
+  const width = Math.max(6, Math.floor((lineCount === 1 ? 12 : 17) / scale));
+  function wrap(n, text) {
+    let line = '';
+    const tokens = text.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|./gu) || [];
+    for (const word of tokens) {
+      if (line && visualLen(line + word) > width && !/^[，。；、：！？…—”’》」』】）,.!?;:]/.test(word)) {
+        // 优先在标点后断行，避免把短尾句拆到下一行。
+        const cuts = [...line.matchAll(/[，。；、：！？,.!?;:]/gu)];
+        const cut = (cuts.at(-1)?.index ?? -1) + 1;
+        const at = visualLen(line.slice(0, cut)) >= width / 2 ? cut : line.length;
+        rows.push({ n, text: line.slice(0, at).trim() });
+        line = line.slice(at).trimStart();
+      }
+      line += word;
+    }
+    if (line.trim()) rows.push({ n, text: line.trim() });
+  }
+  for (const v of verses) {
+    wrap(v.n, String(v.text || '').trim());
+    if (translation.get(v.n)) wrap(v.n, translation.get(v.n).trim());
+  }
+  const pages = [];
+  for (let start = 0; start < rows.length;) {
+    const left = rows.length - start;
+    const count = Math.ceil(left / Math.ceil(left / capacity));
+    const page = rows.slice(start, start + count);
+    pages.push({ from: page[0].n, to: page.at(-1).n, lines: page.map(r => r.text) });
+    start += count;
+  }
+  return pages;
+}
+
 /**
  * 根据书卷/章/节范围生成节目条目（可多页）
  * @param {{ targetPages?: number }} [opts] 用户指定页数（可比推荐更少或更多）
  */
 export async function buildBibleItems({
-  sn, chapter, from, to, theme = DEFAULT_BIBLE_THEME, accent, targetPages,
+  sn, chapter, from, to, theme = DEFAULT_BIBLE_THEME, accent, targetPages, lyricLines, fontPercent, lyricScale,
 } = {}) {
   await ensureBible();
   const book = getBook(sn);
   if (!book) throw new Error('未知书卷');
-  const verses = getVerses(sn, chapter, from, to);
-  if (!verses.length) throw new Error('该范围没有经文');
+  const rawVerses = getVerses(sn, chapter, from, to);
+  if (!rawVerses.length) throw new Error('该范围没有经文');
+
+  const ver1 = getCurrentBibleVersionInfo();
+  const ver2 = getSecondBibleVersionInfo();
+  const secList = ver2 ? getSecondVerses(sn, chapter, from, to) : [];
+  const secMap = new Map(secList.map((x) => [x.n, x.text]));
+  const isBilingual = !!(ver2 && secMap.size);
 
   const th = resolveBibleTheme(theme);
   const useAccent = accent || th.accent;
-  const pages = splitVersePages(verses, { targetPages });
+
+  // 双语对照模式：按节配对（每页 1-2 节，上下对照显示主译本 + 副译本）；单语模式走原有字数智能分页
+  let pages;
+  if (lyricLines) {
+    pages = lyricVersePages(rawVerses, lyricLines, secMap, lyricScale);
+  } else if (fontPercent && typeof document !== 'undefined') {
+    pages = measureBiblePages(rawVerses, secMap, th, fontPercent, targetPages);
+  } else if (isBilingual) {
+    pages = [];
+    let buf = [];
+    let w = 0;
+    const flushBi = () => {
+      if (!buf.length) return;
+      const lines = [];
+      for (const b of buf) {
+        lines.push(`${b.n}  ${b.text}`);
+        if (b.text2) lines.push(`   ${b.text2}`);
+      }
+      pages.push({ from: buf[0].n, to: buf[buf.length - 1].n, lines });
+      buf = [];
+      w = 0;
+    };
+    const biBudget = targetPages && targetPages > 0
+      ? Math.max(36, Math.ceil(rawVerses.reduce((s, v) => s + visualLen(v.text) + visualLen(secMap.get(v.n) || ''), 0) / targetPages) + 8)
+      : 54;
+    for (const v of rawVerses) {
+      const t2 = secMap.get(v.n) || '';
+      const cost = visualLen(v.text) + visualLen(t2) + 4;
+      if (buf.length && w + cost > biBudget) flushBi();
+      buf.push({ n: v.n, text: v.text, text2: t2 });
+      w += cost;
+      if (w >= biBudget) flushBi();
+    }
+    flushBi();
+  } else {
+    // 英文/拉丁译本每字符更窄，预算自动放宽至 ~76 字符，中文仍保持 45 字
+    const isMostlyAscii = rawVerses.every((v) => visualLen(v.text) < String(v.text).length * 0.72);
+    const baseVerses = rawVerses;
+    if (isMostlyAscii && !targetPages) {
+      pages = splitVersePagesWithBudget(baseVerses, 78);
+    } else {
+      pages = splitVersePages(baseVerses, { targetPages });
+    }
+  }
+
+  const verTag = isBilingual
+    ? `${ver1?.shortLabel || ver1?.id || ''} / ${ver2?.shortLabel || ver2?.id || ''}`
+    : (ver1?.shortLabel && ver1.shortLabel !== '和合本' ? ver1.shortLabel : '');
   const fullRef = formatRefFull(book, chapter, from, to);
   const shortRef = formatRef(book, chapter, from, to);
 
@@ -242,12 +346,14 @@ export async function buildBibleItems({
     const pageRef = pages.length > 1
       ? formatRef(book, chapter, pg.from, pg.to)
       : shortRef;
-    const pageFull = pages.length > 1
+    const baseFull = pages.length > 1
       ? formatRefFull(book, chapter, pg.from, pg.to)
       : fullRef;
+    const pageFull = verTag ? `${baseFull} · ${verTag}` : baseFull;
     return {
       id: genId(),
       type: 'bible',
+      fontPercent,
       sn: book.sn,
       bookName: book.name,
       bookShort: book.short,
@@ -257,6 +363,7 @@ export async function buildBibleItems({
       rangeFrom: +from,
       rangeTo: +to,
       ref: pageRef,
+      versionLabel: verTag || '和合本',
       refFull: pageFull,
       body: pg.lines.join('\n'),
       theme: th.id,
@@ -276,7 +383,9 @@ export function bibleToOutputPayload(item) {
   const th = resolveBibleTheme(item);
   return {
     kind: 'bible',
+    fontPercent: item.fontPercent,
     ref: item.ref || '',
+    versionLabel: item.versionLabel || '和合本',
     refFull: item.refFull || item.ref || '',
     body: item.body || '',
     theme: th.id,
@@ -297,6 +406,67 @@ function formatBibleBodyHtml(bodyText) {
     }
     return `<div class="out-bible-verse is-cont"><span class="out-bible-vtext">${esc(raw.trim())}</span></div>`;
   }).join('');
+}
+
+function applyBibleSize(body, percent) {
+  body.style.fontSize = +percent ? (Math.max(60, Math.min(180, +percent)) * 0.074) + 'cqh' : '';
+}
+
+// 与大屏共用 DOM 和字体，在固定比例的画布中测量。优先保留整节，超长单节才拆句。
+function measureBiblePages(verses, translation, theme, fontPercent, targetPages) {
+  const stage = document.createElement('div');
+  stage.style.cssText = 'position:fixed;left:-2000px;top:0;width:1280px;height:720px;container-type:size;visibility:hidden;pointer-events:none';
+  document.body.append(stage);
+  try {
+    const wrap = renderBibleInto(stage, { theme: theme.id, fontPercent, ref: '诗篇 23:1', pageTotal: 2 });
+    const body = wrap.querySelector('.out-bible-body');
+    const pages = [];
+    let lines = [], from, to;
+    function fits(line) {
+      body.innerHTML = formatBibleBodyHtml([...lines, line].join('\n'));
+      const rect = body.getBoundingClientRect();
+      return body.firstElementChild.getBoundingClientRect().top >= rect.top + 4 &&
+        body.lastElementChild.getBoundingClientRect().bottom <= rect.bottom - 4 &&
+        body.scrollWidth <= body.clientWidth + 1;
+    }
+    function flush() {
+      if (lines.length) pages.push({ from, to, lines });
+      lines = [];
+    }
+    function append(n, line) {
+      if (!lines.length) from = n;
+      to = n;
+      lines.push(line);
+    }
+    const groups = Math.min(verses.length, targetPages || 1);
+    for (const [index, v] of verses.entries()) {
+      if (index && Math.floor(index * groups / verses.length) !== Math.floor((index - 1) * groups / verses.length)) flush();
+      for (const [i, text] of [v.text, translation.get(v.n)].entries()) {
+        let rest = String(text || '').trim();
+        let prefix = i ? '   ' : v.n + '  ';
+        while (rest) {
+          if (fits(prefix + rest)) { append(v.n, prefix + rest); break; }
+          if (lines.length) { flush(); continue; }
+          let lo = 1, hi = rest.length;
+          while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            if (fits(prefix + rest.slice(0, mid))) lo = mid;
+            else hi = mid - 1;
+          }
+          let cut = preferBreak(rest, lo);
+          if (cut === lo && /[a-z]/i.test(rest[cut] || '') && rest.lastIndexOf(' ', cut) > 0)
+            cut = rest.lastIndexOf(' ', cut);
+          while (cut > 1 && BREAK_CHARS.test(rest[cut])) cut--;
+          append(v.n, prefix + rest.slice(0, cut).trim());
+          flush();
+          rest = rest.slice(cut).trim();
+          prefix = '   ';
+        }
+      }
+    }
+    flush();
+    return pages;
+  } finally { stage.remove(); }
 }
 
 function bibleDensityBucket(bodyText) {
@@ -331,9 +501,10 @@ export function renderBibleInto(container, payload, opts = {}) {
   kicker.textContent = p.refFull || p.ref || '圣经 · 和合本';
   body.innerHTML = formatBibleBodyHtml(p.body || '');
   body.dataset.lines = bibleDensityBucket(p.body || '');
+  applyBibleSize(body, p.fontPercent);
   foot.textContent = p.pageTotal > 1
-    ? `和合本 · ${p.pageIndex || 1} / ${p.pageTotal}`
-    : '圣经 · 和合本';
+    ? `${p.versionLabel || '和合本'} · ${p.pageIndex || 1} / ${p.pageTotal}`
+    : (p.versionLabel || '和合本');
 
   if (opts.replace !== false) {
     container.innerHTML = '';
@@ -368,11 +539,12 @@ export function updateBibleDom(wrap, payload) {
   if (body) {
     body.innerHTML = formatBibleBodyHtml(p.body || '');
     body.dataset.lines = bibleDensityBucket(p.body || '');
+    applyBibleSize(body, p.fontPercent);
   }
   if (foot) {
     foot.textContent = p.pageTotal > 1
-      ? `和合本 · ${p.pageIndex || 1} / ${p.pageTotal}`
-      : '圣经 · 和合本';
+      ? `${p.versionLabel || '和合本'} · ${p.pageIndex || 1} / ${p.pageTotal}`
+      : (p.versionLabel || '和合本');
   }
   return true;
 }

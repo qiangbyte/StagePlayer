@@ -210,9 +210,9 @@ export function syncWalkTimes() {
     if (nowWalk.textContent !== text) nowWalk.textContent = text;
     nowWalk.classList.toggle('hidden', !show);
     nowWalk.classList.toggle('is-live', running != null);
-    const long = running != null && running >= 8 * 60;
+    const long = running != null && running >= (it?.planSec ?? 8 * 60) && it?.planSec !== 0;
     nowWalk.classList.toggle('is-long', long);
-    if (it && running != null) maybeToastWalkLong(it.id, running);
+    if (it && running != null && it.planSec == null && curEvent()?.planEnabled == null) maybeToastWalkLong(it.id, running);
   }
 }
 

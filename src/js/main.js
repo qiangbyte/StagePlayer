@@ -955,7 +955,7 @@ function isLiveUiBlocking() {
   }
   // 动态确认框等：只认「未 hidden」的 mask。页面里常驻的 notice/countdown 等
   // 也带 .sp-modal-mask，若用 querySelector('.sp-modal-mask') 会永远命中，空格/翻页全废。
-  if (document.querySelector('.sp-modal-mask:not(.hidden)')) return true;
+  if (document.querySelector('.sp-modal-mask:not(.hidden), #preshow[open], .director-sheet[open]')) return true;
   const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-songset-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
   for (const id of inlineIds) {
     const el = $(id);
@@ -1227,6 +1227,7 @@ function initUiPopovers() {
 
 /** 根据当前模块或输出内容翻页 / 切歌 */
 function navigatePages(delta) {
+  if ((module === 'ppt' || module === 'pdf') && bibleQuickNavigate(delta)) return true;
   // 音频页：←/→ 上一曲 / 下一曲
   if (module === 'audio') return audioStep(delta);
   if (module === 'ppt') return pptNavigate(delta);
@@ -1281,7 +1282,8 @@ function showVolumeToast(v, kind = 'audio') {
 
 function initKeyboard() {
   // G 连按两次（约 450ms 内）= 从头重新播放当前音乐/视频
-  let lastGAt = 0;
+  let lastGAt = -Infinity;
+  let lastGTarget = '';
   const G_DOUBLE_MS = 450;
 
   // 输出窗口获得焦点时，按键转发到这里（全屏在同一块屏上时常见）
@@ -1305,7 +1307,8 @@ function initKeyboard() {
       return;
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
-    if ($('pg-inspect-dialog')?.open) {
+    if (document.querySelector('.director-sheet[open]')) return;
+    if ($('pg-inspect-dialog')?.open || $('preshow')?.open) {
       if (e.key === 'b' || e.key === 'B' || e.key === '.' || e.key === '。') {
         e.preventDefault();
         if (!e.repeat) $('btn-black')?.click();
@@ -1334,6 +1337,9 @@ function initKeyboard() {
     }
     // 正在打字：快捷键全部让开（讲话记录 / 备注 / 搜索框等）
     if (isTyping(active)) return;
+    // 聚焦滑块时保留原生微调，避免左右键切走正在播放的节目。
+    if (active?.matches('#monitor-volume, #pg-audio-seek, .pg-item-seek') &&
+        ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) return;
 
     if (module === 'program') {
       const take = (e.ctrlKey || e.metaKey) && e.key === 'Enter';
@@ -1519,8 +1525,11 @@ function initKeyboard() {
       if (onAudio || onVideo || onProgram) {
         e.preventDefault();
         const now = performance.now();
-        const isDouble = now - lastGAt < G_DOUBLE_MS;
-        lastGAt = isDouble ? 0 : now;
+        const target = module + '/' + (onProgram ? programActiveItem()?.id || '' : '') +
+          '/' + (onVideo ? getCurrentOutput().path : getAudioSnapshot()?.path);
+        const isDouble = target === lastGTarget && now - lastGAt < G_DOUBLE_MS;
+        lastGTarget = target;
+        lastGAt = isDouble ? -Infinity : now;
         if (isDouble) {
           if (onVideo) restartVideo();
           else if (onAudio) restartAudio();
@@ -1701,6 +1710,10 @@ function initKeyboard() {
           const closeBtn = topMask.querySelector('[data-role="cancel"], [data-role="later"], [data-role="close"], [data-role="ok"]');
           if (closeBtn) closeBtn.click();
           else topMask.remove();
+          break;
+        }
+        if (module === 'lyrics' && !$('lyric-cue-cancel')?.classList.contains('hidden')) {
+          $('lyric-cue-cancel')?.click();
           break;
         }
         // 3) 节目单内联展开面板

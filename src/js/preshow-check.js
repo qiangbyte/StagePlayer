@@ -1,86 +1,80 @@
 // 演前一键自检：缺失文件、扩展屏、声卡、存储、ffmpeg、跟词模型、输出窗
 
-import { esc, invoke, lsApproxBytes, toast } from './util.js';
-import { getCurrentProgramEvent, focusFirstMissingProgramItem } from './program.js';
-import { refreshMediaExists } from './media-index.js';
+import { pickFiles, fileName, fileExt, esc, invoke, lsApproxBytes, lsGet, toast } from './util.js';
+import { inspectPdfPages } from './pdf.js';
+import { matchShowFiles, showFileRefs, checkPageCount } from './program-relink.js';
+import { getCurrentProgramEvent, relinkShowFiles, revealProgramItem } from './program.js';
+import { upsertMediaMeta } from './media-index.js';
+import { auditProgram, missingFiles } from './program-audit.js';
+import { resolveTargetMonitor } from './venue.js';
 
-function badgeHtml(level) {
-  if (level === 'ok') return '<span style="color:#3dd55f;font-weight:700">✓ 正常</span>';
-  if (level === 'warn') return '<span style="color:#fbbf24;font-weight:700">⚠ 注意</span>';
-  return '<span style="color:#f87171;font-weight:700">✕ 异常</span>';
+const labels = { err: '异常', warn: '提醒', ok: '通过' };
+
+async function probe(command, args) {
+  let timer;
+  try {
+    return await Promise.race([
+      invoke(command, args),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('检测超时')), 8000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-export async function runPreShowCheck() {
-  const ev = getCurrentProgramEvent();
-  const items = Array.isArray(ev?.items) ? ev.items : [];
-
-  const pathEntries = [];
-  items.forEach((it, idx) => {
-    const p = String(it?.path || '').trim();
-    if (p && !/^(https?:|data:|blob:)/i.test(p)) {
-      pathEntries.push({ idx: idx + 1, name: it.name || p.replace(/^.*[\\/]/, ''), path: p });
-    }
-  });
-
+async function checkShow(ev) {
+  const items = ev?.items || [];
+  const { files, issues, lyricCount } = auditProgram(ev, lsGet('sp.lyrics.songs', []) || []);
+  const paths = [...files.keys()];
+  const hasVideo = items.some(it => it.type === 'video');
+  const checkAsr = lyricCount || lsGet('sp.lyrics.autoPlay', false);
   const [existRes, monitorsRes, audioRes, ffmpegRes, asrRes, outWinRes] = await Promise.allSettled([
-    pathEntries.length
-      ? invoke('existing_files', { paths: pathEntries.map((x) => x.path) })
-      : Promise.resolve([]),
-    invoke('list_monitors'),
-    invoke('list_audio_output_devices'),
-    invoke('ffmpeg_available'),
-    invoke('lyric_asr_status'),
-    invoke('output_window_is_open'),
+    paths.length ? probe('existing_files', { paths }) : [],
+    probe('list_monitors'),
+    probe('list_audio_output_devices'),
+    hasVideo && probe('ffmpeg_available'),
+    checkAsr && probe('lyric_asr_status'),
+    probe('output_window_is_open'),
   ]);
-
-  const rows = [];
-
-  if (!ev || !items.length) {
-    rows.push({
-      level: 'warn',
-      title: '当前节目单',
-      detail: '当前演出暂无节目条目',
-    });
-  } else if (existRes.status === 'fulfilled') {
-    const okSet = new Set((existRes.value || []).map((p) => String(p).toLowerCase()));
-    const missing = pathEntries.filter((x) => !okSet.has(x.path.toLowerCase()));
-    // 写入媒体索引，供后续缺文件快速查询（不进巨型业务快照）
-    try {
-      await refreshMediaExists(pathEntries.map((x) => x.path));
-    } catch { /* ignore */ }
-    if (!missing.length) {
-      rows.push({
-        level: 'ok',
-        title: `素材文件完整（${ev.name || '当前演出'}）`,
-        detail: `共 ${items.length} 条节目，${pathEntries.length} 个本地音视频/PPT/图片文件全部就绪`,
-      });
-    } else {
-      const names = missing.slice(0, 5).map((m) => `#${m.idx} ${m.name}`).join('、');
-      rows.push({
-        level: 'err',
-        title: `发现 ${missing.length} 个缺失文件`,
-        detail: `${names}${missing.length > 5 ? ` 等共 ${missing.length} 个` : ''}（请点「重选/替换」或用整场包还原）`,
-        action: 'focus-missing',
-        actionLabel: '定位第一条缺失',
-        missingId: missing[0]?.path || '',
-      });
+  const rows = [...issues];
+  if (!items.length) rows.push({ level: 'warn', title: '节目单为空', detail: '请先加入本场节目。' });
+  if (existRes.status === 'fulfilled' && Array.isArray(existRes.value)) {
+    const available = new Set(existRes.value);
+    for (const path of paths) upsertMediaMeta(path, { exists: available.has(path) });
+    const missing = missingFiles(files, available);
+    rows.push(...missing);
+    if (paths.length && !missing.length) {
+      rows.push({ level: 'ok', title: '本地文件齐全', detail: `已核对 ${paths.length} 个独立文件，包含节目和背景素材。` });
     }
   } else {
-    rows.push({ level: 'warn', title: '素材文件检查', detail: '文件检查未能完成' });
+    rows.push({ level: 'warn', title: '文件检测未完成', detail: '请确认磁盘和网络共享可访问后重试。' });
+  }
+  if (lyricCount && !issues.some(r => r.type === 'lyrics')) {
+    rows.push({ level: 'ok', title: '歌词内容与分页', detail: `已检查 ${lyricCount} 条歌词节目。` });
   }
 
   if (monitorsRes.status === 'fulfilled') {
     const mons = Array.isArray(monitorsRes.value) ? monitorsRes.value : [];
     const ext = mons.filter((m) => !m.is_primary);
     if (ext.length) {
-      const desc = ext.map((m) => `${m.name || '扩展屏'} (${m.width}×${m.height})`).join(' / ');
-      rows.push({ level: 'ok', title: `扩展大屏已接入（${ext.length} 块）`, detail: desc });
+      const targetIndex = resolveTargetMonitor(mons);
+      const target = mons.find(m => m.index === targetIndex) || ext[0];
+      const sig = lsGet('sp.output.monitorSig', null);
+      const changed = sig && !sig.isPrimary &&
+        (sig.name !== target.name || sig.width !== target.width || sig.height !== target.height);
+      rows.push({
+        level: changed ? 'warn' : 'ok',
+        title: changed ? '扩展屏或分辨率有变化' : '扩展屏已接入',
+        detail: `默认投屏目标 · ${target.name || '扩展屏'}  ${target.width} × ${target.height}` +
+          (changed ? '，请确认实际输出位置。' : ''),
+        action: 'display', actionLabel: '投屏设置',
+      });
     } else {
       rows.push({
         level: 'warn',
         title: '未检测到扩展屏',
         detail: '当前仅检测到主显示器，请确认 HDMI / 矩阵线已接好并设为「扩展模式」',
-        action: 'settings-display',
+        action: 'display',
         actionLabel: '打开投屏设置',
       });
     }
@@ -90,48 +84,37 @@ export async function runPreShowCheck() {
 
   if (audioRes.status === 'fulfilled') {
     const devs = Array.isArray(audioRes.value) ? audioRes.value : [];
-    if (devs.length) {
-      rows.push({
-        level: 'ok',
-        title: `音频输出设备在线（${devs.length} 个）`,
-        detail: devs.slice(0, 3).map((d) => d?.name || d).join(' · '),
-      });
-    } else {
-      rows.push({ level: 'err', title: '未检测到可用音频输出设备', detail: '请检查声卡或系统默认播放设备' });
-    }
+    const saved = lsGet('sp.audio.deviceName', null);
+    const found = devs.some(d => (d.name || d) === saved);
+    const fallback = devs.find(d => d.is_default)?.name || '系统默认设备';
+    const unavailable = saved && !found;
+    rows.push({
+      level: !devs.length ? 'err' : unavailable ? 'warn' : 'ok',
+      title: !devs.length ? '没有音频输出设备' : unavailable ? '指定声卡未连接' : '音频输出设备在线',
+      detail: !devs.length ? '请检查声卡连接。' : unavailable
+        ? `未找到「${saved}」，请确认备用输出「${fallback}」能否接入现场调音台。`
+        : `已选择 · ${saved || fallback}`,
+      action: 'audio', actionLabel: '声卡设置',
+    });
   } else {
     rows.push({ level: 'warn', title: '音频设备检测', detail: '无法读取声卡列表' });
   }
 
-  // ffmpeg：mkv/avi 等转码依赖
-  if (ffmpegRes.status === 'fulfilled') {
-    if (ffmpegRes.value) {
-      rows.push({
-        level: 'ok',
-        title: 'ffmpeg 可用',
-        detail: '非标准视频格式可自动转码缓存后播放',
-      });
-    } else {
-      rows.push({
-        level: 'warn',
-        title: '未检测到 ffmpeg',
-        detail: 'mkv/avi/wmv 等可能无法播放。可把 ffmpeg.exe 放到程序目录 binaries/，或安装到系统 PATH',
-      });
-    }
-  } else {
-    rows.push({ level: 'warn', title: 'ffmpeg 检测', detail: '无法检测 ffmpeg' });
-  }
-
-  // 跟词模型
-  if (asrRes.status === 'fulfilled') {
-    const st = asrRes.value || {};
+  if (hasVideo) {
+    const ready = ffmpegRes.status === 'fulfilled' && ffmpegRes.value;
     rows.push({
-      level: st.ready ? 'ok' : 'warn',
-      title: st.ready ? '歌词跟词模型已就绪' : '歌词跟词模型未下载',
-      detail: st.message || (st.ready ? st.path : '首次跟词需下载约 1GB 模型，建议上台前在歌词页预热'),
+      level: ready ? 'ok' : 'warn',
+      title: ready ? '视频转码可用' : '视频转码不可用或检测失败',
+      detail: ready ? '已检测到 FFmpeg。' : '请试播本场视频，部分格式可能需要 FFmpeg。',
     });
-  } else {
-    rows.push({ level: 'warn', title: '跟词模型检测', detail: '无法读取模型状态' });
+  }
+  if (checkAsr) {
+    const st = asrRes.status === 'fulfilled' && asrRes.value;
+    rows.push({
+      level: st?.ready ? 'ok' : 'warn',
+      title: st?.ready ? '语音跟词模型已就绪' : '语音跟词模型未就绪',
+      detail: st?.message || '可手动翻页。使用自动跟词前，请在歌词页检查模型。',
+    });
   }
 
   // 输出窗口
@@ -140,7 +123,7 @@ export async function runPreShowCheck() {
       rows.push({
         level: 'ok',
         title: '输出窗口已打开',
-        detail: '大屏 / 投影窗口在线，可直接走台',
+        detail: '请在现场确认画面位置和显示比例。',
       });
     } else {
       rows.push({
@@ -160,90 +143,234 @@ export async function runPreShowCheck() {
   rows.push({
     level: lsBytes > 3.5 * 1024 * 1024 ? 'warn' : 'ok',
     title: '本地配置存储空间',
-    detail: `已用约 ${lsMb} MB${lsBytes > 3.5 * 1024 * 1024 ? '（偏高，建议在设置→存储与更新清理旧记录）' : '（健康，每日自动备份快照已启用）'}`,
+    detail: `已用约 ${lsMb} MB${lsBytes > 3.5 * 1024 * 1024 ? '（偏高，建议在设置中清理旧记录）' : ''}`,
   });
 
-  const hasErr = rows.some((r) => r.level === 'err');
-  const hasWarn = rows.some((r) => r.level === 'warn');
-  const summary = hasErr
-    ? '发现必须处理的红灯项，请上台前修复！'
-    : hasWarn
-      ? '整体可用，建议确认上方黄色提醒项。'
-      : '全部绿灯通过，可以放心开演！';
+  return rows;
+}
 
-  const mask = document.createElement('div');
-  mask.className = 'sp-modal-mask';
-  mask.setAttribute('role', 'dialog');
-  mask.setAttribute('aria-modal', 'true');
-  mask.innerHTML = `
-    <div class="sp-modal-card" style="width:min(520px,92vw)">
-      <div class="sp-modal-title">🩺 演前一键自检</div>
-      <div class="pop-tip" style="margin:0 0 10px;font-size:12.5px;color:${hasErr ? '#f87171' : hasWarn ? '#fbbf24' : '#3dd55f'}">${esc(summary)}</div>
-      <div style="display:flex;flex-direction:column;gap:8px">
-        ${rows.map((r, i) => `
-          <div style="padding:8px 10px;border-radius:8px;background:var(--c-16161a);border:1px solid var(--c-2c2c34)">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--c-f2f2f6)">
-              <span>${esc(r.title)}</span>
-              ${badgeHtml(r.level)}
-            </div>
-            <div style="margin-top:3px;font-size:11.5px;color:var(--c-9a9aa6);word-break:break-all">${esc(r.detail)}</div>
-            ${r.action ? `<div style="margin-top:8px"><button type="button" class="mini-btn primary" data-preshow-act="${esc(r.action)}" data-idx="${i}">${esc(r.actionLabel || '去处理')}</button></div>` : ''}
-          </div>`).join('')}
-      </div>
-      <div class="sp-modal-actions" style="margin-top:14px">
-        <button type="button" class="btn" data-role="rerun">重新自检</button>
-        <button type="button" class="btn primary" data-role="ok">知道了</button>
-      </div>
-    </div>`;
-
-  const onKey = (ev) => {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-      close();
+const levels = Object.keys(labels);
+export async function runPreShowCheck() {
+  if (document.getElementById('preshow')) return;
+  const lastFocus = document.activeElement;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'preshow';
+  dialog.className = 'sp-modal-card';
+  dialog.setAttribute('aria-labelledby', 'preshow-title');
+  dialog.innerHTML = `
+    <header><div><h2 id="preshow-title">演前自检</h2><div class="check-context"></div></div>
+      <button type="button" class="mini-btn" data-close aria-label="关闭自检">关闭</button></header>
+    <div class="check-tabs" role="group" aria-label="筛选检查结果"></div>
+    <div class="check-list" tabindex="0" aria-live="polite"></div>
+    <footer><span role="status"></span>
+      <button type="button" class="btn hidden" data-find>找回素材</button>
+      <button type="button" class="btn hidden" data-back>返回自检</button>
+      <button type="button" class="btn primary hidden" data-apply>确认更新</button>
+      <button type="button" class="btn" data-copy>复制报告</button>
+      <button type="button" class="btn primary" data-rerun>重新自检</button></footer>`;
+  const find = selector => dialog.querySelector(selector);
+  const list = find('.check-list');
+  const tabs = find('.check-tabs');
+  const status = find('[role=status]');
+  const copy = find('[data-copy]');
+  const retry = find('[data-rerun]');
+  const locate = find('[data-find]');
+  const back = find('[data-back]');
+  const apply = find('[data-apply]');
+  let missing = new Map();
+  let matches = [];
+  let rows = [];
+  let eventId;
+  let context;
+  function show(filter) {
+    for (const btn of tabs.children) btn.setAttribute('aria-pressed', String(btn.dataset.filter === filter));
+    list.innerHTML = rows.map((r, i) => {
+      if (filter !== 'all' && filter !== r.level) return '';
+      return `<article data-level="${r.level}">
+        <span class="check-mark">${labels[r.level]}</span>
+        <div><strong>${esc(r.title)}</strong>
+          ${r.label ? `<div class="check-item">${esc(r.label)}</div>` : ''}
+          <div class="check-detail">${esc(r.detail || '')}</div></div>
+        ${r.itemId || r.action ? `<button type="button" class="mini-btn" data-row="${i}">${esc(r.actionLabel || '定位节目')}</button>` : ''}
+      </article>`;
+    }).join('');
+    list.scrollTop = 0;
+  }
+  async function run(success = '') {
+    const ev = getCurrentProgramEvent();
+    reviewMode(false);
+    locate.classList.add('hidden');
+    eventId = ev?.id;
+    context = `${ev?.name || '当前演出'} · ${ev?.items?.length || 0} 条节目 · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+    find('.check-context').textContent = context;
+    tabs.replaceChildren();
+    list.textContent = '正在检查节目、素材和输出设备…';
+    status.textContent = '';
+    copy.disabled = retry.disabled = true;
+    try {
+      rows = await checkShow(ev);
+      if (!dialog.open) return;
+      rows.sort((a, b) => levels.indexOf(a.level) - levels.indexOf(b.level));
+      const counts = Object.fromEntries(levels.map(level => [level, rows.filter(r => r.level === level).length]));
+      tabs.innerHTML = ['all', ...levels].map(level => {
+        const count = level === 'all' ? rows.length : counts[level];
+        return `<button type="button" data-filter="${level}" ${count ? '' : 'disabled'}>${labels[level] || '全部'} <b>${count}</b></button>`;
+      }).join('');
+      status.textContent = counts.err ? '请优先处理异常项' : counts.warn ? '请核对提醒项' : '检查通过，建议现场试播';
+      const absent = new Set(rows.map(r => r.missingPath).filter(Boolean));
+      missing = new Map([...showFileRefs(ev)].filter(([path]) => absent.has(path)));
+      locate.classList.toggle('hidden', !missing.size);
+      locate.textContent = '找回素材 · ' + missing.size;
+      copy.disabled = false;
+      show('all');
+      if (success) status.textContent = success;
+    } catch (err) {
+      list.textContent = '检查未完成 · ' + (err?.message || err);
+    } finally {
+      retry.disabled = false;
+    }
+  }
+  function reviewMode(on) {
+    for (const el of [copy, retry, tabs]) el.classList.toggle('hidden', on);
+    for (const el of [back, apply]) el.classList.toggle('hidden', !on);
+    find('h2').textContent = on ? '核对素材路径' : '演前自检';
+    locate.textContent = on ? '重新选择' : '找回素材 · ' + missing.size;
+  }
+  function selectedMatches() {
+    return [...list.querySelectorAll('[data-match]:checked')].map(el => matches[+el.dataset.match]);
+  }
+  function updateCount() {
+    const selected = selectedMatches();
+    const count = selected.reduce((n, m) => n + m.links.length, 0);
+    apply.disabled = !count;
+    status.textContent = count ? '已选 ' + selected.length + ' 个文件 · ' + count + ' 处引用'
+      : matches.some(m => !m.reason) ? '请勾选可用的同名文件' : '没有可更新的文件，请重新选择';
+  }
+  function busy(on) {
+    for (const el of [locate, retry, back, apply]) el.disabled = on;
+    tabs.inert = on;
+    list.inert = on;
+  }
+  back.onclick = () => run();
+  locate.onclick = async () => {
+    if (document.body.classList.contains('live-locked')) {
+      status.textContent = '现场已锁定，无法修改素材';
+      return;
+    }
+    const extensions = [...new Set([...missing.keys()].map(fileExt).filter(Boolean))];
+    busy(true);
+    copy.disabled = true;
+    try {
+      const paths = await pickFiles(extensions, '选择移动后的同名素材（可多选）');
+      if (!paths.length || !dialog.open) return;
+      status.textContent = '正在核对文稿页数…';
+      const next = matchShowFiles(missing, paths);
+      for (const m of next) {
+        if (!dialog.open) return;
+        if (m.reason) continue;
+        const doc = m.links.find(link => ['ppt','pdf'].includes(link.type));
+        if (!doc) continue;
+        try {
+          const count = doc.type === 'pdf' ? await inspectPdfPages(m.to)
+            : (await probe('parse_pptx', { path: m.to }))?.slides?.length;
+          m.reason = checkPageCount(m.links, count);
+          m.pages = count;
+        } catch { m.reason = '无法核对文稿页数，请检查文件'; }
+      }
+      if (!dialog.open) return;
+      matches = next;
+      reviewMode(true);
+      list.innerHTML = '<p class="check-detail">只更新本场路径，保留页序、备注和定时。请核对文件内容，更新后可撤销。</p>' +
+        matches.map((m,i) => `<article class="check-match" data-level="${m.reason ? 'warn' : 'ok'}">
+          <input type="checkbox" id="match-${i}" data-match="${i}" ${m.reason ? 'disabled' : 'checked'}>
+          <div><label for="match-${i}"><strong>${esc(fileName(m.from))}</strong></label>
+          <div class="check-detail">原 · ${esc(m.from)}</div>
+          ${m.to && !m.reason ? `<div class="check-new">新 · ${esc(m.to)}</div>` : ''}
+          <div class="check-detail">${m.links.slice(0,6).map(l=>l.label).join('、')}${m.links.length>6 ? '…' : ''} · 共 ${m.links.length} 处引用</div></div>
+          <span class="check-mark">${esc(m.reason || (m.pages ? m.pages + ' 页' : '同名匹配'))}</span>
+        </article>`).join('');
+      list.scrollTop = 0;
+    } finally {
+      busy(false);
+      copy.disabled = false;
+      if (!apply.classList.contains('hidden')) updateCount();
     }
   };
-  const close = () => {
-    document.removeEventListener('keydown', onKey, true);
-    mask.remove();
-  };
-  document.addEventListener('keydown', onKey, true);
-  mask.querySelector('[data-role="ok"]')?.addEventListener('click', close);
-  mask.querySelector('[data-role="rerun"]')?.addEventListener('click', () => {
-    close();
-    runPreShowCheck();
-  });
-  mask.querySelectorAll('[data-preshow-act]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const act = btn.getAttribute('data-preshow-act');
-      close();
-      if (act === 'fullscreen') {
-        document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
-      } else if (act === 'settings-display') {
-        document.getElementById('btn-settings')?.click();
-        setTimeout(() => document.querySelector('[data-pop-tab="display"]')?.click(), 40);
-      } else if (act === 'remote') {
-        document.getElementById('btn-settings')?.click();
-        setTimeout(() => {
-          document.querySelector('[data-pop-tab="audio"]')?.click();
-          document.querySelector('[data-lan-scene="phone"]')?.click();
-        }, 40);
-      } else if (act === 'focus-missing') {
-        document.querySelector('.tab[data-module="program"]')?.click();
-        setTimeout(() => {
-          try { focusFirstMissingProgramItem(); } catch { /* ignore */ }
-        }, 60);
+  list.onchange = e => { if (e.target.matches('[data-match]')) updateCount(); };
+  apply.onclick = async () => {
+    const chosen = selectedMatches();
+    if (!chosen.length) return;
+    busy(true);
+    try {
+      const paths = [...new Set(chosen.flatMap(m => [m.from, m.to]))];
+      const available = new Set(await probe('existing_files', { paths }));
+      if (!dialog.open) return;
+      if (chosen.some(m => !available.has(m.to) || available.has(m.from))) {
+        throw new Error('文件状态已变动，请返回自检');
       }
-    });
-  });
-  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
-  document.body.appendChild(mask);
+      const count = relinkShowFiles(eventId, chosen);
+      await run('已更新 ' + count + ' 处 · 关闭后可按 Ctrl+Z 撤销');
+    } catch (err) {
+      status.textContent = err?.message || '更新失败，请重新自检';
+    } finally {
+      busy(false);
+    }
+  };
+  tabs.onclick = e => {
+    const btn = e.target.closest('[data-filter]');
+    if (btn) show(btn.dataset.filter);
+  };
+  list.onclick = e => {
+    const btn = e.target.closest('[data-row]');
+    if (!btn) return;
+    const row = rows[+btn.dataset.row];
+    if (row.itemId) {
+      const current = getCurrentProgramEvent();
+      if (current?.id !== eventId || !current?.items.some(it => it.id === row.itemId)) {
+        status.textContent = '节目已变动，请重新自检';
+        return;
+      }
+      dialog.close();
+      document.querySelector('.tab[data-module="program"]')?.click();
+      requestAnimationFrame(() => revealProgramItem(row.itemId));
+    } else if (row.action === 'fullscreen') {
+      dialog.close();
+      document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
+    } else {
+      dialog.close();
+      document.getElementById('btn-settings')?.click();
+      document.querySelector(`[data-pop-tab="${row.action}"]`)?.click();
+    }
+  };
+  copy.onclick = async () => {
+    const report = ['演前自检 · ' + context, ...rows.map(r =>
+      [labels[r.level], r.label, r.title, r.detail].filter(Boolean).join(' · '))].join('\n');
+    try {
+      await navigator.clipboard.writeText(report);
+      status.textContent = '报告已复制';
+    } catch {
+      const text = document.createElement('textarea');
+      text.readOnly = true;
+      text.value = report;
+      text.setAttribute('aria-label', '自检报告');
+      list.replaceChildren(text);
+      text.select();
+      status.textContent = '请按 Ctrl+C 复制报告';
+    }
+  };
+  retry.onclick = () => run();
+  find('[data-close]').onclick = () => dialog.close();
+  dialog.onclose = () => {
+    dialog.remove();
+    lastFocus?.focus({ preventScroll: true });
+  };
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  await run();
 }
 
 export function initPreShowCheck() {
-  const run = () => {
-    runPreShowCheck().catch((err) => toast('自检失败：' + (err?.message || err)));
-  };
+  const run = () => runPreShowCheck().catch(err => toast('自检失败：' + (err?.message || err)));
   document.getElementById('pg-preshow-check')?.addEventListener('click', run);
   document.getElementById('pg-preshow-check-quick')?.addEventListener('click', run);
 }

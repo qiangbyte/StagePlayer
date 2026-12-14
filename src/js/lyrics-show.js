@@ -13,13 +13,15 @@ import { showCtxMenu } from './ctx-menu.js';
 import { ensureLocalMedia } from './media-vault.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { runScoreSearchToSong } from './score-search-ui.js';
-import { reformatScoreLyrics } from './score-lyrics-format.js';
+import { editSongOrder } from './song-order.js';
+import { songSheet, validOrder, mapSongLine, songPresentation, removeSongPage, insertAfterPage } from './lyrics-layout.js';
 import { upsertScoreCache } from './score-cache.js';
 import { bindCardDrag } from './list-drag.js';
 import { openMediaBgPicker } from './media-bg-picker.js';
 import { openLyricsExportDialog, importLyricsPackFile } from './lyrics-io.js';
+import { openExportPptxDialog, openSongDbModal } from './song-db-ui.js';
 import {
-  parseLyricSheet, parseSectionHeader, paletteFromColor, hslToHex, LSHOW_SWATCHES, defaultLshowBg, buildCoverPage,
+  parseLyricSheet, paletteFromColor, hslToHex, LSHOW_SWATCHES, defaultLshowBg, buildCoverPage,
 } from './lyrics-show-render.js';
 
 const LS_SONGS = 'sp.lyrics.songs';
@@ -60,7 +62,7 @@ const genId = () => 'ly' + Date.now().toString(36) + Math.random().toString(36).
 
 /** scroll 一句一句滚动 / stanza 整段显示逐句高亮 / page 一段一页，按段翻 */
 const VIEWS = ['scroll', 'stanza', 'page'];
-const isPage = () => style.view === 'page';
+const isPage = (at = active) => style.view === 'page' || sheet.sections[sheet.secOf[at]]?.type === 'bible';
 
 // 编曲标签快捷键：V 主歌 / C 副歌 / E 尾奏；I 前奏 / N 间奏 / L 衔接；Q 桥段
 const SEC_KEYS = {
@@ -86,6 +88,9 @@ let curId = lsGet(LS_CUR, null);
 let song = null;
 let sheet = { lines: [], times: [], secOf: [], sections: [] };
 let active = 0;
+const LS_CUE = 'sp.lyrics.standbyOnClick';
+let clickToCue = lsGet(LS_CUE, false) === true;
+let cue = -1;
 let textCleared = false;
 let clearedRestorePayload = null;
 let filter = '';
@@ -116,7 +121,7 @@ let autoMicName = '';
 let autoRmsDb = null;
 let autoMicPct = 0;
 
-function saveSongs() { lsSet(LS_SONGS, songs); }
+function saveSongs() { return lsSet(LS_SONGS, songs); }
 function saveStyle() { lsSet(LS_STYLE, style); }
 function libSong(id) { return songs.find((s) => s.id === id) || null; }
 function lastBg() {
@@ -138,7 +143,7 @@ function loadSong(s, at = -1) {
     if (ta && document.activeElement === ta) ta.blur();
   }
   song = s;
-  sheet = parseLyricSheet(s?.text || '');
+  sheet = songSheet(s);
   if (!sheet.lines.length) {
     active = -1;
   } else if (at >= 0) {
@@ -170,21 +175,21 @@ function isLive() {
   return out?.kind === 'lyricshow' && !!song && out.songId === song.id;
 }
 
-function previewIndex() {
+function previewIndex(at = active) {
   if (!sheet.lines.length) return -1;
-  if (isPage()) {
-    const ns = sheet.sections[(sheet.secOf[active] | 0) + 1];
+  if (isPage(at)) {
+    const ns = sheet.sections[(sheet.secOf[at] | 0) + 1];
     return ns ? ns.start : -1;
   }
   if (style.step === 2) {
-    const sec = secAt(active);
-    const n = active + 2;
+    const sec = secAt(at);
+    const n = at + 2;
     if (sec && n < sec.end) return n;
-    const ns = sheet.sections[(sheet.secOf[active] | 0) + 1];
+    const ns = sheet.sections[(sheet.secOf[at] | 0) + 1];
     if (ns) return ns.start;
     return sheet.lines.length ? 0 : -1;
   }
-  if (active + 1 < sheet.lines.length) return active + 1;
+  if (at + 1 < sheet.lines.length) return at + 1;
   return sheet.lines.length ? 0 : -1;
 }
 
@@ -273,12 +278,16 @@ function toggleClearLyricsText({ fromShortcut = false } = {}) {
   return false;
 }
 
-function payload() {
-  if (textCleared) {
+export function readingStyle(percent = 100) {
+  return { ...style, scale: Math.min(2.4, Math.max(.7, (style.scale || 1) * percent / 100)) };
+}
+
+function payload(at = active, previewOnly = false) {
+  if (textCleared && !previewOnly) {
     return emptyLyricsPayload(song?.bg || lastBg());
   }
-  const preview = previewIndex();
-  const safeActive = active >= 0 ? active : 0;
+  const preview = previewIndex(at);
+  const safeActive = Math.max(0, at);
   return {
     kind: 'lyricshow',
     songId: song.id,
@@ -291,10 +300,10 @@ function payload() {
     preview,
     autoPlay: autoPlay && autoArmed,
     step: style.step === 2 ? 2 : 1,
-    view: VIEWS.includes(style.view) ? style.view : 'scroll',
+    view: isPage(at) ? 'page' : VIEWS.includes(style.view) ? style.view : 'scroll',
     bg: { ...defaultLshowBg(), ...(song.bg || {}) },
     style: {
-      scale: style.scale,
+      scale: readingStyle(sheet.sections[sheet.secOf[safeActive]]?.fontPercent).scale,
       font: style.font,
       anim: style.anim,
       showLabel: style.showLabel,
@@ -762,6 +771,7 @@ function push(seq) {
 
 function go(i, { send = true, fromAuto = false } = {}) {
   if (!sheet.lines.length) return false;
+  if (cue >= 0 && !fromAuto) setCue(-1);
   if (textCleared) {
     textCleared = false;
     clearedRestorePayload = null;
@@ -827,7 +837,8 @@ function prev() {
   if (active < 0) return go(0);
   if (isPage()) {
     const ps = sheet.sections[(sheet.secOf[active] | 0) - 1];
-    return ps ? go(ps.start) : go(secAt(active)?.start ?? 0);
+    if (!ps) return go(secAt(active)?.start ?? 0);
+    return go(isPage(ps.start) ? ps.start : ps.start + Math.floor((ps.end - ps.start - 1) / style.step) * style.step);
   }
   if (style.step === 2) {
     const sec = secAt(active);
@@ -873,6 +884,7 @@ function letterJump(e) {
 /** 歌词模块里的按键；处理了返回 true */
 export function lyricsHandleKey(e) {
   if (e.ctrlKey || e.altKey || e.metaKey) return false;
+  if (e.key === 'Enter' && e.target?.closest?.('#lyric-cue-bar button')) return false;
   switch (e.key) {
     case 'ArrowDown': case 'ArrowRight': case 'PageDown': case ' ':
       next(); return true;
@@ -881,7 +893,7 @@ export function lyricsHandleKey(e) {
     case 'Home':
       go(0); return true;
     case 'Enter':
-      push(); return true;
+      if (!e.repeat) takeLine(); return true;
     default:
       return letterJump(e);
   }
@@ -903,10 +915,12 @@ export function playLyricsItem(item, seq) {
   };
   let startLine = 0;
   if (Number.isInteger(item.sectionIndex) && lib) {
-    const sh = parseLyricSheet(lib.text || '');
+    const sh = songSheet(lib);
     const sec = sh.sections?.[item.sectionIndex];
-    if (sec) startLine = sec.start | 0;
+    if (!sec) throw new Error('歌词页已不存在，请重新加入歌曲');
+    startLine = sec.start | 0;
   }
+  if (!songSheet(s).lines.length) throw new Error('歌词为空，请补充正文');
   loadSong(s, startLine);
   return push(seq);
 }
@@ -1073,6 +1087,9 @@ function exportSongsList(list, label = '歌词库') {
         text: s.text || '',
         category: songCategory(s),
         bg: s.bg || null,
+        origBg: s.origBg || null,
+        layout: s.layout || null,
+        order: s.order || null,
         hymnal: s.hymnal || '',
         lyricist: s.lyricist || '',
         singer: s.singer || '',
@@ -1224,7 +1241,73 @@ function renderEditor() {
   if (cbInp) cbInp.checked = !!style.chromaBox;
 }
 
+// 预选独立于当前播放行，不触碰大屏、跟词时钟或已清空的字幕。
+function setCue(index) {
+  cue = index >= 0 && index < sheet.lines.length ? index : -1;
+  const pending = cue >= 0;
+  const section = pending ? sheet.secOf[cue] : -1;
+  const sec = sheet.sections[section];
+  const bar = $('lyric-cue-bar');
+  bar.classList.toggle('pending', pending);
+  $('lyric-cue-mode').setAttribute('aria-checked', String(clickToCue));
+  $('lyric-cue-take').classList.toggle('hidden', !pending);
+  $('lyric-cue-cancel').classList.toggle('hidden', !pending);
+  const label = $('lyric-cue-label');
+  label.textContent = pending
+    ? `预选 · ${section + 1} / ${sheet.sections.length}  ${sec.name} · ${sheet.lines[cue]}`
+    : clickToCue ? '单击只预览，Enter 投屏 · 翻页键仍直投' : '单击直接投屏 · Alt + 单击临时预选';
+  label.title = pending && isPage() ? sheet.lines.slice(sec.start, sec.end).join(' / ') : label.textContent;
+  const box = $('lshow-lines');
+  box.querySelectorAll('.is-cued').forEach(el => el.classList.remove('is-cued'));
+  if (pending) {
+    const sel = isPage() ? `[data-sec-card="${section}"]` : `.lshow-row[data-i="${cue}"]`;
+    box.querySelector(sel)?.classList.add('is-cued');
+  }
+}
+
+function chooseLine(index, event) {
+  if (!clickToCue && !event.altKey) return go(index);
+  setCue(index);
+  renderMini();
+}
+
+function takeLine() {
+  if (cue >= 0) return go(cue);
+  return push();
+}
+
+function bindCardZoom() {
+  const box = $('lshow-lines');
+  const bar = $('lyric-zoom');
+  const slider = bar.querySelector('input');
+  const reset = $('lyric-zoom-reset');
+  const key = 'sp.lyrics.cardZoom';
+  function apply(value, save = true) {
+    slider.value = String(value);
+    const percent = +slider.value;
+    box.style.setProperty('--card-zoom', String(percent / 100));
+    reset.textContent = percent + '%';
+    slider.setAttribute('aria-valuetext', reset.textContent);
+    for (const btn of bar.querySelectorAll('[data-delta]')) {
+      btn.disabled = +btn.dataset.delta < 0 ? percent <= +slider.min : percent >= +slider.max;
+    }
+    if (save) {
+      lsSet(key, percent);
+      box.querySelector('.is-cued, .is-active')?.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  apply(lsGet(key, 100), false);
+  slider.oninput = () => apply(slider.value);
+  slider.onpointerup = () => slider.blur();
+  slider.onkeydown = e => { if (e.key.startsWith('Arrow') || ['Home','End'].includes(e.key)) e.stopPropagation(); };
+  reset.onclick = () => apply(100);
+  for (const btn of bar.querySelectorAll('[data-delta]')) btn.onclick = () => apply(+slider.value + +btn.dataset.delta);
+}
+
 function renderLines() {
+  setCue(-1);
+  const order = song?.order && validOrder(song, parseLyricSheet(song.text));
+  $('lyric-order').textContent = order ? '编排 · ' + order.length + ' 段' : song?.order ? '编排待核对' : '演唱编排';
   const secBar = $('lshow-secs');
   const box = $('lshow-lines');
   if (!secBar || !box) return;
@@ -1313,7 +1396,7 @@ function renderMini() {
     el.dataset.outKind = '';
     return;
   }
-  renderOutput(el, payload(), { muted: true, videoPoster: true });
+  renderOutput(el, cue >= 0 ? payload(cue, true) : payload(), { muted: true, videoPoster: true });
 }
 
 // ---------- 编辑 ----------
@@ -1376,7 +1459,7 @@ function onTextInput() {
     touchSong((s) => { s.text = $('lshow-text').value; });
     song = libSong(song.id) || song;
     const keep = active;
-    sheet = parseLyricSheet(song.text);
+    sheet = songSheet(song);
     active = Math.min(keep, Math.max(0, sheet.lines.length - 1));
     renderLines();
     renderMini();
@@ -1388,7 +1471,17 @@ function setBg(patch) {
   if (!song) return;
   const wasLive = isLive();
   const bg = { ...defaultLshowBg(), ...(song.bg || {}), ...patch };
-  if (libSong(song.id)) touchSong((s) => { s.bg = bg; });
+  if (libSong(song.id)) touchSong((s) => {
+    if (bg.mode === 'chroma' && s.bg?.mode !== 'chroma') s.origBg = { ...defaultLshowBg(), ...s.bg };
+    if (bg.mode !== 'chroma' && s.layout?.subtitle) {
+      const before = sheet;
+      s.layout = { ...s.layout, subtitle: false };
+      sheet = songSheet(s);
+      active = mapSongLine(before, active, sheet);
+      renderLines();
+    }
+    s.bg = bg;
+  });
   song = libSong(song.id) || { ...song, bg };
   renderEditor();
   renderMini();
@@ -1409,8 +1502,9 @@ function paintTextColorUi() {
   });
 }
 
-function setStyle(patch) {
-  const wasLive = isLive();
+function setStyle(patch, broadcast = true) {
+  if (cue >= 0 && 'view' in patch) setCue(-1);
+  const wasLive = broadcast && isLive();
   style = { ...style, ...patch, showJianpu: false };
   saveStyle();
   if ('textColor' in patch) paintTextColorUi();
@@ -1420,15 +1514,17 @@ function setStyle(patch) {
     if (textCleared) pushToOutput(payload(), claimOutputSeq());
     else push();
   }
-  document.dispatchEvent(new CustomEvent('sp:lshow-style-change', { detail: style }));
+  if (broadcast) document.dispatchEvent(new CustomEvent('sp:lshow-style-change', { detail: style }));
 }
 
 function newSong(title = '新歌', text = '', extra = {}) {
+  const chosenCat = String(extra.category || '').trim() || resolveDefaultImportCat();
   const s = {
     id: genId(),
     title,
     text,
     bg: extra.bg || lastBg(),
+    layout: extra.layout || null,
     updatedAt: Date.now(),
     // 搜歌谱：原谱缓存与预留 cues（谱随 PPT/歌词切换）
     score: extra.score || null,
@@ -1437,13 +1533,19 @@ function newSong(title = '新歌', text = '', extra = {}) {
     lyricist: extra.lyricist || '',
     singer: extra.singer || '',
     source: extra.source || '',
-    category: extra.category || resolveDefaultImportCat(),
+    category: chosenCat,
   };
+  if (chosenCat !== DEFAULT_CAT) {
+    customCats.add(chosenCat);
+    saveCustomCats();
+  }
+  if (collapsedCats.delete(chosenCat)) saveCollapsedCats();
+  currentActiveCat = chosenCat;
   songs.unshift(s);
   saveSongs();
   syncSongToScoreCache(s);
   if (extra.bg?.mode === 'chroma' && style.view !== 'page') {
-    setStyle(MODES.page);
+    setStyle(MODES.page, false);
     const modeEl = $('lshow-mode');
     if (modeEl) modeEl.value = 'page';
   }
@@ -1668,12 +1770,15 @@ function applyScorePayloadToSong(s, payload) {
   if (payload.source) hit.source = payload.source;
   if (Array.isArray(payload.cues)) hit.cues = payload.cues;
   if (payload.category) hit.category = payload.category;
-  if (payload.bg) hit.bg = payload.bg;
+  if (payload.layout) {
+    const mode = payload.layout.subtitle ? 'chroma' : 'normal';
+    Object.assign(hit, songPresentation(hit, mode, payload.layout.pageLines));
+  } else if (payload.bg) hit.bg = payload.bg;
   hit.updatedAt = Date.now();
   saveSongs();
   syncSongToScoreCache(hit);
   if (payload.bg?.mode === 'chroma' && style.view !== 'page') {
-    setStyle(MODES.page);
+    setStyle(MODES.page, false);
     const modeEl = $('lshow-mode');
     if (modeEl) modeEl.value = 'page';
   }
@@ -1684,7 +1789,81 @@ function applyScorePayloadToSong(s, payload) {
 const LS_SUB_STYLE = 'sp.lyrics.subStyle';
 const LS_SUB_LINES = 'sp.lyrics.subLines';
 
-/** 根据一首或一整类诗歌，一键生成字幕版（支持 1/2/4 句分页、直播绿幕 / 纯黑底字幕 / 保留背景并立即投屏） */
+// 切换前记录原稿行号。只有明确要求投屏时才切换现场输出。
+function applyPresentation(list, mode, pageLines, copy, pushNow) {
+  flushPendingTextEdit();
+  const previous = [];
+  const created = [];
+  const results = [];
+  const first = list[0];
+  const before = song?.id === first.id ? sheet : songSheet(first);
+  const at = song?.id === first.id ? active : -1;
+  const oldMode = modeOf(style);
+  for (const src of list) {
+    const category = songCategory(src);
+    const prefix = mode === 'normal' ? '主屏 · ' : '字幕 · ';
+    const target = prefix + category.replace(/^(字幕|主屏) · /, '');
+    const presentation = songPresentation(src, mode, pageLines);
+    let dest = src;
+    if (copy) {
+      // 仅复用同一来源、仍未改词的副本，旧库同名歌一律保留。
+      dest = songs.find((s) => s.copyOf === src.id && s.id !== src.id &&
+        songCategory(s) === target && s.title === src.title && s.text === src.text &&
+        JSON.stringify(s.order || null) === JSON.stringify(src.order || null));
+      if (!dest) {
+        dest = { ...src, id: genId(), category: target, copyOf: src.id };
+        created.push(dest);
+      }
+    }
+    previous.push({ dest, bg: dest.bg, origBg: dest.origBg, layout: dest.layout, updatedAt: dest.updatedAt });
+    Object.assign(dest, presentation, { updatedAt: Date.now() });
+    results.push(dest);
+  }
+  songs.unshift(...created);
+  const newCopies = new Map(created.map((s) => [s, { title: s.title, text: s.text }]));
+  const rollback = () => {
+    songs = songs.filter((s) => {
+      const initial = newCopies.get(s);
+      return !initial || initial.title !== s.title || initial.text !== s.text;
+    });
+    for (const { dest, ...props } of previous) {
+      if (!newCopies.has(dest)) Object.assign(dest, props);
+    }
+  };
+  if (!saveSongs()) {
+    rollback();
+    return toast('歌词库保存失败，请检查剩余空间。已取消切换。');
+  }
+  const result = results[0];
+  if (collapsedCats.delete(songCategory(result))) saveCollapsedCats();
+  if (style.view !== 'page') {
+    setStyle(MODES.page, false);
+    if ($('lshow-mode')) $('lshow-mode').value = 'page';
+  }
+  loadSong(result, mapSongLine(before, at, songSheet(result)));
+  const sent = pushNow && push();
+  pushUndo(`切换歌词分页（${results.length} 首）`, () => {
+    flushPendingTextEdit();
+    const current = song;
+    const oldSheet = sheet;
+    const oldAt = active;
+    const live = sent && isLive() && current === result;
+    rollback();
+    saveSongs();
+    if (!results.includes(current)) return renderList();
+    const back = libSong(current.id) || libSong(current.copyOf);
+    if (oldMode !== 'page') {
+      setStyle(MODES[oldMode], false);
+      if ($('lshow-mode')) $('lshow-mode').value = oldMode;
+    }
+    loadSong(back, mapSongLine(oldSheet, oldAt, songSheet(back)));
+    if (live && back) push();
+  });
+  const label = pageLines ? pageLines + ' 句/页' : '原分段';
+  toast(`已${copy ? '另存' : '切换'} ${results.length} 首（${label}）${sent ? '并已投屏' : '，未更新大屏'}，可 Ctrl+Z 撤销`, 3500);
+}
+
+/** 根据一首或一整类诗歌，一键生成字幕版或切回正常 4 句/段 */
 function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
   const list = (targetSongs || []).filter((s) => s && s.id);
   if (!list.length) return toast('请先选择一首诗歌');
@@ -1698,19 +1877,20 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
   mask.setAttribute('role', 'dialog');
   mask.setAttribute('aria-modal', 'true');
   const titleTxt = isSingle
-    ? `根据「${firstSong.title || '当前诗歌'}」生成字幕投屏`
-    : `整类生成字幕投屏（${scopeLabel || `共 ${list.length} 首`}）`;
+    ? `「${firstSong.title || '当前诗歌'}」字幕 / 分段切换`
+    : `整类字幕 / 分段切换（${scopeLabel || `共 ${list.length} 首`}）`;
 
   mask.innerHTML = `
-    <div class="sp-modal-card" style="width:min(460px,92vw)">
+    <div class="sp-modal-card" style="width:min(480px,92vw)">
       <div class="sp-modal-title">🎬 ${esc(titleTxt)}</div>
-      <div class="sp-modal-msg">自动按主歌/副歌重排每页句数，生成干净的投屏字幕版。</div>
+      <div class="sp-modal-msg">可在「直播字幕（1/2 句）」与「正常现场主屏（4 句/段）」之间随时来回切换，保留主歌/副歌结构。</div>
       <div class="pop-row" style="margin-top:8px">
-        <label for="subgen-style" style="min-width:72px">字幕样式</label>
+        <label for="subgen-style" style="min-width:72px">显示样式</label>
         <select id="subgen-style" style="flex:1">
           <option value="chroma">🟢 直播绿幕底部字幕（OBS / 导播台抠像）</option>
           <option value="black">⬛ 纯黑底底部字幕（黑底叠加 / 副屏）</option>
-          <option value="keep">🎨 保留原背景（仅按句数重排分页）</option>
+          <option value="normal">🌅 正常现场主屏（恢复普通背景 + 居中大字）</option>
+          <option value="keep">🎨 保留当前背景（仅按句数重排分页）</option>
         </select>
       </div>
       <div class="pop-row" style="margin-top:8px">
@@ -1718,23 +1898,24 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
         <select id="subgen-lines" style="flex:1">
           <option value="2">2 句 / 页（直播字幕推荐）</option>
           <option value="1">1 句 / 页（单行大字幕）</option>
-          <option value="4">4 句 / 页（现场主屏标准）</option>
+          <option value="4">4 句 / 页（正常现场主屏标准）</option>
           <option value="0">保持原分段不拆页</option>
         </select>
       </div>
       <div class="pop-row" style="margin-top:8px">
         <label for="subgen-mode" style="min-width:72px">保存方式</label>
         <select id="subgen-mode" style="flex:1">
-          <option value="copy">另存为字幕版（归入「字幕 · 原分类」，不改原歌）</option>
-          ${isSingle ? '<option value="inplace">直接应用到当前诗歌</option>' : ''}
+          <option value="copy">另存副本（归入「字幕」或「主屏」分类，保留原歌）</option>
+          ${isSingle ? '<option value="inplace">直接应用到当前诗歌（可随时切回）</option>' : ''}
         </select>
       </div>
       <div class="pop-row" style="margin-top:10px">
-        <label class="check"><input type="checkbox" id="subgen-push" checked /> 生成后立即投屏</label>
+        <label class="check"><input type="checkbox" id="subgen-push" /> 应用后立即投屏</label>
       </div>
-      <div class="sp-modal-actions" style="margin-top:14px">
+      <div class="sp-modal-actions" style="margin-top:14px;flex-wrap:wrap">
+        ${isSingle ? '<button type="button" class="btn" data-role="restore4" style="margin-right:auto" title="合并为 4 句一段并恢复普通背景">↩ 切回正常 4句/段</button>' : ''}
         <button type="button" class="btn" data-role="cancel">取消</button>
-        <button type="button" class="btn primary" data-role="ok">生成字幕</button>
+        <button type="button" class="btn primary" data-role="ok">应用</button>
       </div>
     </div>`;
 
@@ -1742,8 +1923,14 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
   const selLines = mask.querySelector('#subgen-lines');
   const selMode = mask.querySelector('#subgen-mode');
   const chkPush = mask.querySelector('#subgen-push');
-  if (selStyle) selStyle.value = ['chroma', 'black', 'keep'].includes(savedStyle) ? savedStyle : 'chroma';
+  if (selStyle) selStyle.value = ['chroma', 'black', 'normal', 'keep'].includes(savedStyle) ? savedStyle : 'chroma';
   if (selLines) selLines.value = ['0', '1', '2', '4'].includes(savedLines) ? savedLines : '2';
+
+  selStyle?.addEventListener('change', () => {
+    if (selStyle.value === 'normal') {
+      if (selLines) selLines.value = '4';
+    }
+  });
 
   const close = () => {
     document.removeEventListener('keydown', onKey, true);
@@ -1754,6 +1941,11 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
   };
 
   mask.querySelector('[data-role="cancel"]')?.addEventListener('click', close);
+  mask.querySelector('[data-role="restore4"]')?.addEventListener('click', () => {
+    const pushNow = !!chkPush?.checked;
+    close();
+    applyPresentation([firstSong], 'normal', 4, false, pushNow);
+  });
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
 
   mask.querySelector('[data-role="ok"]')?.addEventListener('click', () => {
@@ -1764,99 +1956,8 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
     lsSet(LS_SUB_STYLE, subStyle);
     lsSet(LS_SUB_LINES, pageLines);
 
-    const makeBgFor = (origBg) => {
-      if (subStyle === 'chroma') {
-        return { ...defaultLshowBg(), mode: 'chroma', color: '#00b140', anim: false, dim: 0 };
-      }
-      if (subStyle === 'black') {
-        return { ...defaultLshowBg(), mode: 'chroma', color: '#000000', anim: false, dim: 0 };
-      }
-      return origBg ? { ...origBg } : defaultLshowBg();
-    };
-    const isBottomSub = subStyle === 'chroma' || subStyle === 'black';
-
-    let resultFirst = null;
-    if (isSingle && saveMode === 'inplace') {
-      const hit = libSong(firstSong.id);
-      if (hit) {
-        hit.text = reformatScoreLyrics(hit.text || '', {
-          pageLines,
-          liveChroma: isBottomSub,
-          title: hit.title || '',
-          lyricist: hit.lyricist || '',
-          singer: hit.singer || '',
-        });
-        hit.bg = makeBgFor(hit.bg);
-        hit.updatedAt = Date.now();
-        saveSongs();
-        resultFirst = hit;
-      }
-    } else {
-      const created = [];
-      const updated = [];
-      for (const src of list) {
-        const rawCat = songCategory(src);
-        const targetCat = rawCat.startsWith('字幕 · ') ? rawCat : `字幕 · ${rawCat}`;
-        if (collapsedCats.has(targetCat)) {
-          collapsedCats.delete(targetCat);
-          saveCollapsedCats();
-        }
-        const formatted = reformatScoreLyrics(src.text || '', {
-          pageLines,
-          liveChroma: isBottomSub,
-          title: src.title || '',
-          lyricist: src.lyricist || '',
-          singer: src.singer || '',
-        });
-        const titleStr = src.title || '未命名';
-        const nextBg = makeBgFor(src.bg);
-        // 若目标字幕分类里已有同名歌，原地更新，避免反复调句数/样式时生成一堆重复副本
-        const existing = songs.find((x) => songCategory(x) === targetCat && (x.title || '') === titleStr);
-        if (existing) {
-          existing.text = formatted;
-          existing.bg = nextBg;
-          existing.updatedAt = Date.now();
-          updated.push(existing);
-        } else {
-          created.push({
-            title: titleStr,
-            text: formatted,
-            bg: nextBg,
-            category: targetCat,
-            lyricist: src.lyricist || '',
-            singer: src.singer || '',
-            hymnal: src.hymnal || '',
-            source: isBottomSub ? 'subtitle' : (src.source || 'subtitle'),
-          });
-        }
-      }
-      const added = created.length ? addLyricSongs(created) : [];
-      if (updated.length) {
-        saveSongs();
-        renderList();
-      }
-      resultFirst = added[0] || updated[0] || null;
-    }
-
-    if (style.view !== 'page') {
-      setStyle(MODES.page);
-      const modeEl = $('lshow-mode');
-      if (modeEl) modeEl.value = 'page';
-    }
-    if (resultFirst) {
-      loadSong(resultFirst);
-      // 跳过封面页直接选中第一段正文方便立刻投屏字幕
-      const firstBody = sheet.lines.findIndex((_, idx) => sheet.sections[sheet.secOf[idx]]?.type !== 'cover');
-      if (firstBody >= 0) active = firstBody;
-      paintLines(true);
-      renderMini();
-      if (pushNow) push();
-    }
     close();
-    const linesDesc = pageLines === 0 ? '原分段' : `${pageLines} 句/页`;
-    toast(isSingle
-      ? `已生成字幕投屏（${linesDesc}）${pushNow ? '并已推到大屏' : ''}`
-      : `已批量生成 ${list.length} 首字幕（${linesDesc}）`, 4000);
+    applyPresentation(list, subStyle, pageLines, saveMode === 'copy', pushNow);
   });
 
   document.addEventListener('keydown', onKey, true);
@@ -1878,6 +1979,17 @@ async function openScoreEditor(forUpdate = false) {
     (title, text, extra) => newSong(title, text, extra || {}),
     {
       current,
+      categories: allCategories(),
+      defaultCategory: current ? songCategory(song) : resolveDefaultImportCat(),
+      onCreateCategory: (name) => {
+        if (!name || name === DEFAULT_CAT) return;
+        customCats.add(name);
+        saveCustomCats();
+        collapsedCats.delete(name);
+        saveCollapsedCats();
+        currentActiveCat = name;
+        renderList();
+      },
       updateSong: current
         ? (payload) => applyScorePayloadToSong(song, payload)
         : undefined,
@@ -1934,7 +2046,8 @@ export function getCurrentLyricSong() {
  * - 无当前歌：新建一首到「圣经」分类
  * @returns {{ song, mode: 'insert'|'new', fromLine: number }}
  */
-export function insertBibleLyricPages({ title, text, pagesOnly } = {}) {
+export function insertBibleLyricPages({ title, text, pagesOnly, project = true } = {}) {
+  flushPendingTextEdit();
   const name = String(title || '').trim() || '圣经经文';
   const full = String(text || '').trim();
   const block = String(pagesOnly || full).trim();
@@ -1943,31 +2056,29 @@ export function insertBibleLyricPages({ title, text, pagesOnly } = {}) {
   const cur = getCurrentLyricSong();
   if (!cur) {
     const s = newSong(name, full || block, { category: '圣经', source: 'bible' });
-    return { song: s, mode: 'new', fromLine: 0 };
+    const fromLine = sheet.sections.find(sec => sec.type === 'bible')?.start ?? 0;
+    go(fromLine, { send: project });
+    return { song: s, mode: 'new', fromLine };
   }
 
-  const wasLive = isLive();
-  const oldSheet = parseLyricSheet(cur.text || '');
-  const si = oldSheet.lines.length ? (oldSheet.secOf[active] | 0) : -1;
-  const afterLine = si >= 0 && oldSheet.sections[si]
-    ? oldSheet.sections[si].end
-    : oldSheet.lines.length;
-
-  const nextText = spliceAfterLyricLine(cur.text || '', afterLine, block);
-  touchSong((s) => { s.text = nextText; });
+  const previous = active;
+  const { text: nextText, after: afterLine, order } = insertAfterPage(cur, songSheet(cur), active, block);
+  touchSong((s) => { s.text = nextText; if (order) s.order = order; });
   song = libSong(cur.id) || cur;
-  sheet = parseLyricSheet(song.text);
-  active = Math.min(afterLine, Math.max(0, sheet.lines.length - 1));
+  sheet = songSheet(song);
+  active = sheet.sourceLine ? sheet.sourceLine.indexOf(afterLine) : afterLine;
   if (sheet.lines.length && sheet.secOf[active] != null) {
     const sec = sheet.sections[sheet.secOf[active]];
     if (sec) active = sec.start;
   }
+  const fromLine = active;
+  if (!project) active = previous;
   renderList();
   renderEditor();
   renderLines();
   renderMini();
-  if (wasLive && sheet.lines.length) push();
-  return { song, mode: 'insert', fromLine: active };
+  if (project) go(fromLine);
+  return { song, mode: 'insert', fromLine };
 }
 
 /** 兼容旧调用名 */
@@ -1975,59 +2086,20 @@ export function addBibleLyricSong(opts) {
   return insertBibleLyricPages(opts)?.song;
 }
 
-/**
- * 按解析后的「正文行序号」切源文本，在 afterLine 行之后插入 block。
- * afterLine=0 → 插到文首；afterLine=全文行数 → 插到文末。
- */
-function spliceAfterLyricLine(srcText, afterLine, block) {
-  const raw = String(srcText || '').replace(/\s+$/, '');
-  const add = String(block || '').trim();
-  if (!add) return raw ? `${raw}\n` : `${add}\n`;
-  if (!raw) return `${add}\n`;
-
-  const rows = raw.split(/\r?\n/);
-  let bodyLines = 0;
-  let cut = rows.length;
-  const target = Math.max(0, afterLine | 0);
-
-  if (target <= 0) {
-    const after = raw.replace(/^\s+/, '');
-    return `${add}\n\n${after}\n`;
-  }
-
-  for (let i = 0; i < rows.length; i++) {
-    const t = rows[i].trim();
-    if (!t) continue;
-    if (/^\[(ti|ar|al|by|offset|re|ve|length):/i.test(t)) continue;
-    if (t.startsWith('@')) continue;
-    if (parseSectionHeader(t)) continue;
-    bodyLines += 1;
-    if (bodyLines >= target) {
-      cut = i + 1;
-      while (cut < rows.length && !String(rows[cut]).trim()) cut += 1;
-      break;
-    }
-  }
-
-  const before = rows.slice(0, cut).join('\n').replace(/\s+$/, '');
-  const after = rows.slice(cut).join('\n').replace(/^\s+/, '');
-  return [before, add, after].filter(Boolean).join('\n\n') + '\n';
-}
-
 /** 删除当前段（短页可作废后重新插入） */
 export function deleteCurrentLyricSection() {
   if (!song || !libSong(song.id)) return { ok: false, reason: 'no-song' };
-  const curSheet = parseLyricSheet(song.text || '');
+  const curSheet = songSheet(song);
   if (!curSheet.sections.length) return { ok: false, reason: 'empty' };
   const si = curSheet.secOf[active] | 0;
   const sec = curSheet.sections[si];
   if (!sec) return { ok: false, reason: 'no-sec' };
-  const nextText = removeLyricSectionAt(song.text || '', si);
+  const nextText = removeSongPage(song, curSheet, sec);
   const wasLive = isLive();
   const snapshot = song.text;
   touchSong((s) => { s.text = nextText; });
   song = libSong(song.id) || song;
-  sheet = parseLyricSheet(song.text);
+  sheet = songSheet(song);
   active = Math.min(sec.start, Math.max(0, sheet.lines.length - 1));
   renderEditor();
   renderLines();
@@ -2045,7 +2117,7 @@ export function deleteCurrentLyricSection() {
     saveSongs();
     if (song?.id === hit.id) {
       song = hit;
-      sheet = parseLyricSheet(hit.text);
+      sheet = songSheet(hit);
       active = Math.min(sec.start, Math.max(0, sheet.lines.length - 1));
       renderEditor();
       renderLines();
@@ -2053,42 +2125,6 @@ export function deleteCurrentLyricSection() {
     }
   });
   return { ok: true, name: sec.name };
-}
-
-function removeLyricSectionAt(srcText, secIndex) {
-  const raw = String(srcText || '');
-  const rows = raw.split(/\r?\n/);
-  const hasHeaders = rows.some((r) => {
-    const t = r.trim();
-    if (!t || t.startsWith('@')) return false;
-    return !!parseSectionHeader(t);
-  });
-  if (!hasHeaders) {
-    // 无标记：按空行分段删除
-    const parts = raw.split(/\n\s*\n/);
-    if (secIndex < 0 || secIndex >= parts.length) return raw;
-    parts.splice(secIndex, 1);
-    return parts.join('\n\n').trim() + (parts.length ? '\n' : '');
-  }
-
-  // 有标记：找第 secIndex 个段头到下一段头之前
-  let seen = -1;
-  let start = -1;
-  let end = rows.length;
-  for (let i = 0; i < rows.length; i++) {
-    const t = rows[i].trim();
-    if (!t || t.startsWith('@')) continue;
-    if (!parseSectionHeader(t)) continue;
-    seen += 1;
-    if (seen === secIndex) start = i;
-    else if (seen === secIndex + 1) {
-      end = i;
-      break;
-    }
-  }
-  if (start < 0) return raw;
-  const next = [...rows.slice(0, start), ...rows.slice(end)].join('\n');
-  return next.replace(/\n{3,}/g, '\n\n').replace(/^\s+|\s+$/g, '') + (next.trim() ? '\n' : '');
 }
 
 /**
@@ -2101,14 +2137,18 @@ export function addLyricSongs(list) {
   for (const rawIt of list) {
     const it = { ...rawIt };
     // 导入的歌曲/PPT 若尚无单独歌名页，自动在开头补一页 [封面] 大字歌名页，方便翻页展示
-    if (it.title && it.text && !parseLyricSheet(it.text).sections.some((sec) => sec.type === 'cover')) {
+    if (!it.order && it.title && it.text && !parseLyricSheet(it.text).sections.some((sec) => sec.type === 'cover')) {
       const cover = buildCoverPage({ title: it.title, lyricist: it.lyricist || '', singer: it.singer || '' });
       it.text = `${cover}\n\n${String(it.text).trim()}\n`;
     }
     const wantCat = String(it.category || '').trim() || resolveDefaultImportCat();
-    let s = songs.find((x) => x.title === it.title && x.text === it.text && songCategory(x) === wantCat);
+    let s = songs.find((x) => x.title === it.title && x.text === it.text && songCategory(x) === wantCat &&
+      JSON.stringify(x.order || null) === JSON.stringify(it.order || null));
     if (s) {
       s.bg = it.bg || s.bg;
+      if (it.layout) s.layout = it.layout;
+      if (it.order) s.order = it.order;
+      if (it.origBg) s.origBg = it.origBg;
       if (it.category) s.category = wantCat;
       if (it.hymnal != null) s.hymnal = it.hymnal;
       if (it.lyricist != null) s.lyricist = it.lyricist;
@@ -2123,6 +2163,9 @@ export function addLyricSongs(list) {
         title: it.title,
         text: it.text,
         bg: it.bg,
+        origBg: it.origBg || null,
+        layout: it.layout || null,
+        order: it.order || null,
         category: it.category || resolveDefaultImportCat(),
         hymnal: it.hymnal || '',
         lyricist: it.lyricist || '',
@@ -2286,7 +2329,7 @@ async function addSongsToProgram(list, label) {
     pickEvent: true,
     fn: (ev) => {
       for (const s of valid) {
-        const sh = parseLyricSheet(s.text || '');
+        const sh = songSheet(s);
         const secs = (sh.sections || []).filter((sec) => sec && sec.end > sec.start);
         if (secs.length > 1) {
           secs.forEach((sec, idx) => {
@@ -2345,6 +2388,7 @@ async function addCategoryToProgram(cat) {
 // ---------- 初始化 ----------
 
 export function initLyricsShow() {
+  bindCardZoom();
   $('lshow-swatches').innerHTML = LSHOW_SWATCHES.map((w) => {
     const [c1, c2, c3] = paletteFromColor(w.color).colors;
     return `<button type="button" class="lshow-swatch" data-color="${w.color}" title="${w.name}"
@@ -2514,6 +2558,10 @@ export function initLyricsShow() {
             label: `整类生成字幕投屏（共 ${catCount} 首）…`,
             action: () => openSubtitleGenDialog(catSongs, cat),
           },
+          {
+            label: `整类生成 PPT (.pptx)（共 ${catCount} 首）…`,
+            action: () => openExportPptxDialog(catSongs, cat),
+          },
         );
       }
       menu.push(
@@ -2585,6 +2633,13 @@ export function initLyricsShow() {
         action: () => {
           loadSong(s);
           openSubtitleGenDialog([s]);
+        },
+      },
+      {
+        label: '直接生成 PPT (.pptx)…',
+        action: () => {
+          loadSong(s);
+          openExportPptxDialog([s], s.title || '敬拜诗歌');
         },
       },
       {
@@ -2748,7 +2803,7 @@ export function initLyricsShow() {
     if (!song) return toast('请先选一首歌');
     const curBg = { ...defaultLshowBg(), ...(song.bg || {}) };
     if (curBg.mode === 'chroma') {
-      setBg({ mode: 'gradient', color: curBg._prevColor || '#c8902e', anim: true });
+      setBg(songPresentation(song, 'normal', 4).bg);
       toast('已退出直播绿幕，恢复普通背景');
     } else {
       setBg({ mode: 'chroma', _prevColor: curBg.color, color: '#00b140', anim: false, dim: 0 });
@@ -2765,6 +2820,11 @@ export function initLyricsShow() {
     if (!song || !libSong(song.id)) return toast('请先选择一首诗歌');
     openSubtitleGenDialog([song]);
   });
+  $('lshow-restore-normal')?.addEventListener('click', () => {
+    if (!song || !libSong(song.id)) return toast('请先选择一首诗歌');
+    applyPresentation([song], 'normal', 4, false, false);
+    $('lshow-restore-normal')?.blur();
+  });
   $('lyrics-cat-edit')?.addEventListener('click', () => promptCategory(song || null));
   $('lyrics-cat-add')?.addEventListener('click', () => createCategory());
   $('lyrics-cat-rename')?.addEventListener('click', () => renameCategory(activeCategory()));
@@ -2773,6 +2833,10 @@ export function initLyricsShow() {
     newSong();
     $('lshow-title')?.select();
   });
+  $('lyrics-songdb')?.addEventListener('click', () => openSongDbModal({
+    defaultCategory: resolveDefaultImportCat(),
+    onImportSongs: addLyricSongs,
+  }));
   $('lyrics-score')?.addEventListener('click', () => openScoreEditor(false));
   $('lshow-reedit')?.addEventListener('click', () => {
     if (!song || !libSong(song.id)) return toast('请先选一首已入库的歌');
@@ -2800,7 +2864,42 @@ export function initLyricsShow() {
     if (!(await uiConfirm(`删除「${song.title || '未命名'}」？\n（AI 已做好的仍可在搜歌谱里找回）`, { title: '删除歌词', okText: '删除', danger: true }))) return;
     await removeSongWithUndo(song);
   });
-  $('lshow-push')?.addEventListener('click', () => push());
+  $('lyric-order').onclick = () => {
+    flushPendingTextEdit();
+    const target = getCurrentLyricSong();
+    if (!target) return toast('请先选择歌词库里的歌曲');
+    const prev = target.order;
+    editSongOrder(target, order => {
+      if (libSong(target.id) !== target) return false;
+      target.order = order;
+      if (!saveSongs()) {
+        target.order = prev;
+        toast('编排保存失败，请检查可用空间');
+        return false;
+      }
+      if (song === target) loadSong(target, mapSongLine(sheet, active, songSheet(target)));
+      pushUndo('演唱编排', () => {
+        target.order = prev;
+        saveSongs();
+        if (song === target) loadSong(target, mapSongLine(sheet, active, songSheet(target)));
+      });
+      toast('已保存演唱顺序，未推送到大屏');
+      return true;
+    });
+  };
+  $('lshow-push')?.addEventListener('click', takeLine);
+  $('lyric-cue-mode').addEventListener('click', e => {
+    clickToCue = !clickToCue;
+    lsSet(LS_CUE, clickToCue);
+    setCue(-1);
+    renderMini();
+    e.currentTarget.blur();
+  });
+  $('lyric-cue-take').addEventListener('click', takeLine);
+  $('lyric-cue-cancel').addEventListener('click', () => {
+    setCue(-1);
+    renderMini();
+  });
   $('lshow-clear-text')?.addEventListener('click', () => {
     toggleClearLyricsText();
     $('lshow-clear-text')?.blur();
@@ -2811,6 +2910,7 @@ export function initLyricsShow() {
   // 大屏被其他模块（PPT/视频/节目单等）接管时，自动复位清字按钮状态
   document.addEventListener('sp:output-changed', (e) => {
     const p = e?.detail;
+    $('lshow-live')?.classList.toggle('on', isLive());
     if (!textCleared) return;
     if (!p || p.kind !== 'lyricshow' || (Array.isArray(p.lines) && p.lines.length > 0)) {
       textCleared = false;
@@ -2843,25 +2943,26 @@ export function initLyricsShow() {
 
   $('lshow-secs')?.addEventListener('click', (e) => {
     const b = e.target.closest('[data-sec]');
-    if (b) jumpSection(+b.dataset.sec);
+    if (b) chooseLine(sheet.sections[+b.dataset.sec].start, e);
   });
   $('lshow-lines')?.addEventListener('click', (e) => {
     const row = e.target.closest('.lshow-row');
-    if (row) return go(+row.dataset.i);
+    if (row) return chooseLine(+row.dataset.i, e);
     const head = e.target.closest('.lshow-sechead');
-    if (head) return jumpSection(+head.dataset.sec);
+    if (head) return chooseLine(sheet.sections[+head.dataset.sec].start, e);
     // 卡片空白处（封面右侧常有空位）也要能点中整段
     const card = e.target.closest('.lshow-sec[data-sec-card]');
-    if (card) jumpSection(+card.dataset.secCard);
+    if (card) chooseLine(sheet.sections[+card.dataset.secCard].start, e);
   });
   // 右键段落：删除这一段（短页可作废后重新用圣经插入生成）
   $('lshow-lines')?.addEventListener('contextmenu', (e) => {
     const card = e.target.closest('.lshow-sec[data-sec-card]');
     if (!card || !song) return;
+    if (song.order && validOrder(song, parseLyricSheet(song.text))) return $('lyric-order').click();
     const si = +card.dataset.secCard;
     const sec = sheet.sections[si];
     if (!sec) return;
-    jumpSection(si);
+    const targetId = song.id;
     showCtxMenu(e, [
       {
         label: `删除「${sec.name || '此段'}」`,
@@ -2870,6 +2971,8 @@ export function initLyricsShow() {
           if (!(await uiConfirm(`删除段落「${sec.name || ''}」？\n删后可用顶栏「圣经」重新插入生成`, {
             title: '删除段落', okText: '删除', danger: true,
           }))) return;
+          if (song?.id !== targetId || sheet.sections[si] !== sec) return;
+          active = sec.start;
           const res = deleteCurrentLyricSection();
           if (res?.ok) toast(`已删除「${res.name || '段落'}」`);
           else toast('删除失败');
@@ -3037,6 +3140,7 @@ export function initLyricsShow() {
 
   // 输出被别的内容替换后刷新「投屏中」状态
   document.addEventListener('sp:module-change', (e) => {
+    if (e.detail !== 'lyrics' && cue >= 0) setCue(-1);
     if (e.detail === 'lyrics') {
       paintLines(true);
       renderMini();

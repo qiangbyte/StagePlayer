@@ -11,8 +11,12 @@ import {
   searchKeyword,
   getVerses,
   formatRefFull,
+  listBibleVersions,
+  setBibleVersion,
+  getCurrentBibleVersionId,
+  getCurrentBibleVersionInfo,
 } from './bible-data.js';
-import { buildBibleItems } from './bible-page.js';
+import { buildBibleItems, DEFAULT_BIBLE_THEME } from './bible-page.js';
 import { hideBlankPanels, hideLobbyPanel } from './program-blank.js';
 
 const $ = (id) => document.getElementById(id);
@@ -35,11 +39,22 @@ function setBiblePreviewText(htmlOrText, isHtml = false) {
   else el.textContent = htmlOrText;
 }
 
-async function fillBibleBookSelect() {
+async function fillBibleVersionSelect() {
+  const sel = $('pg-bible-ver');
+  if (!sel) return;
+  const list = await listBibleVersions();
+  const cur = getCurrentBibleVersionId();
+  sel.innerHTML = list.map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('');
+  if (list.some((v) => v.id === cur)) sel.value = cur;
+}
+
+async function fillBibleBookSelect({ force = false } = {}) {
   const sel = $('pg-bible-book');
-  if (!sel || sel.dataset.ready === '1') return;
+  if (!sel || (!force && sel.dataset.ready === '1')) return;
+  const prevVal = sel.value || '43';
   try {
     await ensureBible();
+    await fillBibleVersionSelect();
   } catch (err) {
     toast('圣经数据加载失败：' + err, 6000);
     return;
@@ -64,11 +79,10 @@ async function fillBibleBookSelect() {
     o.textContent = `${b.short} ${b.name}`;
     gNt.appendChild(o);
   }
-  sel.appendChild(gOt);
-  sel.appendChild(gNt);
+  if (ot.length) sel.appendChild(gOt);
+  if (nt.length) sel.appendChild(gNt);
   sel.dataset.ready = '1';
-  // 默认约翰福音
-  sel.value = '43';
+  sel.value = books.some((b) => String(b.sn) === prevVal) ? prevVal : String(books[0]?.sn || '43');
   syncBibleChapterOptions();
 }
 
@@ -209,7 +223,7 @@ async function addBibleToProgram({ play = false } = {}) {
   }
   try {
     await ensureBible();
-    const theme = $('pg-bible-theme')?.value || 'ink';
+    const theme = $('pg-bible-theme')?.value || DEFAULT_BIBLE_THEME;
     const items = await buildBibleItems({ ...range, theme });
     ev.items.push(...items);
     save();
@@ -233,10 +247,27 @@ export function initBiblePanel() {
     panel.classList.toggle('hidden', !show);
     $('pg-add-bible')?.classList.toggle('active', show);
     if (show) {
-      toast('正在加载和合本…', 1200);
-      await fillBibleBookSelect();
+      toast('正在加载圣经译本…', 1200);
+      await fillBibleBookSelect({ force: true });
       refreshBibleRangePreview();
       $('pg-bible-quick')?.focus();
+    }
+  });
+  $('pg-bible-ver')?.addEventListener('change', async (e) => {
+    try {
+      await setBibleVersion(e.target.value);
+      await fillBibleBookSelect({ force: true });
+      refreshBibleRangePreview();
+      const info = getCurrentBibleVersionInfo();
+      toast(`已切换译本：${info?.name || e.target.value}`, 2000);
+    } catch (err) {
+      toast('切换译本失败：' + err, 4000);
+    }
+  });
+  document.addEventListener('sp:bible-version-changed', () => {
+    const panel = $('pg-bible-panel');
+    if (panel && !panel.classList.contains('hidden')) {
+      fillBibleBookSelect({ force: true }).then(refreshBibleRangePreview).catch(() => {});
     }
   });
   $('pg-bible-cancel')?.addEventListener('click', () => {

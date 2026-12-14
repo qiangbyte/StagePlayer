@@ -1,18 +1,22 @@
 // 全局圣经快插：顶栏「圣经」/ Ctrl+J
-// 支持快捷输入 + 点选书卷/章/节；推荐页数可改成更少页
+// 支持快捷输入 + 点选书卷/章/节；按投屏字号实测分页
 
 import { toast, esc } from './util.js';
 import {
   ensureBible, parseReference, formatRefFull,
   verseCount, chapterCount, getBooks, getBook, getVerses,
+  listBibleVersions, setBibleVersion, setSecondBibleVersion,
+  getCurrentBibleVersionId, getSecondBibleVersionId, getCurrentBibleVersionInfo,
+  importBibleDbFiles,
 } from './bible-data.js';
 import {
-  buildBibleItems, bibleToOutputPayload, recommendBiblePageCount, maxBiblePageCount,
-  BIBLE_THEME_LIST, DEFAULT_BIBLE_THEME, resolveBibleTheme,
+  buildBibleItems, bibleToOutputPayload,
+  BIBLE_THEME_LIST, DEFAULT_BIBLE_THEME, renderBibleInto,
 } from './bible-page.js';
 import { pushToOutput, claimOutputSeq, getCurrentOutput } from './output-main.js';
 import { programInsertItems } from './program.js';
-import { insertBibleLyricPages, getCurrentLyricSong } from './lyrics-show.js';
+import { renderLyricShowInto, defaultLshowBg, parseLyricSheet } from './lyrics-show-render.js';
+import { readingStyle, insertBibleLyricPages, getCurrentLyricSong } from './lyrics-show.js';
 
 function getActiveModule() {
   return document.querySelector('#nav-rail .tab.active, .tab.active')?.dataset?.module || '';
@@ -23,6 +27,15 @@ const $ = (id) => document.getElementById(id);
 /** 仅投屏、未入节目单时的临时分页会话（←/→ 翻页） */
 let session = [];
 let sessionIdx = 0;
+let returnDoc = null;
+let sessionOutput = null;
+let lyricMode = false;
+let inserting = false;
+
+function lyricRows() {
+  const cur = getCurrentLyricSong();
+  return cur?.layout?.pageLines || (cur?.bg?.mode === 'chroma' ? 2 : 4);
+}
 
 /** 点选状态 */
 let pick = {
@@ -34,30 +47,87 @@ let pick = {
   pickingEnd: false,
 };
 
-/** 推荐页数 / 最多可拆 / 用户选择 */
-let recommendedPages = 1;
+/** 按节拆分的页数上限和用户选择 */
 let maxPages = 1;
 let selectedPages = 1;
 let selectedTheme = DEFAULT_BIBLE_THEME;
 let lastRange = null; // { sn, chapter, from, to, book }
 let lastRangeKey = '';
 let previewTimer = 0;
-let syncingInput = false;
+let inputPending = false;
 let pickOpen = false;
 
 function clearSession() {
   session = [];
   sessionIdx = 0;
+  returnDoc = sessionOutput = null;
 }
 
 function projectItem(item) {
   if (!item) return false;
-  return pushToOutput(bibleToOutputPayload(item), claimOutputSeq()) !== false;
+  sessionOutput = bibleToOutputPayload(item);
+  return pushToOutput(sessionOutput, claimOutputSeq()) !== false;
 }
 
-function setPreview(text) {
-  const el = $('bible-quick-preview');
-  if (el) el.textContent = text || '';
+let previewItems = [];
+let previewIndex = 0;
+let previewRevision = 0;
+let fontPercent = 100;
+let manualPages = false;
+
+function setPreview(items, index = 0) {
+  const nav = $('reading-pages');
+  if (items !== previewItems) {
+    nav.innerHTML = (items || []).map((it, i) =>
+      '<button type="button" data-index="' + i + '"><b>' + String(i + 1).padStart(2,'0') +
+      '</b>' + esc(it.ref) + '<span>' + esc(it.body.replace(/\s+/g,' ')) + '</span></button>'
+    ).join('');
+  }
+  previewItems = items || [];
+  previewIndex = Math.max(0, Math.min(index, previewItems.length - 1));
+  nav.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  const current = nav.children[previewIndex];
+  current?.setAttribute('aria-current','page');
+  if (current && nav.scrollHeight > nav.clientHeight) current.scrollIntoView({ block: 'nearest' });
+  const stage = $('bible-quick-preview');
+  stage._lshowRO?.disconnect();
+  stage.replaceChildren();
+  $('reading-position').textContent = previewItems.length ? (previewIndex + 1) + ' / ' + previewItems.length : '—';
+  $('reading-prev').disabled = !previewIndex;
+  $('reading-next').disabled = previewIndex + 1 >= previewItems.length;
+  const item = previewItems[previewIndex];
+  if (!item) return;
+  if (!lyricMode) {
+    renderBibleInto(stage, bibleToOutputPayload(item));
+    return;
+  }
+  const song = getCurrentLyricSong();
+  const sheet = parseLyricSheet(itemsToLyricText(previewItems).pagesOnly);
+  renderLyricShowInto(stage, {
+    ...sheet, title: song?.title || '', active: sheet.sections[previewIndex]?.start || 0,
+    view: 'page', style: { ...readingStyle(fontPercent), anim: 'none', showJianpu: false },
+    bg: { ...defaultLshowBg(), ...song?.bg },
+  }, { videoPoster: true });
+}
+
+function setExpanded(on) {
+  $('bible-quick-modal').querySelector('.bible-quick-card').classList.toggle('is-expanded', on);
+  $('reading-expand').textContent = on ? '缩小查看' : '放大查看';
+  $('reading-expand').setAttribute('aria-pressed', String(on));
+}
+
+function updateSize(value) {
+  const slider = $('reading-size');
+  slider.value = value;
+  fontPercent = +slider.value;
+  $('reading-reset').textContent = fontPercent + '%';
+  $('reading-minus').disabled = fontPercent <= +slider.min;
+  $('reading-plus').disabled = fontPercent >= +slider.max;
+}
+
+function layoutOptions(asLyrics) {
+  return asLyrics ? { lyricLines: lyricRows(), lyricScale: readingStyle(fontPercent).scale }
+    : { targetPages: manualPages ? selectedPages : undefined, fontPercent };
 }
 
 function setStatus(text, isErr = false) {
@@ -85,9 +155,8 @@ function syncInputFromPick() {
   const ref = pick.from === pick.to
     ? `${book.name} ${pick.chapter}:${pick.from}`
     : `${book.name} ${pick.chapter}:${pick.from}-${pick.to}`;
-  syncingInput = true;
+  inputPending = false;
   if ($('bible-quick-input')) $('bible-quick-input').value = ref;
-  syncingInput = false;
   const nameEl = $('bible-pick-book-name');
   if (nameEl) nameEl.textContent = book.short || book.name;
   const rangeEl = $('bible-pick-range-label');
@@ -116,17 +185,13 @@ function paintThemeChips() {
 function paintPageChips() {
   const box = $('bible-quick-page-chips');
   if (!box) return;
-  const rec = Math.max(1, recommendedPages | 0);
-  const hi = Math.max(rec, maxPages | 0, 1);
-  // 至少给出推荐附近可选：更少（更密）或更多（大字）
-  const showMax = Math.min(Math.max(hi, rec + 2, 3), 8);
-  selectedPages = Math.min(Math.max(1, selectedPages | 0), showMax);
-  const bits = [];
+  const showMax = Math.min(maxPages, 8);
+  selectedPages = Math.max(1, selectedPages | 0);
+  const bits = ['<button type="button" class="bible-page-chip' + (!manualPages ? ' active' : '') + '" data-pages="0">自动</button>'];
   for (let i = 1; i <= showMax; i++) {
-    const isRec = i === rec;
-    const on = i === selectedPages ? ' active' : '';
-    const tip = isRec ? '推荐' : (i < rec ? `更密 · ${i} 页` : `更大字 · ${i} 页`);
-    bits.push(`<button type="button" class="bible-page-chip${on}${isRec ? ' rec' : ''}" data-pages="${i}" title="${tip}">${i}页${isRec ? '<i>荐</i>' : ''}</button>`);
+    const on = manualPages && i === selectedPages ? ' active' : '';
+    const tip = '按节分成 ' + i + ' 页，放不下自动续页';
+    bits.push(`<button type="button" class="bible-page-chip${on}" data-pages="${i}" title="${tip}">${i}页</button>`);
   }
   box.innerHTML = bits.join('');
 }
@@ -190,14 +255,17 @@ function paintPicker() {
 }
 
 async function refreshPreview() {
+  const revision = ++previewRevision;
   try {
     await ensureBible();
   } catch (err) {
     setStatus('圣经数据加载失败：' + err, true);
     return null;
   }
+  if (revision !== previewRevision) return null;
   const book = getBook(pick.sn);
   if (!book) return null;
+  lastRange = null;
   const max = verseCount(pick.sn, pick.chapter) || 1;
   const from = Math.min(Math.max(1, pick.from), max);
   const to = Math.min(Math.max(from, pick.to), max);
@@ -205,18 +273,18 @@ async function refreshPreview() {
   if (!verses.length) {
     setPreview('');
     setStatus('该范围没有经文', true);
-    recommendedPages = 1;
     maxPages = 1;
     selectedPages = 1;
     paintPageChips();
     return null;
   }
-  recommendedPages = recommendBiblePageCount(verses);
-  maxPages = maxBiblePageCount(verses);
+  maxPages = verses.length;
   const rangeKey = `${pick.sn}:${pick.chapter}:${from}-${to}`;
   // 换经文时回到推荐页数；同经文改芯片时保留
   if (rangeKey !== lastRangeKey || selectedPages < 1) {
-    selectedPages = recommendedPages;
+    previewIndex = 0;
+    manualPages = false;
+    selectedPages = 1;
   }
   lastRangeKey = rangeKey;
   paintPageChips();
@@ -228,73 +296,54 @@ async function refreshPreview() {
     from,
     to,
     theme: selectedTheme,
-    targetPages: selectedPages,
+    ...layoutOptions(lyricMode),
   });
-  const th = resolveBibleTheme(selectedTheme);
-  const head = formatRefFull(book, pick.chapter, from, to);
-  const preview = items.map((it, i) => {
-    const tag = items.length > 1 ? `【${i + 1}/${items.length}】` : '';
-    return `${tag}${it.body}`;
-  }).join('\n\n——\n\n');
-  setPreview(`${head}\n\n${preview}`);
-  const prevEl = $('bible-quick-preview');
-  if (prevEl) {
-    prevEl.style.background = th.bg || (th.light ? '#f6f2e8' : '#101014');
-    prevEl.style.color = th.fg || (th.light ? '#241e16' : '#e2e4ec');
-  }
-  const tip = selectedPages === recommendedPages
-    ? `推荐 ${recommendedPages} 页 · 当前 ${items.length} 页`
-    : selectedPages > recommendedPages
-      ? `更大字 · 当前 ${items.length} 页（推荐 ${recommendedPages}）`
-      : `更密 · 当前 ${items.length} 页（推荐 ${recommendedPages}）`;
-  setStatus(tip);
+  if (revision !== previewRevision || !isBibleQuickOpen()) return null;
+  setPreview(items, previewIndex);
+  setStatus('共 ' + items.length + ' 页 · ' + (lyricMode ? '沿用歌词样式' : '字号超出自动续页'));
   return items;
 }
 
 function schedulePreview() {
   clearTimeout(previewTimer);
-  previewTimer = setTimeout(() => { refreshPreview().catch(() => {}); }, 120);
+  previewRevision++;
+  previewTimer = setTimeout(async () => {
+    try {
+      if (!inputPending) return await refreshPreview();
+      await ensureBible();
+      const raw = $('bible-quick-input').value.trim();
+      if (!await applyInputText(raw)) {
+        setPreview(null);
+        setStatus('请检查书卷、章和节数，或改用点选', true);
+      }
+    } catch (err) { setStatus('预览失败：' + err, true); }
+  }, inputPending ? 250 : 100);
 }
 
 async function applyInputText(raw) {
   const hit = parseReference(raw);
-  if (!hit) return false;
+  if (!hit || hit.to < hit.from || hit.to > verseCount(hit.book.sn, hit.chapter)) return false;
   pick.sn = hit.book.sn;
   pick.chapter = hit.chapter;
   pick.from = hit.from;
   pick.to = hit.to;
   pick.pickingEnd = false;
   paintPicker();
-  await refreshPreview();
-  return true;
+  return refreshPreview();
 }
 
-async function resolveItems() {
+async function resolveItems(forLyrics = false) {
   clearTimeout(previewTimer);
   const raw = $('bible-quick-input')?.value?.trim() || '';
-  if (raw) {
-    try {
-      await ensureBible();
-      await applyInputText(raw);
-    } catch { /* ignore */ }
-  }
-  if (!lastRange) {
-    const items = await refreshPreview();
-    if (!items?.length) {
-      toast('请先选择或输入经文');
-      return null;
-    }
+  await ensureBible();
+  const preview = raw && await applyInputText(raw);
+  if (!preview) {
+    setStatus('请输入有效的经文出处，或点选书卷和节数', true);
+    return null;
   }
   const r = lastRange;
   if (!r) return null;
-  const items = await buildBibleItems({
-    sn: r.sn,
-    chapter: r.chapter,
-    from: r.from,
-    to: r.to,
-    theme: selectedTheme,
-    targetPages: selectedPages,
-  });
+  const items = forLyrics === lyricMode ? preview : await buildBibleItems({ ...r, theme: selectedTheme, ...layoutOptions(forLyrics) });
   if (!items.length) {
     toast('该范围没有经文');
     return null;
@@ -306,13 +355,14 @@ async function projectNow() {
   try {
     const items = await resolveItems();
     if (!items) return;
+    const out = getCurrentOutput();
+    returnDoc = ['ppt','pdf'].includes(out?.kind) ? out : out === sessionOutput ? returnDoc : null;
     session = items;
     sessionIdx = 0;
     projectItem(items[0]);
     closeBibleQuick();
-    toast(items.length > 1
-      ? `已投屏 ${items[0].ref}（共 ${items.length} 页，←/→ 翻页）`
-      : `已投屏 ${items[0].ref}`);
+    const hint = returnDoc ? ' · 翻过末页返回原文稿' : '';
+    toast('已投屏 ' + items[0].ref + ' · 共 ' + items.length + ' 页' + hint);
   } catch (err) {
     toast('投屏失败：' + err, 5000);
     setStatus(String(err?.message || err), true);
@@ -321,15 +371,16 @@ async function projectNow() {
 
 function itemsToLyricText(items) {
   const head = items[0];
-  const title = head?.refFull || head?.ref || '圣经经文';
+  const title = lastRange ? formatRefFull(lastRange.book, lastRange.chapter, lastRange.from, lastRange.to) : head.ref;
   // 使用专属 [经文] / [经文1] 段落标记，避免被识别成「V 主歌」
   const pages = [];
   items.forEach((it, i) => {
     pages.push(items.length > 1 ? `[经文${i + 1}]` : '[经文]');
+    if (fontPercent !== 100) pages[pages.length - 1] += ' @' + fontPercent + '%';
     const body = String(it.body || '').trim();
     // 段首加引用，方便辨认章节
-    if (it.ref) pages.push(String(it.ref));
-    pages.push(body);
+    if (lyricRows() === 1) pages.push(it.ref + '  ' + body);
+    else pages.push(it.ref, body);
     pages.push('');
   });
   const pagesOnly = pages.join('\n').trim() + '\n';
@@ -367,28 +418,23 @@ async function addToProgram({ play = false } = {}) {
 }
 
 /** 加入歌词：有当前歌就插到当前段后；没有才新建「圣经」歌 */
-async function addToLyrics() {
+async function addToLyrics(project = true) {
+  if (inserting) return;
+  inserting = true;
   try {
-    const items = await resolveItems();
+    const items = await resolveItems(true);
     if (!items) return;
-    const { title, text, pagesOnly } = itemsToLyricText(items);
-    const hadSong = !!getCurrentLyricSong();
-    const res = insertBibleLyricPages({ title, text, pagesOnly });
-    session = items;
-    sessionIdx = 0;
-    projectItem(items[0]);
+    const res = insertBibleLyricPages({ ...itemsToLyricText(items), project });
+    if (project) clearSession();
     closeBibleQuick();
-    const mod = getActiveModule();
-    if (mod !== 'lyrics') {
+    if (getActiveModule() !== 'lyrics') {
       document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'lyrics' }));
     }
-    if (res?.mode === 'insert' || hadSong) {
-      toast(`已插入当前歌「${res?.song?.title || ''}」当前段后（${items.length} 页）。不要的段可右键删除再重新插入`);
-    } else {
-      toast(`已新建歌词「${res?.song?.title || title}」（${items.length} 页）`);
-    }
+    toast('已加入「' + res.song.title + '」· 经文 ' + items.length + ' 页' + (project ? ' · 已投屏' : ' · 未切换画面'));
   } catch (err) {
-    toast('加入歌词失败：' + err, 5000);
+    setStatus('加入歌词失败 · ' + (err.message || err), true);
+  } finally {
+    inserting = false;
   }
 }
 
@@ -397,18 +443,51 @@ export function isBibleQuickOpen() {
 }
 
 export function closeBibleQuick() {
+  clearTimeout(previewTimer);
+  previewRevision++;
+  setPreview(null);
   $('bible-quick-modal')?.classList.add('hidden');
 }
 
-export function openBibleQuick() {
+async function fillVersionSelects({ refresh = false } = {}) {
+  const list = await listBibleVersions({ refresh });
+  const sel1 = $('bible-quick-ver');
+  const sel2 = $('bible-quick-ver2');
+  const cur1 = getCurrentBibleVersionId();
+  const cur2 = getSecondBibleVersionId();
+  if (sel1) {
+    sel1.innerHTML = list.map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('');
+    if (list.some((v) => v.id === cur1)) sel1.value = cur1;
+  }
+  if (sel2) {
+    sel2.innerHTML = '<option value="">无对照</option>'
+      + list.map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('');
+    sel2.value = cur2 && list.some((v) => v.id === cur2) ? cur2 : '';
+  }
+}
+
+export function openBibleQuick(forLyrics = false) {
   const modal = $('bible-quick-modal');
   if (!modal) return;
+  lyricMode = forLyrics;
+  setExpanded(false);
+  updateSize(100);
+  setPreview(null);
+  modal.classList.toggle('for-lyrics', lyricMode);
+  selectedTheme = DEFAULT_BIBLE_THEME;
+  lastRangeKey = '';
+  const cur = getCurrentLyricSong();
+  modal.querySelector('.sp-modal-title').textContent = lyricMode
+    ? cur ? '插入经文 · ' + cur.title + ' · 当前段后' : '经文生成歌词'
+    : '插入圣经经文';
   modal.classList.remove('hidden');
   setPickOpen(false);
   paintThemeChips();
-  setStatus('加载和合本…');
+  setStatus('加载圣经译本…');
   ensureBible()
-    .then(() => {
+    .then(async () => {
+      await fillVersionSelects();
+      paintPicker();
       schedulePreview();
       requestAnimationFrame(() => {
         const input = $('bible-quick-input');
@@ -422,9 +501,16 @@ export function openBibleQuick() {
 /** 临时会话翻页（未入节目单 / 或刚快投时） */
 export function bibleQuickNavigate(delta) {
   if (!session.length) return false;
-  if (getCurrentOutput()?.kind !== 'bible') return false;
+  if (getCurrentOutput() !== sessionOutput) { clearSession(); return false; }
   const next = sessionIdx + delta;
   if (next < 0 || next >= session.length) {
+    if (returnDoc) {
+      const doc = returnDoc;
+      clearSession();
+      pushToOutput(doc, claimOutputSeq());
+      toast('已返回原文稿页', 1400);
+      return true;
+    }
     if (session.length > 1) toast(next < 0 ? '已是第一页' : '已是最后一页', 1000);
     return true;
   }
@@ -434,6 +520,32 @@ export function bibleQuickNavigate(delta) {
 }
 
 export function initBibleQuick() {
+  $('reading-pages').onclick = e => {
+    const btn = e.target.closest('[data-index]');
+    if (btn) setPreview(previewItems, +btn.dataset.index);
+  };
+  $('reading-prev').onclick = () => setPreview(previewItems, previewIndex - 1);
+  $('reading-next').onclick = () => setPreview(previewItems, previewIndex + 1);
+  $('reading-expand').onclick = () => setExpanded($('reading-expand').getAttribute('aria-pressed') !== 'true');
+  function resize(value) {
+    updateSize(value);
+    schedulePreview();
+  }
+  $('reading-size').oninput = e => resize(e.target.value);
+  $('reading-minus').onclick = () => resize(fontPercent - 5);
+  $('reading-plus').onclick = () => resize(fontPercent + 5);
+  $('reading-reset').onclick = () => resize(100);
+  $('lyric-bible').onclick = () => openBibleQuick(true);
+  $('bible-lyrics-only').onclick = () => addToLyrics(false);
+  $('bible-lyrics-live').onclick = () => addToLyrics(true);
+  for (const mod of ['ppt','pdf']) {
+    $(mod + '-bible').onclick = () => openBibleQuick();
+    for (const dir of ['prev','next']) {
+      $(mod + '-' + dir).addEventListener('click', e => {
+        if (bibleQuickNavigate(dir === 'prev' ? -1 : 1)) e.stopImmediatePropagation();
+      }, true);
+    }
+  }
   $('btn-bible-quick')?.addEventListener('click', () => openBibleQuick());
   $('bible-quick-close')?.addEventListener('click', () => closeBibleQuick());
   $('bible-quick-cancel')?.addEventListener('click', () => closeBibleQuick());
@@ -441,6 +553,55 @@ export function initBibleQuick() {
   $('bible-quick-add')?.addEventListener('click', () => addToProgram({ play: false }));
   $('bible-quick-add-lyrics')?.addEventListener('click', () => addToLyrics());
   $('bible-quick-pick-toggle')?.addEventListener('click', () => setPickOpen(!pickOpen));
+
+  $('bible-quick-ver')?.addEventListener('change', async (e) => {
+    const id = e.target.value;
+    setStatus('切换译本中…');
+    try {
+      await setBibleVersion(id);
+      lastRangeKey = '';
+      paintPicker();
+      await fillVersionSelects();
+      await refreshPreview();
+      const info = getCurrentBibleVersionInfo();
+      toast(`已切换圣经译本：${info?.name || id}`, 2200);
+    } catch (err) {
+      setStatus('切换译本失败：' + err, true);
+    }
+  });
+
+  $('bible-quick-ver2')?.addEventListener('change', async (e) => {
+    const id = e.target.value;
+    try {
+      await setSecondBibleVersion(id);
+      lastRangeKey = '';
+      await refreshPreview();
+      toast(id ? '已开启双语对照投屏' : '已关闭对照译本', 2000);
+    } catch (err) {
+      setStatus('切换对照译本失败：' + err, true);
+    }
+  });
+
+  $('bible-quick-import-db')?.addEventListener('click', async () => {
+    try {
+      const n = await importBibleDbFiles();
+      if (n > 0) {
+        await fillVersionSelects({ refresh: true });
+        toast(`已导入 ${n} 个圣经译本 .db`, 3000);
+      }
+    } catch (err) {
+      toast('导入失败：' + (err?.message || err), 5000);
+    }
+  });
+
+  document.addEventListener('sp:bible-version-changed', () => {
+    if (isBibleQuickOpen()) {
+      fillVersionSelects().then(() => {
+        paintPicker();
+        schedulePreview();
+      }).catch(() => {});
+    }
+  });
 
   $('bible-quick-modal')?.addEventListener('click', (e) => {
     if (e.target === $('bible-quick-modal')) closeBibleQuick();
@@ -458,7 +619,8 @@ export function initBibleQuick() {
   $('bible-quick-page-chips')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-pages]');
     if (!btn) return;
-    selectedPages = +btn.dataset.pages || recommendedPages;
+    manualPages = !!+btn.dataset.pages;
+    selectedPages = +btn.dataset.pages || 1;
     paintPageChips();
     schedulePreview();
   });
@@ -524,27 +686,15 @@ export function initBibleQuick() {
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (e.ctrlKey || e.metaKey) addToProgram({ play: false });
+      if (lyricMode) addToLyrics(!e.ctrlKey && !e.metaKey);
+      else if (e.ctrlKey || e.metaKey) addToProgram({ play: false });
       else if (e.altKey) addToLyrics();
       else projectNow();
     }
   });
 
   $('bible-quick-input')?.addEventListener('input', () => {
-    if (syncingInput) return;
-    clearTimeout(previewTimer);
-    previewTimer = setTimeout(async () => {
-      const raw = $('bible-quick-input')?.value?.trim() || '';
-      if (!raw) {
-        setPreview('');
-        setStatus('点选书卷，或输入引用');
-        return;
-      }
-      try {
-        await ensureBible();
-        const ok = await applyInputText(raw);
-        if (!ok) setStatus('尚未识别，可继续输入或改点选…');
-      } catch { /* ignore */ }
-    }, 280);
+    inputPending = true;
+    schedulePreview();
   });
 }

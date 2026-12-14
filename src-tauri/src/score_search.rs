@@ -216,6 +216,59 @@ fn urlencoding_encode(s: &str) -> String {
   out
 }
 
+/// 下载或读取歌谱原图并转为 PNG Base64，供前端直接写入系统剪贴板（微信/Word/PPT Ctrl+V 粘贴）
+#[tauri::command]
+pub async fn score_fetch_png_base64(img: String) -> Result<String, String> {
+  let img = img.trim().to_string();
+  if img.is_empty() {
+    return Err("缺少歌谱图地址".into());
+  }
+  tauri::async_runtime::spawn_blocking(move || {
+    use base64::Engine as _;
+    let bytes = download_image(&img)?;
+    // 若本身就是 PNG 直接编码，否则解码重编码为标准 PNG（剪贴板 ClipboardItem 仅标准支持 image/png）
+    let png_bytes = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+      bytes
+    } else {
+      let decoded = image::load_from_memory(&bytes)
+        .map_err(|e| format!("歌谱图片解码失败：{e}"))?;
+      let mut out = std::io::Cursor::new(Vec::new());
+      decoded
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| format!("转换 PNG 失败：{e}"))?;
+      out.into_inner()
+    };
+    Ok(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+  })
+  .await
+  .map_err(|e| e.to_string())?
+}
+
+/// 将歌谱原图另存到用户选择的路径（需经保存对话框授权）
+#[tauri::command]
+pub async fn score_save_image(
+  approved: tauri::State<'_, crate::fileio::ApprovedSavePaths>,
+  img: String,
+  dest_path: String,
+) -> Result<String, String> {
+  approved.check(&dest_path)?;
+  let img = img.trim().to_string();
+  if img.is_empty() {
+    return Err("缺少歌谱图地址".into());
+  }
+  tauri::async_runtime::spawn_blocking(move || {
+    let bytes = download_image(&img)?;
+    let p = std::path::PathBuf::from(&dest_path);
+    if let Some(parent) = p.parent() {
+      std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    std::fs::write(&p, &bytes).map_err(|e| format!("保存歌谱图片失败：{e}"))?;
+    Ok(p.to_string_lossy().into_owned())
+  })
+  .await
+  .map_err(|e| e.to_string())?
+}
+
 /// 选中某张歌谱图 → 下载 → 本地 OCR 清洗（降级路径）
 #[tauri::command]
 pub async fn score_image_to_lyrics(

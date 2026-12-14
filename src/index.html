@@ -347,7 +347,7 @@
                   </button>
                 </div>
                 <div id="lan-scene-phone" class="lan-scene-pane">
-                <div class="pop-title">远程控制（手机）</div>
+                <div class="pop-title">远程控制（手机 / Pad）</div>
                 <div id="remote-box">
                   <button id="btn-remote-toggle" class="btn primary full">启动远程控制</button>
                   <div id="remote-info" class="hidden" style="margin-top:10px">
@@ -459,7 +459,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.90</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.91</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -546,7 +546,7 @@
         <div id="lyrics-list-wrap" class="file-list-wrap lyrics-list-wrap" style="display:none">
           <div class="lyrics-list-head">
             <input type="search" id="lyrics-search" class="rename-input" placeholder="搜索歌名 / 歌词" />
-            <button type="button" class="mini-btn" id="lyrics-score" title="搜歌谱，按诗本版本 OCR 生成歌词">搜歌谱</button>
+            <button type="button" class="mini-btn" id="lyrics-score" title="搜索本地诗歌库与在线歌谱，一键加入歌词或生成 PPT">搜诗歌</button>
             <button type="button" class="mini-btn accent" id="lyrics-new" title="新建一首歌词">＋新歌</button>
           </div>
           <div class="lyrics-list-tools">
@@ -555,6 +555,7 @@
             <button type="button" class="mini-btn" id="lyrics-batch" title="批量选择 / 删除">批量</button>
             <button type="button" class="mini-btn" id="lyrics-cat-edit" title="给当前选中的歌改分类">分类</button>
             <button type="button" class="mini-btn" id="lyrics-export" title="导出：全部 / 按分类 / 已勾选">导出</button>
+            <button type="button" class="mini-btn" id="lyrics-songdb" title="选择本地 songs.db，按作者浏览、批量导入或生成 PPT">离线诗歌库</button>
             <button type="button" class="mini-btn" id="lyrics-import" title="导入歌词库 JSON">导入库</button>
             <button type="button" class="mini-btn accent" id="lyrics-import-chooser" title="选择导入方式：敬拜拆歌 / 直播绿幕字幕 / 去文稿模块按页播">导入 PPT…</button>
             <button type="button" class="mini-btn hidden" id="lyrics-import-ppt" tabindex="-1" aria-hidden="true">导入PPT</button>
@@ -839,6 +840,7 @@
                 <button class="mini-btn" id="ppt-prev" title="上一页">◀</button>
                 <span class="mono" id="ppt-info"></span>
                 <button class="mini-btn" id="ppt-next" title="下一页">▶</button>
+                <button type="button" class="mini-btn" id="ppt-bible" title="临时插入经文，翻完返回文稿（Ctrl+J）">＋ 经文</button>
                 <button type="button" class="mini-btn" id="ppt-edit-page" title="编辑当前页文字（不改原文件）">编辑本页</button>
                 <span class="grow"></span>
                 <label class="view-zoom-inline" title="缩略图大小">
@@ -869,6 +871,7 @@
                 <button class="mini-btn" id="pdf-prev" title="上一页">◀</button>
                 <span class="mono" id="pdf-info"></span>
                 <button class="mini-btn" id="pdf-next" title="下一页">▶</button>
+                <button type="button" class="mini-btn" id="pdf-bible" title="临时插入经文，翻完返回文稿（Ctrl+J）">＋ 经文</button>
                 <button type="button" class="mini-btn" id="pdf-edit-page" title="编辑当前页文字（不改原文件）">编辑本页</button>
                 <span class="grow"></span>
                 <label class="view-zoom-inline" title="缩略图大小">
@@ -898,11 +901,26 @@
                 <button type="button" class="mini-btn" id="lshow-auto" title="语音跟词：听主领干声自动换行并预计下一句（需 ASR 模型）">自动播放</button>
                 <button type="button" class="mini-btn" id="lshow-chroma-toggle" title="一键切换直播绿幕输出（纯绿幕 + 底部下三分之一大字字幕，供 OBS/vMix/导播台抠像叠加）">🟢 直播绿幕</button>
                 <button type="button" class="mini-btn" id="lshow-gen-sub" title="根据当前诗歌一键生成字幕版（支持 1/2/4 句分页、直播绿幕或纯黑底字幕并直接投屏）">生成字幕</button>
+                <button type="button" class="mini-btn" id="lshow-restore-normal" title="一键把当前歌切回正常现场主屏（4 句一段 + 恢复普通背景，支持 Ctrl+Z 撤销）">↩ 4句/段</button>
                 <button type="button" class="mini-btn" id="lshow-side-toggle" title="收起/展开右侧歌词编辑与背景显示设置（720p 小屏更宽敞）">收起设置</button>
                 <button type="button" class="mini-btn" id="lshow-to-program" title="加入当前节目单">加入节目单</button>
                 <button type="button" class="mini-btn" id="lshow-reedit" title="再次编辑：搜谱 / AI 找词 / 更新当前歌">再改</button>
                 <button type="button" class="mini-btn" id="lshow-cat" title="设置分类">分类</button>
                 <button type="button" class="mini-btn danger" id="lshow-del" title="从列表删除（AI 已做好的仍可在搜歌谱里找回）">删除</button>
+              </div>
+              <div id="lyric-cue-bar">
+                <button type="button" class="mini-btn" id="lyric-order">演唱编排</button>
+                <button type="button" class="mini-btn" id="lyric-bible" title="在当前段后插入经文，沿用本曲样式">＋ 经文</button>
+                <button type="button" class="mini-btn" id="lyric-cue-mode" role="switch" aria-checked="false" title="开启后单击歌词只预选，按 Enter 投屏。关闭时可用 Alt + 单击临时预选。翻页键仍直接切换。">单击预选</button>
+                <span id="lyric-cue-label" aria-live="polite"></span>
+                <button type="button" class="mini-btn hidden" id="lyric-cue-cancel">取消</button>
+                <button type="button" class="mini-btn primary hidden" id="lyric-cue-take">投屏预选 ↵</button>
+                <div id="lyric-zoom" role="group" aria-label="歌词卡片缩放" title="只调整主控卡片大小，不改变投屏字号">
+                  <button type="button" aria-label="缩小歌词卡片" data-delta="-10">−</button>
+                  <input type="range" min="60" max="180" step="10" value="100" aria-label="歌词卡片大小">
+                  <button type="button" aria-label="放大歌词卡片" data-delta="10">＋</button>
+                  <button type="button" id="lyric-zoom-reset" title="恢复默认大小" aria-label="恢复歌词卡片大小">100%</button>
+                </div>
               </div>
               <div class="lshow-secs" id="lshow-secs"></div>
               <div class="lshow-keys hint-inline">↑↓ / 空格 换行 · V 主歌 · C 副歌 · I 前奏 · N 间奏 · E 尾奏 · L 衔接 · Q 桥段 · 1–9 第几段 · Home 回开头 · B 黑屏</div>
@@ -1068,6 +1086,16 @@
               <button type="button" class="mini-btn" id="pg-audio-loop" title="节目单音乐播完策略：播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目；视频则为本片循环">播完停</button>
             </div>
           </div>
+          <div id="pg-transition" class="hidden">
+            <strong></strong><span role="status"></span>
+            <button type="button" class="mini-btn" data-locate>定位</button>
+            <button type="button" class="mini-btn" data-retry>重试</button>
+            <button type="button" class="mini-btn" data-dismiss>关闭</button>
+          </div>
+          <div id="show-clock" class="director-strip">
+            <button type="button" class="mini-btn" title="设置每条节目计划时长和超时提醒">演出时间轴</button>
+            <span class="mono"></span><small id="show-peers"></small>
+          </div>
           <div class="panel-toolbar pg-toolbar-clean" id="pg-toolbar">
             <div class="pg-tool-group pg-tool-primary" id="pg-tool-primary">
               <button class="mini-btn primary" id="pg-add-mixed" title="混排导入，按文件顺序加入"><svg class="ui-icon" aria-hidden="true"><use href="#ic-import"/></svg>导入</button>
@@ -1114,7 +1142,7 @@
                     </select>
                   </label>
                   <div class="pg-menu-sep"></div>
-                  <button type="button" class="pg-menu-item" id="pg-preshow-check" title="一键检查本场缺失文件、扩展屏、声卡与存储空间">🩺 演前自检</button>
+                  <button type="button" class="pg-menu-item" id="pg-preshow-check" title="一键检查本场缺失文件、扩展屏、声卡与存储空间">演前自检</button>
                   <button type="button" class="pg-menu-item" id="pg-pack-export" title="把当前演出连同全部音视频/图片/PPT/PDF/背景打成 .spshow 整场包">📦 打包整场 (.spshow)</button>
                   <button type="button" class="pg-menu-item" id="pg-import" title="导入 .spshow 整场包、.json 节目单或 .pect 诗歌演示">↙ 导入整场 / 清单</button>
                   <button type="button" class="pg-menu-item" id="pg-export" title="把当前演出导出为 .json 文件（轻量备份）">↗ 导出清单 (.json)</button>
@@ -1209,6 +1237,9 @@
           </div>
           <div class="pg-bible-panel hidden" id="pg-bible-panel">
             <div class="pg-bible-grid">
+              <label class="span2">译本
+                <select id="pg-bible-ver"></select>
+              </label>
               <label class="span2">快速定位（回车）
                 <span class="pg-lobby-bgimg-row">
                   <input type="text" id="pg-bible-quick" placeholder="约3:16 · 约翰福音 3:16-18 · 诗23:1" />
@@ -1225,6 +1256,7 @@
               <label>到节 <input type="number" id="pg-bible-to" min="1" value="1" /></label>
               <label>主题
                 <select id="pg-bible-theme">
+                  <option value="gradient" selected>渐变</option>
                   <option value="ink">墨夜</option>
                   <option value="azure">霁青</option>
                   <option value="pine">松墨</option>
@@ -1244,7 +1276,7 @@
               <div class="span2 pg-bible-preview" id="pg-bible-preview">请选择书卷与章节</div>
             </div>
             <div class="pg-blank-actions">
-              <span class="hint-inline">和合本 · 一页显示不下自动拆成多页 · 画幅 2048×896</span>
+              <span class="hint-inline">多译本圣经 · 一页显示不下自动拆成多页 · 16:9 高清投屏</span>
               <button type="button" class="mini-btn" id="pg-bible-cancel">收起</button>
               <button type="button" class="mini-btn" id="pg-bible-add">加入节目单</button>
               <button type="button" class="mini-btn primary" id="pg-bible-add-play">加入并投屏</button>
@@ -1320,7 +1352,7 @@
             <button type="button" id="pg-standby-mode" role="switch" aria-checked="false" title="开启后点节目卡片先预选，Ctrl+Enter 确认播放。也可按住 Alt 单击临时预选。">单击预选</button>
             <span><kbd>G</kbd> 播放 / 暂停</span><span><kbd>Enter</kbd> 下一条</span><span><kbd>F</kbd> 全屏输出</span><span><kbd>B</kbd> 黑屏</span>
             <span class="select-key"><kbd>Shift</kbd> 连选</span><span class="select-key"><kbd>Ctrl+A</kbd> 全选结果</span><span class="select-key"><kbd>Esc</kbd> 完成</span>
-            <button type="button" class="mini-btn" id="pg-preshow-check-quick" title="检查媒体文件、扩展屏和声卡"><svg class="ui-icon" aria-hidden="true"><use href="#ic-check"/></svg>演前自检</button>
+            <button type="button" class="mini-btn" id="pg-preshow-check-quick" title="检查节目素材、歌词分页、背景文件、扩展屏和声卡"><svg class="ui-icon" aria-hidden="true"><use href="#ic-check"/></svg>演前自检</button>
           </div>
         </div>
 
@@ -1689,6 +1721,20 @@
           <div class="monitor-idle" aria-hidden="true"><svg class="ui-icon"><use href="#ic-monitor"/></svg>等待播放</div>
           <div id="preview-notice-bar" class="preview-notice-bar hidden"></div>
         </div>
+        <div id="monitor-video" class="monitor-video hidden" role="group" aria-label="当前视频控制">
+          <span id="monitor-route"></span>
+          <button type="button" id="monitor-mute" aria-label="视频静音" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 9h4l5-4v14l-5-4H3z"/><path class="waves" d="M16 9a5 5 0 0 1 0 6M19 6a9 9 0 0 1 0 12"/>
+              <path class="cross" d="m16 10 5 5m0-5-5 5"/>
+            </svg>
+          </button>
+          <input type="range" id="monitor-volume" min="0" max="100" step="1" aria-label="当前视频音量" />
+          <span id="monitor-percent"></span>
+          <button type="button" data-skip="-5" title="后退 5 秒" aria-label="视频后退 5 秒">−5s</button>
+          <button type="button" id="monitor-restart" title="从 0:00 重新播放当前视频（GG）">重播</button>
+          <button type="button" data-skip="5" title="前进 5 秒" aria-label="视频前进 5 秒">+5s</button>
+        </div>
         <button type="button" id="preview-next" class="preview-next hidden" title="点击播放下一条节目（Enter）">
           <span class="preview-next-tag">NEXT</span>
           <span id="preview-next-text" class="preview-next-text"></span>
@@ -1763,9 +1809,18 @@
           <button type="button" class="bible-quick-x" id="bible-quick-close" aria-label="关闭">×</button>
         </header>
 
+        <div class="bible-options">
         <div class="bible-quick-toolbar">
-          <input type="text" class="sp-modal-input" id="bible-quick-input" placeholder="例：诗篇 30:4-6　约3:16" autocomplete="off" spellcheck="false" />
+          <input type="text" class="sp-modal-input" id="bible-quick-input" placeholder="例：诗篇 30:4-6　约3:16　John 3:16" autocomplete="off" spellcheck="false" />
           <button type="button" class="mini-btn" id="bible-quick-pick-toggle" title="展开新约/旧约 · 章 · 节（默认收起）">选书卷</button>
+        </div>
+
+        <div class="bible-quick-ver-row" aria-label="圣经译本选择">
+          <span class="bible-quick-themes-label">译本</span>
+          <select id="bible-quick-ver" class="bible-ver-select" title="主译本"></select>
+          <span class="bible-quick-themes-label" style="margin-left:4px">对照</span>
+          <select id="bible-quick-ver2" class="bible-ver-select" title="可选第二对照译本（双语同屏）"></select>
+          <button type="button" class="mini-btn" id="bible-quick-import-db" title="导入其他圣经译本 .db 文件">＋导入 .db</button>
         </div>
 
         <div class="bible-quick-themes" id="bible-quick-themes" aria-label="投屏主题">
@@ -1774,11 +1829,12 @@
         </div>
 
         <div class="bible-quick-pages" id="bible-quick-pages" aria-label="生成页数">
-          <span class="bible-quick-pages-label">生成页数</span>
+          <span class="bible-quick-pages-label">分页</span>
           <div class="bible-quick-page-chips" id="bible-quick-page-chips"></div>
           <span class="bible-quick-pages-tip muted" id="bible-quick-status">输入引用后回车投屏</span>
         </div>
 
+        <nav id="reading-pages" aria-label="经文分页"></nav>
         <section class="bible-pick hidden" id="bible-pick-panel" aria-label="点选经文">
           <div class="bible-pick-col bible-pick-books">
             <div class="bible-pick-head">
@@ -1801,13 +1857,29 @@
           </div>
         </section>
 
+        </div>
         <section class="bible-quick-preview-wrap" aria-label="投屏预览">
-          <div class="bible-quick-preview-label">预览</div>
-          <pre class="bible-quick-preview" id="bible-quick-preview"></pre>
+          <div class="reading-tools">
+            <strong>投屏预览</strong>
+            <button type="button" id="reading-prev" aria-label="预览上一页">‹</button>
+            <span id="reading-position" aria-live="polite"></span>
+            <button type="button" id="reading-next" aria-label="预览下一页">›</button>
+            <button type="button" id="reading-expand" aria-pressed="false">放大查看</button>
+          </div>
+          <div id="bible-quick-preview"></div>
+          <div class="reading-tools">
+            <label for="reading-size">投屏字号</label>
+            <button type="button" id="reading-minus" aria-label="减小字号">A−</button>
+            <input type="range" id="reading-size" min="70" max="180" step="5" value="100">
+            <button type="button" id="reading-plus" aria-label="增大字号">A＋</button>
+            <button type="button" id="reading-reset" title="恢复默认字号">100%</button>
+          </div>
         </section>
 
         <div class="sp-modal-actions bible-quick-actions">
           <button type="button" class="btn" id="bible-quick-cancel">取消</button>
+          <button type="button" class="btn" id="bible-lyrics-only">只插入</button>
+          <button type="button" class="btn primary" id="bible-lyrics-live">插入并投屏 <kbd>↵</kbd></button>
           <button type="button" class="btn" id="bible-quick-add-lyrics" title="Alt+Enter · 有当前歌：插到当前段后；无当前歌：新建到「圣经」分类">插入歌词 <kbd>Alt+↵</kbd></button>
           <button type="button" class="btn" id="bible-quick-add" title="Ctrl+Enter · 静默插到当前节目后面，不打断当前大屏播放">加入节目单 <kbd>Ctrl+↵</kbd></button>
           <button type="button" class="btn primary" id="bible-quick-project" title="Enter · 立即投屏，不改动节目单">立即投屏 <kbd>↵</kbd></button>

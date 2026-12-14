@@ -434,16 +434,20 @@ export function paintBgAudioCards() {
   if (splitAvMode) renderBgAudioDock();
 }
 
+let bgRequest = 0;
 export async function playBgAudioItem(item) {
   if (!item || item.type !== 'audio') return false;
-  bgAudioItemId = item.id;
-  paintBgAudioCards();
+  const request = ++bgRequest;
   try {
     await Promise.resolve(audioPlay(item.path, { stay: true, pushOutput: false }));
+    if (request !== bgRequest || getAudioSnapshot().path !== item.path) return false;
+    bgAudioItemId = item.id;
     syncAudioFloat();
     paintBgAudioCards();
     return true;
   } catch (err) {
+    if (request !== bgRequest) return false;
+    paintBgAudioCards();
     toast('背景音乐播放失败：' + err);
     return false;
   }

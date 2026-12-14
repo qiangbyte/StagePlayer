@@ -1,0 +1,72 @@
+// 只修改当前演出的引用。歌词库由多场演出共享，不在这里替换其背景。
+const fileKey = path => path.split(/[\\/]/).pop().toLowerCase();
+
+export function showFileRefs(event) {
+  const refs = new Map();
+  function add(obj, field, label) {
+    const path = obj?.[field];
+    if (!path) return;
+    if (!refs.has(path)) refs.set(path, []);
+    refs.get(path).push({ id: field === 'bgImage' && obj === event.lobby ? null : obj.id,
+      field, type: obj.type, page: obj.page, pages: obj.pages, label });
+  }
+  add(event?.lobby, 'bgImage', '候场');
+  event?.items?.forEach((item, i) => {
+    if (item.type === 'blank') add(item, 'bgImage', '#' + (i + 1));
+    if (['image','audio','video','ppt','pdf'].includes(item.type)) add(item, 'path', '#' + (i + 1));
+  });
+  return refs;
+}
+
+export function matchShowFiles(refs, paths) {
+  const selected = new Map();
+  const ambiguous = new Set();
+  for (const path of new Set(paths)) {
+    const key = fileKey(path);
+    if (selected.has(key)) ambiguous.add(key);
+    selected.set(key, path);
+  }
+  const seen = new Set();
+  for (const path of refs.keys()) {
+    const key = fileKey(path);
+    if (seen.has(key)) ambiguous.add(key);
+    seen.add(key);
+  }
+  return Array.from(refs, ([from, links]) => {
+    const key = fileKey(from);
+    const to = selected.get(key);
+    const reason = !to ? '未选到同名文件' : ambiguous.has(key) ? '存在多个同名文件，请逐条重选' :
+      from === to ? '原路径未改变，请重新自检' : '';
+    return { from, to, links, reason };
+  });
+}
+
+export function checkPageCount(links, count) {
+  if (!Number.isInteger(count) || count < 1) return '无法读取页数';
+  if (links.some(r => r.page != null && (!Number.isInteger(r.page) || r.page < 0 || r.page >= count))) {
+    return '新文稿只有 ' + count + ' 页，所需页码不存在';
+  }
+  const changed = links.find(r => r.pages > 0 && r.pages !== count);
+  return changed ? '页数不符，原文稿 ' + changed.pages + ' 页，新文稿 ' + count + ' 页' : '';
+}
+
+// 全部核对后再统一写入，防止文件选择期间改场、重新排序或编辑造成误替换。
+export function resolveShowChanges(event, matches, undo = false) {
+  const items = new Map(event.items.map(item => [item.id, item]));
+  const changes = [];
+  const refs = undo ? null : showFileRefs(event);
+  for (const { from, to, links, reason } of matches) {
+    if (refs && JSON.stringify(refs.get(from)) !== JSON.stringify(links)) {
+      throw new Error('节目顺序或引用已变动，请重新自检');
+    }
+    for (const link of links) {
+      const obj = link.id === null ? event.lobby : items.get(link.id);
+      if (reason || !to || !obj || obj.type !== link.type || obj.page !== link.page ||
+          obj.pages !== link.pages || obj[link.field] !== (undo ? to : from)) {
+        throw new Error('节目已变动，未修改路径，请重新自检');
+      }
+      changes.push({ obj, field: link.field, value: undo ? from : to });
+    }
+  }
+  return changes;
+}

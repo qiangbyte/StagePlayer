@@ -42,11 +42,17 @@ export function toast(msg, ms = 4000) {
     box.id = 'sp-toast-box';
     document.body.appendChild(box);
   }
-  const t = document.createElement('div');
-  t.className = 'sp-toast';
-  t.textContent = String(msg);
+  // 合并连按产生的重复提示。音量和导出进度有独立生命周期，不参与淘汰。
+  const notices = [...box.querySelectorAll('.sp-notice')];
+  const text = String(msg);
+  const existing = notices.find(el => el.textContent === text);
+  const t = existing || document.createElement('div');
+  if (!existing && notices.length >= 2) notices[0].remove();
+  t.className = 'sp-toast sp-notice';
+  t.textContent = text;
   box.appendChild(t);
-  setTimeout(() => t.remove(), ms);
+  clearTimeout(t._dismissTimer);
+  t._dismissTimer = setTimeout(() => t.remove(), ms);
 }
 
 export function fmtTime(sec) {

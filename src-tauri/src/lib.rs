@@ -17,7 +17,9 @@ mod output;
 mod remote;
 mod pect;
 mod pptx;
+mod pptx_export;
 mod show_pack;
+mod song_bible_db;
 mod spl;
 mod stem;
 mod store;
@@ -28,6 +30,42 @@ mod video_compat;
 mod wave;
 
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
+
+/// 按当前主屏可用工作区自适应窗口尺寸：先设定舒适的还原尺寸（工作区 ~88%），再自动最大化，
+/// 彻底告别固定 1240×680 扁平比例，适配 768p / 1080p / 2K / 4K 各类屏幕且不遮挡任务栏。
+fn adapt_main_window_to_screen(win: &tauri::WebviewWindow) {
+    let mon = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())
+        .or_else(|| win.available_monitors().ok().and_then(|v| v.into_iter().next()));
+    let Some(mon) = mon else {
+        let _ = win.maximize();
+        return;
+    };
+    let wa = mon.work_area();
+    let scale = mon.scale_factor().max(1.0);
+    let max_w = (1760.0 * scale).round() as u32;
+    let max_h = (1080.0 * scale).round() as u32;
+    let min_w = (960.0 * scale).round() as u32;
+    let min_h = (620.0 * scale).round() as u32;
+
+    let w = ((wa.size.width as f64 * 0.88).round() as u32)
+        .min(max_w)
+        .min(wa.size.width)
+        .max(min_w.min(wa.size.width));
+    let h = ((wa.size.height as f64 * 0.88).round() as u32)
+        .min(max_h)
+        .min(wa.size.height)
+        .max(min_h.min(wa.size.height));
+    let x = wa.position.x + ((wa.size.width.saturating_sub(w)) / 2) as i32;
+    let y = wa.position.y + ((wa.size.height.saturating_sub(h)) / 2) as i32;
+
+    let _ = win.set_size(PhysicalSize::new(w, h));
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.maximize();
+}
 
 /// 若主窗口完全落在所有显示器之外，拉回主显示器居中。
 fn ensure_main_on_screen(win: &tauri::WebviewWindow) {
@@ -115,8 +153,8 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_theme(Some(tauri::Theme::Dark));
                 let _ = win.set_background_color(Some(tauri::window::Color(0x1b, 0x1b, 0x1f, 0xff)));
-                // 防止主窗口落在屏外（-25600 一类坐标）导致「看得见点不动」
-                ensure_main_on_screen(&win);
+                // 按当前屏幕工作区自适应尺寸并最大化（退出最大化后也保持舒适的 88% 宽高比例）
+                adapt_main_window_to_screen(&win);
                 let _ = win.show();
                 let _ = win.set_focus();
             }
@@ -174,6 +212,16 @@ pub fn run() {
             karaoke::karaoke_cancel,
             pptx::parse_pptx,
             pptx::ensure_pptx,
+            pptx_export::export_lyrics_pptx,
+            pptx_export::generate_lyrics_pptx_local,
+            song_bible_db::songdb_status,
+            song_bible_db::songdb_authors,
+            song_bible_db::songdb_search,
+            song_bible_db::songdb_get,
+            song_bible_db::songdb_set_file,
+            song_bible_db::bible_list_versions,
+            song_bible_db::bible_load_version,
+            song_bible_db::bible_import_db_files,
             pect::import_pect,
             output::open_output_window,
             output::output_window_is_open,
@@ -224,12 +272,15 @@ pub fn run() {
             remote::remote_start,
             remote::remote_stop,
             remote::remote_status,
+            remote::remote_publish_preview,
             remote::remote_register_thumb_files,
             remote::remote_register_thumb_data,
             ocr::ocr_status,
             ocr::ocr_image,
             ocr::ocr_image_lines,
             score_search::search_song_scores,
+            score_search::score_fetch_png_base64,
+            score_search::score_save_image,
             score_search::score_image_to_lyrics,
             score_search::score_image_to_lyrics_ai,
             ebook::extract_doc_text,

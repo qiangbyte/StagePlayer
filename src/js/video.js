@@ -6,8 +6,8 @@ import { bindCardDrag } from './list-drag.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
-  pushToOutput, clearOutput, sendVideoControl, getCurrentOutput, getOutputVideoReport,
-  getLiveVideoProgress, noteVideoDuration,
+  pushToOutput, clearOutput, currentOutputSeq, sendVideoControl, getCurrentOutput, getOutputVideoReport,
+  getLiveVideoProgress, noteVideoDuration, isOutputWindowOpen, isOutputFrozen,
 } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
@@ -556,10 +556,7 @@ export function nudgeVideoVolume(step) {
   const el = $('video-volume');
   if (!el) return null;
   const next = Math.min(1, Math.max(0, Math.round((+el.value + step) * 100) / 100));
-  el.value = String(next);
-  sendVideoControl('volume', next);
-  paintVideoActive();
-  return next;
+  return setVideoVolume(next);
 }
 
 /** 手机遥控：切上/下一条视频并推大屏 */
@@ -627,6 +624,7 @@ export function setVideoVolume(v) {
   const el = $('video-volume');
   if (el) el.value = String(clamped);
   sendVideoControl('volume', clamped);
+  syncMonitorVolume(clamped);
   paintVideoActive();
   return clamped;
 }
@@ -1181,7 +1179,62 @@ function currentModule() {
   return document.querySelector('.tab.active')?.dataset.module;
 }
 
+let lastAudibleVolume = 0.9;
+
+function syncMonitorVolume(value) {
+  const slider = $('monitor-volume');
+  if (!slider) return;
+  if (value > 0) lastAudibleVolume = value;
+  const percent = Math.round(value * 100);
+  slider.value = String(percent);
+  slider.setAttribute('aria-valuetext', percent + '%');
+  $('monitor-percent').textContent = percent + '%';
+  const mute = $('monitor-mute');
+  mute.setAttribute('aria-pressed', String(!percent));
+  mute.title = percent ? '静音当前视频' : '恢复视频音量至 ' + Math.round(lastAudibleVolume * 100) + '%';
+}
+
+function initMonitorVideo() {
+  const bar = $('monitor-video');
+  if (!bar) return;
+  const sync = () => {
+    const out = getCurrentOutput();
+    bar.classList.toggle('hidden', out.kind !== 'video');
+    if (out.kind !== 'video') return;
+    const projected = isOutputWindowOpen();
+    const frozen = projected && isOutputFrozen();
+    bar.classList.toggle('is-frozen', frozen);
+    $('monitor-route').textContent = frozen ? '冻结' : projected ? '投屏' : '本机';
+    $('monitor-route').title = frozen ? '大屏已冻结，解冻后可操作' :
+      projected ? '输出窗口播放声音，主控静音' : '主控播放声音，未投屏';
+    bar.querySelectorAll('button,input').forEach(el => { el.disabled = frozen; });
+    syncMonitorVolume(out.volume ?? Number($('video-volume').value));
+  };
+  for (const type of ['sp:output-changed','sp:output-open-change','sp:output-freeze-change']) {
+    document.addEventListener(type, sync);
+  }
+  $('monitor-volume').addEventListener('input', e => setVideoVolume(+e.target.value / 100));
+  $('monitor-mute').addEventListener('click', () => {
+    setVideoVolume(+$('monitor-volume').value ? 0 : lastAudibleVolume);
+  });
+  $('monitor-restart').addEventListener('click', () => restartVideo());
+  bar.querySelectorAll('[data-skip]').forEach(btn => btn.addEventListener('click', () => {
+    const live = getLiveVideoProgress();
+    if (!live?.d) return toast('正在读取视频时长');
+    const target = Math.max(0, Math.min(live.d, live.t + Number(btn.dataset.skip)));
+    sendVideoControl('seek', target);
+    setProg({ path: live.path, t: target, d: live.d, playing: live.playing });
+    paintFromProg();
+  }));
+  bar.addEventListener('pointerup', e => {
+    const control = e.target.closest('button,input');
+    if (control) setTimeout(() => control.blur(), 0);
+  });
+  sync();
+}
+
 export function initVideo() {
+  initMonitorVideo();
   const preview = $('video-preview');
   const list = $('video-song-list') || $('video-list');
   const btnPlay = $('video-play');
@@ -1419,8 +1472,7 @@ export function initVideo() {
   applyVideoNoteToggle();
 
   vol.addEventListener('input', () => {
-    sendVideoControl('volume', +vol.value);
-    paintVideoActive();
+    setVideoVolume(+vol.value);
   });
 
   // 进度条支持拖拽寻址（拖动实时预览本地画面，松手再同步大屏）+ 悬停时间气泡
@@ -1562,19 +1614,20 @@ export function initVideo() {
 /** 从头重新播放当前视频；G 连按两次用。大屏在播时只控输出，避免双解码卡顿 */
 export function restartVideo() {
   const preview = $('video-preview');
-  const outIdx = outputVideoIndex();
-  const idx = current >= 0 ? current : outIdx;
-  if (idx < 0 || !videos[idx]) {
+  // 视频页可预选下一条。重播和暂停始终指向同一个输出，避免把预选片推上屏。
+  const live = getLiveVideoProgress();
+  const path = live?.path || videos[current];
+  if (!path) {
     toast('请先选择视频');
     return false;
   }
-  const path = videos[idx];
-  const dur = preview?.duration || durationOf(path) || prog.d || 0;
+  const samePreview = preview?.dataset.path === path;
+  const dur = live?.d || (samePreview && preview.duration) || durationOf(path) || 0;
   userCtlAt = performance.now();
   setProg({ path, t: 0, d: dur, playing: true });
   paintFromProg();
-  if (outIdx >= 0 && outIdx === idx) {
-    if (preview) {
+  if (live) {
+    if (samePreview) {
       preview.muted = true;
       try { preview.currentTime = 0; } catch { /* ignore */ }
       if (panelVisible()) silently(() => preview.play().catch(() => {}));
@@ -1586,20 +1639,49 @@ export function restartVideo() {
     updatePlayBtn();
     paintVideoActive();
   } else {
-    if (current !== idx) loadInPreview(idx, false);
-    else if (preview) { try { preview.currentTime = 0; } catch { /* ignore */ } }
-    mediaUrl(path)
-      .then((src) => pushCurrent(null, src, { startAt: 0, restart: true }))
-      .catch(() => pushCurrent(null, null, { startAt: 0, restart: true }));
+    if (samePreview) { try { preview.currentTime = 0; } catch { /* ignore */ } }
+    mediaUrl(path).catch(() => null).then(src => {
+      if (videos[current] === path && !hasOutputVideo()) pushCurrent(null, src, { startAt: 0, restart: true });
+    });
   }
   toast('已重新播放');
   return true;
+}
+
+// 先用静音临时元素验证首帧，不替换正在播放的视频或输出预览。
+async function verifyVideoFrame(path, signal) {
+  const src = await mediaUrl(path).catch(() => null);
+  signal?.throwIfAborted();
+  const probe = document.createElement('video');
+  probe.muted = true;
+  probe.preload = 'auto';
+  let timer, abort;
+  try {
+    await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal?.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => reject(new Error('视频首帧加载超时，请检查磁盘或网络')), 10000);
+      probe.onloadeddata = () => probe.videoWidth ? resolve() : reject(new Error('视频没有可显示的画面'));
+      probe.onerror = () => reject(new Error('视频缺失或无法解码，请检查文件和格式'));
+      probe.src = src || convertSrc(path);
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+    probe.onloadeddata = probe.onerror = null;
+    probe.removeAttribute('src');
+    probe.load();
+  }
 }
 
 /** 节目单/外部调用；opts.stay=true 时不切换 Tab */
 export async function playByPath(path, opts = {}) {
   if (!opts.stay) {
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'video' }));
+  }
+  if (opts.verify && !(hasOutputVideo() && getCurrentOutput().path === path)) {
+    await verifyVideoFrame(path, opts.signal);
+    if (opts.outputSeq !== currentOutputSeq()) throw new Error('输出已被更新的节目取代');
   }
   let i = videos.indexOf(path);
   if (i < 0) {

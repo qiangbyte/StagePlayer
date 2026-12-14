@@ -1,3 +1,4 @@
+import { upsertMediaMeta } from './media-index.js';
 // 节目单 · 网格缩略图（图片/视频/PPT/PDF/空白页/经文），限并发 + LRU 缓存
 
 import { esc, convertFileSrc, invoke } from './util.js';
@@ -123,6 +124,7 @@ function captureVideoFrame(path) {
       }
     }, { once: true });
     v.addEventListener('loadeddata', () => {
+      if (Number.isFinite(v.duration) && v.duration > 0) upsertMediaMeta(path, { duration: v.duration });
       try { v.currentTime = Math.min(0.25, (v.duration || 1) * 0.05); } catch {
         clearTimeout(timer);
         finish(null);
@@ -282,7 +284,10 @@ function mountAudioPreview(el, item) {
     const done = () => {
       try {
         const d = a.duration;
-        if (durEl && Number.isFinite(d) && d > 0) durEl.textContent = fmtAudioHms(d);
+        if (Number.isFinite(d) && d > 0) {
+          upsertMediaMeta(item.path, { duration: d });
+          if (durEl) durEl.textContent = fmtAudioHms(d);
+        }
       } catch { /* ignore */ }
       try { a.removeAttribute('src'); a.load(); } catch { /* ignore */ }
     };
@@ -452,7 +457,10 @@ async function mountItemThumb(el, item, isCurrent) {
         const timer = setTimeout(cleanup, 6000);
         a.addEventListener('loadedmetadata', () => {
           try {
-            if (Number.isFinite(a.duration) && a.duration > 0) durEl.textContent = fmtAudioHms(a.duration);
+            if (Number.isFinite(a.duration) && a.duration > 0) {
+              upsertMediaMeta(item.path, { duration: a.duration });
+              durEl.textContent = fmtAudioHms(a.duration);
+            }
           } catch { /* ignore */ }
           cleanup();
         }, { once: true });

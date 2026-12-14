@@ -2,7 +2,7 @@
 
 import { toast, convertFileSrc } from './util.js';
 import {
-  pushToOutput, claimOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput, getLiveVideoProgress,
+  pushToOutput, claimOutputSeq, currentOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput, getLiveVideoProgress,
 } from './output-main.js';
 import {
   playByPath as audioPlay,
@@ -71,10 +71,51 @@ function warnOutputGates(item) {
     return;
   }
   if (!isOutputWindowOpen()) {
+    if (item?.type === 'video') {
+      toastOutputGate('local-video', '视频在本机播放 · 按 F 投屏');
+      return;
+    }
     toastOutputGate('closed', '仅预览 · 观众还看不到 · 按 F 或点「全屏输出」');
   } else if (isOutputFrozen()) {
     toastOutputGate('frozen', '观众画面仍冻结 · 点「解冻」后再换页');
   }
+}
+
+// 请求中的节目只作连续翻页的游标。当前节目、计时和远控状态在输出采纳后统一提交。
+let transition = null;
+let loadingTimer;
+function targetOf(item) {
+  return JSON.stringify([item.id, item.type, item.path, item.page, item.songId, item.sectionIndex]);
+}
+
+export function programTransition() {
+  if (!transition || transition.eventId !== h.curEvent()?.id) return null;
+  if (transition.phase === 'loading' && transition.seq !== currentOutputSeq()) return null;
+  const item = h.curEvent().items.find(it => it.id === transition.id);
+  if (!item || transition.target !== targetOf(item)) return null;
+  const { id, phase, message } = transition;
+  return { id, phase, message, type: item.type, index: h.curEvent().items.indexOf(item) + 1,
+    name: item.name || item.title || '未命名' };
+}
+
+function announce() {
+  document.dispatchEvent(new CustomEvent('sp:program-transition'));
+}
+
+export function clearTransition() {
+  if (!transition) return;
+  clearTimeout(loadingTimer);
+  transition.controller.abort();
+  if (transition.phase === 'loading' && transition.seq === currentOutputSeq()) claimOutputSeq();
+  transition = null;
+  announce();
+}
+
+async function decodeImage(src) {
+  const image = new Image();
+  image.src = src;
+  try { await image.decode(); }
+  catch { throw new Error('图片缺失或无法读取'); }
 }
 
 export async function activate(item) {
@@ -90,31 +131,31 @@ export async function activate(item) {
     }
     return h.playBgAudioItem(item);
   }
-  warnOutputGates(item);
-  walkStart(item);
-  document.dispatchEvent(new CustomEvent('sp:program-activated', { detail: { id: item.id, type: item.type } }));
   const seq = claimOutputSeq();
   h.setActivateSeq(seq);
-  h.setActiveItemId(item.id);
-  if (item.type === 'audio') h.setBgAudioItemId(item.id);
-  h.paintActiveState();
-  h.updateNowBar();
-  h.syncAudioBar(true);
-  h.syncAudioFloat();
-  syncPlayGoBtn();
-  syncItemRemain();
-  h.scrollActiveIntoView();
-
+  transition?.controller.abort();
+  const request = {
+    seq, controller: new AbortController(), eventId: h.curEvent()?.id,
+    id: item.id, target: targetOf(item), phase: 'loading', message: '正在准备',
+  };
+  clearTimeout(loadingTimer);
+  const hadNotice = !!transition;
+  transition = request;
+  if (hadNotice) announce();
+  loadingTimer = setTimeout(announce, 250);
+  const valid = () => transition === request && seq === currentOutputSeq() && !!programTransition();
   const stay = { stay: true, outputSeq: seq };
   try {
     if (item.type === 'image') {
-      if (!pushToOutput({ kind: 'image', src: convertFileSrc(item.path) }, seq)) return false;
+      const src = convertFileSrc(item.path);
+      await decodeImage(src);
+      if (!valid() || !pushToOutput({ kind: 'image', path: item.path, src }, seq)) return false;
     } else if (item.type === 'blank') {
       if (!pushToOutput(blankToOutputPayload(item), seq)) return false;
     } else if (item.type === 'bible') {
       if (!pushToOutput(bibleToOutputPayload(item), seq)) return false;
     } else if (item.type === 'lyrics') {
-      if (!playLyricsItem(item, seq)) return false;
+      if (!playLyricsItem(item, seq)) throw new Error('请检查歌词内容和分段');
     } else if (item.type === 'ppt') {
       await pptPlayPage(item.path, item.page ?? 0, stay);
     } else if (item.type === 'pdf') {
@@ -123,19 +164,40 @@ export async function activate(item) {
       // 叠播：只出声，不推音频卡盖掉当前画面；需要标题卡可在音频页手动推
       await Promise.resolve(audioPlay(item.path, { ...stay, pushOutput: false }));
     } else if (item.type === 'video') {
-      await Promise.resolve(videoPlay(item.path, stay));
+      await videoPlay(item.path, { ...stay, verify: true, signal: request.controller.signal });
     } else {
       throw new Error('未知类型：' + item.type);
     }
-    if (seq !== h.getActivateSeq()) return false;
+    if (!valid()) return false;
+    clearTimeout(loadingTimer);
+    transition = null;
+    warnOutputGates(item);
+    const committed = h.curEvent().items.find(it => it.id === request.id);
+    walkStart(committed);
+    h.setActiveItemId(committed.id);
+    document.dispatchEvent(new CustomEvent('sp:program-activated', { detail: { id: item.id, type: item.type } }));
+    if (item.type === 'audio') h.setBgAudioItemId(item.id);
+    h.paintActiveState();
+    h.updateNowBar();
+    syncPlayGoBtn();
+    syncItemRemain();
+    h.scrollActiveIntoView();
+    announce();
     // 进条备注闪提示（同条重进不刷）
     flashItemNote(item);
     flashStartAt(item);
     return true;
   } catch (err) {
-    if (seq === h.getActivateSeq()) toast('播放失败：' + err);
+    if (valid()) {
+      clearTimeout(loadingTimer);
+      request.phase = 'failed';
+      request.message = err?.message || String(err);
+      announce();
+      if (!h.$('panel-program')?.classList.contains('active')) toast('未切换 · ' + request.message, 3500);
+    }
     return false;
   } finally {
+    if (transition === request && request.phase === 'loading') clearTransition();
     if (seq === h.getActivateSeq()) {
       h.syncAudioBar(true);
       h.syncAudioFloat();
@@ -217,7 +279,8 @@ export function programStep(delta) {
     toast('请先添加节目内容');
     return false;
   }
-  const activeId = h.getActiveItemId();
+  const pending = programTransition();
+  const activeId = pending?.phase === 'loading' ? pending.id : h.getActiveItemId();
   const idx = activeId ? ev.items.findIndex((i) => i.id === activeId) : -1;
   const next = programStepIndex(ev.items, idx, delta);
   if (next < 0) {

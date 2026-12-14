@@ -350,6 +350,7 @@ body.live-locked #pg-add-mixed,
 body.live-locked #lshow-del,
 body.live-locked #lyrics-batch-del,
 body.live-locked #lyrics-import,
+body.live-locked #lyrics-songdb,
 body.live-locked #lyrics-import-ppt,
 body.live-locked #lyrics-import-live-ppt,
 body.live-locked #bg-audio-add,
@@ -1971,13 +1972,17 @@ body.live-locked #btn-close-output {
 .out-video-poster .out-preview-video {
   max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain;
 }
+.out-video-status {
+  position: absolute; inset: auto 8px 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px; pointer-events: none;
+}
 .out-video-poster .out-video-time {
-  position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; border-radius: 4px;
+  padding: 4px 8px; border-radius: 6px;
   background: rgba(0, 0, 0, .72); color: #fff; font: 12px/1.45 ui-monospace, Consolas, monospace;
-  pointer-events: none; text-align: left; max-width: calc(100% - 120px);
+  text-align: left; overflow-wrap: anywhere;
 }
 .out-video-poster .out-video-remain {
-  position: absolute; right: 8px; bottom: 8px; padding: 5px 10px; border-radius: 8px;
+  margin-left: auto; padding: 5px 8px; border-radius: 6px;
   background: rgba(10, 60, 120, .88); color: #fff;
   font: 700 13px/1.2 ui-monospace, Consolas, monospace;
   pointer-events: none; letter-spacing: .03em;
@@ -3484,8 +3489,10 @@ button.pg-now-next:hover { color: var(--c-d8d8de); text-decoration: underline; }
 }
 
 /* ============ 提示条 ============ */
+body:has(#sp-undo-bar.show) #sp-toast-box { bottom: 84px; }
 #sp-toast-box {
-  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  pointer-events: none;
+  position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%);
   z-index: 999; display: flex; flex-direction: column; gap: 8px; align-items: center;
 }
 .sp-toast {
@@ -3822,6 +3829,56 @@ button.pg-now-next:hover { color: var(--c-d8d8de); text-decoration: underline; }
 .lyrics-cat-pill.active {
   border-color: var(--c-3a6fe8);
   background: color-mix(in srgb, var(--c-3a6fe8) 22%, transparent);
+}
+/* 圣经译本切换栏 */
+.bible-quick-ver-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-top: 8px;
+}
+.bible-ver-select {
+  height: 28px; padding: 2px 8px; border-radius: 6px; font-size: 12px;
+  background: var(--c-1a1a1f); color: var(--c-e8e8ec);
+  border: 1px solid var(--c-2c2c34); min-width: 110px; max-width: 210px;
+}
+/* 搜诗歌（合并本地 songs.db 诗歌库）样式 */
+.score-hit-thumb-db {
+  display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--c-3a6fe8) 20%, var(--c-1a1a1f));
+  color: var(--c-a8c0ff, #9cc0ff); font-size: 11px; font-weight: 600;
+}
+.score-db-tag {
+  font-style: normal; font-size: 10.5px; font-weight: 600;
+  padding: 1px 5px; border-radius: 4px; margin-left: 4px;
+  background: color-mix(in srgb, var(--c-3a6fe8) 22%, transparent);
+  color: var(--c-a8c0ff, #9cc0ff);
+}
+.score-preview-split.is-no-img {
+  grid-template-columns: 1fr !important;
+}
+.score-preview-split.is-no-img .score-preview-img-wrap {
+  display: none;
+}
+.score-ver-nav {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 11.5px; color: var(--c-d8d8de);
+}
+.score-ver-nav.hidden { display: none; }
+.score-pv-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding: 6px 8px; margin-bottom: 8px; border-radius: 6px;
+  background: var(--c-1e1e24); border: 1px solid var(--c-2c2c34);
+}
+.score-pv-bar-title { font-size: 12.5px; font-weight: 600; color: var(--c-e8e8ec); }
+.score-pv-bar-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.score-pv-sheet {
+  background: #ffffff; border-radius: 8px; padding: 8px; margin-bottom: 10px;
+  text-align: center;
+}
+.score-pv-sheet img {
+  display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: 4px;
+}
+.score-pv-hint {
+  font-size: 12.5px; padding: 14px 10px; text-align: center;
 }
 #lyrics-songs .lyrics-cat-caret {
   flex: 0 0 1em; font-size: 10px; color: var(--c-8a8a94);
@@ -5654,10 +5711,6 @@ body.live-locked #pg-clear-items {
 }
 .bible-pick.hidden { display: none !important; }
 .bible-quick-card.is-simple .bible-pick { display: none !important; }
-.bible-quick-card.is-simple .bible-quick-preview {
-  max-height: 160px;
-  min-height: 72px;
-}
 .bible-page-chip {
   min-width: 34px;
   height: 28px;
@@ -5829,31 +5882,6 @@ body.live-locked #pg-clear-items {
   position: relative;
   z-index: 2;
 }
-.bible-quick-preview-label {
-  padding: 6px 12px;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--c-7a7a84);
-  border-bottom: 1px solid var(--c-2a2a32);
-  background: transparent;
-}
-.bible-quick-preview {
-  margin: 0;
-  padding: 12px 14px;
-  min-height: 64px;
-  max-height: 110px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  background: transparent;
-  color: var(--c-e2e4ec);
-  font-family: inherit;
-  font-size: 13.5px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 .bible-quick-actions {
   flex: 0 0 auto;
   flex-wrap: wrap;
@@ -5937,7 +5965,8 @@ body.live-locked #pg-clear-items {
 
 /* 搜歌谱对话框：三步流程 + 左版本列表 + 中可缩放原谱 + 右紧凑编辑/简谱预览 */
 .score-search-card {
-  width: min(1240px, 96vw);
+  width: min(1380px, 95vw);
+  height: min(88vh, 880px);
   max-height: 92vh;
   display: flex;
   flex-direction: column;
@@ -6173,17 +6202,17 @@ body.live-locked #pg-clear-items {
 .score-empty-sub { font-size: 12px; max-width: 340px; line-height: 1.55; }
 .score-zoom-bar {
   position: sticky;
-  top: 6px;
-  left: 6px;
+  top: 0;
+  left: 0;
   z-index: 5;
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 3px 6px;
-  margin: 6px 0 -30px 6px;
-  border-radius: 8px;
-  background: rgba(14, 16, 22, .84);
-  border: 1px solid rgba(255, 255, 255, .14);
+  gap: 5px;
+  padding: 5px 8px;
+  margin: 0;
+  background: rgba(16, 18, 26, .94);
+  border-bottom: 1px solid rgba(255, 255, 255, .12);
   backdrop-filter: blur(4px);
   font-size: 11px;
   color: #e2e4ec;
@@ -10865,3 +10894,329 @@ html[data-theme="light"] .pg-outline-row:hover { background: #e2e8f0; }
 html[data-theme="light"] .pg-outline-row.is-active { background: rgba(37, 99, 235, 0.12); color: #0f172a; }
 html[data-theme="sepia"] .pg-outline-row:hover { background: #ece3d2; }
 html[data-theme="sepia"] .pg-outline-row.is-active { background: rgba(180, 83, 9, 0.14); color: #241c15; }
+
+/* 离线诗歌库 */
+.sp-modal-card.songdb-modal {
+  width: min(1120px, 96vw);
+  height: min(800px, 86vh);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.songdb-head, .songdb-head-right, .songdb-foot, .songdb-actions, .songdb-pptx-opts,
+.songdb-search-bar, .songdb-col-head, .songdb-lang-tabs {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.songdb-head, .songdb-foot, .songdb-col-head { justify-content: space-between; }
+.songdb-modal .muted, .songdb-row-cnt, .songdb-song-author, .songdb-song-pv {
+  color: var(--c-8a8a94); font-size: 12px;
+}
+.songdb-search-bar .sp-modal-input { flex: 1; min-width: 160px; margin: 0; }
+.songdb-body {
+  flex: 1; min-height: 240px; display: grid; gap: 10px;
+  grid-template-columns: minmax(150px, 22fr) minmax(220px, 38fr) minmax(200px, 40fr);
+}
+.songdb-col {
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  background: var(--c-141418); border: 1px solid var(--c-34343c); border-radius: 10px;
+}
+.songdb-col-head, .songdb-preview-head { padding: 10px 12px; border-bottom: 1px solid var(--c-34343c); }
+.songdb-authors-col .rename-input { margin: 8px; flex: none; width: auto; }
+.songdb-list, .songdb-preview-body { flex: 1; min-height: 0; overflow: auto; }
+.songdb-row, .songdb-song-row {
+  width: 100%; display: flex; gap: 8px; align-items: center; text-align: left; padding: 10px;
+  cursor: pointer; background: transparent; color: inherit; border: 0; border-bottom: 1px solid var(--c-34343c);
+}
+.songdb-row:hover, .songdb-song-row:hover { background: var(--c-34343c); }
+.songdb-row.active, .songdb-song-row.active { background: color-mix(in srgb, var(--c-3a6fe8) 24%, var(--c-141418)); }
+.songdb-row-name, .songdb-song-main { flex: 1; min-width: 0; }
+.songdb-row-name, .songdb-song-pv { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.songdb-song-author { margin-left: 8px; }
+.songdb-song-pv, .songdb-preview-sub { margin-top: 4px; }
+.songdb-preview-title { font-size: 17px; font-weight: 600; }
+.songdb-preview-body { margin: 0; padding: 14px; font: inherit; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* 演前自检 */
+#preshow {
+  --check-muted: color-mix(in srgb, currentColor 70%, transparent);
+  --check-edge: var(--c-34343c);
+  --check-red: #ff8686;
+  --check-amber: #f4c369;
+  --check-green: #62d9ae;
+  width: min(690px, 94vw);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+}
+html:is([data-theme="light"], [data-theme="sepia"]) #preshow {
+  --check-red: #ac2c36; --check-amber: #8a5700; --check-green: #137156;
+}
+#preshow[open] { display: flex; flex-direction: column; }
+#preshow::backdrop { background: rgb(0 0 0 / 55%); }
+#preshow header, #preshow footer, .check-tabs {
+  display: flex; align-items: center; gap: 10px; padding: 16px 22px;
+}
+#preshow header { justify-content: space-between; padding-top: 20px; }
+#preshow h2 { margin: 0 0 5px; font-size: 19px; }
+.check-context, .check-detail, #preshow footer span { color: var(--check-muted); font-size: 12px; }
+.check-context { overflow-wrap: anywhere; }
+.check-tabs { padding-top: 0; border-bottom: 1px solid var(--check-edge); }
+.check-tabs button {
+  display: flex; align-items: center; gap: 9px; padding: 7px 13px;
+  border: 1px solid var(--check-edge); background: transparent; border-radius: 7px;
+  font-size: 13px; color: inherit; cursor: pointer;
+}
+.check-tabs button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--c-3a6fe8) 18%, transparent);
+  border-color: var(--c-3a6fe8);
+}
+.check-tabs button:disabled { opacity: .55; cursor: default; }
+.check-tabs b { font-variant-numeric: tabular-nums; }
+.check-list { min-height: 120px; overflow: auto; padding: 4px 22px; }
+.check-list article {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start; gap: 12px; padding: 13px 0; font-size: 14px; line-height: 1.5;
+}
+.check-list article + article { border-top: 1px solid var(--check-edge); }
+.check-list article div { overflow-wrap: anywhere; }
+.check-list article button { align-self: center; }
+.check-mark {
+  color: var(--check-color); border-radius: 5px; padding: 2px 8px;
+  font-size: 12px; font-weight: 600; background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.check-item { margin-top: 3px; font-size: 13px; }
+.check-detail { margin-top: 3px; user-select: text; }
+#preshow :is([data-level=err], [data-filter=err]) { --check-color: var(--check-red); }
+#preshow :is([data-level=warn], [data-filter=warn]) { --check-color: var(--check-amber); }
+#preshow :is([data-level=ok], [data-filter=ok]) { --check-color: var(--check-green); }
+.check-tabs b { color: var(--check-color, inherit); }
+#preshow footer { border-top: 1px solid var(--check-edge); }
+#preshow footer span { margin-right: auto; }
+.check-list textarea { width: 100%; height: 32vh; background: transparent; color: inherit; }
+
+#lyric-cue-bar {
+  display: flex; align-items: center; gap: 8px; padding: 5px 14px;
+  border-bottom: 1px solid var(--c-34343c);
+}
+#lyric-cue-label {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 12px; color: var(--c-9a9aa6);
+}
+#lyric-cue-mode[aria-checked="true"], #lyric-cue-bar.pending {
+  background: color-mix(in srgb, #12ba99 12%, transparent);
+}
+#lyric-cue-mode[aria-checked="true"] { border-color: #12ba99; }
+#lyric-cue-bar.pending #lyric-cue-label { color: var(--c-f2f2f6); font-weight: 600; }
+#lshow-lines .is-cued { outline: 2px dashed #12ba99; outline-offset: -3px; }
+
+/* 主控操作条与编排窗口共用字号、状态色与间距 */
+.director-strip, #lyric-cue-bar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 6px 14px; background: var(--c-1c1c22); border-bottom: 1px solid var(--c-34343c);
+}
+.director-strip .mini-btn, #lyric-cue-bar .mini-btn { border-radius: 6px; min-height: 26px; }
+#show-clock span, #show-peers { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+#show-clock span { flex: 1; font-variant-numeric: tabular-nums; }
+#show-peers { max-width: 30%; color: var(--c-9a9aa6); }
+#show-clock.over { background: color-mix(in srgb, var(--c-ff5d6c) 10%, var(--c-1c1c22)); }
+#show-clock.over span { color: var(--c-ff5d6c); font-weight: 700; }
+.director-sheet[open] {
+  display: flex; flex-direction: column; width: min(640px, 94vw); gap: 14px;
+  padding: 22px; margin: auto; overflow: hidden;
+}
+.director-sheet::backdrop { background: rgb(0 0 0 / 55%); }
+.director-sheet :is(header, footer), .plan-tools, .order-bank {
+  display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+}
+.director-sheet h2 { font-size: 19px; margin: 0; }
+.director-sheet header span, .director-sheet p, .director-sheet small, .order-row div div {
+  font-size: 12px; color: color-mix(in srgb, currentColor 72%, transparent);
+}
+.director-sheet p { line-height: 1.6; margin: 0; }
+.director-sheet footer > :first-child, .plan-tools button { margin-right: auto; }
+.director-sheet header span, .order-row div div, .plan-row span {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.director-sheet header span { max-width: 65%; }
+.director-list, .order-bank { overflow: auto; min-height: 46px; }
+.order-bank { max-height: 18vh; }
+.director-list { border-block: 1px solid var(--c-34343c); }
+.order-row, .plan-row {
+  display: grid; align-items: center; gap: 8px; padding: 10px 6px;
+  grid-template-columns: 30px minmax(0, 1fr) repeat(4, auto);
+  font-size: 13px;
+}
+.order-row + .order-row, .plan-row + .plan-row { border-top: 1px solid var(--c-34343c); }
+.order-row div div { margin-top: 4px; }
+.plan-row { grid-template-columns: 44px minmax(0, 1fr) 64px 80px; }
+.plan-row.current { background: color-mix(in srgb, var(--c-3a6fe8) 14%, transparent); }
+.director-sheet input:not([type=checkbox]) {
+  padding: 6px 8px; width: 78px; background: var(--c-141418); color: inherit;
+  border: 1px solid var(--c-34343c); border-radius: 6px; font-variant-numeric: tabular-nums;
+}
+.director-sheet input[aria-invalid=true] { outline: 1px solid var(--c-ff5d6c); }
+@media (max-height: 720px) {
+  .director-strip, #lyric-cue-bar { padding: 3px 8px; }
+}
+
+.plan-track { display: flex; gap: 2px; min-height: 12px; overflow: hidden; border-radius: 4px; }
+.plan-track:empty { display: none; }
+.plan-track button { flex-basis: 0; min-width: 0; padding: 0; border: none; background: #548af1; }
+.plan-track button:nth-child(3n+2) { background: #35b99a; }
+.plan-track button:nth-child(3n) { background: #9879db; }
+.plan-track button:hover { filter: brightness(1.24); }
+#stage :is(.panel-toolbar,.lib-toolbar,.director-strip,#lyric-cue-bar) {
+  border-bottom-color: var(--c-34343c);
+}
+#stage :is(.lib-toolbar,.panel-toolbar,.director-strip,#lyric-cue-bar) .mini-btn {
+  border-radius: 6px; font-weight: 500; line-height: 1.4;
+}
+#stage .lib-kicker { font-weight: 600; letter-spacing: .04em; color: var(--c-9a9aa6); }
+#stage :is(.lib-toolbar,.panel-toolbar,.director-strip,#lyric-cue-bar) .mini-btn:is(.primary,.accent) {
+  font-weight: 600; box-shadow: none;
+}
+:is(#stage,.director-sheet,#preshow) :is(button,input,select,textarea):focus-visible {
+  outline: 2px solid var(--c-4f80f0); outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #stage :is(.mini-btn,.lib-toolbar,.lshow-secbtn,.pg-item), .director-sheet * { transition: none; }
+}
+
+/* Pad 在线且主控收起预览栏时，保留舞台排版，不额外打开视频解码器。 */
+html[data-pad-preview] #app.preview-collapsed #preview > #preview-wrap {
+  display: flex; position: fixed; left: -2000px; top: 0; width: 640px;
+  margin: 0; pointer-events: none;
+}
+
+/* 仅在视频输出时显示，位于监看画面外，不进入投屏和 Pad 抽帧。 */
+.monitor-video {
+  display: flex; align-items: center; gap: 4px; flex: none;
+  margin: 0 10px 8px; font-size: 12px; font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.monitor-video.hidden { display: none; }
+.monitor-video button {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 28px; padding: 0 6px; border-radius: 6px;
+  background: var(--c-2a2a31); color: var(--c-c8c8d0);
+  border: 1px solid var(--c-3a3a43); font-size: 12px; white-space: nowrap;
+}
+.monitor-video button:hover:enabled { color: var(--c-ffffff); background: var(--c-34343d); }
+.monitor-video button:disabled { opacity: .5; }
+#monitor-route { font-weight: 600; color: var(--c-8eb4ff); white-space: nowrap; }
+#monitor-mute { background: transparent; border-color: transparent; padding: 0 4px; }
+#monitor-volume { min-width: 0; flex: 1; width: 0; margin: 0; accent-color: var(--c-3a6fe8); }
+#monitor-percent { min-width: 34px; text-align: right; margin-right: 4px; }
+#monitor-mute[aria-pressed="false"] .cross, #monitor-mute[aria-pressed="true"] .waves { display: none; }
+#monitor-mute[aria-pressed="true"], #monitor-mute[aria-pressed="true"] ~ #monitor-percent,
+.monitor-video.is-frozen #monitor-route { color: #e99029; }
+@container (max-width: 285px) {
+  .monitor-video button { padding: 0 3px; }
+  #monitor-percent { margin-right: 0; }
+}
+@container (max-width: 239px) {
+  .monitor-video [data-skip] { display: none; }
+}
+
+#preshow footer { flex-wrap: wrap; }
+#preshow .hidden { display: none; }
+.check-match input { margin: 5px 0 0; width: 16px; height: 16px; accent-color: var(--c-3a6fe8); }
+.check-match label { cursor: pointer; }
+.check-match .check-new { color: var(--check-green); font-size: 13px; user-select: text; }
+.check-match .check-mark { max-width: 150px; }
+
+#pg-transition:not(.hidden) {
+  display: flex; align-items: center; gap: 8px; padding: 7px 14px;
+  flex: none; font-size: 13px; border-left: 3px solid #ec6969;
+  background: color-mix(in srgb, #ec6969 12%, transparent);
+}
+#pg-transition.loading {
+  border-color: var(--c-3a6fe8);
+  background: color-mix(in srgb, var(--c-3a6fe8) 12%, transparent);
+}
+#pg-transition span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pg-transition button[hidden] { display:none; }
+#preview-next.is-missing { border-color: #dc6464; }
+#preview-next.is-missing .preview-next-tag { color: #fff; background: #ae3232; }
+
+/* 卡片密度只影响主控，不改变歌词输出容器的字号或画面比例。 */
+#lyric-cue-bar { flex-wrap: wrap; container-type: inline-size; }
+#lyric-zoom {
+  display: flex; align-items: center; gap: 4px; margin-left: auto;
+  padding-left: 8px; border-left: 1px solid var(--c-34343c);
+}
+#lyric-zoom input { width: 88px; min-width: 0; margin: 0; accent-color: var(--c-3a6fe8); }
+#lyric-zoom button {
+  height: 26px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--c-c8c8d0); font-size: 15px; cursor: pointer;
+}
+#lyric-zoom button:hover { background: var(--c-34343d); }
+#lyric-zoom button:disabled { opacity: .4; }
+#lyric-zoom #lyric-zoom-reset { min-width: 46px; font: 12px ui-monospace, Consolas, monospace; }
+@container (max-width: 590px) { #lyric-zoom input { display: none; } }
+#lshow-lines {
+  --card-width: 300px; --card-size: 22px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--card-width) * var(--card-zoom,1))), 1fr));
+  font-size: max(12px, calc(var(--card-size) * var(--card-zoom,1))) !important;
+}
+#lshow-lines .lshow-row { overflow-wrap: anywhere; }
+@media (max-width: 1366px), (max-height: 760px) {
+  #lshow-lines { --card-width: 240px; --card-size: 16px; }
+}
+#bible-quick-modal:not(.for-lyrics) :is(#bible-lyrics-only,#bible-lyrics-live),
+#bible-quick-modal.for-lyrics :is(#bible-quick-themes,#bible-quick-page-chips,#bible-quick-add,#bible-quick-add-lyrics,#bible-quick-project) { display: none; }
+#bible-quick-modal .sp-modal-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 容器自身用百分比留白，避免预览窗按整个主控窗口的高度计算内边距。 */
+.out-bible[data-theme="gradient"] { padding: 3% 5%; font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif; }
+.out-bible[data-theme="gradient"]::before, .out-bible[data-theme="gradient"]::after,
+.out-bible[data-theme="gradient"] .out-bible-rule { display: none; }
+.out-bible[data-theme="gradient"] .out-bible-kicker {
+  font-family: inherit; letter-spacing: .05em; font-size: 4.8cqh; font-weight: 600;
+  color: var(--bible-accent); text-shadow: none;
+}
+.out-bible[data-theme="gradient"] .out-bible-body {
+  letter-spacing: .02em; text-shadow: 0 .06em .18em rgb(0 0 0 / 22%); line-height: 1.45;
+}
+.out-bible[data-theme="gradient"] .out-bible-vnum {
+  font-size: .55em; padding: 0; background: none; border: 0; color: var(--bible-accent);
+}
+.out-bible[data-theme="gradient"] .out-bible-foot {
+  padding: 0; background: none; border: 0; font-size: 3.1cqh; color: var(--bible-muted);
+  letter-spacing: .04em; font-variant-numeric: tabular-nums;
+}
+
+.bible-quick-card.sp-modal-card {
+  display:grid; width:min(1160px,96vw); max-height:94vh; overflow:auto;
+  grid-template-columns:minmax(0, 1fr) minmax(0, 1.1fr); column-gap:22px;
+  grid-template-rows:auto minmax(0,1fr) auto;
+}
+.bible-quick-top,.bible-quick-actions {grid-column:1/-1}
+.bible-options {overflow:auto; padding:0 4px 6px}
+.bible-quick-card .bible-pick {height:clamp(160px,32vh,370px); min-height:150px}
+.bible-quick-card .bible-pick-col {min-width:0}
+.bible-quick-card .bible-quick-preview-wrap {align-self:center; margin:10px 0;min-width:0}
+#bible-quick-preview {position:relative; aspect-ratio:16/9; overflow:hidden; container-type:size; background:#080c16}
+.reading-tools {display:flex; align-items:center; gap:7px; padding:8px 10px; color:#bec9db; font-size:13px}
+.reading-tools strong,.reading-tools label {margin-right:auto}
+.reading-tools button {border:1px solid #383f50; background:#212635; color:#e3ecfc; border-radius:6px; min-width:32px; height:29px; padding:0 8px; cursor:pointer}
+.reading-tools button:hover:not(:disabled) {background:#304776}
+.reading-tools button:disabled {opacity:.4;cursor:default}
+#reading-size {min-width:34px; flex:1; accent-color:#528cff}
+#reading-position,#reading-reset {font-variant-numeric:tabular-nums;min-width:52px;text-align:center}
+.bible-quick-card.is-expanded {display:flex;width:min(96vw,calc((94vh - 254px) * 1.7778 + 46px));min-width:min(94vw,520px)}
+.bible-quick-card.is-expanded .bible-options {display:none}
+.bible-quick-card.is-expanded .bible-quick-preview-wrap {width:100%}
+.out-bible-body:where([style*="font-size"]) {min-height:0;box-sizing:border-box}
+.out-bible-body:where([style*="font-size"]) .out-bible-verse {flex-shrink:0}
+@media(max-width:900px) {
+  .bible-quick-card.sp-modal-card:not(.is-expanded) {display:block;width:min(94vw,590px)}
+}
+
+.bible-quick-card.is-pick #reading-pages {display:none}
+.bible-quick-card .bible-pick {grid-template-columns:1.2fr .8fr 1fr}
+#reading-pages {display:grid;gap:5px;margin-top:14px;max-height:215px;overflow:auto;grid-template-columns:minmax(0,1fr)}
+#reading-pages button {background:#151820;border:1px solid #2b3140;color:#adb7c9;display:flex;align-items:center;gap:12px;border-radius:6px;padding:9px 10px;cursor:pointer;text-align:left;font-size:13px}
+#reading-pages button[aria-current="page"] {background:#1f304e;border-color:#517eca;color:#fff}
+#reading-pages button:hover {border-color:#517eca}
+#reading-pages b {color:#83b5ff;font-variant-numeric:tabular-nums}
+#reading-pages span {flex:1;min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}

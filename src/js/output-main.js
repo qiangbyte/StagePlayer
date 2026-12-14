@@ -1,7 +1,7 @@
 // 输出推送 + 主控预览
 
 import {
-  OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime,
+  OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime, setOutputAudioDevice,
 } from './output-core.js';
 import { emit, listen, lsGet, lsSet, toast } from './util.js';
 import { emitBus } from './sp-bus.js';
@@ -53,7 +53,7 @@ function setVideoClock(partial) {
     videoClock.t = Math.max(0, partial.t);
     bumpAt = true;
   }
-  if (Number.isFinite(partial.d) && partial.d > 0) videoClock.d = partial.d;
+  if (Number.isFinite(partial.d) && partial.d >= 0) videoClock.d = partial.d;
   if (partial.playing != null) {
     // 仅改 playing 时先把已外推的 t 落账，再换状态
     if (!!partial.playing !== videoClock.playing && Number.isFinite(partial.t) === false) {
@@ -102,6 +102,20 @@ function bindPreviewDurationHook() {
   const v = previewEl.querySelector('video.out-preview-video');
   if (!v || v.dataset.durHook === '1') return;
   v.dataset.durHook = '1';
+  // 未投屏时由本机解码器校准进度和结束状态，避免播放受阻时倒计时仍向前走。
+  const reportLocal = () => {
+    if (outputWindowOpen || !v.isConnected || v.seeking || current.kind !== 'video'
+        || current.path !== v.dataset.path || !v.hasAttribute('src')) return;
+    const rep = { path: current.path, t: v.currentTime, d: v.duration,
+      paused: v.paused, ended: v.ended };
+    setVideoClock({ ...rep, playing: !rep.paused && !rep.ended });
+    lastVideoReport = { ...rep, at: performance.now() };
+    paintPreviewBadgesFromClock();
+    document.dispatchEvent(new CustomEvent('sp:output-video-time', { detail: lastVideoReport }));
+  };
+  for (const event of ['playing', 'pause', 'timeupdate', 'seeked', 'ended']) {
+    v.addEventListener(event, reportLocal);
+  }
   const onDur = () => {
     const d = v.duration;
     if (Number.isFinite(d) && d > 0) {
@@ -163,7 +177,7 @@ function paintPreviewBadgesFromClock() {
 
 listen(VIDEO_TIME_EVENT, (e) => {
   const rep = e.payload;
-  if (!rep || current.kind !== 'video' || rep.path !== current.path) return;
+  if (!outputWindowOpen || !rep || current.kind !== 'video' || rep.path !== current.path) return;
   const repD = Number(rep.d) || 0;
   const repT = Number(rep.t) || 0;
   const guarding = performance.now() < seekGuardUntil && !rep.ended;
@@ -261,7 +275,14 @@ export function formatOutputGateElapsed(sec) {
 /** 主控侧记录输出窗是否已打开（走台提示用，不替代 IPC） */
 let outputWindowOpen = false;
 export function noteOutputWindowOpen(v) {
+  if (outputWindowOpen === !!v) return;
   outputWindowOpen = !!v;
+  if (current.kind !== 'video' || !previewEl) return;
+  lastVideoReport = null;
+  const video = previewEl.querySelector('video.out-preview-video');
+  if (video) video.muted = outputWindowOpen;
+  if (!video || document.documentElement.hasAttribute('data-low-spec')) renderCurrent();
+  else if (!outputWindowOpen) setOutputAudioDevice(lsGet('sp.audio.deviceName', ''));
 }
 export function isOutputWindowOpen() {
   return outputWindowOpen;
@@ -349,9 +370,11 @@ export function clearOutput() {
   return pushToOutput({ kind: 'clear' }, claimOutputSeq());
 }
 
-export function renderCurrent() {
+export function renderCurrent(payload = liveVideoPayload()) {
   if (previewEl) {
-    renderOutput(previewEl, current, { muted: true, videoPoster: true });
+    const localVideo = current.kind === 'video' && !outputWindowOpen;
+    renderOutput(previewEl, payload, { muted: !localVideo, videoPoster: true });
+    if (localVideo) setOutputAudioDevice(lsGet('sp.audio.deviceName', ''));
     applyFitMode(previewEl, fitMode());
     if (current.kind === 'video') {
       bindPreviewDurationHook();
@@ -370,6 +393,7 @@ export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
   current = payload;
   if (payload?.kind === 'video') {
+    lastVideoReport = null;
     setVideoClock({
       path: payload.path || '',
       t: Number(payload.startAt) || 0,
@@ -381,7 +405,7 @@ export function pushToOutput(payload, seq) {
     clearVideoClock();
     lastVideoReport = null;
   }
-  renderCurrent();
+  renderCurrent(payload);
   // 内容意图始终广播：直播绿幕从机即使主控「冻结」大屏也要跟着翻字
   emitBus('sp:output-changed', payload);
   if (!frozen) {
@@ -406,6 +430,7 @@ export function resyncOutput() {
 
 /** 实时推送所选声卡到输出窗口（视频音频热切无需重启） */
 export function pushAudioOutputDevice(name) {
+  setOutputAudioDevice(name);
   emit('output:config', { audioDeviceName: String(name || '') });
 }
 
@@ -449,11 +474,13 @@ export function sendVideoControl(action, value, opts = {}) {
     setVideoClock({ t: videoClock.t, playing: false });
     if (!opts.localOnly) armVideoSeekGuard(450);
   } else if (action === 'seek' && typeof value === 'number' && Number.isFinite(value)) {
-    setVideoClock({ t: value });
+    setVideoClock({ t: value, ended: false });
     if (!opts.localOnly) armVideoSeekGuard(550);
   } else if (action === 'restart') {
     setVideoClock({ t: 0, playing: true, ended: false });
     if (!opts.localOnly) armVideoSeekGuard(550);
+  } else if (action === 'volume' && current.kind === 'video') {
+    current.volume = value;
   } else if (action === 'loop') {
     if (current?.kind === 'video') current.loop = !!value;
     if (value && videoClock.d > 0 && videoClock.t >= videoClock.d - 0.15) {
@@ -509,7 +536,7 @@ export function sendVideoControl(action, value, opts = {}) {
       }
       break;
     case 'volume':
-      // 预览始终静音，不改预览音量
+      v.volume = value;
       break;
     case 'loop':
       v.loop = !!value;

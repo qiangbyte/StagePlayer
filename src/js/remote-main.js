@@ -1,3 +1,6 @@
+import { enableRemotePreview, refreshRemotePreview, previewRevision } from './remote-preview.js';
+import { sharedStandby, applyRemoteStandby } from './program-standby.js';
+import { showTiming } from './show-plan.js';
 // 手机 & Pad 远程控制主控侧：
 // 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
 // 状态推送以事件驱动为主（output:set / 走台变更），仅在远程服务运行时启用 500ms 兜底轮询。
@@ -30,6 +33,18 @@ const $ = (id) => document.getElementById(id);
 let lastState = '';
 /** 仅在远程控制服务运行时才同步与轮询，空闲 0 开销 */
 let remoteRunning = false;
+let peerCount = 0;
+let cueFeedback = null;
+let feedbackSeq = 0;
+
+function updatePeerCount(st) {
+  const previous = peerCount;
+  peerCount = Number(st?.clientCount) || (st?.clientConnected ? 1 : 0);
+  enableRemotePreview(remoteRunning && peerCount > 0);
+  if (previous > 0 && peerCount > previous) refreshRemotePreview();
+  const el = document.getElementById('show-peers');
+  if (el) el.textContent = peerCount ? '远控在线 ' + peerCount + ' 台' : '';
+}
 let pollTimer = null;
 /** 粘性主控上下文：查看声压/讲话/转写时，遥控端仍延续刚才演播模块的控制对象 */
 let stageMod = 'program';
@@ -118,6 +133,7 @@ function requestVideoThumbAsync(path) {
 
 function setRemotePolling(running) {
   remoteRunning = !!running;
+  enableRemotePreview(remoteRunning && peerCount > 0);
   if (remoteRunning) {
     if (!pollTimer) pollTimer = setInterval(pushState, 500);
     lastState = '';
@@ -262,6 +278,7 @@ function buildState() {
           name: it.name,
           type: it.type,
           typeLabel: it.typeLabel,
+          missing: it.missing,
           color: it.color,
           note: it.note,
           page: it.page,
@@ -328,9 +345,9 @@ function buildState() {
   if (kind === 'image' && cur?.path) {
     nowThumbKey = queueThumbSource(cur.path, `img|${cur.path}`, pendingFiles, pendingData);
   } else if (kind === 'ppt' && cur?.slide?.raster) {
-    nowThumbKey = queueThumbSource(cur.slide.raster, `outppt|${cur.index}|${cur.total}`, pendingFiles, pendingData);
+    nowThumbKey = queueThumbSource(cur.slide.raster, `outppt|${cur.path}|${cur.index}|${cur.total}`, pendingFiles, pendingData);
   } else if (kind === 'pdf' && cur?.dataUrl) {
-    nowThumbKey = queueThumbSource(cur.dataUrl, `outpdf|${cur.index}|${cur.total}|${cur.dataUrl.length}`, pendingFiles, pendingData);
+    nowThumbKey = queueThumbSource(cur.dataUrl, `outpdf|${cur.path}|${cur.index}|${cur.total}|${cur.dataUrl.length}`, pendingFiles, pendingData);
   } else if (kind === 'video' && cur?.path) {
     const vt = videoThumbCache.get(cur.path);
     if (vt) nowThumbKey = queueThumbSource(vt, `vid|${cur.path}`, pendingFiles, pendingData);
@@ -358,6 +375,8 @@ function buildState() {
 
   return {
     state: {
+      collaboration: { peers: peerCount, cue: sharedStandby(), timing: showTiming(), feedback: cueFeedback },
+      previewRevision: previewRevision(),
       black: isOutputBlack(),
       frozen,
       outKind: kind,
@@ -511,6 +530,7 @@ function initRemotePanel() {
   async function refresh() {
     const st = await invoke('remote_status').catch(() => null);
     const running = !!st?.running;
+    updatePeerCount(st);
     setRemotePolling(running);
     paintRemotePill(st);
     if (btnToggle) {
@@ -579,6 +599,15 @@ export function initRemote() {
     const name = p.name;
     const mod = remoteControlModule();
     switch (name) {
+      case 'cueProgram':
+      case 'cancelProgram':
+      case 'takeProgram': {
+        const allowed = mod === 'program' && !document.querySelector('dialog[open], .sp-modal-mask:not(.hidden)');
+        const ok = allowed && applyRemoteStandby(p);
+        cueFeedback = { clientId: p.clientId, seq: ++feedbackSeq,
+          message: ok ? '' : '主控状态已变化或操作不可用，请核对最新预选' };
+        break;
+      }
       case 'toggleBlack': toggleBlack(); break;
       case 'toggleFreeze': toggleFreezeFromRemote(); break;
       case 'clearOutput': clearOutput(); break;
@@ -645,7 +674,7 @@ export function initRemote() {
         break;
       }
       case 'selectEvent':
-        programSelectEvent(p.id);
+        if (!document.body.classList.contains('live-locked')) programSelectEvent(p.id);
         break;
       case 'selectLyricSong':
         lyricsSelectSong(p.id);
@@ -665,6 +694,12 @@ export function initRemote() {
     pushState();
   }).catch(() => {});
 
+  for (const type of ['sp:output-changed', 'sp:output-black-change']) {
+    document.addEventListener(type, () => {
+      refreshRemotePreview();
+      if (remoteRunning && peerCount) pushState();
+    });
+  }
   listen('output:set', () => pushState()).catch(() => {});
   listen('sp:program-changed', () => pushState()).catch(() => {});
   document.addEventListener('sp:module-change', () => {
@@ -672,8 +707,11 @@ export function initRemote() {
     pushState();
   });
 
-  invoke('remote_status').then((st) => setRemotePolling(!!st?.running)).catch(() => {});
+  document.addEventListener('sp:program-transition', () => queueMicrotask(pushState));
+  document.addEventListener('sp:standby-changed', () => queueMicrotask(pushState));
+  invoke('remote_status').then((st) => { updatePeerCount(st); setRemotePolling(!!st?.running); }).catch(() => {});
   listen('sp-remote-status', (e) => {
+    updatePeerCount(e?.payload);
     if (typeof e?.payload?.running === 'boolean') setRemotePolling(e.payload.running);
     if (e?.payload?.clientConnected) {
       lastState = '';
