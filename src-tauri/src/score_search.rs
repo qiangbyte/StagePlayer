@@ -160,6 +160,11 @@ fn score_hit_rank(key_norm: &str, h: &ScoreHit) -> i32 {
 }
 
 fn search_song_scores_sync(key: &str) -> Result<Vec<ScoreHit>, String> {
+  if let Ok(local) = crate::score_library::search_local(key) {
+    if !local.is_empty() {
+      return Ok(local);
+    }
+  }
   let client = http_client(30)?;
   let url = format!("{SEARCH_URL}?key={}", urlencoding_encode(key));
   let body = serde_json::json!({ "key": key });

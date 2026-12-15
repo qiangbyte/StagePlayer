@@ -11,9 +11,9 @@
 import { invoke, fileName } from './util.js';
 import { buildCoverPage, defaultLshowBg } from './lyrics-show-render.js';
 
-const ARTIST_RE = /所属歌手|演唱者?|原唱|歌手\s*[：:]|^Artist\s*[：:]/i;
-const ARTIST_LABEL_ONLY = /^(所属歌手|演唱者?|原唱|歌手)\s*[：:]?\s*$/i;
-const CREDIT_SPLIT = /^(所属歌手|演唱者?|原唱|歌手|作词|作曲)\s*[：:]\s*(.*)$/i;
+const ARTIST_RE = /^(?:所属歌手|演唱者?|原唱|歌手|Artist)\s*(?:[：:]|$)/i;
+const ARTIST_LABEL_ONLY = /^(所属歌手|演唱者?|原唱|歌手|Artist)\s*[：:]?\s*$/i;
+const CREDIT_SPLIT = /^(所属歌手|演唱者?|原唱|歌手|Artist|作词|作曲)\s*[：:]\s*(.*)$/i;
 
 /** 常见书卷名/简称（不依赖异步加载圣经 JSON） */
 const BIBLE_BOOKS = [
@@ -82,7 +82,7 @@ export function normalizeSlideLines(lines) {
 export function extractArtist(lines) {
   for (const ln of lines || []) {
     const m = String(ln).match(CREDIT_SPLIT);
-    if (m && /所属歌手|演唱|原唱|歌手/i.test(m[1])) {
+    if (m && /所属歌手|演唱|原唱|歌手|Artist/i.test(m[1])) {
       const v = String(m[2] || '').trim();
       if (v) return v;
     }
@@ -161,10 +161,15 @@ function looksLikeBibleProse(lines) {
 function looksLikeBibleLeadIn(list, idx) {
   const cur = list[idx]?.lines;
   if (!looksLikeBibleProse(cur)) return false;
+  // 多行短句常是上一首的结尾，不能仅凭下一页有经文就吞掉这页歌词。
+  if (cur.length >= 3 && cur.every(line => line.length < 25)) return false;
   for (let d = 1; d <= 2; d++) {
     const nb = list[idx + d]?.lines;
     if (!nb?.length) break;
-    if (looksLikeBibleSlide(nb)) return true;
+    if (looksLikeBibleSlide(nb)) {
+      // 出处位于下一页开头时，下一页才是经文起点。
+      return bibleTitleFromPages([nb[0]]) === '经文' && bibleTitleFromPages(nb) !== '经文';
+    }
     if (!looksLikeBibleProse(nb)) break;
   }
   return false;
@@ -211,7 +216,7 @@ export function looksLikeBibleSlide(lines) {
   const ls = (lines || []).map((l) => String(l || '').trim()).filter(Boolean);
   if (!ls.length) return false;
   if (ls.some((l) => BIBLE_MARK_RE.test(l))) return true;
-  if (ls.some((l) => BIBLE_HEAD_RE.test(l) || BIBLE_REF_RE.test(` ${l}`))) return true;
+  if (bibleTitleFromPages(ls) !== '经文') return true;
   // 「16 神爱世人…」这类带节号正文
   const numbered = ls.filter((l) => /^\d{1,3}[\s.、．]+/.test(l));
   if (numbered.length >= 2 && numbered.length >= Math.ceil(ls.length * 0.5)) return true;
@@ -317,6 +322,8 @@ function pagesToLyricText(title, singer, pages, { bible = false } = {}) {
 export function categoryFromPptName(name) {
   return String(name || '')
     .replace(/\.[^.]+$/, '')
+    .replace(/^[a-f0-9]{16}_/i, '')
+    .replace(/[（(]\d+[）)]$/, '')
     .replace(/[_\-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim() || '敬拜PPT';
@@ -333,8 +340,10 @@ function stripRepeatedWatermarkLines(entries) {
   }
   const threshold = Math.max(3, Math.ceil(nonEmpty.length * 0.35));
   const watermarks = new Set();
+  // 长歌的页眉、重复副歌、章节和歌手信息都可能高频出现。
+  const branding = /(?:教会$|堂会$|教堂$|礼拜堂$|church$|copyright|^©|^www\.|^[A-Z]+[·•][A-Z]+$)/i;
   for (const [s, cnt] of freq.entries()) {
-    if (cnt >= threshold && s.length <= 40 && !/[，。！？；]/.test(s)) {
+    if (cnt >= threshold && s.length <= 40 && branding.test(s)) {
       watermarks.add(s);
     }
   }
@@ -394,6 +403,7 @@ export function groupPptSongs(entries, opts = {}) {
   const list = cleaned.filter((e) => e?.lines?.length);
   const songs = [];
   let cur = null; // song | bible
+  let pendingTitle = null;
 
   const makeChromaBg = () => ({
     ...defaultLshowBg(),
@@ -410,6 +420,14 @@ export function groupPptSongs(entries, opts = {}) {
     }
     const isBible = cur.kind === 'bible';
     const title = isBible ? bibleTitleFromPages(cur.pages) : cur.title;
+    // 章节可能只在末页底部出现，拆分后每页均以出处开头。
+    if (isBible && title !== '经文') {
+      cur.pages = cur.pages.map(page => {
+        const body = page.split('\n').filter(line =>
+          line.replace(/^[-–—~～·•\s]+/, '').replace(/\s+/g, ' ').trim() !== title);
+        return [title, ...body].join('\n');
+      });
+    }
     songs.push({
       title,
       singer: isBible ? '' : (cur.singer || ''),
@@ -467,8 +485,11 @@ export function groupPptSongs(entries, opts = {}) {
       : (bibleDirect || bibleLeadIn);
     if (bibleHere) {
       // 上一段经文已含完整出处，而当前页是另一处新经文：先结算上一段
-      const curHasRef = cur?.kind === 'bible' && bibleTitleFromPages(cur.pages) !== '经文';
-      if (cur?.kind !== 'bible' || (curHasRef && (bibleDirect || bibleLeadIn))) {
+      const ref = cur?.kind === 'bible' ? bibleTitleFromPages(cur.pages) : '经文';
+      const nextRef = bibleTitleFromPages(lines);
+      const same = ref.replace(/\s/g, '') === nextRef.replace(/\s/g, '');
+      if (cur?.kind === 'song' && !cur.pages.length) pendingTitle = cur;
+      if (cur?.kind !== 'bible' || (ref !== '经文' && (bibleLeadIn || (bibleDirect && !same)))) {
         startBible(slide);
       }
       cur.pages.push(lines.join('\n'));
@@ -476,12 +497,29 @@ export function groupPptSongs(entries, opts = {}) {
       continue;
     }
 
+    // 标题后先读经、再唱诗。保留歌名给经文之后的歌词。
+    if (pendingTitle) {
+      flush();
+      cur = pendingTitle;
+      pendingTitle = null;
+    }
+    if (isSongTitleSlide(lines)) {
+      startSong(titleFromSlide(lines), extractArtist(lines), slide);
+      cur.explicitTitle = true;
+      continue;
+    }
+
     // 直播 PPT 形态：每页第一行都是当前歌名（如「万福泉源」+ 2 行歌词）
-    const runningTitle = detectRunningHeaderTitle(lines, list, i);
+    const header = lines.length > 1 && cur?.kind === 'song' && lines[0] === cur.title
+      && cur.runningHeader ? cur.title : detectRunningHeaderTitle(lines, list, i);
+    // 已有独立歌名，连续两页首句相同并不足以将这句当成另一首的标题。
+    const knownSong = cur?.kind === 'song' && cur.explicitTitle && !cur.runningHeader;
+    const runningTitle = knownSong && header !== cur.title ? null : header;
     if (runningTitle) {
       if (cur?.kind !== 'song' || cur.title !== runningTitle) {
         startSong(runningTitle, '', slide);
       }
+      cur.runningHeader = true;
       const bodyLines = lines.slice(1).filter(Boolean);
       if (bodyLines.length) {
         cur.pages.push(bodyLines.join('\n'));
@@ -496,8 +534,12 @@ export function groupPptSongs(entries, opts = {}) {
     }
 
     const isRepeatedSlide = (slideFreq.get(slideSig(lines)) || 0) >= 2 && !isSongTitleSlide(lines);
-    if (!isRepeatedSlide && looksLikeTitleSlide(lines, prev, next)) {
+    const beforeReading = lines.length === 1 && next && looksLikeBibleSlide(next)
+      && looksLikeTitleSlide(lines, prev, list[i + 2]?.lines);
+    const sharedLyric = knownSong && header && header !== cur.title;
+    if (!sharedLyric && !isRepeatedSlide && (beforeReading || looksLikeTitleSlide(lines, prev, next))) {
       startSong(titleFromSlide(lines), extractArtist(lines), slide);
+      cur.explicitTitle = true;
       continue;
     }
 
@@ -514,12 +556,18 @@ export function groupPptSongs(entries, opts = {}) {
 /**
  * 歌词模块专用：PPT → 歌曲/经文（不是 PPT 模块按页播）
  * @param {string} path
- * @param {{ chroma?: boolean }} [opts] chroma=true 时为直播绿幕场景生成（纯绿幕下三分之一字幕）
+ * @param {{ chroma?: boolean, originalPath?: string, seen?: Set<string> }} [opts] chroma=true 时为直播绿幕场景生成（纯绿幕下三分之一字幕）
  */
 export async function readPptLyrics(path, opts = {}) {
-  const pptxPath = await invoke('ensure_pptx', { path });
-  const doc = await invoke('parse_pptx', { path: pptxPath });
-  const base = fileName(path).replace(/\.[^.]+$/, '') || '导入的诗歌';
+  let doc;
+  try {
+    doc = await invoke('parse_pptx', { path, lyricsOnly: true });
+  } catch (error) {
+    if (!/\.ppt$/i.test(path)) throw error;
+    const pptxPath = await invoke('ensure_pptx', { path });
+    doc = await invoke('parse_pptx', { path: pptxPath, lyricsOnly: true });
+  }
+  const base = fileName(opts.originalPath || path).replace(/\.[^.]+$/, '') || '导入的诗歌';
   const category = opts.chroma ? `直播 · ${categoryFromPptName(base)}` : categoryFromPptName(base);
   const entries = (doc?.slides || []).map((slide) => ({
     slide,
@@ -527,6 +575,11 @@ export async function readPptLyrics(path, opts = {}) {
   }));
   const songs = groupPptSongs(entries, { fallbackTitle: base, category, chroma: !!opts.chroma });
   if (!songs.length) throw new Error('没有识别到歌词或经文（空白页或纯图片页会被跳过）');
+  if (opts.seen) {
+    const signature = JSON.stringify(entries.map(e => e.lines));
+    if (opts.seen.has(signature)) return null;
+    opts.seen.add(signature);
+  }
   const songCount = songs.filter((s) => s.source !== 'ppt-bible').length;
   const bibleCount = songs.filter((s) => s.source === 'ppt-bible').length;
   return {
@@ -534,6 +587,7 @@ export async function readPptLyrics(path, opts = {}) {
     category,
     songs,
     slideCount: entries.length,
+    emptyPages: entries.flatMap((entry, i) => entry.lines.length ? [] : [i + 1]),
     songCount,
     bibleCount,
   };

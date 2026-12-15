@@ -261,11 +261,22 @@ export function assignPath(kind, path, folderId) {
   return true;
 }
 
-/** 若当前正处于某个自定义目录（非「全部」「未分类」），将导入的文件直接归入该目录 */
+/** 重新导入时同步当前目录，尤其要清除已移除条目遗留的目录归属。 */
 export function assignToSelectedFolder(kind, path) {
   const sel = getSelectedFolder(kind);
-  if (!path || !sel || sel === ALL || sel === UNCAT) return false;
-  return assignPath(kind, path, sel);
+  if (!path || !sel || sel === ALL) return false;
+  const target = sel === UNCAT ? null : sel;
+  if (folderOfPath(kind, path) === target) return false;
+  return assignPath(kind, path, target);
+}
+
+/** 定位到导入条目，不改变播放状态。 */
+export function revealImportedMedia(kind, path) {
+  const list = document.getElementById(kind + '-song-list') || document.getElementById(kind + '-list');
+  const row = [...(list?.querySelectorAll('[data-path]') || [])].find(el => el.dataset.path === path);
+  if (!row) return;
+  row.scrollIntoView({ block: 'nearest' });
+  row.animate([{outline:'2px solid #75baff',outlineOffset:'-2px'}, {outline:'2px solid transparent',outlineOffset:'-2px'}], 2200);
 }
 
 export function folderOfPath(kind, path) {

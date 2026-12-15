@@ -13,7 +13,7 @@ import {
 } from './output-main.js';
 import { exportShowPackToPath, importShowPackFromPath } from './program-io.js';
 import { getCurrentProgramEvent, appendImportedProgramEvent } from './program.js';
-import { compactChromaLines, sliceLyricChromaWindow } from './chroma-format.js';
+import { bibleChromaLines, compactChromaLines, sliceLyricChromaWindow } from './chroma-format.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -235,15 +235,8 @@ function toChromaSubtitlePayload(p, isBlack) {
   }
 
   if (p.kind === 'bible') {
-    const rawLines = [];
-    const verses = Array.isArray(p.verses) ? p.verses : [];
-    for (const v of verses) {
-      const txt = typeof v === 'string' ? v : `${v?.num ? `${v.num} ` : ''}${v?.text || ''}`.trim();
-      if (txt) rawLines.push(txt);
-    }
-    const ref = String(p.ref || p.title || '').trim();
-    if (ref) rawLines.push(`—— ${ref}`);
-    const lines = compactChromaLines(rawLines, chromaLayout);
+    const ref = String(p.refFull || p.ref || p.title || '').trim();
+    const lines = bibleChromaLines(p, chromaLayout);
     if (!lines.length) return makeEmptyChromaPayload();
     return {
       kind: 'lyricshow',
@@ -405,6 +398,8 @@ function itemToChromaSeed(it) {
       kind: 'bible',
       ref: it.ref || it.name || '',
       title: it.name || '',
+      refFull: it.refFull,
+      body: it.body,
       verses: it.verses || [],
     };
   }
@@ -1103,7 +1098,8 @@ export function initLanSync() {
   $('btn-lan-slave-clear-sub')?.addEventListener('click', toggleClearSub);
 
   // 顶栏胶囊快捷操作：从机点一下切暂停/恢复；主控有配对码则复制，否则打开设置
-  $('btn-lan-pill')?.addEventListener('click', async () => {
+  $('btn-lan-pill')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
     if ($('btn-lan-pill')?.classList.contains('is-idle')) {
       $('btn-settings')?.click();
       setTimeout(() => {

@@ -56,6 +56,7 @@ def run(browser):
             if (event === 'output:set') sent.push([data.kind, data.index, data.overlay?.text]);
           }},
           core: {convertFileSrc: path => '/' + path, invoke: async (cmd, args) => {
+            if (cmd === 'import_media') return args.path;
             if (cmd !== 'parse_pptx') return null;
             if (args.path === 'slow.pptx') await new Promise(resolve => window.resume = resolve);
             if (args.path === 'bad.pptx') throw Error('bad');
@@ -181,8 +182,22 @@ def run(browser):
     assert page.evaluate("started.length === 4 && cancelled.length === 2")
     page.evaluate("stopTest()")
     assert page.evaluate("cancelled.length") == 4
+    # 已打开并缓存的 PDF 从统一文稿库删除后，重新拖入应恢复且仅出现一次。
+    page.locator('#ppt-docs [title="demo.pdf"] [data-act="del"]').dispatch_event('click')
+    assert not page.locator('#ppt-docs [title="demo.pdf"]').count()
+    page.evaluate("""() => document.dispatchEvent(new CustomEvent('sp:drop-files',
+      {detail:{module:'ppt',paths:['demo.pdf','demo.pdf']}}))""")
+    page.wait_for_function("""() => document.querySelector('#ppt-docs .active[title="demo.pdf"] .fi-badge')?.textContent==='240页'""")
+    assert page.locator('#ppt-docs [title="demo.pdf"]').count()==1
     assert not errors, errors
-    print("PASS")
+    assert page.locator('#ppt-docs [title="demo.pptx"]').count()==1
+    page.evaluate("""() => document.dispatchEvent(new CustomEvent('sp:drop-files',
+      {detail:{module:'ppt',paths:['other/demo.pptx']}}))""")
+    page.get_by_role("button",name="保留两份").click()
+    assert page.locator('#ppt-docs [title="other/demo.pptx"]').count()==1
+    assert page.locator('#ppt-docs [title="demo.pptx"]').count()==1
+    assert not errors, errors
+    print("PDF remove and reimport, same name across formats and keep both PASS")
 
 
 if __name__ == "__main__":

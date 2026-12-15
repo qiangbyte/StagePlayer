@@ -12,5 +12,7 @@ src-tauri/binaries/
 # 发布打包产物、本地运行数据与临时测试文件
 release-upload/
 src-tauri/data/
+# 项目内歌谱缓存（songs 快照、scores.db、谱图），体积大，不入库
+data/score-library/
 .tmp-sample-*
 .zcode/

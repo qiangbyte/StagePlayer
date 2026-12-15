@@ -12,6 +12,7 @@ mod lyric_follow;
 mod ebook;
 mod ocr;
 mod score_search;
+mod score_library;
 mod media_server;
 mod output;
 mod remote;
@@ -279,6 +280,7 @@ pub fn run() {
             ocr::ocr_image,
             ocr::ocr_image_lines,
             score_search::search_song_scores,
+            score_library::score_library_status,
             score_search::score_fetch_png_base64,
             score_search::score_save_image,
             score_search::score_image_to_lyrics,

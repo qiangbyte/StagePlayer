@@ -459,7 +459,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.91</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.92</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -536,6 +536,10 @@
           </div>
         </div>
         <div id="program-events-wrap" class="file-list-wrap pg-side-wrap" style="display:none">
+          <div id="scene-tabs" aria-label="节目单场景">
+            <button data-scene="activity">活动</button><button data-scene="service">聚会</button>
+            <button id="service-new" title="新建主日或安息日聚会">＋筹备</button>
+          </div>
           <div id="program-events" class="file-list pg-events-box"></div>
           <div class="pg-outline-head">
             <span>节目目录</span>
@@ -901,7 +905,7 @@
                 <button type="button" class="mini-btn" id="lshow-auto" title="语音跟词：听主领干声自动换行并预计下一句（需 ASR 模型）">自动播放</button>
                 <button type="button" class="mini-btn" id="lshow-chroma-toggle" title="一键切换直播绿幕输出（纯绿幕 + 底部下三分之一大字字幕，供 OBS/vMix/导播台抠像叠加）">🟢 直播绿幕</button>
                 <button type="button" class="mini-btn" id="lshow-gen-sub" title="根据当前诗歌一键生成字幕版（支持 1/2/4 句分页、直播绿幕或纯黑底字幕并直接投屏）">生成字幕</button>
-                <button type="button" class="mini-btn" id="lshow-restore-normal" title="一键把当前歌切回正常现场主屏（4 句一段 + 恢复普通背景，支持 Ctrl+Z 撤销）">↩ 4句/段</button>
+                <button type="button" class="mini-btn" id="lshow-restore-normal" title="恢复普通背景和 4 句分段，自动合并经文字幕。正在投出的当前经文会同步更新，可 Ctrl+Z 撤销">↩ 4句/段</button>
                 <button type="button" class="mini-btn" id="lshow-side-toggle" title="收起/展开右侧歌词编辑与背景显示设置（720p 小屏更宽敞）">收起设置</button>
                 <button type="button" class="mini-btn" id="lshow-to-program" title="加入当前节目单">加入节目单</button>
                 <button type="button" class="mini-btn" id="lshow-reedit" title="再次编辑：搜谱 / AI 找词 / 更新当前歌">再改</button>
@@ -1092,6 +1096,7 @@
             <button type="button" class="mini-btn" data-retry>重试</button>
             <button type="button" class="mini-btn" data-dismiss>关闭</button>
           </div>
+          <div id="service-strip" class="hidden"></div>
           <div id="show-clock" class="director-strip">
             <button type="button" class="mini-btn" title="设置每条节目计划时长和超时提醒">演出时间轴</button>
             <span class="mono"></span><small id="show-peers"></small>
@@ -1828,6 +1833,11 @@
           <div class="bible-theme-chips" id="bible-quick-theme-chips"></div>
         </div>
 
+        <div id="reading-layout" class="bible-quick-pages" role="group" aria-label="经文排版">
+          <span class="bible-quick-pages-label">排版</span>
+          <button type="button" class="bible-page-chip active" data-layout="passage" aria-pressed="true">连续经文</button>
+          <button type="button" class="bible-page-chip" data-layout="verse" aria-pressed="false">逐节标注</button>
+        </div>
         <div class="bible-quick-pages" id="bible-quick-pages" aria-label="生成页数">
           <span class="bible-quick-pages-label">分页</span>
           <div class="bible-quick-page-chips" id="bible-quick-page-chips"></div>

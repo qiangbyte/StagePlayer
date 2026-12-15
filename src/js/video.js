@@ -11,7 +11,7 @@ import {
 } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, assignToSelectedFolder, listFolders, getSelectedFolder, FOLDER_UNCAT,
+  assignPath, assignToSelectedFolder, revealImportedMedia, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, bindViewZoom, getMediaNote, setMediaNote,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
@@ -20,6 +20,14 @@ import { pushUndo } from './undo.js';
 const LS_KEY = 'sp.video.list';
 
 let videos = lsGet(LS_KEY, []);
+// 节目单能播放已从库中移除的文件，但临时播放索引不能变成持久的库条目。
+const programOnly = new Set();
+function libraryVideos() {
+  return videos.filter(path => !programOnly.has(path));
+}
+function saveVideos() {
+  return lsSet(LS_KEY, libraryVideos());
+}
 let current = -1;
 let videoSearch = '';
 /** path → 秒 */
@@ -116,7 +124,7 @@ function cardLabel(path) {
 }
 
 function videoItems() {
-  return videos.map((path) => ({ path, name: nameOf(path) }));
+  return libraryVideos().map((path) => ({ path, name: nameOf(path) }));
 }
 
 /** 把 path 挪到 targetPath 之前（videos 数组换位；文件夹/搜索过滤下的相对顺序一致） */
@@ -128,7 +136,7 @@ function videoMoveBefore(path, targetPath) {
   let j = videos.indexOf(targetPath);
   if (j < 0) videos.push(path);
   else videos.splice(j, 0, path);
-  lsSet(LS_KEY, videos);
+  saveVideos();
   renderList();
 }
 
@@ -760,9 +768,9 @@ function renderList() {
 function removeVideoItem(path) {
   const i = videos.indexOf(path);
   if (i < 0) return;
-  const snap = videos.slice();
+  const snap = libraryVideos();
   videos.splice(i, 1);
-  lsSet(LS_KEY, videos);
+  saveVideos();
   if (i === current) {
     const preview = $('video-preview');
     if (preview) {
@@ -785,11 +793,12 @@ function removeVideoItem(path) {
 function restoreVideos(snap) {
   const curPath = videos[current];
   snap.forEach((p, k) => {
+    programOnly.delete(p);
     if (videos.includes(p)) return;
     const prev = k > 0 ? videos.indexOf(snap[k - 1]) : -1;
     videos.splice(prev + 1, 0, p);
   });
-  lsSet(LS_KEY, videos);
+  saveVideos();
   current = curPath ? videos.indexOf(curPath) : -1;
   renderList();
 }
@@ -1298,7 +1307,7 @@ export function initVideo() {
         if (where === 'after') j += 1;
         videos.splice(j, 0, src);
       }
-      lsSet(LS_KEY, videos);
+      saveVideos();
       renderList();
     },
   });
@@ -1557,7 +1566,12 @@ export function initVideo() {
     if (!files.length) return 0;
     let added = 0;
     let movedToDir = 0;
-    for (const f of files) {
+    for (const f of new Set(files)) {
+      if (programOnly.delete(f)) {
+        assignToSelectedFolder('video', f);
+        added++;
+        continue;
+      }
       if (videos.includes(f)) {
         if (assignToSelectedFolder('video', f)) movedToDir++;
         continue;
@@ -1566,12 +1580,17 @@ export function initVideo() {
       assignToSelectedFolder('video', f);
       added++;
     }
-    lsSet(LS_KEY, videos);
+    saveVideos();
+    if (videoSearch && !visibleVideos().some(it => it.path === files[0])) {
+      videoSearch = '';
+      if ($('video-search')) $('video-search').value = '';
+    }
     renderList();
+    revealImportedMedia('video', files[0]);
     if (current < 0 && videos.length) loadInPreview(0, false);
     const tip = added
       ? `已添加 ${added} 个到视频库（已存应用目录）`
-      : (movedToDir ? `已归入当前目录（${movedToDir} 个）` : '这些视频已在库里');
+      : (movedToDir ? `已归入当前目录（${movedToDir} 个）` : '已定位到视频库中的原文件');
     toast(skipped ? `${tip}（跳过 ${skipped} 个非视频）` : tip);
     return added;
   }
@@ -1589,11 +1608,12 @@ export function initVideo() {
 
   document.addEventListener('sp:clear-list', () => {
     if (currentModule() !== 'video') return;
-    const snap = videos.slice();
+    const snap = libraryVideos();
     if (!snap.length) return;
     pushUndo(`清空视频列表（${snap.length} 个）`, () => restoreVideos(snap));
     videos = [];
-    lsSet(LS_KEY, videos);
+    programOnly.clear();
+    saveVideos();
     preview.pause();
     preview.removeAttribute('src');
     preview.load();
@@ -1686,8 +1706,11 @@ export async function playByPath(path, opts = {}) {
   let i = videos.indexOf(path);
   if (i < 0) {
     videos.push(path);
-    lsSet(LS_KEY, videos);
+    if (opts.stay) programOnly.add(path);
+    else saveVideos();
     i = videos.length - 1;
+  } else if (!opts.stay && programOnly.delete(path)) {
+    saveVideos();
   }
   loadInPreview(i, false);
   const out = getCurrentOutput();

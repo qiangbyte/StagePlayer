@@ -23,7 +23,7 @@ import { loadLyricsFor, activeLyricIndex } from './lyrics.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, assignToSelectedFolder, listFolders, getSelectedFolder, getLib, folderOfPath, saveLib, FOLDER_ALL, FOLDER_UNCAT,
+  assignPath, assignToSelectedFolder, revealImportedMedia, listFolders, getSelectedFolder, getLib, folderOfPath, saveLib, FOLDER_ALL, FOLDER_UNCAT,
   getDisplayName, setDisplayName, promptRenameMedia, bindViewZoom, getViewSize, setViewSize,
   getMediaNote, setMediaNote, uncatLabelOf,
   promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
@@ -2491,7 +2491,7 @@ export function initAudio() {
     let added = 0;
     let movedToDir = 0;
     const ok = updateLibrary((items) => {
-      for (const f of files) {
+      for (const f of new Set(files)) {
         if (items.some((i) => i.path === f)) {
           if (assignToSelectedFolder('audio', f)) movedToDir++;
           continue;
@@ -2505,10 +2505,16 @@ export function initAudio() {
       toast('保存曲库失败');
       return 0;
     }
+    for (const path of files) missingPaths.delete(path);
+    if (audioSearch && !visibleAudioItems().some(it => it.path === files[0])) {
+      audioSearch = '';
+      if ($('audio-search')) $('audio-search').value = '';
+    }
     renderList();
+    revealImportedMedia('audio', files[0]);
     const tip = added
       ? `已添加 ${added} 首到音乐库（已存应用目录）`
-      : (movedToDir ? `已归入当前目录（${movedToDir} 首）` : '这些歌已在音乐库里');
+      : (movedToDir ? `已归入当前目录（${movedToDir} 首）` : '已定位到音乐库中的原曲，保留播放设置');
     toast(skipped ? `${tip}（跳过 ${skipped} 个非音频）` : tip);
     if (!currentPath) {
       const first = eventAudioItems()[0];

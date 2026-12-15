@@ -5,7 +5,7 @@ import { pickFiles, esc, fileName, fileExt, convertFileSrc, invoke, lsGet, lsSet
 import { pushToOutput, clearOutput, currentOutputSeq, isOutputFrozen } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
-  assignPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
+  assignPath, assignToSelectedFolder, listFolders, getSelectedFolder, FOLDER_UNCAT,
   getDisplayName, promptRenameMedia, restoreDocuments, getViewSize, bindViewZoom,
   uncatLabelOf, promptAddFolder, promptRenameFolder, promptRemoveFolder, buildMoveFolderMenuItems,
 } from './media-library.js';
@@ -599,20 +599,27 @@ export function initPdf() {
     const files = await ensureLocalMediaMany(raw, 'pdf');
     if (!files.length) return 0;
     let added = 0;
-    for (const f of files) {
+    for (const f of new Set(files)) {
+      assignToSelectedFolder('pdf', f);
       if (docs.some((d) => d.path === f)) continue;
       registerStub(f);
       added++;
     }
     persistPaths();
     renderDocs();
-    if (added > 0 && (currentDoc < 0 || added === 1)) {
+    if (!added) {
+      const index = docs.findIndex(d => d.path === files[0]);
+      if (index >= 0) {
+        if (currentDoc !== index || !docs[index].pdfDoc) selectDoc(index);
+        $('pdf-docs')?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+      }
+    } else if (currentDoc < 0 || added === 1) {
       selectDoc(docs.length - 1);
     } else if (currentDoc < 0 && docs.length) {
       const grid = $('pdf-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文档列表打开预览</div>';
     }
-    const tip = added ? `已添加 ${added} 个到 PDF 库（已存应用目录）` : '这些文档已在库里';
+    const tip = added ? `已添加 ${added} 个到 PDF 库（已存应用目录）` : '已定位到 PDF 库中的原文件';
     toast(skipped ? `${tip}（跳过 ${skipped} 个非 PDF）` : tip);
     return added;
   }

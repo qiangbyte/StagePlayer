@@ -275,7 +275,7 @@ export function lyricVersePages(verses, lineCount = 4, translation = new Map(), 
  * @param {{ targetPages?: number }} [opts] 用户指定页数（可比推荐更少或更多）
  */
 export async function buildBibleItems({
-  sn, chapter, from, to, theme = DEFAULT_BIBLE_THEME, accent, targetPages, lyricLines, fontPercent, lyricScale,
+  sn, chapter, from, to, theme = DEFAULT_BIBLE_THEME, accent, targetPages, lyricLines, fontPercent, lyricScale, readingLayout = "passage",
 } = {}) {
   await ensureBible();
   const book = getBook(sn);
@@ -297,7 +297,7 @@ export async function buildBibleItems({
   if (lyricLines) {
     pages = lyricVersePages(rawVerses, lyricLines, secMap, lyricScale);
   } else if (fontPercent && typeof document !== 'undefined') {
-    pages = measureBiblePages(rawVerses, secMap, th, fontPercent, targetPages);
+    pages = measureBiblePages(rawVerses, secMap, th, fontPercent, targetPages, book, chapter, readingLayout);
   } else if (isBilingual) {
     pages = [];
     let buf = [];
@@ -353,6 +353,8 @@ export async function buildBibleItems({
     return {
       id: genId(),
       type: 'bible',
+      readingLayout,
+      passageRef: fullRef,
       fontPercent,
       sn: book.sn,
       bookName: book.name,
@@ -383,6 +385,9 @@ export function bibleToOutputPayload(item) {
   const th = resolveBibleTheme(item);
   return {
     kind: 'bible',
+    readingLayout: item.readingLayout,
+    passageRef: item.passageRef || (item.bookName && item.chapter && item.rangeFrom
+      ? formatRefFull({name:item.bookName}, item.chapter, item.rangeFrom, item.rangeTo || item.rangeFrom) : ''),
     fontPercent: item.fontPercent,
     ref: item.ref || '',
     versionLabel: item.versionLabel || '和合本',
@@ -395,37 +400,50 @@ export function bibleToOutputPayload(item) {
   };
 }
 
-/** 将经文正文渲染为结构化 HTML（独立上标节号 + 清晰正文行） */
-function formatBibleBodyHtml(bodyText) {
-  const rows = String(bodyText || '').split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (!rows.length) return '';
-  return rows.map((raw) => {
-    const m = raw.match(/^\s*(\d{1,3})\s+(.+)$/);
-    if (m) {
-      return `<div class="out-bible-verse"><sup class="out-bible-vnum">${esc(m[1])}</sup><span class="out-bible-vtext">${esc(m[2])}</span></div>`;
+// 每节前显示完整出处。续页和对照译文以空格缩进，跨页时用本页起始节补齐出处。
+function formatBibleBodyHtml(bodyText, reference, continuous) {
+  const rows = String(bodyText || '').split(/\r?\n/).filter(l => l.trim());
+  const ref = String(reference || '').split(' · ')[0];
+  const match = ref.match(/^(.+?\d+[:：])(\d+)/);
+  const parts = rows.map((raw, index) => {
+    const verse = raw.match(/^(\d{1,3})\s+(.+)$/);
+    let label = '';
+    if (verse || index === 0) {
+      label = match ? match[1] + (verse?.[1] || match[2]) : ref || verse?.[1] || '';
     }
-    return `<div class="out-bible-verse is-cont"><span class="out-bible-vtext">${esc(raw.trim())}</span></div>`;
-  }).join('');
+    if (continuous) {
+      const number = verse?.[1] || (!index && match?.[2]);
+      const text = esc(verse ? verse[2] : raw.trim());
+      if (!number) return '<br><span class="out-bible-vtext">' + text + '</span>';
+      return '<sup class="out-bible-number">' + esc(number) + '</sup>\u2060<span class="out-bible-vtext">' + text + '</span>';
+    }
+    const prefix = label ? '<span class="out-bible-ref">' + esc(label) + '</span>' : '';
+    return '<div class="out-bible-verse">' + prefix + '<span class="out-bible-vtext">' +
+      esc(verse ? verse[2] : raw.trim()) + '</span></div>';
+  });
+  return continuous && parts.length
+    ? '<div class="out-bible-verse">' + parts.join('') + '</div>' : parts.join('');
 }
 
 function applyBibleSize(body, percent) {
-  body.style.fontSize = +percent ? (Math.max(60, Math.min(180, +percent)) * 0.074) + 'cqh' : '';
+  body.style.fontSize = +percent ? (Math.max(60, Math.min(180, +percent)) * (body.parentNode.classList.contains('is-passage') ? .070 : .074)) + 'cqh' : '';
 }
 
 // 与大屏共用 DOM 和字体，在固定比例的画布中测量。优先保留整节，超长单节才拆句。
-function measureBiblePages(verses, translation, theme, fontPercent, targetPages) {
+function measureBiblePages(verses, translation, theme, fontPercent, targetPages, book, chapter, readingLayout) {
   const stage = document.createElement('div');
   stage.style.cssText = 'position:fixed;left:-2000px;top:0;width:1280px;height:720px;container-type:size;visibility:hidden;pointer-events:none';
   document.body.append(stage);
   try {
-    const wrap = renderBibleInto(stage, { theme: theme.id, fontPercent, ref: '诗篇 23:1', pageTotal: 2 });
+    const wrap = renderBibleInto(stage, { theme: theme.id, fontPercent, readingLayout,
+      passageRef: formatRefFull(book, chapter, verses[0].n, verses.at(-1).n), pageTotal: 2 }, { measuring: true });
     const body = wrap.querySelector('.out-bible-body');
     const pages = [];
     let lines = [], from, to;
-    function fits(line) {
-      body.innerHTML = formatBibleBodyHtml([...lines, line].join('\n'));
+    function fits(line, n) {
+      body.innerHTML = formatBibleBodyHtml([...lines, line].join('\n'), formatRefFull(book, chapter, lines.length ? from : n), readingLayout !== 'verse');
       const rect = body.getBoundingClientRect();
-      return body.firstElementChild.getBoundingClientRect().top >= rect.top + 4 &&
+      return body.firstElementChild.getBoundingClientRect().top >= rect.top - 0.5 &&
         body.lastElementChild.getBoundingClientRect().bottom <= rect.bottom - 4 &&
         body.scrollWidth <= body.clientWidth + 1;
     }
@@ -445,12 +463,12 @@ function measureBiblePages(verses, translation, theme, fontPercent, targetPages)
         let rest = String(text || '').trim();
         let prefix = i ? '   ' : v.n + '  ';
         while (rest) {
-          if (fits(prefix + rest)) { append(v.n, prefix + rest); break; }
+          if (fits(prefix + rest, v.n)) { append(v.n, prefix + rest); break; }
           if (lines.length) { flush(); continue; }
           let lo = 1, hi = rest.length;
           while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
-            if (fits(prefix + rest.slice(0, mid))) lo = mid;
+            if (fits(prefix + rest.slice(0, mid), v.n)) lo = mid;
             else hi = mid - 1;
           }
           let cut = preferBreak(rest, lo);
@@ -478,37 +496,48 @@ function bibleDensityBucket(bodyText) {
   return '4';
 }
 
+// 已保存的节目页不能擅自拆分或改变走台顺序。仅当旧页或非常规比例溢出时，等比收小正文与出处。
+function fitSavedPage(wrap) {
+  const body = wrap.querySelector('.out-bible-body');
+  if (!wrap.isConnected || !body?.firstElementChild || !body.clientHeight) return;
+  applyBibleSize(body, body.dataset.percent);
+  const fits = () => {
+    const rect = body.getBoundingClientRect();
+    return body.firstElementChild.getBoundingClientRect().top >= rect.top - 1 &&
+      body.lastElementChild.getBoundingClientRect().bottom <= rect.bottom + 1 &&
+      body.scrollWidth <= body.clientWidth + 1;
+  };
+  if (fits()) return;
+  let hi = parseFloat(getComputedStyle(body).fontSize);
+  let lo = 1;
+  for (let step = 0; step < 8; step++) {
+    const mid = (lo + hi) / 2;
+    body.style.fontSize = mid + 'px';
+    if (fits()) lo = mid;
+    else hi = mid;
+  }
+  body.style.fontSize = lo + 'px';
+}
+
 export function renderBibleInto(container, payload, opts = {}) {
   if (!container) return null;
   const p = payload || {};
-  const th = resolveBibleTheme(p);
   const wrap = document.createElement('div');
   wrap.className = 'out-bible';
-  applyThemeToWrap(wrap, th);
-  if (p.pageTotal > 1) wrap.classList.add('is-multipage');
-
-  wrap.innerHTML = `
-    <div class="out-bible-head">
-      <span class="out-bible-kicker"></span>
-      <div class="out-bible-rule" aria-hidden="true"><span class="out-bible-diamond"></span></div>
-    </div>
-    <div class="out-bible-body"></div>
-    <div class="out-bible-foot"></div>`;
-
-  const kicker = wrap.querySelector('.out-bible-kicker');
-  const body = wrap.querySelector('.out-bible-body');
-  const foot = wrap.querySelector('.out-bible-foot');
-  kicker.textContent = p.refFull || p.ref || '圣经 · 和合本';
-  body.innerHTML = formatBibleBodyHtml(p.body || '');
-  body.dataset.lines = bibleDensityBucket(p.body || '');
-  applyBibleSize(body, p.fontPercent);
-  foot.textContent = p.pageTotal > 1
-    ? `${p.versionLabel || '和合本'} · ${p.pageIndex || 1} / ${p.pageTotal}`
-    : (p.versionLabel || '和合本');
+  wrap.innerHTML = '<div class="out-bible-heading"></div><div class="out-bible-body"></div><div class="out-bible-foot"></div>';
+  updateBibleDom(wrap, p);
 
   if (opts.replace !== false) {
     container.innerHTML = '';
     container.appendChild(wrap);
+  }
+  if (!opts.measuring) {
+    fitSavedPage(wrap);
+    const observer = new ResizeObserver(() => {
+      if (!wrap.isConnected) observer.disconnect();
+      else fitSavedPage(wrap);
+    });
+    observer.observe(wrap);
   }
   return wrap;
 }
@@ -532,13 +561,17 @@ export function updateBibleDom(wrap, payload) {
   const p = payload || {};
   applyThemeToWrap(wrap, resolveBibleTheme(p));
   wrap.classList.toggle('is-multipage', p.pageTotal > 1);
-  const kicker = wrap.querySelector('.out-bible-kicker');
+  const continuous = p.readingLayout !== 'verse';
+  wrap.classList.toggle('is-passage', continuous);
+  const heading = wrap.querySelector('.out-bible-heading');
+  heading.textContent = continuous ? p.passageRef || (p.refFull || p.ref || '').split(' · ')[0] : '';
+  heading.style.fontSize = Math.max(5.8, Math.min(8.2, (+p.fontPercent || 100) * .072)) + 'cqh';
   const body = wrap.querySelector('.out-bible-body');
   const foot = wrap.querySelector('.out-bible-foot');
-  if (kicker) kicker.textContent = p.refFull || p.ref || '圣经 · 和合本';
   if (body) {
-    body.innerHTML = formatBibleBodyHtml(p.body || '');
+    body.innerHTML = formatBibleBodyHtml(p.body, p.refFull || p.ref, continuous);
     body.dataset.lines = bibleDensityBucket(p.body || '');
+    body.dataset.percent = p.fontPercent || "";
     applyBibleSize(body, p.fontPercent);
   }
   if (foot) {
@@ -546,5 +579,6 @@ export function updateBibleDom(wrap, payload) {
       ? `${p.versionLabel || '和合本'} · ${p.pageIndex || 1} / ${p.pageTotal}`
       : (p.versionLabel || '和合本');
   }
+  fitSavedPage(wrap);
   return true;
 }

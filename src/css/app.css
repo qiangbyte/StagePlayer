@@ -2208,40 +2208,6 @@ body.live-locked #btn-close-output {
   z-index: 0;
 }
 .out-bible > * { position: relative; z-index: 1; }
-.out-bible-head {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 1.5cqh;
-}
-.out-bible-kicker {
-  font-size: 3.8cqh;
-  font-weight: 600;
-  letter-spacing: 0.18em;
-  padding-left: 0.18em;
-  color: var(--bible-accent, #e2be76);
-  text-shadow: var(--bible-outline);
-  font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
-}
-.out-bible-rule {
-  position: relative;
-  width: min(26cqw, 280px);
-  height: 1px;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--bible-accent) 65%, transparent), transparent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.out-bible-diamond {
-  width: 0.9cqh;
-  height: 0.9cqh;
-  min-width: 5px;
-  min-height: 5px;
-  background: var(--bible-accent, #e2be76);
-  transform: rotate(45deg);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--bible-accent) 70%, transparent);
-}
 .out-bible-body {
   font-size: 7.4cqh;
   font-weight: 600;
@@ -2260,24 +2226,20 @@ body.live-locked #btn-close-output {
   padding: 2cqh 0;
 }
 .out-bible-verse {
-  max-width: 100%;
-  text-wrap: balance;
+  width: 100%;
+  text-align: left;
   word-break: break-word;
+  text-wrap: pretty;
 }
-.out-bible-vnum {
-  display: inline-block;
-  font-size: 0.54em;
-  font-weight: 700;
-  line-height: 1;
-  vertical-align: super;
-  margin-right: 0.35em;
-  padding: 0.16em 0.38em;
-  border-radius: 0.25em;
-  color: var(--bible-accent, #e2be76);
-  background: color-mix(in srgb, var(--bible-accent) 16%, transparent);
-  border: 1px solid color-mix(in srgb, var(--bible-accent) 34%, transparent);
-  font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
+.out-bible-ref {
+  display: inline;
+  white-space: nowrap;
+  font-size: 1em;
+  font-weight: 750;
   letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--bible-accent);
+  margin-right: .45em;
 }
 .out-bible-body[data-lines="1"] { font-size: 9.8cqh; line-height: 1.5; }
 .out-bible-body[data-lines="2"] { font-size: 8.6cqh; line-height: 1.56; }
@@ -2321,10 +2283,6 @@ body.live-locked #btn-close-output {
   pointer-events: none;
 }
 .pg-bible-thumb .out-bible::after { inset: 5% 4%; }
-.pg-bible-thumb .out-bible-head { gap: 4px; }
-.pg-bible-thumb .out-bible-kicker { font-size: 10.5px; letter-spacing: 0.08em; }
-.pg-bible-thumb .out-bible-rule { width: 34%; }
-.pg-bible-thumb .out-bible-diamond { width: 4px; height: 4px; min-width: 4px; min-height: 4px; }
 .pg-bible-thumb .out-bible-body { font-size: 12px; line-height: 1.48; letter-spacing: 0.03em; gap: 4px; padding: 4px 0; }
 .pg-bible-thumb .out-bible-foot { font-size: 9px; padding: 1px 7px; letter-spacing: 0.1em; }
 
@@ -8842,7 +8800,10 @@ html[data-theme="sepia"] .bg-audio-now.is-playing {
      0 3px 8px rgba(0, 0, 0, .92);
 }
 .out-lshow.is-chroma.is-chroma-pair .lshow-sline {
-  white-space: nowrap;
+  /* 超过一行的经文或长歌词在本页折行，避免超出字幕区左右边界。 */
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 .out-lshow.is-chroma .lshow-sline.is-cover-title {
   font-size: calc(6.6cqh * var(--lscale, 1) * var(--sfit, 1));
@@ -11168,17 +11129,10 @@ html[data-pad-preview] #app.preview-collapsed #preview > #preview-wrap {
 #bible-quick-modal .sp-modal-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 容器自身用百分比留白，避免预览窗按整个主控窗口的高度计算内边距。 */
 .out-bible[data-theme="gradient"] { padding: 3% 5%; font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif; }
-.out-bible[data-theme="gradient"]::before, .out-bible[data-theme="gradient"]::after,
-.out-bible[data-theme="gradient"] .out-bible-rule { display: none; }
-.out-bible[data-theme="gradient"] .out-bible-kicker {
-  font-family: inherit; letter-spacing: .05em; font-size: 4.8cqh; font-weight: 600;
-  color: var(--bible-accent); text-shadow: none;
-}
+.out-bible[data-theme="gradient"]::before, .out-bible[data-theme="gradient"]::after { display: none; }
+.out-bible[data-theme="gradient"] .out-bible-ref { color: #93dcff; }
 .out-bible[data-theme="gradient"] .out-bible-body {
   letter-spacing: .02em; text-shadow: 0 .06em .18em rgb(0 0 0 / 22%); line-height: 1.45;
-}
-.out-bible[data-theme="gradient"] .out-bible-vnum {
-  font-size: .55em; padding: 0; background: none; border: 0; color: var(--bible-accent);
 }
 .out-bible[data-theme="gradient"] .out-bible-foot {
   padding: 0; background: none; border: 0; font-size: 3.1cqh; color: var(--bible-muted);
@@ -11206,8 +11160,8 @@ html[data-pad-preview] #app.preview-collapsed #preview > #preview-wrap {
 .bible-quick-card.is-expanded {display:flex;width:min(96vw,calc((94vh - 254px) * 1.7778 + 46px));min-width:min(94vw,520px)}
 .bible-quick-card.is-expanded .bible-options {display:none}
 .bible-quick-card.is-expanded .bible-quick-preview-wrap {width:100%}
-.out-bible-body:where([style*="font-size"]) {min-height:0;box-sizing:border-box}
-.out-bible-body:where([style*="font-size"]) .out-bible-verse {flex-shrink:0}
+.out-bible-body {min-height:0;box-sizing:border-box}
+.out-bible-body .out-bible-verse {flex-shrink:0}
 @media(max-width:900px) {
   .bible-quick-card.sp-modal-card:not(.is-expanded) {display:block;width:min(94vw,590px)}
 }
@@ -11220,3 +11174,80 @@ html[data-pad-preview] #app.preview-collapsed #preview > #preview-wrap {
 #reading-pages button:hover {border-color:#517eca}
 #reading-pages b {color:#83b5ff;font-variant-numeric:tabular-nums}
 #reading-pages span {flex:1;min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+
+/* 连续读经：每页固定完整选段，节号随正文流动。 */
+#bible-quick-modal.for-lyrics #reading-layout, .out-bible-heading:empty {display:none}
+.out-bible.is-passage {
+  padding: 1.8% 3.4% 1.4%;
+  font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif;
+  --bible-outline:0 .04em .13em rgb(0 0 0 / 62%);
+}
+.out-bible.is-passage.is-light {--bible-outline:none}
+.out-bible.is-passage::after {display:none}
+.out-bible-heading {
+  width:100%; text-align:left; font-weight:750; line-height:1.2;
+  color:var(--bible-fg); text-shadow:var(--bible-outline);
+  font-variant-numeric:tabular-nums; margin-bottom:3.6cqh;
+}
+.out-bible.is-passage .out-bible-body {
+  width:100%; max-width:none; justify-content:flex-start; font-weight:700;
+  line-height:1.36; padding:0; letter-spacing:0; text-shadow:var(--bible-outline);
+}
+.out-bible.is-passage .out-bible-verse {overflow-wrap:anywhere;text-wrap:wrap}
+.out-bible-number {
+  font-size:.65em; line-height:0; vertical-align:.45em; font-weight:700;
+  margin-right:.1em; font-variant-numeric:tabular-nums;
+}
+.out-bible-number:not(:first-child) {margin-left:.35em}
+.out-bible.is-passage .out-bible-foot {
+  align-self:flex-end; padding:0; border:0; background:none; font-size:2.7cqh; letter-spacing:.04em;
+}
+#reading-pages button {align-items:flex-start;line-height:1.6}
+#reading-pages span {white-space:normal;overflow:visible;text-overflow:clip}
+#reading-pages {max-height:clamp(180px,34vh,360px)}
+
+/* 聚会筹备与现场导航 */
+#scene-tabs, #service-strip, .svc-steps, .svc-card header, .svc-card footer {
+  display:flex; align-items:center; gap:6px; flex:none;
+}
+#scene-tabs {padding:6px 2px; gap:3px}
+#scene-tabs button, #service-strip button, .svc-card button {
+  color:inherit; background:transparent; border:1px solid var(--c-34343c);
+  padding:6px 8px; border-radius:6px; font:inherit; font-size:12px; white-space:nowrap; cursor:pointer;
+}
+#scene-tabs button {flex:1; padding:5px 2px}
+#scene-tabs [aria-pressed=true], #service-strip .current, #svc-save {
+  color:white; background:#305fd4; border-color:#4779f7;
+}
+#scene-tabs button:hover, #service-strip button:hover, .svc-card button:hover:not(:disabled) {border-color:#739aff}
+#service-strip {flex-wrap:wrap; padding:6px 12px; min-width:0; font-size:12px; border-bottom:1px solid var(--c-34343c)}
+.svc-steps {flex:1 1 600px; min-width:0; flex-wrap:wrap; gap:4px}
+#service-strip .svc-steps button {padding:5px 6px; flex:auto}
+@media(max-width:1550px) {
+  .svc-steps {order:3; flex-basis:100%}
+  #service-sync {margin-left:auto}
+}
+#service-strip small {margin-left:6px; opacity:.72}
+#service-strip .missing {border-style:dashed; opacity:.8}
+#service-strip span, #service-sync.connected {color:#47cda3}
+#service-strip span {max-width:150px}
+.svc-card.sp-modal-card {width:min(780px,95vw); max-height:92vh; padding:20px 24px}
+.svc-card header {gap:12px; flex-wrap:wrap}
+.svc-card header strong {font-size:18px;margin-right:10px}
+.svc-card header button, .svc-card footer button {margin-left:auto}
+.svc-card select,.svc-card input {font:inherit; color:inherit; background:var(--c-1c1c22); border:1px solid var(--c-34343c); border-radius:6px; padding:6px}
+.svc-card p, .svc-card small {font-size:12px; opacity:.74}
+.svc-card p {margin:14px 0;line-height:1.6}
+.svc-row {display:grid; grid-template-columns:25px 122px minmax(0,1fr) 46px 80px 54px; align-items:center; gap:10px; padding:10px 6px; font-size:14px; border-bottom:1px solid var(--c-34343c)}
+.svc-row.focus {background:#427bff20}
+.svc-row b {font-size:12px;color:#719ffa}
+.svc-row small {display:block; margin-top:3px}
+.svc-row span {overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:13px}
+.svc-row button:disabled {opacity:.3;cursor:default}
+.svc-card footer {font-size:13px; padding-top:12px; border-top:1px solid var(--c-34343c)}
+#svc-save {padding:9px 18px;font-size:14px}
+@media(max-width:650px) {
+  .svc-row {grid-template-columns:1fr 78px 52px; gap:4px}
+  .svc-row b, .svc-row>small {display:none}
+  .svc-row span {grid-row:2;grid-column:1/-1}
+}

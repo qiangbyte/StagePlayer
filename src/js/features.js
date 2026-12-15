@@ -131,7 +131,7 @@ function applyAll() {
     const on = isSundayMode();
     chip.classList.toggle('active', on);
     chip.classList.toggle('primary', on);
-    chip.textContent = on ? '礼拜日模式 · 开' : '礼拜日模式';
+    chip.textContent = on ? '精简界面 · 开' : '精简界面';
     chip.title = on
       ? '当前为礼拜日精简界面（节目单/歌词/音频/视频/文稿/圣经/通知/倒计时/绿幕）。点击恢复全部功能'
       : '一键隐藏专业演播模块，只留敬拜常用功能';

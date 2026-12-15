@@ -51,7 +51,7 @@ pub struct Picture {
     pub src: String, // 本地缓存文件路径（前端转 asset URL）；落盘失败时为 data url
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 pub struct Slide {
     pub index: usize,
     pub background: Option<String>,
@@ -531,6 +531,10 @@ fn parse_text_box_mapped(
     let xfrm = sp_pr.children().find(|n| n.tag_name().name() == "xfrm")?;
     let (x, y, w, h) = map_child_xfrm(xfrm, frame, ref_x, ref_y, ref_w, ref_h)?;
 
+    read_text_body(sp, (x, y, w, h), cy)
+}
+
+fn read_text_body(sp: Node, (x, y, w, h): (f64, f64, f64, f64), cy: i64) -> Option<TextBox> {
     let tx_body = sp.children().find(|n| n.tag_name().name() == "txBody")?;
     let mut lines = Vec::new();
     for para in tx_body.children().filter(|n| n.tag_name().name() == "p") {
@@ -627,24 +631,37 @@ fn collect_sp_tree(
     rels: &HashMap<String, String>,
     media: &HashMap<String, String>,
     slide: &mut Slide,
+    lyrics_only: bool,
 ) {
     for child in node.children().filter(|n| n.is_element()) {
         match child.tag_name().name() {
-            "pic" => {
+            "pic" if !lyrics_only => {
                 if let Some(p) = parse_picture_mapped(child, frame, ref_x, ref_y, ref_w, ref_h, rels, media) {
                     slide.pictures.push(p);
                 }
             }
             "sp" => {
-                if let Some(tb) = parse_text_box_mapped(child, frame, ref_x, ref_y, ref_w, ref_h, cy) {
+                let tb = parse_text_box_mapped(child, frame, ref_x, ref_y, ref_w, ref_h, cy)
+                    .or_else(|| {
+                        // 母版占位符可能省略 xfrm，歌词仍需保留歌手、标题和正文。
+                        if !lyrics_only { return None; }
+                        let ph = child.descendants().find(|n| n.has_tag_name("ph"))?;
+                        let top = match ph.attribute("type") {
+                            Some("title" | "ctrTitle") => 0.0,
+                            Some("dt" | "sldNum" | "ftr") => return None,
+                            _ => 100.0,
+                        };
+                        read_text_body(child, (0.0, top, 100.0, 100.0), cy)
+                    });
+                if let Some(tb) = tb {
                     slide.text_boxes.push(tb);
                 }
             }
             "grpSp" => {
                 if let Some((gf, gx, gy, gw, gh)) = read_grp_xfrm(child, frame, cx, cy) {
-                    collect_sp_tree(child, gf, gx, gy, gw, gh, cx, cy, rels, media, slide);
+                    collect_sp_tree(child, gf, gx, gy, gw, gh, cx, cy, rels, media, slide, lyrics_only);
                 } else {
-                    collect_sp_tree(child, frame, ref_x, ref_y, ref_w, ref_h, cx, cy, rels, media, slide);
+                    collect_sp_tree(child, frame, ref_x, ref_y, ref_w, ref_h, cx, cy, rels, media, slide, lyrics_only);
                 }
             }
             _ => {}
@@ -681,7 +698,7 @@ fn parse_slide_xml(
     slide.bg_color = bg_color.or(fallback_bg.1).or_else(|| Some("#FFFFFF".into()));
 
     if let Some(sp_tree) = root.descendants().find(|n| n.tag_name().name() == "spTree") {
-        collect_sp_tree(sp_tree, RectPct::full(), 0, 0, cx, cy, cx, cy, rels, media, &mut slide);
+        collect_sp_tree(sp_tree, RectPct::full(), 0, 0, cx, cy, cx, cy, rels, media, &mut slide, false);
     } else {
         // 兜底：无 spTree 时走扁平扫描
         for pic in root.descendants().filter(|n| n.tag_name().name() == "pic") {
@@ -717,14 +734,32 @@ fn background_from_xml(
 /// 解析 pptx；放到阻塞线程池执行，避免大文件卡住主线程（窗口/输出无响应）
 /// 前端按路径缓存结果，后端不再常驻一份含 base64 图片的副本
 #[tauri::command]
-pub async fn parse_pptx(app: AppHandle, path: String) -> Result<PptxDoc, String> {
+pub async fn parse_pptx(app: AppHandle, path: String, lyrics_only: Option<bool>) -> Result<PptxDoc, String> {
     let cache_root = app.path().app_cache_dir().ok();
-    tauri::async_runtime::spawn_blocking(move || parse_pptx_blocking(path, cache_root))
+    tauri::async_runtime::spawn_blocking(move || {
+        if lyrics_only.unwrap_or(false) { parse_lyrics_file(path) }
+        else { parse_pptx_blocking(path, cache_root) }
+    })
         .await
         .map_err(|e| e.to_string())?
 }
 
+#[path = "ppt_legacy_text.rs"]
+mod legacy_text;
+
+fn parse_lyrics_file(path: String) -> Result<PptxDoc, String> {
+    let file = Path::new(&path);
+    if is_ole_ppt(&file_magic(file)?) {
+        return legacy_text::read(file).ok_or_else(|| "旧版 PPT 需要转换".to_string());
+    }
+    parse_deck(path, None, true)
+}
+
 fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<PptxDoc, String> {
+    parse_deck(path, cache_root, false)
+}
+
+fn parse_deck(path: String, cache_root: Option<PathBuf>, lyrics_only: bool) -> Result<PptxDoc, String> {
     let canon = fs::canonicalize(&path).ok();
     let dir = cache_root
         .as_ref()
@@ -795,6 +830,26 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
                 .unwrap_or(0)
         });
         slide_targets = names;
+    }
+
+    // 歌词导入只读文字，避免加载图片或启动 Office 渲染整页。
+    if lyrics_only {
+        let mut slides = Vec::new();
+        for (index, target) in slide_targets.iter().enumerate() {
+            let bytes = read_zip_entry(&mut archive, target).ok_or_else(|| format!("缺少第 {} 页", index + 1))?;
+            let xml = String::from_utf8_lossy(&bytes);
+            let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
+            let mut slide = Slide { index, ..Default::default() };
+            if let Some(tree) = doc.descendants().find(|n| n.has_tag_name("spTree")) {
+                let empty = HashMap::new();
+                collect_sp_tree(tree, RectPct::full(), 0, 0, cx, cy, cx, cy, &empty, &empty, &mut slide, true);
+            }
+            slides.push(slide);
+        }
+        return Ok(PptxDoc {
+            name: Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            slide_width: cx as f64, slide_height: cy as f64, slides,
+        });
     }
 
     // 收集可渲染图片媒体：跳过内嵌视频/音频（几百 MB 的 .mp4/.wav 解析器不渲染，避免无界读入内存 OOM）
@@ -1485,4 +1540,21 @@ mod lyrics_import_tests {
       .collect();
     assert_eq!(titles.len(), 4, "{titles:?}");
   }
+}
+
+#[test]
+#[ignore = "本地敬拜样本目录由 STAGE_WORSHIP_FIXTURES 指定"]
+fn inspect_worship_batch() {
+    let dir = PathBuf::from(std::env::var_os("STAGE_WORSHIP_FIXTURES").unwrap());
+    let out_dir = dir.join("parsed");
+    fs::create_dir_all(&out_dir).unwrap();
+    for entry in fs::read_dir(dir).unwrap() {
+        let file = entry.unwrap().path();
+        if !matches!(file.extension().and_then(|e| e.to_str()), Some("ppt" | "pptx")) { continue; }
+        let doc = parse_lyrics_file(file.to_string_lossy().into_owned()).expect("parse lyrics");
+        assert!(!doc.slides.is_empty());
+        println!("{}: {} pages", doc.name, doc.slides.len());
+        let out = out_dir.join(file.file_name().unwrap()).with_extension("slides.json");
+        fs::write(out, serde_json::to_vec(&doc.slides).unwrap()).unwrap();
+    }
 }

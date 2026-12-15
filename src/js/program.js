@@ -1,3 +1,5 @@
+import { parts as serviceParts, sermonBoundary } from './service-plan.js';
+import { initServiceFlow, paintService } from './service-flow.js';
 import { initShowPlan } from './show-plan.js';
 // 节目单 = 一场演出的时间轴（按顺序混排：音频/视频/图片/PPT页/PDF页，逐条播放）
 
@@ -317,8 +319,8 @@ export function programNeighbors() {
   const prev = programStepIndex(ev.items, idx, -1);
   const next = programStepIndex(ev.items, idx, 1);
   return {
-    prev: prev < 0 ? null : programItemBrief(ev.items[prev], prev + 1),
-    next: next < 0 ? null : programItemBrief(ev.items[next], next + 1),
+    prev: prev < 0 || sermonBoundary(ev, idx, prev) ? null : programItemBrief(ev.items[prev], prev + 1),
+    next: next < 0 || sermonBoundary(ev, idx, next) ? null : programItemBrief(ev.items[next], next + 1),
     total: ev.items.length,
   };
 }
@@ -543,6 +545,43 @@ export function initProgram() {
     currentId = events[0].id;
     save();
   }
+  initServiceFlow({
+    events: () => events, current: curEvent, active: programActiveItem, genId, buildMediaItems,
+    loading: () => programTransition()?.phase === 'loading',
+    async confirmSwitch() {
+      if (!isOutputWindowOpen() || lsGet('sp.pg.skipEventSwitchConfirm', false)) return true;
+      return uiConfirm('大屏已打开，切换场次将清空当前走台选中。继续吗？', { title:'切换场次', okText:'切换' });
+    },
+    select(id) { clearProgramFilter(); cancelStandby(); programSelectEvent(id); },
+    jump(item) {
+      clearProgramFilter();
+      if (standbyOnClick()) previewProgram(item.id);
+      else activate(item);
+    },
+    commit(ev) {
+      const before = events;
+      const editing = events.some(e => e.id === ev.id);
+      if (!editing) ev.lobby = { ...defaultLobby(ev.name), date: ev.service.date, autoStart: false };
+      events = editing ? events.map(e => e.id === ev.id ? ev : e) : [...events, ev];
+      if (!persistEventsToStorage()) {
+        events = before;
+        throw new Error('本地空间不足，节目单未保存');
+      }
+      cancelStandby();
+      clearProgramFilter();
+      if (!editing) programSelectEvent(ev.id);
+      else {
+        selectedIds.clear();
+        lastSelectAnchorId = null;
+        save();
+        renderEvents();
+        renderItems();
+        updateNowBar();
+        syncAudioBar();
+        syncSelectionUi();
+      }
+    },
+  });
   // 圣经改为首次使用时再加载（启动预热易与 PDF/波形叠成 OOM）
 
   // 旧数据：整份 PPT/PDF 未按页展开时，启动时自动拆页
@@ -715,7 +754,7 @@ export function initProgram() {
         const it = ev.items[i];
         if (it && it.path === oldPath && (it.type === 'ppt' || it.type === 'pdf')) {
           const block = [];
-          while (i < ev.items.length && ev.items[i]?.path === oldPath && (ev.items[i]?.type === 'ppt' || ev.items[i]?.type === 'pdf')) {
+          while (i < ev.items.length && ev.items[i]?.path === oldPath && ev.items[i].servicePart === it.servicePart && (ev.items[i]?.type === 'ppt' || ev.items[i]?.type === 'pdf')) {
             block.push(ev.items[i]);
             i += 1;
           }
@@ -736,6 +775,7 @@ export function initProgram() {
               pages: newPages,
               name: newPages > 1 ? `${fallbackBase} · P${p + 1}/${newPages}` : fallbackBase,
             };
+            if (it.servicePart) item.servicePart = it.servicePart;
             if (prev?.note) item.note = prev.note;
             if (prev?.cueTime) item.cueTime = prev.cueTime;
             if (prev?.cueDate) item.cueDate = prev.cueDate;
@@ -1784,15 +1824,26 @@ async function replaceDocAtItem(item) {
     : [{ name: 'PDF', extensions: PDF_EXT }];
   const files = await pickFiles(filters, `替换「${fileName(item.path)}」`);
   if (!files.length) return;
-  const path = files[0];
+  let path = files[0];
+  if (item.servicePart) {
+    try { path = await ensureLocalMedia(path, type); }
+    catch (err) { toast('替换失败，原文件已保留：' + err); return; }
+  }
   const oldPath = item.path;
-  const firstIdx = ev.items.findIndex((it) => it.path === oldPath && it.type === type);
+  const matches = it => it.path === oldPath && it.type === type && it.servicePart === item.servicePart;
+  const firstIdx = ev.items.findIndex(matches);
   if (firstIdx < 0) return;
-  const removed = ev.items.filter((it) => it.path === oldPath && it.type === type);
+  const removed = ev.items.filter(matches);
   toast('正在按页展开替换…');
   const added = await buildMediaItems(path, type);
   if (!added.length) return;
-  ev.items = ev.items.filter((it) => !(it.path === oldPath && it.type === type));
+  if (ev !== curEvent() || ev.items[firstIdx] !== removed[0]) return toast('节目已变动，请重新替换');
+  const pending = programTransition();
+  if (item.servicePart && removed.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
+    return toast('请先切离正在播放或加载的环节');
+  }
+  if (item.servicePart) added.forEach(it => { it.servicePart = item.servicePart; });
+  ev.items = ev.items.filter(it => !matches(it));
   ev.items.splice(firstIdx, 0, ...added);
   if (removed.some((it) => it.id === activeItemId)) activeItemId = added[0]?.id || null;
   removed.forEach((it) => selectedIds.delete(it.id));
@@ -2209,6 +2260,7 @@ function updatePreviewNext(ev, nextIdx) {
 }
 
 function updateNowBar() {
+  paintService();
   const now = $('pg-now');
   const ev = curEvent();
   if (!now) return;
@@ -2290,9 +2342,10 @@ function updateNowBar() {
   const idx = activeIndex();
   const total = ev.items.length;
   const nextIdx = programStepIndex(ev.items, idx, 1);
+  const sermonEnd = sermonBoundary(ev, idx, nextIdx);
   const next = ev.items[nextIdx];
   const nextLabel = next?.path && getMediaMeta(next.path)?.exists === false ? '文件缺失' : 'NEXT';
-  updatePreviewNext(ev, nextIdx);
+  updatePreviewNext(ev, sermonEnd ? -1 : nextIdx);
   if (idx < 0) {
     const intro = !next ? '音画分离 · 请直接选择背景音乐' : nextLabel === 'NEXT'
       ? '准备就绪 · Enter 开始第 ' + (nextIdx + 1) + ' 条' : '首条文件缺失 · 请先自检';
@@ -2330,7 +2383,7 @@ function updateNowBar() {
     ? Math.max(0, Number(it.pages) - ((it.page ?? 0) + 1))
     : -1;
   const onLastPage = pagesLeft === 0;
-  const lastPageHtml = onLastPage
+  const lastPageHtml = sermonEnd ? '' : onLastPage
     ? '<button type="button" class="pg-now-lastpage" id="pg-now-lastpage" title="已到文稿末页 · 点击切下一条（Enter）">末页 · 下一条</button>'
     : (pagesLeft === 2 || pagesLeft === 3)
       ? `<span class="pg-now-pages-left" title="文稿还剩 ${pagesLeft} 页，可预备下一条">剩 ${pagesLeft} 页</span>`
@@ -2377,7 +2430,7 @@ function updateNowBar() {
     </div>
     <div class="pg-now-sub">
       ${walkHtml}${remainHtml}
-      ${next
+      ${sermonEnd ? '<span class="pg-now-pages-left">证道末页 · 请在流程栏选择下一环节</span>' : next
         ? `<button type="button" class="pg-now-next" id="pg-now-next" title="点击播放下一条（Enter）">${nextLabel} · #${nextIdx + 1} ${esc(next.name)}</button>`
         : `<button type="button" class="pg-now-next is-end" id="pg-now-end" title="已到末条：点此回第一条 / 右键开场页">末条 · 回第一条</button>`}
       ${startAtHtml}${nextAllHtml}${offlineHtml}${lastPageHtml}${lyricsHtml}${loopHtml}${modeHtml}${notesHtml}
@@ -2390,7 +2443,8 @@ function updateNowBar() {
   });
   $('pg-now-miss')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    relinkMediaAtItem(it);
+    if (it.type === 'ppt' || it.type === 'pdf') replaceDocAtItem(it);
+    else relinkMediaAtItem(it);
   });
   $('pg-now-lastpage')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -2449,13 +2503,14 @@ function applyRename() {
 }
 
 function renderEvents() {
+  paintService();
   const box = $('program-events');
   if (!box) return;
   if (!events.length) {
     box.innerHTML = '<div class="empty-tip">暂无演出<br/><span style="font-size:11.5px;opacity:.75">点「演出管理 → 新建演出」或直接导入节目</span></div>';
     return;
   }
-  box.innerHTML = events.map((e) => `
+  box.innerHTML = events.filter(e => !!e.service === !!curEvent()?.service).map((e) => `
     <div class="file-item ${e.id === currentId ? 'active' : ''}" data-id="${esc(e.id)}">
       <svg class="ui-icon" aria-hidden="true"><use href="#ic-calendar"/></svg>
       <span class="fi-name" title="${esc(e.name)}">${esc(e.name)}</span>
@@ -2533,7 +2588,8 @@ function trySoftRefreshItems() {
     row.classList.toggle('done', aidx >= 0 && i < aidx);
     const meta = TYPE_META[it.type] || { icon: '▪', label: '', color: '#888' };
     const pageBadge = itemPageBadge(it);
-    const displayName = String(it.name ?? fileName(it.path || '') ?? '未命名');
+    const part = it.servicePart && serviceParts.find(([key]) => key === it.servicePart);
+    const displayName = (part ? part[1] + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
     const noteText = (it.note || '').trim();
     const lyricHint = (!noteText && it.type === 'lyrics')
       ? lyricPreviewSnippet(it.text || '', { maxLines: 2, maxChars: 56 })
@@ -2662,7 +2718,8 @@ function itemRowHtml(it, i, state, isGrid) {
   const subHint = lyricHint || audioHint;
   const noteShow = noteText || subHint || '无备注';
   const noteCls = (noteText || subHint) ? 'pg-note has-text' : 'pg-note is-empty';
-  const displayName = String(it.name ?? fileName(it.path || '') ?? '未命名');
+  const part = it.servicePart && serviceParts.find(([key]) => key === it.servicePart);
+  const displayName = (part ? part[1] + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
   const remainSlot = (it.type === 'audio' || it.type === 'video')
     ? `<span class="pg-remain hidden" title="剩余播放时间"></span>`
     : '';
@@ -3134,6 +3191,7 @@ function renderProgramOutline(ev) {
 }
 
 function renderItems(opts = {}) {
+  paintService();
   syncEventPrefs();
   if (getSplitAvMode()) renderBgAudioDock();
   const ev = curEvent();

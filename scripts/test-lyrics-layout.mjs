@@ -1,3 +1,4 @@
+import { bibleChromaLines, sliceLyricChromaWindow } from '../src/js/chroma-format.js';
 import { lyricVersePages } from '../src/js/bible-page.js';
 import assert from 'node:assert/strict';
 import { songSheet, mapSongLine, songPresentation, removeSongPage, insertAfterPage } from '../src/js/lyrics-layout.js';
@@ -54,4 +55,53 @@ for (const size of [1, 2, 4]) {
   assert.ok(pages.every(p => p.from === 8 && p.to === 8 && p.lines.length <= Math.max(1,size-1)));
   assert.equal(pages.flatMap(p => p.lines).join(''), passage);
 }
+// 旧版字幕下快插诗篇 30:4–6，9 个单独段头应恢复为 3 页，保留原稿用于再次切回。
+const fragments = ['耶和华的圣民哪，','你们要歌颂他，','要颂扬他神圣的名字。','因为，他的怒气不过是转眼',
+  '之间，他的恩典乃是一生之','久。一宿虽然有哭泣，','早晨便必欢呼。','至于我，我凡事顺利，就说：','“我永不动摇。”'];
+const numbered = fragments.map((t,i) => '[经文'+(i+1)+'] @110%\n诗30:'+(i<3?4:i<7?5:6)+'\n'+t);
+const oldText = '[封面]\n读经\n\n'+numbered.join('\n\n')+'\n\n[V1]\n继续唱';
+const readingView = (text, pageLines) => songSheet({text,layout:{pageLines,subtitle:pageLines<4}});
+const nine = readingView(oldText, 2);
+const four = readingView(oldText,4);
+const biblePages = v => v.sections.filter(sec=>sec.type==='bible');
+assert.equal(biblePages(nine).length,9);
+assert.deepEqual(biblePages(four).map(s=>four.lines[s.start]),['诗30:4','诗30:5','诗30:5-6']);
+assert.deepEqual(biblePages(four).flatMap(s=>four.lines.slice(s.bodyStart,s.end)),fragments);
+assert.ok(biblePages(four).every(s=>s.end-s.start===4 && s.fontPercent===110));
+for (const [i,section] of biblePages(nine).entries()) {
+  const mapped = mapSongLine(nine, section.start, four);
+  assert.equal(four.lines[mapped], fragments[i]);
+  assert.equal(nine.lines[mapSongLine(four,mapped,nine)],fragments[i]);
+}
+const one = readingView(oldText,1);
+assert.equal(biblePages(one).length,9);
+assert.ok(biblePages(one).every(s=>s.end-s.start===1 && one.lines[s.start].startsWith('诗30:')));
+const oneOriginal=oldText.replace(/(诗30:\d)\n/g,'$1  ');
+assert.deepEqual(readingView(oneOriginal,4).lines,four.lines);
+const deleted=removeSongPage({text:oldText},four,biblePages(four)[1]);
+assert.equal(readingView(deleted,4).lines.at(-1),'继续唱');
+assert.deepEqual(readingView(deleted,4).lines.filter(l=>fragments.includes(l)),fragments.slice(0,3).concat(fragments.slice(6)));
+const standard='[经文]\n诗30:4\n'+fragments.slice(0,3).join('\n');
+const subtitle=readingView(standard,2);
+assert.deepEqual(subtitle.lines,fragments.slice(0,3).flatMap(t=>['诗30:4',t]));
+assert.deepEqual(readingView(removeSongPage({text:standard},subtitle,subtitle.sections[1]),4).lines,
+  ['诗30:4',fragments[0],fragments[2]]);
+assert.equal(biblePages(readingView(standard+'\n\n'+standard,4)).length,2);
 console.log('lyrics layout and PPT slide data PASS');
+
+// 主屏逐句与整页的推进粒度不同，整页翻过后从机不会再收到本段中间的事件。
+const masterFrame = {
+  lines:['上一段','甲','乙','丙','丁','戊','己','下一段'], active:3,
+  secOf:[0,1,1,1,1,1,1,2], sections:[{start:0,end:1},{start:1,end:7,type:'verse'},{start:7,end:8}],
+};
+for (const mode of ['single','pair','stack']) {
+  const page = sliceLyricChromaWindow({...masterFrame, view:'page'}, mode);
+  assert.equal(page.lines.join('').replace(/\s/g,''),'甲乙丙丁戊己');
+}
+const scrollPair = sliceLyricChromaWindow({...masterFrame,view:'scroll'},'pair');
+assert.deepEqual([scrollPair.from,scrollPair.to],[1,5]);
+const scrollSingle = sliceLyricChromaWindow({...masterFrame,view:'scroll'},'single');
+assert.deepEqual([scrollSingle.from,scrollSingle.to],[3,5]);
+assert.deepEqual(bibleChromaLines({ref:'诗1:1', verses:[{num:1,text:'旧版正文'}]}),['诗1:1','1 旧版正文']);
+assert.deepEqual(bibleChromaLines({refFull:'诗篇 1:1 · 和合本',body:'新版正文',verses:['旧版正文']}),['诗篇 1:1','新版正文']);
+console.log('Slave page, scroll and scripture formats PASS');

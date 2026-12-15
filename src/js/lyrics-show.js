@@ -1472,15 +1472,19 @@ function setBg(patch) {
   const wasLive = isLive();
   const bg = { ...defaultLshowBg(), ...(song.bg || {}), ...patch };
   if (libSong(song.id)) touchSong((s) => {
-    if (bg.mode === 'chroma' && s.bg?.mode !== 'chroma') s.origBg = { ...defaultLshowBg(), ...s.bg };
-    if (bg.mode !== 'chroma' && s.layout?.subtitle) {
-      const before = sheet;
-      s.layout = { ...s.layout, subtitle: false };
-      sheet = songSheet(s);
-      active = mapSongLine(before, active, sheet);
-      renderLines();
-    }
+    const entering = bg.mode === 'chroma' && s.bg?.mode !== 'chroma';
+    const leaving = bg.mode !== 'chroma' && s.bg?.mode === 'chroma';
+    if (entering) s.origBg = { ...defaultLshowBg(), ...s.bg };
     s.bg = bg;
+    if (entering || leaving) {
+      const before = sheet;
+      if (leaving && s.layout?.subtitle) s.layout = { pageLines: 4, subtitle: false };
+      sheet = songSheet(s);
+      if (active >= 0) active = mapSongLine(before, active, sheet);
+      const mappedCue = cue >= 0 ? mapSongLine(before, cue, sheet) : -1;
+      renderLines();
+      if (mappedCue >= 0) setCue(mappedCue);
+    }
   });
   song = libSong(song.id) || { ...song, bg };
   renderEditor();
@@ -1799,6 +1803,7 @@ function applyPresentation(list, mode, pageLines, copy, pushNow) {
   const before = song?.id === first.id ? sheet : songSheet(first);
   const at = song?.id === first.id ? active : -1;
   const oldMode = modeOf(style);
+  const oldCue = song?.id === first.id ? cue : -1;
   for (const src of list) {
     const category = songCategory(src);
     const prefix = mode === 'normal' ? '主屏 · ' : '字幕 · ';
@@ -1840,7 +1845,12 @@ function applyPresentation(list, mode, pageLines, copy, pushNow) {
     setStyle(MODES.page, false);
     if ($('lshow-mode')) $('lshow-mode').value = 'page';
   }
-  loadSong(result, mapSongLine(before, at, songSheet(result)));
+  const nextSheet = songSheet(result);
+  loadSong(result, mapSongLine(before, at, nextSheet));
+  if (!pushNow && oldCue >= 0) {
+    setCue(mapSongLine(before, oldCue, nextSheet));
+    renderMini();
+  }
   const sent = pushNow && push();
   pushUndo(`切换歌词分页（${results.length} 首）`, () => {
     flushPendingTextEdit();
@@ -1883,7 +1893,7 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
   mask.innerHTML = `
     <div class="sp-modal-card" style="width:min(480px,92vw)">
       <div class="sp-modal-title">🎬 ${esc(titleTxt)}</div>
-      <div class="sp-modal-msg">可在「直播字幕（1/2 句）」与「正常现场主屏（4 句/段）」之间随时来回切换，保留主歌/副歌结构。</div>
+      <div class="sp-modal-msg">可在「直播字幕（1/2 句）」与「正常现场主屏（4 句/段）」之间随时来回切换，保留主歌/副歌结构。经文会随句数重新分页，保留出处。</div>
       <div class="pop-row" style="margin-top:8px">
         <label for="subgen-style" style="min-width:72px">显示样式</label>
         <select id="subgen-style" style="flex:1">
@@ -1929,6 +1939,8 @@ function openSubtitleGenDialog(targetSongs, scopeLabel = '') {
   selStyle?.addEventListener('change', () => {
     if (selStyle.value === 'normal') {
       if (selLines) selLines.value = '4';
+    } else if (['chroma', 'black'].includes(selStyle.value) && selLines?.value === '4') {
+      selLines.value = '2';
     }
   });
 
@@ -2067,6 +2079,7 @@ export function insertBibleLyricPages({ title, text, pagesOnly, project = true }
   song = libSong(cur.id) || cur;
   sheet = songSheet(song);
   active = sheet.sourceLine ? sheet.sourceLine.indexOf(afterLine) : afterLine;
+  if (active < 0 && sheet.sourceLine) active = sheet.sourceLine.indexOf(afterLine + 1);
   if (sheet.lines.length && sheet.secOf[active] != null) {
     const sec = sheet.sections[sheet.secOf[active]];
     if (sec) active = sec.start;
@@ -2131,7 +2144,22 @@ export function deleteCurrentLyricSection() {
  * 批量加入歌词库（.pect 导入用），按原顺序排在最前；同名同词的歌复用已有的（更新背景）。
  * 返回对应的歌曲对象（顺序与传入一致）
  */
-export function addLyricSongs(list) {
+// 聚会筹备不切换歌词编辑器。先写入新增歌曲，节目单写入失败时撤回。
+export function saveServiceSongs(list, commit) {
+  const {out, fresh} = prepareLyricSongs(list, true);
+  if (fresh.length && !lsSet(LS_SONGS, [...fresh, ...songs])) {
+    throw new Error('歌词库空间不足，聚会未保存');
+  }
+  try { commit(out); }
+  catch (err) {
+    if (fresh.length) saveSongs();
+    throw err;
+  }
+  songs.unshift(...fresh);
+  renderList();
+}
+
+function prepareLyricSongs(list, reuseOnly = false) {
   const out = [];
   const fresh = [];
   for (const rawIt of list) {
@@ -2142,8 +2170,13 @@ export function addLyricSongs(list) {
       it.text = `${cover}\n\n${String(it.text).trim()}\n`;
     }
     const wantCat = String(it.category || '').trim() || resolveDefaultImportCat();
-    let s = songs.find((x) => x.title === it.title && x.text === it.text && songCategory(x) === wantCat &&
-      JSON.stringify(x.order || null) === JSON.stringify(it.order || null));
+    const matches = x => x.title === it.title && x.text === it.text && songCategory(x) === wantCat &&
+      JSON.stringify(x.order || null) === JSON.stringify(it.order || null);
+    let s = songs.find(matches) || (reuseOnly && fresh.find(matches));
+    if (s && reuseOnly) {
+      out.push(s);
+      continue;
+    }
     if (s) {
       s.bg = it.bg || s.bg;
       if (it.layout) s.layout = it.layout;
@@ -2179,6 +2212,22 @@ export function addLyricSongs(list) {
     }
     out.push(s);
   }
+  return {out, fresh};
+}
+
+// 同一份 PPT 重新导入时保留已编辑的背景和版式，写入失败时不修改内存。
+function addPptSongs(list) {
+  const {out, fresh} = prepareLyricSongs(list, true);
+  if (!fresh.length) return 0;
+  if (!lsSet(LS_SONGS, [...fresh, ...songs])) throw new Error('本地空间不足，歌词未保存');
+  songs.unshift(...fresh);
+  renderList();
+  if (!isLive()) loadSong(out[0]);
+  return fresh.length;
+}
+
+export function addLyricSongs(list) {
+  const {out, fresh} = prepareLyricSongs(list);
   songs.unshift(...fresh);
   saveSongs();
   renderList();
@@ -2196,6 +2245,11 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
   }
   toast(files.length > 1 ? `正在复制 ${files.length} 个文件到应用库…` : (chroma ? '正在导入直播 PPT…' : '正在导入…'));
   let n = 0;
+  const seenPpt = new Set();
+  const failed = [];
+  let duplicatePpt = 0;
+  let emptySlides = 0;
+  let addedPpt = 0;
   let pptSongs = 0;
   let pptBibles = 0;
   let pptSlides = 0;
@@ -2205,6 +2259,7 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
     try {
       p = await ensureLocalMedia(raw, 'lyrics');
     } catch (err) {
+      failed.push(fileName(raw));
       toast(`复制失败：${fileName(raw)}（${err?.message || err}）`, 6000);
       continue;
     }
@@ -2216,8 +2271,13 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
       }
       if (/\.pptx?$/i.test(p)) {
         toast(chroma ? '正在识别直播 PPT 并生成绿幕字幕…' : '正在按翻页解析为歌曲/经文…');
-        const { songs: list, songCount, bibleCount, slideCount, category } = await readPptLyrics(p, { chroma });
-        n += addLyricSongs(list).length;
+        const deck = await readPptLyrics(p, { chroma, originalPath: raw, seen: seenPpt });
+        if (!deck) { duplicatePpt++; continue; }
+        const { songs: list, songCount, bibleCount, slideCount, category } = deck;
+        const added = addPptSongs(list);
+        n += list.length;
+        addedPpt += added;
+        emptySlides += deck.emptyPages.length;
         pptSongs += songCount || list.filter((s) => s.source !== 'ppt-bible').length;
         pptBibles += bibleCount || list.filter((s) => s.source === 'ppt-bible').length;
         pptSlides += slideCount || 0;
@@ -2226,10 +2286,11 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
         if (category && collapsedCats.has(category)) {
           collapsedCats.delete(category);
           saveCollapsedCats();
+          renderList();
         }
         // 歌词里按段翻页；PPT 模块仍是按页播文稿，互不影响
-        if (style.view !== 'page') {
-          setStyle(MODES.page);
+        if (added && !isLive() && style.view !== 'page') {
+          setStyle(MODES.page, false);
           const modeEl = $('lshow-mode');
           if (modeEl) modeEl.value = 'page';
         }
@@ -2239,22 +2300,31 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
       newSong(fileName(p).replace(/\.[^.]+$/, ''), text);
       n += 1;
     } catch (err) {
+      failed.push(fileName(raw));
       toast(`读取失败：${fileName(p)}（${err?.message || err}）`, 7000);
     }
   }
   if (n) {
     if (pptSongs || pptBibles) {
       const bits = [];
-      if (pptSongs) bits.push(`${pptSongs} 首歌`);
-      if (pptBibles) bits.push(`${pptBibles} 段经文`);
-      const cat = pptCategory ? `，分类「${pptCategory}」` : '';
-      toast(chroma
-        ? `已生成直播绿幕字幕：${bits.join(' + ')}（${pptSlides || '?'} 页）${cat}，翻页即输出纯绿幕`
-        : `已拆入歌词库：${bits.join(' + ')}（${pptSlides || '?'} 页）${cat}。可改词/改背景；PPT 模块仍按页播原文稿`, 6000);
+      if (pptSongs) bits.push(pptSongs + ' 首歌');
+      if (pptBibles) bits.push(pptBibles + ' 段经文');
+      const details = ['新增 ' + addedPpt + ' 项'];
+      const reused = pptSongs + pptBibles - addedPpt;
+      if (reused) details.push('沿用 ' + reused + ' 项');
+      if (duplicatePpt) details.push('跳过 ' + duplicatePpt + ' 份重复文稿');
+      if (emptySlides) details.push(emptySlides + ' 页无文字，请检查图片页');
+      const cat = seenPpt.size === 1 && pptCategory ? '「' + pptCategory + '」' : '';
+      toast((chroma ? '直播字幕' : '敬拜歌词') + cat + '共 ' + pptSlides + ' 页，识别 ' +
+        bits.join('、') + '。' + details.join('，'), 6500);
     } else {
       toast(skipped ? `已导入 ${n} 首歌词（跳过 ${skipped} 个其他文件）` : `已导入 ${n} 首歌词`);
     }
   } else if (skipped) toast(`跳过 ${skipped} 个不支持的文件`);
+  if (failed.length && files.length > 1) {
+    const names = failed.slice(0, 3).join('、') + (failed.length > 3 ? '…' : '');
+    toast(failed.length + ' 份文件未导入，请核对 ' + names, 8000);
+  }
   return n;
 }
 
@@ -2822,7 +2892,13 @@ export function initLyricsShow() {
   });
   $('lshow-restore-normal')?.addEventListener('click', () => {
     if (!song || !libSong(song.id)) return toast('请先选择一首诗歌');
-    applyPresentation([song], 'normal', 4, false, false);
+    // 仅在当前读经页正投出时同步恢复，预选或其他节目仍保持原画面。
+    const out = getCurrentOutput();
+    const syncReading = isLive() && !textCleared && cue < 0 && active >= 0 &&
+      secAt(active)?.type === 'bible' && out.active === active &&
+      out.sections?.[out.secOf?.[active]]?.type === 'bible' &&
+      out.lines?.[active] === sheet.lines[active];
+    applyPresentation([song], 'normal', 4, false, syncReading);
     $('lshow-restore-normal')?.blur();
   });
   $('lyrics-cat-edit')?.addEventListener('click', () => promptCategory(song || null));

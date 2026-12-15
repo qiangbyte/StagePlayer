@@ -142,3 +142,32 @@ if (chorusCnt !== 4) {
   process.exit(1);
 }
 console.log('28-slide real worship PPT PASS (4 songs + 4 scriptures, 4 [C] choruses detected)');
+
+const broadcast = groupPptSongs([
+  ['诗篇 30:4-6', '甲'], ['诗篇 30:4-6', '乙'], ['诗篇 30:4-6', '丙'],
+  ['测试长歌','所属歌手：甲'], ['测试长歌','第一句'], ['测试长歌','第二句'],
+  ['测试长歌','第三句'], ['测试长歌','第二句'],
+].map(lines=>({lines})),{chroma:true});
+if (broadcast.length!==2 || broadcast[0].pages!==3 || broadcast[1].title!=='测试长歌'
+    || broadcast[1].singer!=='甲' || broadcast[1].pages!==4
+    || (broadcast[1].text.match(/^第二句$/gm)||[]).length!==2) throw Error('字幕版经文、页眉或副歌识别错误');
+const afterTitle = groupPptSongs([
+  ['测试标题'],['一段经文。','——箴言10:22'],['完整的第一行歌词','完整的第二行歌词'],
+].map(lines=>({lines})));
+if (afterTitle.length!==2 || afterTitle[0].title!=='箴言10:22' || afterTitle[1].title!=='测试标题'
+    || !afterTitle[0].text.includes('[经文]\n箴言10:22\n一段经文。')) throw Error('歌名后读经顺序错误');
+console.log('Grouped scripture, title before reading and repeated subtitle lines PASS');
+
+const sharedOpening = groupPptSongs([
+  ['测试诗歌', '演唱：甲'],
+  ['同一句开头', '第一段的后半句'],
+  ['同一句开头', '第二段的后半句'],
+  ['一起演唱这首歌，', '一起唱出心里的感谢，', '一起唱出我们的盼望，', '一起唱出我们的喜乐。'],
+  ['诗篇 1:1','第一节的测试正文'],
+].map(lines=>({lines})));
+if (sharedOpening.length !== 2 || sharedOpening[0].pages !== 3 ||
+    (sharedOpening[0].text.match(/同一句开头/g)||[]).length !== 2 ||
+    !sharedOpening[0].text.includes('一起演唱这首歌') || sharedOpening[1].pages !== 1) {
+  throw Error('相邻首句、演唱字样或经文前的末段被误删');
+}
+console.log('Repeated openings and verse before scripture PASS');

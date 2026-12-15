@@ -157,8 +157,11 @@ pub async fn existing_files(paths: Vec<String>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+#[path = "media_compare.rs"]
+mod media_compare;
+
 /// 把外部文件复制进应用数据目录 media/{kind}/，避免源文件被误删后播不了。
-/// 已在本库里的路径直接返回；同一份源文件（路径+大小+修改时间）只复制一次。
+/// 已在本库里的路径直接返回；同名文件内容相同时才复用。
 #[tauri::command]
 pub async fn import_media(app: AppHandle, path: String, kind: String) -> Result<String, String> {
   tauri::async_runtime::spawn_blocking(move || import_media_blocking(&app, &path, &kind))
@@ -252,7 +255,7 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
 
   // 兼容旧版带 16 位哈希前缀的已存文件：若内容相同直接复用
   let legacy = dir.join(format!("{short}_{safe}"));
-  if legacy.is_file() && legacy.metadata().map(|m| m.len() == src_len).unwrap_or(false) {
+  if legacy.is_file() && media_compare::same_content(&src, &legacy).unwrap_or(false) {
     return Ok(legacy.to_string_lossy().into_owned());
   }
 
@@ -269,7 +272,7 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
     }
     if dest.is_file() {
       if let Some((dlen, dkey)) = fingerprint(&dest) {
-        if dlen == src_len && dkey == key {
+        if dlen == src_len && dkey == key && media_compare::same_content(&src, &dest).unwrap_or(false) {
           return Ok(dest.to_string_lossy().into_owned());
         }
       }

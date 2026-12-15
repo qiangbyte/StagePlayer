@@ -16,6 +16,7 @@ import {
 import { pushToOutput, claimOutputSeq, getCurrentOutput } from './output-main.js';
 import { programInsertItems } from './program.js';
 import { renderLyricShowInto, defaultLshowBg, parseLyricSheet } from './lyrics-show-render.js';
+import { readingPageLines } from './lyrics-layout.js';
 import { readingStyle, insertBibleLyricPages, getCurrentLyricSong } from './lyrics-show.js';
 
 function getActiveModule() {
@@ -34,7 +35,7 @@ let inserting = false;
 
 function lyricRows() {
   const cur = getCurrentLyricSong();
-  return cur?.layout?.pageLines || (cur?.bg?.mode === 'chroma' ? 2 : 4);
+  return readingPageLines(cur) || (cur?.bg?.mode === 'chroma' ? 2 : 4);
 }
 
 /** 点选状态 */
@@ -127,7 +128,8 @@ function updateSize(value) {
 
 function layoutOptions(asLyrics) {
   return asLyrics ? { lyricLines: lyricRows(), lyricScale: readingStyle(fontPercent).scale }
-    : { targetPages: manualPages ? selectedPages : undefined, fontPercent };
+    : { readingLayout: $('reading-layout').querySelector('.active').dataset.layout,
+      targetPages: manualPages ? selectedPages : undefined, fontPercent };
 }
 
 function setStatus(text, isErr = false) {
@@ -520,6 +522,16 @@ export function bibleQuickNavigate(delta) {
 }
 
 export function initBibleQuick() {
+  $('reading-layout').onclick = e => {
+    const selected = e.target.closest('[data-layout]');
+    if (!selected) return;
+    for (const btn of $('reading-layout').querySelectorAll('button')) {
+      btn.classList.toggle('active', btn === selected);
+      btn.setAttribute('aria-pressed', String(btn === selected));
+    }
+    previewIndex = 0;
+    schedulePreview();
+  };
   $('reading-pages').onclick = e => {
     const btn = e.target.closest('[data-index]');
     if (btn) setPreview(previewItems, +btn.dataset.index);

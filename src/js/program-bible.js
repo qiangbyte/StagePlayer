@@ -224,7 +224,7 @@ async function addBibleToProgram({ play = false } = {}) {
   try {
     await ensureBible();
     const theme = $('pg-bible-theme')?.value || DEFAULT_BIBLE_THEME;
-    const items = await buildBibleItems({ ...range, theme });
+    const items = await buildBibleItems({ ...range, theme, fontPercent: 100 });
     ev.items.push(...items);
     save();
     renderItems({ soft: false });

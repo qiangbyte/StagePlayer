@@ -1,0 +1,242 @@
+# AI 文件地图
+
+文件 → 一句话职责。拆分路线与总线事件详见 [MODULE_SPLIT.md](MODULE_SPLIT.md)。入口约定见根目录 [AGENTS.md](../AGENTS.md)。
+
+## 依赖示意
+
+```mermaid
+flowchart LR
+  boot[boot.js] --> main[main.js]
+  main --> modules[program_audio_ppt_pdf]
+  modules --> output[output-main.js]
+  output --> outWin[output.html]
+  main --> storeSync[store-sync.js]
+  storeSync --> storeRs[store.rs]
+  modules --> invoke[Tauri_invoke]
+  invoke --> rust[src-tauri]
+```
+
+## 数据落盘（压缩）
+
+| 内容 | 位置 |
+|------|------|
+| 主数据 | 安装旁 `data/store.json`（不可写则 `%APPDATA%\com.stageplayer.app\store.json`） |
+| 备份 | `data/backups/`（约 10 分钟轮转） |
+| AI Key | `%APPDATA%\com.stageplayer.app\ai.json`（不进导出） |
+| 转写正文 | `data/transcribe/<id>.txt`（store 只存索引） |
+| 日志 | `data/logs/app-YYYY-MM-DD.log` |
+
+运行时先写 localStorage，约 0.8s 合并落盘（`store-sync.js` → `store.rs`）。
+
+## 前后端通信（要点）
+
+- 前端：`util.js` 的 `invoke` / `listen`  
+- 推屏：`output:set`；视频控制：`output:video`；进度回报：`output:video-time`  
+- 前端总线：`sp-bus.js`（事件表见 MODULE_SPLIT）  
+- 新 command：改 `lib.rs` `generate_handler!` + `permissions/app.toml`（见 AI_CHANGELOG_HINTS）
+
+---
+
+## 前端 `src/js/`
+
+### 启动 / 壳
+
+| 文件 | 职责 |
+|------|------|
+| `boot.js` | 先 hydrate 存档再加载 main |
+| `main.js` | 页签、快捷键、各模块 init、`sp:module-change` |
+| `util.js` | invoke/listen、LS、toast、选文件等工具 |
+| `sp-bus.js` | 轻量事件总线 |
+| `store-sync.js` | LS ⇄ store.json |
+| `features.js` | 模块/按钮按需隐藏（不删数据） |
+| `theme.js` | 界面主题 |
+| `undo.js` | 撤销条 |
+| `ui-dialog.js` | 确认框等 |
+| `timers.js` | 定时器 |
+| `updater.js` | 在线更新 UI |
+| `venue.js` | 场地方案（显示器/适配/声卡等） |
+| `ctx-menu.js` | 右键菜单 |
+| `list-drag.js` | 列表拖拽排序 |
+| `notice.js` | 大屏临时通知条 |
+| `stage-notes.js` | 演出备忘 |
+| `ai-settings.js` | AI 设置面板 |
+| `prompt-templates.js` | 提示词模板 |
+| `markdown.js` | 总结安全 Markdown 渲染 |
+
+### 节目单
+
+| 文件 | 职责 |
+|------|------|
+| `program.js` | 宿主：列表、导入加入、筛选、多选 |
+| `program-activate.js` | activate / go / step / 播放按钮 |
+| `program-store.js` | 条目规范化、长正文外置 |
+| `program-io.js` | 单场导出/导入 `.json`；整场包桥接 |
+| `program-thumbs.js` | 网格缩略图 LRU |
+| `program-tick.js` | 剩余时间 LED、走台计时 |
+| `program-seek-ui.js` | 顶栏/卡片进度条 |
+| `program-audio-dock.js` | 背景音乐坞、音画分离 |
+| `program-live-preview.js` | 网格视频静音跟播 |
+| `program-cue.js` | 定时开播 |
+| `program-lobby.js` | 开场倒计时页 |
+| `program-standby.js` | 预选（不改当前播放） |
+| `program-bible.js` | 经文加入面板 |
+| `program-blank.js` | 空白歌词页加入 |
+| `program-bridge.js` | 他模块→节目单桥（防循环 import） |
+| `program-audit.js` | 歌词卡快照核对 |
+| `program-relink.js` | 找回素材（只改本场路径） |
+| `service-plan.js` | 每周聚会环节定义与复用算法 |
+| `service-flow.js` | 聚会筹备 UI / 流程 |
+| `show-plan.js` | 演出时间轴相关 |
+| `preshow-check.js` | 演前自检 |
+
+### 音频 / 视频
+
+| 文件 | 职责 |
+|------|------|
+| `audio.js` | 音频模块宿主 |
+| `audio-transport.js` | 音量、渐起渐弱 |
+| `audio-list-ui.js` | 卡片列表渲染 |
+| `audio-list-actions.js` | 高亮、右键、拖拽、单击 |
+| `audio-wave.js` / `audio-wave-ui.js` | 波形数据 / 绘制 |
+| `audio-meters.js` | 电平 |
+| `audio-stem-ui.js` | 人声分离 UI |
+| `karaoke.js` | 消除人声导出 UI |
+| `video.js` | 视频页选片预览 |
+| `media-library.js` | 左目录·中列表共用壳 |
+| `media-vault.js` | 导入文件复制进应用数据目录 |
+| `media-index.js` | path 索引（hash/时长/存在性） |
+| `media-bg-picker.js` | 背景素材选择 |
+
+### 文稿 / 页编辑
+
+| 文件 | 职责 |
+|------|------|
+| `ppt.js` | PPT 模块 |
+| `pdf.js` | PDF 模块（pdf.js） |
+| `pdf-text.js` | PDF 文字层 |
+| `document-thumbs.js` | 文稿网格视口挂载 |
+| `slide-render.js` | PPT slide → HTML |
+| `page-edit.js` | 单页叠字/字段编辑 |
+| `page-overrides.js` | 按 path#page 覆盖（不改源文件） |
+| `ppt-lyrics-import.js` | 敬拜 PPT → 歌词库 |
+| `pect-import.js` | `.pect` → 歌词库 |
+
+### 歌词 / 圣经 / 歌谱
+
+| 文件 | 职责 |
+|------|------|
+| `lyrics.js` | 同名 lrc/txt 解析 |
+| `lyrics-show.js` | 歌词库 + 投屏控制 |
+| `lyrics-show-render.js` | 段落解析 + 扩展屏渲染 |
+| `lyrics-layout.js` | 主控歌词排版 |
+| `lyrics-io.js` | 歌词库导入导出 |
+| `chroma-format.js` | 绿幕字幕行格式化 |
+| `jianpu.js` | 简谱对齐与渲染 |
+| `bible-page.js` | 经文投屏分页 |
+| `bible-quick.js` | 全局圣经快插 |
+| `bible-data.js` | 经文数据加载 |
+| `blank-page.js` | 空白歌曲页渲染 |
+| `song-db-ui.js` | 离线诗歌库检索/导入 |
+| `song-order.js` | 曲序相关 |
+| `score-search-ui.js` | 搜歌谱 + AI 识词 |
+| `score-cache.js` | 识谱本地缓存 |
+| `score-lyrics-format.js` | 歌谱歌词格式 |
+
+### 输出 / 遥控 / 联动
+
+| 文件 | 职责 |
+|------|------|
+| `output-main.js` | 推屏、预览、冻结/黑屏、`sp:output-pushed` |
+| `output-core.js` | 载荷渲染核心 |
+| `output.js` | 输出窗口入口 |
+| `captions.js` | 听写实时字幕覆盖 |
+| `countdown-render.js` | 倒计时画面 |
+| `remote-main.js` | Pad 遥控主控侧 |
+| `remote-preview.js` | 输出舞台 JPEG 监看 |
+| `lan-sync.js` | 双机联动 / 绿幕跟随 |
+
+### 转写 / 讲话 / 声压
+
+| 文件 | 职责 |
+|------|------|
+| `transcribe.js` | 转写宿主 / 记录持久化 |
+| `transcribe-jobs.js` | 转写流水线 |
+| `transcribe-ai.js` | 总结/精修/校对 |
+| `transcribe-ui.js` | 列表与总结视图 |
+| `transcribe-feedback.js` | AI 流式进度条 |
+| `talk-notes.js` | 讲话记录 |
+| `spl.js` | 声压计 UI |
+
+### 页面
+
+| 文件 | 职责 |
+|------|------|
+| `src/index.html` | 主控 |
+| `src/output.html` | 输出窗 |
+| `src/css/app.css` | 样式（勿整文件塞上下文） |
+
+---
+
+## 后端 `src-tauri/src/`
+
+### 壳 / 存档 / 日志
+
+| 文件 | 职责 |
+|------|------|
+| `lib.rs` | 模块挂载 + `generate_handler!` |
+| `main.rs` | 进程入口 |
+| `store.rs` | store.json 读写、备份、转写正文文件 |
+| `logger.rs` | 日志落盘 |
+| `dialog.rs` | 文件选择对话框 |
+| `updater.rs` | 在线更新 |
+
+### 输出 / 媒体 IO
+
+| 文件 | 职责 |
+|------|------|
+| `output.rs` | 输出窗创建/全屏/显示器 |
+| `fileio.rs` | 导入、缩略图、路径、读写演出文件 |
+| `media_server.rs` | 本机 HTTP Range 流媒体 |
+| `media_compare.rs` | 媒体指纹比对（找回/去重辅助） |
+| `video_compat.rs` | ffmpeg 转可播缓存 |
+| `show_pack.rs` | 整场 `.spshow` 打包 |
+
+### 音频
+
+| 文件 | 职责 |
+|------|------|
+| `audio.rs` | rodio 播放控制 |
+| `audio_decode.rs` | Symphonia 解码 |
+| `audio_pack.rs` | `.spaudio` 曲库包 |
+| `wave.rs` | 波形/频谱 |
+| `karaoke.rs` | 人声消除导出 |
+| `stem.rs` | HTDemucs 伴奏分离 |
+| `sysvol.rs` | Windows 系统音量 |
+| `spl.rs` | 声压级采集 |
+
+### PPT / 歌谱 / 文稿
+
+| 文件 | 职责 |
+|------|------|
+| `pptx.rs` | PPTX 解析 |
+| `ppt_legacy_text.rs` | 老版 PPT 内嵌 Unicode 文本 |
+| `pptx_export.rs` | 生成敬拜 PPTX |
+| `pect.rs` | `.pect` 导入 |
+| `ebook.rs` | TXT/EPUB/MOBI → 纯文本 |
+| `ocr.rs` | Windows OCR |
+| `score_search.rs` | 搜歌谱 API + 识词 |
+| `score_library.rs` | 本地歌谱库 |
+| `song_bible_db.rs` | songs.db / 圣经 db |
+
+### ASR / LLM / 遥控
+
+| 文件 | 职责 |
+|------|------|
+| `transcribe.rs` | SenseVoice 转写 |
+| `lyric_follow.rs` | 语音跟词 |
+| `lyric_engine.rs` | 歌词模糊匹配翻行 |
+| `lyric_follow_replay.rs` | 跟词回放测试 |
+| `dictation_polish.rs` | 讲话定稿精修 |
+| `llm.rs` | DeepSeek/千问等总结精修 |
+| `remote.rs` | Pad HTTP/WebSocket |
+| `lan_sync.rs` | 局域网双机同步 |

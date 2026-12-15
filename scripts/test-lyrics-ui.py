@@ -36,6 +36,13 @@ def run(page):
       window.__TAURI__ = {
         core: {
           invoke: async (cmd,args) => {
+            if(cmd==='lan_sync_start_master') return {running:true,clients:0,ip:'127.0.0.1',port:19830};
+            if(cmd==='lan_sync_broadcast' && args.isOutput) window.lanFrame=JSON.parse(args.msgJson);
+            if(cmd==='ensure_pptx') return args.path;
+            if(cmd==='parse_pptx' && args.path==='songs.pptx') return {slides:[
+              {text_boxes:[{lines:[{text:'奇异恩典'}]}]},
+              {text_boxes:[{lines:[{text:'奇异恩典何等甘甜'},{text:'我罪已得赦免'}]}]}]};
+            if(cmd==='import_media') return args.path;
             if(cmd==='audio_play') (window.plays ??= []).push(args);
             if(cmd==='media_url' && args.path==='test.mp4') return window.testVideo;
             if(cmd==='remote_publish_preview') { window.previewPacket = {type:'preview', ...args}; return; }
@@ -72,12 +79,38 @@ def run(page):
         const songs=JSON.parse(localStorage.getItem('sp.lyrics.songs'));
         songs[0].text=songs[0].text.replace('第五句','[C]\n第五句');
         songs[0].bg={mode:'gradient',color:'#427ea1',dim:0.15,anim:false};
+        if (sessionStorage.oldReading) {
+          songs[0].text=sessionStorage.oldReading;
+          songs[0].layout={pageLines:2,subtitle:true};
+          songs[0].origBg=songs[0].bg;
+          songs[0].bg={mode:'chroma',color:'#00b140'};
+        }
         localStorage.setItem('sp.lyrics.songs',JSON.stringify(songs));
       }
       localStorage.setItem('sp.lyrics.current','"a"');
     """)
     page.goto("http://stage.test/")
     page.wait_for_function("window.__spMainReady")
+    if getenv("STAGE_SLAVE_ONLY"):
+        check_slave(page)
+        assert not errors,errors
+        return
+    if getenv("STAGE_WORSHIP_FIXTURES"):
+        check_worship_samples(page)
+        assert not errors, errors
+        return
+    if getenv("STAGE_SERVICE_ONLY"):
+        check_service(page)
+        assert not errors,errors
+        return
+    if getenv("STAGE_REIMPORT_ONLY"):
+        check_reimport(page)
+        assert not errors, errors
+        return
+    if getenv("STAGE_READING_LAYOUT"):
+        check_reading_layout(page)
+        assert not errors,errors
+        return
     if getenv("STAGE_SCRIPTURE_ONLY"):
         check_scripture(page)
         assert not errors,errors
@@ -235,8 +268,425 @@ def run(page):
     check_pads(page, errors)
     check_video_controls(page)
     check_scripture(page)
+    check_reading_layout(page)
+    check_reimport(page)
+    check_service(page)
+    check_slave(page)
     assert not errors, errors
     print('lyrics and pre-show UI PASS')
+
+def check_worship_samples(page):
+    import json
+    folder=Path(getenv('STAGE_WORSHIP_FIXTURES'))
+    docs={p.stem.split('.')[0]:json.loads(p.read_text(encoding='utf8')) for p in (folder/'parsed').glob('*.slides.json')}
+    page.evaluate(r"""docs => {
+      const invoke=window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke=async(cmd, args)=>{
+        if(cmd==='parse_pptx' && args.lyricsOnly) return {slides:docs[args.path.split('/').pop().match(/^\d+/)[0]]};
+        return invoke(cmd,args);
+      };
+    }""",docs)
+    page.click('.tab[data-module=lyrics]')
+    page.evaluate('''() => {
+      const set=Storage.prototype.setItem;
+      window.failPpt=true;
+      Storage.prototype.setItem=function(key,value){
+        if(key==='sp.lyrics.songs' && window.failPpt) throw new DOMException('quota','QuotaExceededError');
+        return set.call(this,key,value);
+      };
+      window.picked=['D:/1.pptx'];
+    }''')
+    page.click('#lyrics-import-chooser')
+    page.click('[data-role=worship]')
+    page.wait_for_function("document.querySelector('#sp-toast-box').textContent.includes('空间不足')")
+    assert page.evaluate("JSON.parse(localStorage['sp.lyrics.songs']).length===2")
+    page.evaluate("window.failPpt=false")
+    for mode,ids,expected in [('worship',[1,4,5,7,8],11),('live',[2,3,6],7)]:
+        files=['D:/'+str(i)+('.ppt' if i in [4,7] else '.pptx') for i in ids]
+        files.append('D:/'+str(ids[-1])+'(1).pptx')
+        page.evaluate('files=>window.picked=files',files)
+        page.click('#lyrics-import-chooser')
+        page.click('[data-role='+mode+']')
+        page.wait_for_function("n=>JSON.parse(localStorage['sp.lyrics.songs']).length>=n",arg=2+(31 if mode=='worship' else 50))
+        page.wait_for_timeout(200)
+        library=page.evaluate("JSON.parse(localStorage['sp.lyrics.songs'])")
+        rows=[s for s in library if s['category'].split(' · ')[-1] in list(map(str,ids))]
+        assert len(rows)==4*len(ids)+expected,[(s['title'],s['category']) for s in rows]
+        assert sum(s['source']=='ppt-bible' for s in rows)==expected
+        assert all(s['title']!='未命名' and (s['bg']['mode']=='chroma')==(mode=='live') for s in rows)
+        assert len(library)==(33 if mode=='worship' else 52),len(library)
+        print(mode,len(rows),'entries PASS')
+    capture(page,'#panel-lyrics','worship-import')
+    page.evaluate('''async()=>{
+      const lyrics=await import('/js/lyrics-show.js');
+      const song=JSON.parse(localStorage['sp.lyrics.songs']).find(s=>s.category==='8');
+      lyrics.playLyricsItem({songId:song.id,name:song.title,text:song.text});
+      window.picked=['D:/8(1).pptx'];
+    }''')
+    read_out=lambda:page.evaluate("async()=> (await import('/js/output-main.js')).getCurrentOutput()")
+    before=read_out()
+    page.click('#lyrics-import-chooser')
+    page.click('[data-role=worship]')
+    page.wait_for_function("document.querySelector('#sp-toast-box').textContent.includes('沿用 8 项')")
+    assert read_out()==before
+    assert page.evaluate("JSON.parse(localStorage['sp.lyrics.songs'])")==library
+    print('Quota, retry and reimport during live playback PASS')
+    page.click('.tab[data-module=program]')
+    page.click('#service-new')
+    page.evaluate("window.picked=['D:/8.pptx','D:/8(1).pptx']")
+    page.click('[data-import=worship]')
+    page.wait_for_selector('#svc-warnings:visible')
+    assert '28 页无可提取文字' in page.inner_text('#svc-warnings') and '重复' in page.inner_text('#svc-warnings')
+    assert '8 项' in page.inner_text('[data-key=worship]')
+    page.click('#service-modal [data-role=cancel]')
+    check_slave(page, [s for s in library if s.get('source') in ['ppt','ppt-bible','ppt-live']])
+
+def check_slave(page, samples=None):
+    page.evaluate("localStorage.clear()")
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    page.evaluate("""async () => {
+      window.WebSocket=class {
+        static OPEN=1;
+        constructor(){window.fakeSlave=this;this.readyState=1}
+        close(){}
+        send(){}
+      };
+      const {getCurrentOutput}=await import('/js/output-main.js');
+      window.receive=(msg)=>{
+        fakeSlave.onmessage({data:JSON.stringify(msg)});
+        return getCurrentOutput();
+      };
+    }""")
+    page.click('#btn-settings')
+    page.click('[data-pop-tab=audio]')
+    page.click('[data-lan-scene=lan]')
+    page.select_option('#lan-role','slave')
+    page.fill('#lan-slave-host','127.0.0.1')
+    page.click('#btn-lan-slave-toggle')
+    page.evaluate('fakeSlave.onopen()')
+    def output(payload):
+        return page.evaluate("payload=>receive({type:'output',payload})",payload)
+    def song(lines):
+        return dict(kind='lyricshow',view='page',lines=['封面',*lines,'下一段'],active=1,
+                    secOf=[0]+[1]*len(lines)+[2],sections=[dict(type='cover',start=0,end=1),
+                    dict(type='verse',start=1,end=len(lines)+1),dict(type='verse',start=len(lines)+1,end=len(lines)+2)])
+    for layout in ['pair','single','stack']:
+        page.select_option('#lan-chroma-layout',layout)
+        for n in [2,4,5,8]:
+            lines=['第'+str(i)+'句' for i in range(n)]
+            frame=output(song(lines))
+            section=frame['sections'][frame['secOf'][frame['active']]]
+            displayed=frame['lines'][section['start']:section['end']]
+            assert ''.join(''.join(displayed).split())==''.join(lines),frame
+        frame=output(dict(kind='bible',ref='诗30:4-6',refFull='诗篇 30:4-6 · 和合本',body='4 第一节\n5 第二节\n6 第三节'))
+        assert frame['lines'][0]=='诗篇 30:4-6' and '第三节' in frame['lines'][-1],frame
+        assert page.evaluate("receive({type:'black',black:true}).lines")==['']
+        assert page.evaluate("receive({type:'black',black:false}).lines")==frame['lines']
+    if samples:
+        result=page.evaluate(r"""async samples=>{
+          const {songSheet}=await import('/js/lyrics-layout.js');
+          const {renderLyricShowInto}=await import('/js/lyrics-show-render.js');
+          const stage=document.createElement('div');
+          stage.style.cssText='position:fixed;inset:0;width:960px;height:540px;container-type:size;z-index:999999';
+          document.body.append(stage);
+          let count=0;const bad=[];
+          for (const mode of ['single','pair','stack']) {
+            const select=document.querySelector('#lan-chroma-layout');
+            select.value=mode;
+            select.dispatchEvent(new Event('change'));
+            for(const song of samples){
+              const sheet=songSheet(song);
+              for(const sec of sheet.sections){
+                if(sec.type==='cover')continue;
+                const payload={...sheet,kind:'lyricshow',songId:song.id,view:'page',active:sec.start};
+                const frame=receive({type:'output',payload});
+                stage.replaceChildren();
+                renderLyricShowInto(stage,frame);
+                const box=stage.querySelector('.lshow-stanza');
+                const actual=box.textContent.replace(/\s/g,'');
+                const expected=sheet.lines.slice(sec.start,sec.end).join('').replace(/\s/g,'');
+                const overflow=[...box.children].some(el=>{
+                  const r=el.getBoundingClientRect();
+                  return r.top<0||r.bottom>541||r.left<0||r.right>961||el.scrollWidth>962;
+                });
+                if(overflow||actual!==expected) bad.push([mode,song.title,sec.name,overflow,actual.length,expected.length]);
+                count++;
+              }
+            }
+          }
+          stage.remove();
+          return {count,bad};
+        }""",samples)
+        assert result['count']>0 and not result['bad'],result
+        print(result['count'],'rendered slave pages PASS')
+    print('Slave page coverage, scripture body and blackout PASS',flush=True)
+
+def check_service(page):
+    page.evaluate("localStorage.clear()")
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    page.click('.tab[data-module=program]')
+    page.click('[data-scene=service]')
+    page.fill('#service-modal input','2026-12-13')
+    page.evaluate("window.pageCount=2;window.available=['D:/show.pptx']")
+    for key in ['worship','creed','welcome','sermon','offering','notice','prayer']:
+        page.evaluate("p=>window.picked=[p]",'songs.pptx' if key=='worship' else 'D:/show.pptx')
+        page.click('[data-import='+key+']')
+        page.wait_for_selector('[data-key='+key+'] [data-clear]:enabled')
+    page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件检查通过')")
+    capture(page,'.svc-card','service')
+    page.evaluate("""() => {
+        window.originalSongs = localStorage['sp.lyrics.songs'];
+        window.originalCurrent = localStorage['sp.lyrics.current'];
+        const set = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key,value) {
+            if (key === window.failKey) throw new DOMException('quota','QuotaExceededError');
+            return set.call(this,key,value);
+        };
+    }""")
+    for key in ['sp.lyrics.songs','sp.program.events']:
+        page.evaluate("k=>window.failKey=k",key)
+        page.click('#svc-save')
+        page.wait_for_function("document.querySelector('#svc-info').textContent.includes('空间不足')")
+        assert page.evaluate("localStorage['sp.lyrics.songs']===originalSongs && localStorage['sp.lyrics.current']===originalCurrent")
+        assert page.evaluate("JSON.parse(localStorage['sp.program.events']).length===1")
+    page.evaluate("window.failKey=null")
+    page.click('#svc-save')
+    page.wait_for_selector('#service-edit')
+    get_events=lambda: page.evaluate("JSON.parse(localStorage['sp.program.events'])")
+    original=get_events()[-1]
+    assert page.evaluate("JSON.parse(localStorage['sp.lyrics.songs']).length===JSON.parse(originalSongs).length+1")
+    assert page.evaluate("localStorage['sp.lyrics.current']===originalCurrent")
+    assert original['items'][0]['type']=='lyrics' and original['items'][0]['songId']
+    page.click('#service-sync')
+    page.select_option('#lan-role','master')
+    page.click('#btn-lan-master-toggle')
+    page.click('#btn-settings-close')
+    page.wait_for_function("document.querySelector('#service-sync').textContent.includes('等待从机')")
+    page.evaluate("window.handlers['lan-sync:clients']({payload:1})")
+    page.wait_for_selector('#service-sync.connected')
+    page.click('[data-part=worship]')
+    page.wait_for_selector('[data-part=worship].current')
+    page.wait_for_function("window.lanFrame?.payload?.kind==='lyricshow'")
+    page.keyboard.press('PageDown')
+    page.wait_for_function("window.lanFrame?.payload?.active>0")
+    page.evaluate("window.handlers['lan-sync:clients']({payload:0})")
+    page.wait_for_function("document.querySelector('#service-sync').textContent.includes('等待从机')")
+    page.click('[data-part=sermon]')
+    page.wait_for_selector('[data-part=sermon].current')
+    page.wait_for_function("window.lanFrame?.payload?.kind==='ppt'")
+    capture(page,'#panel-program','service-live')
+    page.evaluate("document.activeElement.blur()")
+    def check(index):
+        page.wait_for_function("async i=> (await import('/js/program.js')).programActiveItem()?.page===i",arg=index)
+        assert page.locator('[data-part=sermon].current').count()==1
+    check(0)
+    page.keyboard.press('PageUp')
+    page.wait_for_timeout(180)
+    check(0)
+    page.keyboard.press('PageDown')
+    check(1)
+    page.keyboard.press('PageDown')
+    page.wait_for_timeout(180)
+    check(1)
+    assert '证道末页' in page.inner_text('#pg-now')
+    assert not page.is_visible('#preview-next')
+    assert page.evaluate("async()=> (await import('/js/program.js')).programNeighbors().next===null")
+    page.click('#service-edit')
+    page.click('[data-clear=sermon]')
+    page.click('#svc-save')
+    assert '正在播放' in page.inner_text('#svc-info')
+    page.click('#service-modal [data-role=cancel]')
+    page.click('[data-part=offering]')
+    page.wait_for_selector('[data-part=offering].current')
+    page.click('#service-new')
+    page.select_option('#service-modal select','sabbath')
+    page.fill('#service-modal input','2026-12-19')
+    page.locator('#service-modal input').blur()
+    assert page.locator('#svc-list [data-clear]:enabled').count()==0
+    page.select_option('#service-modal select','sunday')
+    page.evaluate("window.available=[]")
+    page.fill('#service-modal input','2026-12-20')
+    page.locator('#service-modal input').blur()
+    page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件缺失')")
+    assert '文件缺失' in page.inner_text('[data-key=creed]')
+    assert '文件缺失' not in page.inner_text('[data-key=sermon]')
+    page.evaluate("window.available=['D:/show.pptx']")
+    page.click('#svc-save')
+    page.wait_for_selector('#service-modal',state='detached')
+    second=get_events()[-1]
+    assert [i['servicePart'] for i in second['items']]==[key for key in ['creed','welcome','offering','notice','prayer'] for _ in range(2)]
+    page.click('#service-edit')
+    page.click('[data-clear=notice]')
+    page.click('#svc-save')
+    page.wait_for_selector('#service-modal',state='detached')
+    old = get_events()[-2]
+    assert len(get_events()[-1]['items'])==8
+    for event in [old, original]:
+        for item in event['items']:
+            item.pop('_walkSec',None)
+            item.pop('_startedAt',None)
+    assert old==original
+    assert all('_startedAt' not in i and '_walkSec' not in i for i in second['items'])
+    page.click('[data-scene=activity]')
+    assert not page.is_visible('#service-strip')
+    page.click('[data-scene=service]')
+    assert page.is_visible('#service-strip')
+    page.reload()
+    page.wait_for_selector('#service-edit')
+    assert page.locator('#program-events .file-item').count()==2
+    page.click('#service-edit')
+    page.evaluate("window.picked=['songs.pptx']")
+    page.click('[data-import=notice]')
+    page.click('#svc-save')
+    page.wait_for_selector('#service-modal',state='detached')
+    updated=get_events()[-1]['items']
+    assert [i['path'] for i in updated if i['servicePart']=='notice']==['songs.pptx']*2
+    assert all(i['path']=='D:/show.pptx' for i in updated if i['servicePart']!='notice')
+    page.click('#service-new')
+    page.fill('#service-modal input','2026-12-20')
+    page.click('#svc-save')
+    page.wait_for_function("document.querySelector('#svc-info').textContent.includes('已有')")
+    assert len(get_events())==3
+    page.click('#service-modal [data-role=cancel]')
+    print('service flow PASS')
+
+def check_reimport(page):
+    page.evaluate("""() => {
+      localStorage.clear();
+      localStorage.setItem('sp.pdf.paths',JSON.stringify(['old.pdf']));
+      localStorage.setItem('sp.ppt.paths',JSON.stringify(['D:/show.pptx']));
+    }""")
+    def reload_app():
+        page.reload()
+        page.wait_for_function("window.__spMainReady")
+        page.evaluate("window.pageCount=2")
+    def drop(kind,path):
+        page.evaluate("""([module,path])=>document.dispatchEvent(new CustomEvent('sp:drop-files',
+            {detail:{module,paths:[path,path]}}))""",[kind,path])
+    reload_app()
+    find=page.locator
+    find('.tab[data-module=ppt]').click()
+    assert find('#ppt-docs .file-item').count()==2
+    for path in ['old.pdf','D:/show.pptx']:
+        find(f'#ppt-docs [title="{path}"] .fi-del').click()
+    assert page.evaluate("""async()=>{
+        const ppt=await import('/js/ppt.js');
+        const path='D:/show.pptx';
+        await ppt.getPageCount(path);
+        await ppt.mountSlidePreview(document.createElement('div'),path);
+        await ppt.playPage(path,1,{stay:true});
+        return localStorage.getItem('sp.ppt.paths');
+    }""")=='[]'
+    reload_app()
+    find('.tab[data-module=ppt]').click()
+    assert not find('#ppt-docs .file-item').count()
+    drop('ppt','D:/show.pptx')
+    find('#ppt-docs .file-item.active').wait_for(timeout=4000)
+    for kind,path in [('ppt','D:/show.pptx'),('video','sample.mp4'),('audio','sample.mp3')]:
+        find(f'.tab[data-module={kind}]').click()
+        selector='#ppt-docs .file-item' if kind=='ppt' else f'.audio-card[data-path="{path}"]'
+        if kind!='ppt': drop(kind,path)
+        row=find(selector)
+        row.wait_for(timeout=4000)
+        row.locator('[data-act=del]').click()
+        assert not row.count()
+        if kind=='video':
+            page.evaluate("async path=>(await import('/js/video.js')).playByPath(path,{stay:true})",path)
+            assert page.evaluate("localStorage.getItem('sp.video.list')")=='[]'
+        page.evaluate("""async ([kind,path])=>{
+          const lib=await import('/js/media-library.js');
+          const folder=lib.addFolder(kind,'Original');
+          lib.assignPath(kind,path,folder.id);
+          lib.setSelectedFolder(kind,lib.FOLDER_UNCAT);
+        }""",[kind,path])
+        if kind!='ppt': find('#'+kind+'-search').fill('unmatched')
+        drop(kind,path)
+        row.wait_for(timeout=4000)
+        assert row.count()==1
+        if kind!='ppt': find('#'+kind+'-search').fill('unmatched')
+        drop(kind,path)
+        page.wait_for_timeout(240)
+        assert row.count()==1
+    print('Deleted PPT, PDF migration, playback, search, folders and reimport PASS',flush=True)
+
+def check_reading_layout(page):
+    page.evaluate("localStorage.clear();sessionStorage.scripture=1")
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    page.set_viewport_size({'width':1600,'height':930})
+    find=page.locator
+    find('.tab[data-module=lyrics]').click()
+    out=lambda:page.evaluate("async()=> (await import('/js/output-main.js')).getCurrentOutput()")
+    text=lambda:page.evaluate("JSON.parse(localStorage.getItem('sp.lyrics.songs'))[0].text")
+    cards=find('#lshow-lines .t-bible')
+    def switch(mode, lines):
+        find('#lshow-gen-sub').click()
+        find('#subgen-style').select_option(mode)
+        find('#subgen-lines').select_option(str(lines))
+        find('#subgen-mode').select_option('inplace')
+        find('#subgen-push').check()
+        find('.sp-modal-mask [data-role=ok]').click()
+    find('#lshow-lines .lshow-row').first.click()
+    switch('chroma',2)
+    find('#lyric-bible').click()
+    page.wait_for_function("document.querySelector('#bible-quick-input').value")
+    find('#bible-quick-input').fill('诗30:4-6')
+    find('#bible-lyrics-live').click()
+    find('#bible-quick-modal').wait_for(state='hidden')
+    source=text()
+    small=cards.count()
+    print('Subtitle pages',small,flush=True)
+    assert small>=4
+    cards.nth(3).locator('.lshow-row').first.click()
+    line=cards.nth(3).locator('.lshow-row').last.inner_text()
+    find('#lshow-restore-normal').click()
+    normal=cards.all_inner_texts()
+    print('Normal pages',len(normal),flush=True)
+    assert len(normal)==(small+2)//3
+    assert text()==source and out()['bg']['mode']=='gradient'
+    assert line in find('#lshow-lines .t-bible.is-active').inner_text()
+    current=out()
+    section=current['sections'][current['secOf'][current['active']]]
+    assert line in current['lines'][section['start']:section['end']]
+    page.wait_for_timeout(600)
+    capture(page,'#preview-stage','reading-restored')
+    page.keyboard.press('Control+z')
+    page.wait_for_function("n=>document.querySelectorAll('#lshow-lines .t-bible').length===n",arg=small)
+    assert line in find('#lshow-lines .t-bible.is-active').inner_text()
+    assert out()['bg']['mode']=='chroma'
+    find('#lshow-restore-normal').click()
+    assert cards.all_inner_texts()==normal and out()['bg']['mode']=='gradient'
+    for mode,size in [('black',1),('chroma',2)]:
+        switch(mode,size)
+        assert cards.count()==small and line in find('#lshow-lines .t-bible.is-active').inner_text()
+        assert all(card.locator('.lshow-row').count()==size for card in cards.all())
+        find('#lshow-restore-normal').click()
+        assert cards.all_inner_texts()==normal and text()==source
+    find('#lshow-chroma-toggle').click()
+    assert cards.count()==small
+    find('#lshow-chroma-toggle').click()
+    assert cards.all_inner_texts()==normal and text()==source
+    cards.last.locator('.lshow-row').last.click()
+    page.keyboard.press('ArrowDown')
+    assert out()['lines'][out()['active']]=='第一句'
+    fragments=['耶和华的圣民哪，','你们要歌颂他，','要颂扬他神圣的名字。','因为，他的怒气不过是转眼',
+        '之间，他的恩典乃是一生之','久。一宿虽然有哭泣，','早晨便必欢呼。','至于我，我凡事顺利，就说：','“我永不动摇。”']
+    old='[封面]\n读经\n\n'+'\n\n'.join(f'[经文{i+1}]\n诗30:{4 if i<3 else 5 if i<7 else 6}\n{t}' for i,t in enumerate(fragments))+'\n\n[V1]\n继续唱'
+    page.evaluate("raw=>sessionStorage.oldReading=raw",old)
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    find('.tab[data-module=lyrics]').click()
+    assert cards.count()==9
+    cards.nth(1).locator('.lshow-row').first.click()
+    find('#lshow-restore-normal').click()
+    assert cards.count()==3 and text()==old
+    assert out()['lines'][out()['active']]==fragments[1]
+    page.wait_for_timeout(700)
+    capture(page,'#preview-stage','reading-legacy-normal')
+    page.evaluate("sessionStorage.removeItem('oldReading')")
+    print('Scripture normal, one-line, two-line and quick chroma round trips PASS',flush=True)
 
 def check_scripture(page):
     page.evaluate("localStorage.clear();sessionStorage.scripture=1")
@@ -301,6 +751,33 @@ def check_scripture(page):
     page.evaluate("outputApi.pushToOutput({kind:'ppt',slide:{text_boxes:[]},index:0,total:1})")
     find('#ppt-bible').click()
     page.wait_for_timeout(250)
+    find('#bible-quick-input').fill('创世记 4:8-26')
+    page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-heading')?.textContent==='创世记 4:8-26'")
+    capture(page,'.bible-quick-card','genesis')
+    print('Genesis pages',pages(),flush=True)
+    assert 1 < pages() < 10
+    text=[]
+    verse_numbers=[]
+    for index in range(pages()):
+        if index: find('#reading-next').click()
+        if index==0: capture(page,'#bible-quick-preview','genesis-first')
+        if index==1: capture(page,'#bible-quick-preview','genesis-next')
+        verse_numbers.extend(find('#bible-quick-preview .out-bible-number').all_text_contents())
+        assert find('#bible-quick-preview .out-bible-heading').inner_text()=='创世记 4:8-26'
+        assert find('#bible-quick-preview .out-bible-number').count()
+        text.extend(find('#bible-quick-preview .out-bible-vtext').all_text_contents())
+    expected=page.evaluate("async()=> (await import('/js/bible-data.js')).getVerses(1,4,8,26).map(v=>v.text).join('')")
+    assert verse_numbers==[str(i) for i in range(8,27)]
+    assert ''.join(''.join(text).split())==''.join(expected.split())
+    find('#reading-layout [data-layout=verse]').click()
+    find('#bible-quick-input').fill('诗30:4-6')
+    page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-ref')?.textContent==='诗篇 30:4'")
+    capture(page,'#bible-quick-preview','reading-inline')
+    refs=[]
+    for n in range(pages()):
+        if n: find('#reading-next').click()
+        refs.extend(find('#bible-quick-preview .out-bible-ref').all_text_contents())
+    assert refs==['诗篇 30:4','诗篇 30:5','诗篇 30:6'],refs
     find('#bible-quick-input').fill('诗23:1-6')
     page.wait_for_function("document.querySelector('#bible-quick-preview').textContent.includes('23:')")
     page.wait_for_timeout(450)
@@ -316,7 +793,12 @@ def check_scripture(page):
     rendered=[]
     for i in range(pages()):
         if i: find('#reading-next').click()
-        rendered.append(find('#bible-quick-preview .out-bible-body').inner_text())
+        assert find('#bible-quick-preview .out-bible-verse').first.evaluate('''e=>{
+          const ref=e.firstElementChild;
+          return ref.matches('.out-bible-ref') && ref.textContent.startsWith('诗篇 23:') &&
+            getComputedStyle(ref).fontSize===getComputedStyle(e.lastElementChild).fontSize;
+        }''')
+        rendered.append(''.join(find('#bible-quick-preview .out-bible-vtext').all_text_contents()))
         assert find('#bible-quick-preview .out-bible-body').evaluate('''e=>{
           const r=e.getBoundingClientRect();
           return e.firstElementChild.getBoundingClientRect().top>=r.top-1 &&
@@ -329,7 +811,7 @@ def check_scripture(page):
     find('#bible-quick-project').click()
     find('#bible-quick-modal').wait_for(state='hidden')
     assert output()['theme']=='gradient' and output()['pageTotal']==len(rendered) and output()['fontPercent']==160
-    assert ''.join(output()['body'].split())==''.join(rendered[0].split())
+    assert re.sub(r'[0-9\s]','',output()['body'])==''.join(rendered[0].split())
     page.wait_for_timeout(450)
     capture(page,'#preview-stage','scripture-gradient')
     page.keyboard.press('ArrowRight')
@@ -351,11 +833,26 @@ def check_scripture(page):
     assert find('#bible-quick-modal').is_visible()
     find('#bible-quick-input').fill('诗23:1-2')
     find('#reading-size').fill('130')
-    page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-kicker')?.textContent.includes('23:1-2')")
+    page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-ref')?.textContent==='诗篇 23:1' && document.querySelector('#reading-reset').textContent==='130%'")
     find('#bible-quick-add').click()
     find('#bible-quick-modal').wait_for(state='hidden', timeout=3000)
     items=page.evaluate("async()=> (await import('/js/program.js')).getCurrentProgramEvent().items")
     assert any(i['type']=='bible' and i.get('theme')=='gradient' and i.get('fontPercent')==130 for i in items)
+    legacy=page.evaluate('''async()=>{
+      const {renderBibleInto,updateBibleDom}=await import('/js/bible-page.js');
+      const stage=document.createElement('div');
+      stage.style.cssText='width:640px;height:360px;position:fixed;container-type:size';
+      document.body.append(stage);
+      const wrap=renderBibleInto(stage,{refFull:'诗篇 30:4-6',body:'4  正文',theme:'gradient'});
+      updateBibleDom(wrap,{readingLayout:'verse',refFull:'诗篇 30:5-6 · 和合本',body:'   '+ '续页'.repeat(55)+'\\n6  后一节',theme:'gradient',fontPercent:150});
+      const body=wrap.querySelector('.out-bible-body'),r=body.getBoundingClientRect();
+      const result=[...wrap.querySelectorAll('.out-bible-ref')].map(e=>e.textContent);
+      result.push(body.firstElementChild.getBoundingClientRect().top>=r.top-1 &&
+        body.lastElementChild.getBoundingClientRect().bottom<=r.bottom+1);
+      stage.remove();
+      return result;
+    }''')
+    assert legacy==['诗篇 30:5','诗篇 30:6',True],legacy
     print('Lyric zoom, scripture insert, pagination, gradient and return PASS')
 
 def check_pads(page, errors):

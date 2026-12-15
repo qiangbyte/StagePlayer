@@ -68,6 +68,7 @@ commands.allow = [
   "ocr_image",
   "ocr_image_lines",
   "search_song_scores",
+  "score_library_status",
   "score_fetch_png_base64",
   "score_save_image",
   "score_image_to_lyrics",

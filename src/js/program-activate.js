@@ -1,3 +1,4 @@
+import { sermonBoundary } from './service-plan.js';
 // 节目单 · 激活 / 上一条下一条 / 播放按钮（从 program.js 拆出）
 
 import { toast, convertFileSrc } from './util.js';
@@ -283,6 +284,10 @@ export function programStep(delta) {
   const activeId = pending?.phase === 'loading' ? pending.id : h.getActiveItemId();
   const idx = activeId ? ev.items.findIndex((i) => i.id === activeId) : -1;
   const next = programStepIndex(ev.items, idx, delta);
+  if (sermonBoundary(ev, idx, next)) {
+    toast(delta > 0 ? '证道已到末页 · 请在流程栏选择下一环节' : '证道已到首页');
+    return true;
+  }
   if (next < 0) {
     if (idx < 0 && delta > 0 && h.getSplitAvMode()) toast('本场只有背景音乐，请直接选择音乐播放');
     else if (delta > 0) toast('已到末条 · 点指挥条「回第一条」或 Shift+Enter 回上一条', 2600);

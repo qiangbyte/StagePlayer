@@ -92,6 +92,11 @@ pub fn resolve_songs_db(app: &tauri::AppHandle) -> Option<PathBuf> {
             }
         }
     }
+    if let Some(p) = crate::score_library::project_songs_db() {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     for pc in candidate_perfectcast_roots() {
         let p = pc.join("resources").join("app").join("assets").join("songs.db");
         if p.is_file() {

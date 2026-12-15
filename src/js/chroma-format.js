@@ -35,7 +35,7 @@ export function compactChromaLines(rawLines, mode = 'pair') {
   }
 
   // 仅 2 句时，在 pair 模式下本来就只有 2 行，直接保持 2 行（高度已很低、阅读更舒展）
-  if (list.length === 2 && mode === 'pair') return list;
+  if (list.length === 2) return list;
 
   const out = [];
   let i = 0;
@@ -66,6 +66,7 @@ export function compactChromaLines(rawLines, mode = 'pair') {
 
 /**
  * 从歌词载荷里为直播绿幕切出当前要显示的稳定窗口：
+ * - 整页模式完整保留当前段，以下固定窗口仅用于逐句模式。
  * - pair 模式：按段内 4 句固定页对齐（0..3 → 第 1 页，4..7 → 第 2 页），
  *   主控在同 4 句内逐句推进时从机保持稳定 2 行不跳动、不错位重配。
  * - single 模式：按段内 2 句固定页对齐（每页最多 2 句并成 1 行）。
@@ -85,17 +86,34 @@ export function sliceLyricChromaWindow(p, chromaLayout = 'pair') {
     ? Math.min(srcLines.length, sec.end | 0)
     : srcLines.length;
 
-  const pageSize = chromaLayout === 'single' ? 2 : 4;
+  // 主屏整段翻页时只会发送段首，后续没有逐句事件。必须在同一帧容纳整段。
+  const wholePage = !!sec && (p.view === 'page' || sec.type === 'bible');
+  const pageSize = wholePage ? secEnd - secStart : chromaLayout === 'single' ? 2 : 4;
   const clampedActive = Math.max(secStart, Math.min(activeIdx, secEnd - 1));
   const blockIndex = Math.floor((clampedActive - secStart) / pageSize);
   const from = secStart + blockIndex * pageSize;
   const to = Math.min(secEnd, from + pageSize);
 
   const slice = srcLines.slice(from, to).filter((t) => String(t || '').trim());
-  const lines = compactChromaLines(
-    slice.length ? slice : [srcLines[clampedActive]],
-    chromaLayout,
-  );
+  const content = slice.length ? slice : [srcLines[clampedActive]];
+  const lines = sec?.type === 'bible' && content.length > 1
+    ? [content[0], ...compactChromaLines(content.slice(1), chromaLayout)]
+    : compactChromaLines(content, chromaLayout);
   if (!lines.length) return null;
   return { lines, si, sec, blockIndex, from, to };
+}
+
+// 节目单/经文快插传 body，兼容旧版主机传来的 verses 数组。
+export function bibleChromaLines(page, mode = 'pair') {
+  const ref = String(page.refFull || page.ref || page.title || '').split(' · ')[0].trim();
+  const body = String(page.body || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (!body.length && Array.isArray(page.verses)) {
+    for (const verse of page.verses) {
+      const text = typeof verse === 'string' ? verse : [verse?.num, verse?.text].filter(Boolean).join(' ');
+      if (text.trim()) body.push(text.trim());
+    }
+  }
+  const lines = compactChromaLines(body, mode);
+  if (ref && lines[0] !== ref) lines.unshift(ref);
+  return lines;
 }

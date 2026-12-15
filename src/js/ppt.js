@@ -356,7 +356,7 @@ function removeDoc(i) {
 }
 
 function persistPaths() {
-  lsSet(LS_KEY, docs.map((d) => ({ path: d.path, name: d.name })));
+  return lsSet(LS_KEY, docs.map((d) => ({ path: d.path, name: d.name })));
 }
 
 function defaultDocName(path) {
@@ -499,22 +499,19 @@ function currentModule() {
   return document.querySelector('.tab.active')?.dataset.module;
 }
 
-async function loadDoc(path, force = false) {
-  const existing = docs.findIndex((d) => d.path === path);
-  if (existing >= 0 && !force && docs[existing].doc) return existing;
+// 节目单的页数、缩略图和走台只借用解析结果，不能把已移除文稿重新写进库。
+const programDocs = new Map();
+async function readPresentation(path) {
+  const cached = docs.find(d => d.path === path)?.doc || programDocs.get(path);
+  if (cached) return cached;
   const doc = await parseOnce(path);
-  const existingNow = docs.findIndex((d) => d.path === path);
-  if (existingNow >= 0 && docs[existingNow].doc && !force) return existingNow;
-  const keepName = existingNow >= 0 ? docs[existingNow].name : defaultDocName(path);
-  const entry = { name: keepName || defaultDocName(path), path, doc };
-  if (existingNow >= 0) {
-    docs[existingNow] = entry;
-    persistPaths();
-    return existingNow;
+  const entry = docs.find(d => d.path === path);
+  if (entry) entry.doc = doc;
+  else {
+    programDocs.set(path, doc);
+    if (programDocs.size > 6) programDocs.delete(programDocs.keys().next().value);
   }
-  docs.push(entry);
-  persistPaths();
-  return docs.length - 1;
+  return doc;
 }
 
 /** 仅登记路径，不立刻解析（启动恢复用） */
@@ -643,42 +640,51 @@ export function initPpt() {
     if (!files.length) return 0;
     let added = 0;
     let replaced = 0;
-    for (const f of files) {
+    let moved = 0;
+    for (const f of new Set(files)) {
       if (docs.some((d) => d.path === f)) {
-        assignToSelectedFolder('ppt', f);
+        if (assignToSelectedFolder('ppt', f)) moved++;
         continue;
       }
       const base = cleanDocBaseName(f);
       const sameNameDoc = base
-        ? docs.find((d) => cleanDocBaseName(d.path) === base || cleanDocBaseName(d.name) === base)
+        ? docs.find((d) => fileExt(d.path) === fileExt(f) &&
+            (cleanDocBaseName(d.path) === base || cleanDocBaseName(d.name) === base))
         : null;
       if (sameNameDoc) {
         const ok = await uiConfirm(
-          `文稿库中已有同名文件「${sameNameDoc.name || fileName(sameNameDoc.path)}」。\n是否直接覆盖替换旧文件，并同步更新所有已加入的节目单？\n（点「取消」则作为新文件另存一份）`,
-          { title: '检测到同名文稿', okText: '覆盖替换' },
+          `文稿库中已有同名文件「${sameNameDoc.name || fileName(sameNameDoc.path)}」。\n是否直接覆盖替换旧文件，并同步更新所有已加入的节目单？\n（选「保留两份」会单独导入，原节目单不变）`,
+          { title: '检测到同名文稿', okText: '覆盖替换', cancelText: '保留两份' },
         );
         if (ok) {
           const done = await replaceDocByPath(sameNameDoc.path, f, { alreadyLocal: true });
           if (done) { replaced++; continue; }
         }
       }
+      programDocs.delete(f);
       registerStub(f);
       assignToSelectedFolder('ppt', f);
       added++;
     }
     persistPaths();
     renderDocs();
-    if (added > 0 && (currentDoc < 0 || added === 1)) {
+    if (!added && !replaced) {
+      const index = docs.findIndex(d => d.path === files[0]);
+      if (index >= 0) {
+        if (currentDoc !== index || !docPageCount(docs[index])) selectDoc(index);
+        $('ppt-docs')?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+      }
+    } else if (added > 0 && (currentDoc < 0 || added === 1)) {
       selectDoc(docs.length - 1);
     } else if (currentDoc < 0 && docs.length) {
       const grid = $('ppt-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文稿列表打开预览</div>';
     }
     if (added > 0 || !replaced) {
-      const tip = added ? `已添加 ${added} 个到 PPT 库（支持 PPT / PDF，已存应用目录）` : '这些文稿已在库里';
+      const tip = added ? `已添加 ${added} 个到 PPT 库（支持 PPT / PDF，已存应用目录）` : (moved ? '已归入当前目录并定位文稿' : '已定位到文稿库中的原文件');
       toast(skipped ? `${tip}（跳过 ${skipped} 个不支持格式）` : tip);
     }
-    return added + replaced;
+    return added + replaced + moved;
   }
 
   document.addEventListener('sp:request-replace-doc', (e) => {
@@ -718,11 +724,15 @@ export function initPpt() {
 
   // 启动恢复 PPT 路径列表，同时无缝并入旧 PDF 库里已导入的文稿（零丢失）
   const saved = lsGet(LS_KEY, []);
-  const legacyPdf = lsGet('sp.pdf.paths', []);
+  // 旧 PDF 模块读取节目单时仍会写入路径。只在首次升级合并，避免删除后重启又恢复。
+  const migrationKey = 'sp.ppt.mergedLegacyPdf';
+  const migrated = lsGet(migrationKey, false);
+  const legacyPdf = migrated ? [] : lsGet('sp.pdf.paths', []);
   const merged = [...(Array.isArray(saved) ? saved : []), ...(Array.isArray(legacyPdf) ? legacyPdf : [])];
+  if (!merged.length && !migrated) lsSet(migrationKey, true);
   if (merged.length) {
     docs = restoreDocuments(merged, { syncLabels: true }).map((d) => ({ ...d, doc: null }));
-    persistPaths();
+    if (persistPaths() && !migrated) lsSet(migrationKey, true);
     renderDocs();
     // 启动不自动 parse 第一份（避免启动峰值内存）；点左侧文稿再加载
     if (docs.length) {
@@ -801,15 +811,13 @@ export function pptJumpPage(idx) {
 
 /** 返回幻灯片页数（节目单按页展开用） */
 export async function getPageCount(path) {
-  const di = await loadDoc(path);
-  return docs[di].doc.slides.length;
+  return (await readPresentation(path)).slides.length;
 }
 
 /** 把某一页缩略图画进容器（节目单小图/大图）——与输出预览同一套 HTML 幻灯片 */
 export async function mountSlidePreview(container, path, pageIndex = 0) {
   if (!container) return false;
-  const di = await loadDoc(path);
-  const doc = docs[di].doc;
+  const doc = await readPresentation(path);
   const slide = doc.slides[pageIndex];
   if (!slide) return false;
   const r = doc.slide_width / doc.slide_height || 16 / 9;
@@ -837,17 +845,17 @@ export async function playPage(path, pageIndex = 0, opts = {}) {
   if (!opts.stay) {
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'ppt' }));
   }
-  const di = await loadDoc(path);
+  const doc = await readPresentation(path);
+  let di = docs.findIndex(d => d.path === path);
   if (opts.outputSeq != null && opts.outputSeq !== currentOutputSeq()) {
     throw new Error('输出已被更新的节目取代');
   }
-  const slides = docs[di].doc.slides;
+  const slides = doc.slides;
   if (pageIndex < 0 || pageIndex >= slides.length) {
     throw new Error(`页码越界：${pageIndex + 1}`);
   }
   if (opts.stay) {
-    currentDoc = di;
-    currentSlide = pageIndex;
+    if (di >= 0) { currentDoc = di; currentSlide = pageIndex; }
     const pathNow = docs[di]?.path || path;
     const ok = pushToOutput(
       {
@@ -861,11 +869,17 @@ export async function playPage(path, pageIndex = 0, opts = {}) {
       opts.outputSeq,
     );
     if (ok === false) throw new Error('输出已被更新的节目取代');
-    if (currentModule() === 'ppt') {
+    if (di >= 0 && currentModule() === 'ppt') {
       renderDocs();
       if (!highlightSlide(pageIndex)) renderGrid();
     }
     return;
+  }
+  if (di < 0) {
+    di = registerStub(path);
+    docs[di].doc = doc;
+    persistPaths();
+    renderDocs();
   }
   await selectDoc(di);
   if (!goto(pageIndex, opts)) throw new Error(`页码越界或输出未采纳：${pageIndex + 1}`);
