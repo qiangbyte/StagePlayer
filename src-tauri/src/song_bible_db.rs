@@ -294,17 +294,171 @@ struct SongNameRow {
     author_id: i64,
     author_name: String,
     lang: i64,
-    name_lc: String,
-    author_lc: String,
+    name_norm: String,
+    author_norm: String,
     name_len: usize,
-    preview: String,
-    lyric_lc: String,
 }
 
 struct SongNameCache {
     path: PathBuf,
     stamp: String,
     rows: Vec<SongNameRow>,
+}
+
+/// 敬拜诗歌检索归一化：小写、去空白与标点、统一 祢↔你 / 祂↔他 / 惟↔唯 及高频繁简字
+fn normalize_search_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mapped = match ch {
+            '祢' => '你',
+            '祂' | '牠' => '他',
+            '惟' => '唯',
+            '臺' => '台',
+            '為' => '为',
+            '愛' => '爱',
+            '聖' => '圣',
+            '靈' => '灵',
+            '榮' => '荣',
+            '讚' | '贊' => '赞',
+            '願' => '愿',
+            '禱' => '祷',
+            '歸' => '归',
+            '與' => '与',
+            '來' => '来',
+            '們' => '们',
+            '國' => '国',
+            '歡' => '欢',
+            '樂' => '乐',
+            '聲' => '声',
+            '聽' => '听',
+            '見' => '见',
+            '開' => '开',
+            '門' => '门',
+            '問' => '问',
+            '進' => '进',
+            '遠' => '远',
+            '還' => '还',
+            '這' => '这',
+            '個' => '个',
+            '裡' | '裏' => '里',
+            '時' => '时',
+            '無' => '无',
+            '從' => '从',
+            '當' => '当',
+            '對' => '对',
+            '說' => '说',
+            '請' => '请',
+            '謝' => '谢',
+            '讓' => '让',
+            '給' => '给',
+            '經' => '经',
+            '結' => '结',
+            '絕' => '绝',
+            '續' => '续',
+            '總' => '总',
+            '應' => '应',
+            '將' => '将',
+            '寶' => '宝',
+            '實' => '实',
+            '尋' => '寻',
+            '憐' => '怜',
+            '擁' => '拥',
+            '擔' => '担',
+            '舉' => '举',
+            '獻' => '献',
+            '現' => '现',
+            '發' => '发',
+            '盡' => '尽',
+            '眾' => '众',
+            '稱' => '称',
+            '潔' => '洁',
+            '滿' => '满',
+            '獨' => '独',
+            '離' => '离',
+            '約' => '约',
+            '純' => '纯',
+            '終' => '终',
+            '義' => '义',
+            '臨' => '临',
+            '萬' => '万',
+            '處' => '处',
+            '號' => '号',
+            '視' => '视',
+            '覺' => '觉',
+            '觀' => '观',
+            '觸' => '触',
+            '詞' => '词',
+            '詩' => '诗',
+            '話' => '话',
+            '誠' => '诚',
+            '誰' => '谁',
+            '調' => '调',
+            '諸' => '诸',
+            '講' => '讲',
+            '證' | '証' => '证',
+            '識' => '识',
+            '譜' => '谱',
+            '譯' => '译',
+            '護' => '护',
+            '讀' => '读',
+            '變' => '变',
+            '豐' => '丰',
+            '賜' => '赐',
+            '贖' => '赎',
+            '輕' => '轻',
+            '輝' => '辉',
+            '轉' => '转',
+            '連' => '连',
+            '運' => '运',
+            '過' => '过',
+            '達' => '达',
+            '選' => '选',
+            '醫' => '医',
+            '釋' => '释',
+            '鎖' => '锁',
+            '長' => '长',
+            '間' => '间',
+            '闊' => '阔',
+            '關' => '关',
+            '陽' => '阳',
+            '陰' => '阴',
+            '隨' => '随',
+            '隱' => '隐',
+            '難' => '难',
+            '雲' => '云',
+            '靜' => '静',
+            '響' => '响',
+            '順' => '顺',
+            '頌' => '颂',
+            '領' => '领',
+            '頭' => '头',
+            '題' => '题',
+            '顯' => '显',
+            '風' => '风',
+            '飛' => '飞',
+            '飲' => '饮',
+            '餓' => '饿',
+            '饑' => '饥',
+            '馬' => '马',
+            '體' => '体',
+            '鮮' => '鲜',
+            '鳴' => '鸣',
+            '鷹' => '鹰',
+            '麥' => '麦',
+            '黃' => '黄',
+            '點' => '点',
+            '齊' => '齐',
+            '異' => '异',
+            '龍' => '龙',
+            _ => ch,
+        };
+        if mapped.is_alphanumeric() {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
 }
 
 fn songs_stamp(path: &Path) -> String {
@@ -318,28 +472,26 @@ fn songs_stamp(path: &Path) -> String {
     format!("{}|{len}|{mtime}", path.display())
 }
 
+/// 仅缓存轻量歌名+作者索引（不常驻全库歌词全文，内存占用降 ~85%、首搜秒开）
 fn load_song_name_cache(path: &Path) -> Result<SongNameCache, String> {
     let con = open_ro(path)?;
     let mut stmt = con
         .prepare(
-            "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
+            "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2) \
              FROM song_info s \
-             INNER JOIN song_content c ON c.songId = s.id \
-             LEFT JOIN song_author_info a ON a.id = s.authorId",
+             LEFT JOIN song_author_info a ON a.id = s.authorId \
+             WHERE EXISTS (SELECT 1 FROM song_content c WHERE c.songId = s.id)",
         )
         .map_err(|e| format!("加载诗歌索引失败: {e}"))?;
     let rows_iter = stmt
         .query_map([], |r| {
             let name: String = r.get::<_, String>(1)?.trim().to_string();
             let author_name: String = r.get::<_, String>(3)?.trim().to_string();
-            let content: String = r.get(5)?;
             Ok(SongNameRow {
                 id: r.get(0)?,
-                name_lc: name.to_lowercase(),
-                author_lc: author_name.to_lowercase(),
+                name_norm: normalize_search_key(&name),
+                author_norm: normalize_search_key(&author_name),
                 name_len: name.chars().count(),
-                preview: make_lyric_preview(&content),
-                lyric_lc: content.to_lowercase(),
                 name,
                 author_id: r.get(2)?,
                 author_name,
@@ -372,6 +524,38 @@ fn cached_song_names(path: &Path) -> Result<Arc<SongNameCache>, String> {
     Ok(loaded)
 }
 
+fn fill_previews(con: &Connection, items: &mut [SongSearchItem]) {
+    let missing: Vec<i64> = items
+        .iter()
+        .filter(|it| it.preview.is_empty())
+        .map(|it| it.id)
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let placeholders = vec!["?"; missing.len()].join(",");
+    let sql = format!("SELECT songId, COALESCE(content,'') FROM song_content WHERE songId IN ({placeholders})");
+    let Ok(mut stmt) = con.prepare(&sql) else {
+        return;
+    };
+    let params_ref: Vec<&dyn rusqlite::ToSql> = missing.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+    let mut map: HashMap<i64, String> = HashMap::new();
+    if let Ok(rows) = stmt.query_map(params_ref.as_slice(), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for pair in rows.flatten() {
+            map.insert(pair.0, make_lyric_preview(&pair.1));
+        }
+    }
+    for it in items.iter_mut() {
+        if it.preview.is_empty() {
+            if let Some(p) = map.get(&it.id) {
+                it.preview = p.clone();
+            }
+        }
+    }
+}
+
 fn song_item_from_row(row: &SongNameRow) -> SongSearchItem {
     SongSearchItem {
         id: row.id,
@@ -379,7 +563,7 @@ fn song_item_from_row(row: &SongNameRow) -> SongSearchItem {
         author_id: row.author_id,
         author_name: row.author_name.clone(),
         lang: row.lang,
-        preview: row.preview.clone(),
+        preview: String::new(),
     }
 }
 
@@ -390,7 +574,13 @@ fn search_cached_titles(
     lang: i64,
     lim: usize,
 ) -> Vec<SongSearchItem> {
-    let q_lc = q.to_lowercase();
+    let q_norm = normalize_search_key(q);
+    if q_norm.is_empty() {
+        return Vec::new();
+    }
+    let q_no_ge = q_norm
+        .strip_suffix('歌')
+        .filter(|s| s.chars().count() >= 2);
     let mut hits: Vec<(u8, usize, i64, usize)> = Vec::new();
     for (idx, row) in cache.rows.iter().enumerate() {
         if lang != 0 && row.lang != lang {
@@ -399,19 +589,23 @@ fn search_cached_titles(
         if author_id.is_some_and(|aid| row.author_id != aid) {
             continue;
         }
-        let name_hit = row.name_lc.contains(&q_lc);
-        let author_hit = row.author_lc.contains(&q_lc);
-        if !name_hit && !author_hit {
+        let name_exact = row.name_norm == q_norm;
+        let name_hit = name_exact || row.name_norm.contains(&q_norm);
+        let alt_hit = !name_hit && q_no_ge.is_some_and(|alt| row.name_norm == alt || row.name_norm.contains(alt));
+        let author_hit = row.author_norm.contains(&q_norm);
+        if !name_hit && !alt_hit && !author_hit {
             continue;
         }
-        let rank = if row.name == q {
+        let rank = if name_exact {
             0
-        } else if row.name_lc.starts_with(&q_lc) {
+        } else if row.name_norm.starts_with(&q_norm) {
             1
         } else if name_hit {
             2
-        } else {
+        } else if alt_hit {
             3
+        } else {
+            4
         };
         hits.push((rank, row.name_len, row.id, idx));
     }
@@ -426,8 +620,23 @@ fn warmup_song_search(path: &Path) {
     let _ = cached_song_names(path);
 }
 
-fn append_cached_lyrics(
-    cache: &SongNameCache,
+fn escape_like_term(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 按需从 SQLite 查正文歌词（支持 你↔祢 / 他↔祂 互搜，不再把 8.5 万首全文常驻内存）
+fn append_sql_lyrics(
+    con: &Connection,
     q: &str,
     author_id: Option<i64>,
     lang: i64,
@@ -435,23 +644,75 @@ fn append_cached_lyrics(
     results: &mut Vec<SongSearchItem>,
     seen: &mut HashSet<i64>,
 ) {
-    let q_lc = q.to_lowercase();
-    for row in &cache.rows {
+    if results.len() >= lim || q.is_empty() || normalize_search_key(q).is_empty() {
+        return;
+    }
+    let mut variants = vec![q.to_string()];
+    let alt_deity = q.replace('你', "祢").replace('他', "祂");
+    if alt_deity != q {
+        variants.push(alt_deity);
+    }
+    let alt_plain = q.replace('祢', "你").replace('祂', "他");
+    if alt_plain != q && !variants.contains(&alt_plain) {
+        variants.push(alt_plain);
+    }
+    for term in variants {
         if results.len() >= lim {
             break;
         }
-        if seen.contains(&row.id) {
+        let fetch_lim = (lim.saturating_sub(results.len()).saturating_add(seen.len())) as i64;
+        let pat = format!("%{}%", escape_like_term(&term));
+        let sql = match (author_id.is_some(), lang != 0) {
+            (true, true) => {
+                "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
+                 FROM song_content c INNER JOIN song_info s ON s.id = c.songId LEFT JOIN song_author_info a ON a.id = s.authorId \
+                 WHERE s.authorId = ?1 AND s.lang = ?2 AND c.content LIKE ?3 ESCAPE '\\' LIMIT ?4"
+            }
+            (true, false) => {
+                "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
+                 FROM song_content c INNER JOIN song_info s ON s.id = c.songId LEFT JOIN song_author_info a ON a.id = s.authorId \
+                 WHERE s.authorId = ?1 AND c.content LIKE ?2 ESCAPE '\\' LIMIT ?3"
+            }
+            (false, true) => {
+                "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
+                 FROM song_content c INNER JOIN song_info s ON s.id = c.songId LEFT JOIN song_author_info a ON a.id = s.authorId \
+                 WHERE s.lang = ?1 AND c.content LIKE ?2 ESCAPE '\\' LIMIT ?3"
+            }
+            (false, false) => {
+                "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
+                 FROM song_content c INNER JOIN song_info s ON s.id = c.songId LEFT JOIN song_author_info a ON a.id = s.authorId \
+                 WHERE c.content LIKE ?1 ESCAPE '\\' LIMIT ?2"
+            }
+        };
+        let Ok(mut stmt) = con.prepare(sql) else {
             continue;
-        }
-        if lang != 0 && row.lang != lang {
-            continue;
-        }
-        if author_id.is_some_and(|aid| row.author_id != aid) {
-            continue;
-        }
-        if row.lyric_lc.contains(&q_lc) {
-            seen.insert(row.id);
-            results.push(song_item_from_row(row));
+        };
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SongSearchItem> {
+            let content: String = r.get(5)?;
+            Ok(SongSearchItem {
+                id: r.get(0)?,
+                name: r.get::<_, String>(1)?.trim().to_string(),
+                author_id: r.get(2)?,
+                author_name: r.get::<_, String>(3)?.trim().to_string(),
+                lang: r.get(4)?,
+                preview: make_lyric_preview(&content),
+            })
+        };
+        let mapped = match (author_id, lang != 0) {
+            (Some(aid), true) => stmt.query_map(params![aid, lang, pat, fetch_lim], map_row),
+            (Some(aid), false) => stmt.query_map(params![aid, pat, fetch_lim], map_row),
+            (None, true) => stmt.query_map(params![lang, pat, fetch_lim], map_row),
+            (None, false) => stmt.query_map(params![pat, fetch_lim], map_row),
+        };
+        if let Ok(rows) = mapped {
+            for item in rows.flatten() {
+                if results.len() >= lim {
+                    break;
+                }
+                if seen.insert(item.id) {
+                    results.push(item);
+                }
+            }
         }
     }
 }
@@ -565,6 +826,7 @@ pub async fn songdb_search(
     author_id: Option<i64>,
     lang: Option<i64>,
     search_lyrics: Option<bool>,
+    title_only: Option<bool>,
     limit: Option<usize>,
 ) -> Result<Vec<SongSearchItem>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -576,6 +838,7 @@ pub async fn songdb_search(
         let lang_val = lang.unwrap_or(2);
         let lim = limit.unwrap_or(80).clamp(1, 300) as i64;
         let include_lyrics = search_lyrics.unwrap_or(false);
+        let only_title = title_only.unwrap_or(false);
         warmup_song_search(&path);
 
         let mut results: Vec<SongSearchItem> = Vec::new();
@@ -653,17 +916,18 @@ pub async fn songdb_search(
             return Ok(results);
         }
 
-        // 第一阶段：歌名 + 作者。名称缓存在内存里做包含匹配，避免每次扫库并拖出整份歌词。
+        // 第一阶段：歌名 + 作者（轻量内存归一化索引，支持 祢↔你 / 祂↔他 / 繁简 / 去标点）
         let cache = cached_song_names(&path)?;
         results = search_cached_titles(&cache, &q, author_id, lang_val, lim as usize);
+        fill_previews(&con, &mut results);
         for item in &results {
             seen.insert(item.id);
         }
 
-        // 第二阶段：勾选「搜歌词」或歌名命中偏少时，补充正文搜索
-        if (include_lyrics || results.len() < 12) && (results.len() as i64) < lim {
-            append_cached_lyrics(
-                &cache,
+        // 第二阶段：勾选「搜歌词」或（非仅标题模式下）歌名命中偏少时，按需走 SQLite 查正文歌词
+        if !only_title && (include_lyrics || results.len() < 12) && (results.len() as i64) < lim {
+            append_sql_lyrics(
+                &con,
                 &q,
                 author_id,
                 lang_val,
@@ -1129,24 +1393,34 @@ mod song_search_tests {
     fn cached_title_search_ranks_exact_then_prefix() {
         let db = temp_songs_db("title");
         let cache = load_song_name_cache(&db).unwrap();
-        let hits = search_cached_titles(&cache, "奇异恩典", None, 2, 10);
+        let con = open_ro(&db).unwrap();
+        let mut hits = search_cached_titles(&cache, "奇异恩典", None, 2, 10);
         assert_eq!(hits[0].name, "奇异恩典");
+        fill_previews(&con, &mut hits);
+        assert!(hits[0].preview.contains("何等甘甜"));
         let grace = search_cached_titles(&cache, "恩典", None, 2, 10);
         assert_eq!(grace.len(), 2);
         assert_eq!(grace[0].name, "恩典之路");
-        assert!(hits[0].preview.contains("何等甘甜"));
+        // 繁简与 祢↔你 归一化命中
+        let trad = search_cached_titles(&cache, "奇異恩典", None, 2, 10);
+        assert_eq!(trad[0].name, "奇异恩典");
         let _ = std::fs::remove_file(&db);
     }
 
     #[test]
     fn cached_lyric_search_finds_phrase() {
         let db = temp_songs_db("lyric");
-        let cache = load_song_name_cache(&db).unwrap();
+        let con = open_ro(&db).unwrap();
         let mut results = Vec::new();
         let mut seen = HashSet::new();
-        append_cached_lyrics(&cache, "何等甘甜", None, 2, 10, &mut results, &mut seen);
+        append_sql_lyrics(&con, "何等甘甜", None, 2, 10, &mut results, &mut seen);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, 1);
+        // 通配符转义不应误匹配全表
+        let mut wild = Vec::new();
+        let mut wild_seen = HashSet::new();
+        append_sql_lyrics(&con, "%", None, 2, 10, &mut wild, &mut wild_seen);
+        assert!(wild.is_empty());
         let _ = std::fs::remove_file(&db);
     }
 }

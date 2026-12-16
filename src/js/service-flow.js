@@ -1,10 +1,16 @@
-import { parts, kinds, availableDate, previous, inherited, replacePart, serviceProgress, serviceDateWarning, servicePreparation } from './service-plan.js';
+import {
+  kinds, getServiceKinds, kindLabel, partsForKind, isWorshipPart, isSermonPart,
+  nextDate, availableDate, previous, inherited, replacePart, serviceProgress, serviceDateWarning, servicePreparation,
+  normalizeSession, formatServiceName, sameDayServices, hasDuplicateService, suggestNextSession,
+} from './service-plan.js';
 import { invoke, esc, toast, fileName, pickFiles, detectMediaType } from './util.js';
 import { ensureLocalMedia } from './media-vault.js';
 import { captionReadiness } from './lan-caption.js';
 import { on } from './sp-bus.js';
 import { batchRows, reviewBatch, inspectLyrics, openProof } from './service-batch.js';
 import { draftShelf } from './service-drafts.js';
+import { openSongListBuilder } from './service-songlist.js';
+import { openServiceTemplateManager } from './service-templates-ui.js';
 
 const $ = id => document.getElementById(id);
 const last = {};
@@ -21,10 +27,10 @@ function stageItems(ev) {
 }
 
 function afterSermonPage(items, active) {
-  if (active?.servicePart !== 'sermon') return null;
+  if (!isSermonPart(active?.servicePart)) return null;
   const index = items.findIndex(i=>i.id===active.id);
   const next = index >= 0 ? items[index+1] : null;
-  return next && next.servicePart !== 'sermon' ? next : null;
+  return next && next.servicePart !== active.servicePart ? next : null;
 }
 export function reviewServicePart(eventId, key) {
   const ev = h?.current();
@@ -108,14 +114,18 @@ export function paintService() {
   const strip = $('service-strip');
   strip.classList.toggle('hidden', !ev?.service);
   if (!ev?.service) return;
+  const activeParts = partsForKind(ev.service.kind, ev.service.parts);
+  const kName = kindLabel(ev.service.kind, ev.service.kindName);
+  const sessionTag = normalizeSession(ev.service.session);
+  const editLabel = sessionTag ? `${kName} · ${sessionTag}` : kName;
   const item = h.active();
   const active = item?.servicePart;
   const stagedId = h.staged().id;
   const staged = stagedId && ev.items.find(i => i.id === stagedId)?.servicePart;
-  const counts = parts.map(([key]) => ev.items.filter(i => i.servicePart === key).length);
-  const sig = JSON.stringify([ev.id, ev.service.kind, active, staged, h.standby(), counts]);
+  const counts = activeParts.map(([key]) => ev.items.filter(i => i.servicePart === key).length);
+  const sig = JSON.stringify([ev.id, ev.service.kind, editLabel, activeParts.map(p => p[0] + p[1]), active, staged, h.standby(), counts]);
   const items = stageItems(ev);
-  const progress = serviceProgress(items, item?.id);
+  const progress = serviceProgress(items, item?.id, activeParts);
   const target = afterSermonPage(items, item);
   function paintProgress() {
     $('service-progress').textContent = $('service-progress').title = progress;
@@ -131,19 +141,19 @@ export function paintService() {
     return;
   }
   strip.dataset.sig = sig;
-  strip.innerHTML = `<button id="service-edit" title="调整${kinds[ev.service.kind]}聚会流程">${kinds[ev.service.kind]}<span> · 调整流程</span></button>
+  strip.innerHTML = `<button id="service-edit" title="调整${esc(editLabel)}聚会流程">${esc(editLabel)}<span> · 调整流程</span></button>
     <output id="service-progress"></output>
     <button id="service-continue" hidden></button>
     <button id="service-check" title="检查聚会流程、证道页序、从机字幕、素材和设备"><span>聚会</span>自检</button>
     <button id="service-sync"></button>
-    <div class="svc-steps" role="group" aria-label="聚会环节">${parts.map(([key, title], n) => {
+    <div class="svc-steps" role="group" aria-label="聚会环节">${activeParts.map(([key, title], n) => {
       const count = counts[n];
       const pending = staged === key;
       const action = h.standby() ? '单击预选开头' : '单击播放开头，Alt+单击仅预选';
       const hint = count ? title+' · '+count+' 项 · '+(pending ? '已预选 · ' : '')+action : '筹备'+title;
-      return `<button data-part="${key}" class="${active === key ? 'current' : count ? '' : 'missing'}${pending ? ' is-standby' : ''}"
-        aria-current="${active === key ? 'step' : 'false'}" title="${hint}" aria-label="${hint}">
-        <span>${title}</span><span class="svc-short">${shortNames[key] || title}</span>
+      return `<button data-part="${esc(key)}" class="${active === key ? 'current' : count ? '' : 'missing'}${pending ? ' is-standby' : ''}"
+        aria-current="${active === key ? 'step' : 'false'}" title="${esc(hint)}" aria-label="${esc(hint)}">
+        <span>${esc(title)}</span><span class="svc-short">${esc(shortNames[key] || title)}</span>
         <small>${pending ? '预选' : count || (key==='notice' ? '跳过':'＋')}</small></button>`;
     }).join('')}</div>`;
   paintProgress();
@@ -152,7 +162,7 @@ export function paintService() {
 }
 
 async function choose(key, assigned) {
-  const worship = key === 'worship';
+  const worship = isWorshipPart(key);
   const files = assigned || await pickFiles(worship ? ['ppt','pptx'] : ['ppt','pptx','pdf','jpg','jpeg','png'],
     worship ? '选择敬拜 PPT，可多选并按顺序提取歌词' : '选择环节文件');
   if (!files.length) return;
@@ -192,8 +202,18 @@ function prepare(edit, focusKey) {
   mask.className = 'sp-modal-mask';
   mask.innerHTML = `<div class="sp-modal-card svc-card" tabindex="-1" role="dialog" aria-modal="true" aria-label="${edit ? '调整流程' : '筹备聚会'}">
     <header><strong>${edit ? '调整流程' : '筹备聚会'}</strong>
-      <select aria-label="聚会类型">${Object.entries(kinds).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select>
-      <input aria-label="聚会日期" type="date">
+      <select id="svc-kind" aria-label="聚会类型"></select>
+      ${edit ? '' : '<button type="button" id="svc-tpl-mgr" class="svc-tpl-btn" title="新建或编辑自定义聚会流程模板（如周三祷告会、圣诞特会）">＋ 模板</button>'}
+      <input id="svc-date" aria-label="聚会日期" type="date">
+      <input id="svc-session" class="svc-session-inp" type="text" list="svc-session-opts" maxlength="12" placeholder="场次（如第一堂）" title="同一天办多场时填写，如：第一堂、第二堂、上午场、下午场" />
+      <datalist id="svc-session-opts">
+        <option value="第一堂"></option>
+        <option value="第二堂"></option>
+        <option value="第三堂"></option>
+        <option value="上午场"></option>
+        <option value="下午场"></option>
+        <option value="晚场"></option>
+      </datalist>
       <button data-role="cancel" aria-label="关闭" title="关闭并保留选材草稿">✕</button>
     </header>
     <div id="svc-resume" hidden>
@@ -201,6 +221,7 @@ function prepare(edit, focusKey) {
     </div>
     <div class="svc-tools">
       <div id="svc-progress" role="status"></div><progress id="svc-meter" aria-label="必备环节完成进度"></progress>
+      <button id="svc-songlist" title="直接粘贴微信歌单，自动匹配 8.5 万首诗歌库 + 经文并填入敬拜环节">粘贴歌单</button>
       <button id="svc-smart" title="也可以把本周文件一起拖进此窗口">批量识别文件</button>
       <button id="svc-proof-open" hidden></button>
       <button id="svc-filter" aria-pressed="false" title="只列出待添加、文件缺失和通知待核对的环节"></button>
@@ -208,6 +229,7 @@ function prepare(edit, focusKey) {
     <div class="svc-body">
     <select id="svc-history" aria-label="从历史聚会复用固定环节和通知" hidden></select>
     <p id="svc-source"></p>
+    <div id="svc-sameday-bar" class="svc-sameday-bar" hidden></div>
     <p id="svc-date-warning" role="status" hidden></p>
     <div id="svc-list"></div>
     <div id="svc-notice" hidden>
@@ -219,22 +241,48 @@ function prepare(edit, focusKey) {
     <footer><span id="svc-info" role="status"></span><button id="svc-save" aria-keyshortcuts="Control+Enter" title="Ctrl+Enter 保存">${edit ? '保存调整' : '创建聚会'}<kbd>Ctrl ↵</kbd></button></footer>
     </div>`;
   document.body.append(mask);
-  const kind = mask.querySelector('select');
-  const date = mask.querySelector('input');
-  kind.value = (edit || h.current())?.service?.kind || 'sunday';
+  const kind = mask.querySelector('#svc-kind');
+  const date = mask.querySelector('#svc-date');
+  const session = mask.querySelector('#svc-session');
+  const refillKinds = (prefer) => {
+    const allKinds = getServiceKinds();
+    if (edit?.service?.kind && !Object.hasOwn(allKinds, edit.service.kind)) {
+      allKinds[edit.service.kind] = edit.service.kindName || kindLabel(edit.service.kind);
+    }
+    kind.innerHTML = Object.entries(allKinds).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join('');
+    if (prefer && Object.hasOwn(allKinds, prefer)) kind.value = prefer;
+    else if (!Object.hasOwn(allKinds, kind.value)) kind.value = 'sunday';
+  };
+  const initKind = (edit || h.current())?.service?.kind || 'sunday';
+  refillKinds(initKind);
   date.value = edit?.service.date || availableDate(h.events(), kind.value);
+  session.value = normalizeSession(edit?.service?.session);
+  let sessionEdited = !!edit;
+  const activeParts = () => partsForKind(kind.value, edit?.service?.parts);
+  const worshipPartKey = () => activeParts().find(([k]) => isWorshipPart(k))?.[0] || '';
   // 在同一筹备窗口内往返切换时，文件、日期、通知确认分别跟随各自的聚会类型。
   const drafts = new Map();
   const shelf = draftShelf(edit);
   const history = $('svc-history');
-  let proof = [], baseId = '', touched = false;
+  let proofByPart = new Map(), warningsByPart = new Map(), baseId = '', touched = false;
+  const allProofs = () => [...proofByPart.entries()].filter(([k]) => changes.get(k)?.length).flatMap(([, arr]) => arr);
+  const allWorshipWarnings = () => [...warningsByPart.entries()].filter(([k]) => changes.get(k)?.length).flatMap(([, arr]) => arr);
+  function reuseCandidates() {
+    const evs = h.events();
+    const order = new Map(evs.map((e, i) => [e.id, i]));
+    return evs
+      .filter((e) => e.id !== edit?.id && e.service?.kind === kind.value && e.service.date <= date.value)
+      .sort((a, b) => b.service.date.localeCompare(a.service.date) || (order.get(b.id) - order.get(a.id)));
+  }
   function baseEvent() {
-    const base = baseId && h.events().find(e=>e.id===baseId && e.service?.kind===kind.value && e.service.date<date.value);
-    return base || previous(h.events(),kind.value,date.value);
+    const list = reuseCandidates();
+    const base = baseId && list.find((e) => e.id === baseId);
+    return base || list[0] || previous(h.events(), kind.value, date.value);
   }
   const originalReview = edit?.service.noticeReviewed ? date.value : '';
+  const originalSession = normalizeSession(edit?.service?.session);
   let currentKind = kind.value;
-  let changes = new Map(), worshipWarnings = [], reviewedDate = originalReview;
+  let changes = new Map(), reviewedDate = originalReview;
   let onlyPending = focusKey === 'pending';
   const notice = $('svc-notice');
   const filter = $('svc-filter');
@@ -246,17 +294,31 @@ function prepare(edit, focusKey) {
     }
   }
   function snapshot() {
-    return { date:date.value, changes, worshipWarnings, reviewedDate, source:noticeSource(), proof, baseId, touched };
+    return {
+      date: date.value,
+      session: normalizeSession(session.value),
+      changes,
+      worshipWarnings: [...warningsByPart],
+      reviewedDate,
+      source: noticeSource(),
+      proof: [...proofByPart],
+      baseId,
+      touched,
+    };
   }
   function dirty(state) {
-    return state.changes.size > 0 || state.reviewedDate !== originalReview || !!state.baseId;
+    return state.changes.size > 0 || state.reviewedDate !== originalReview || !!state.baseId
+      || (!!edit && state.session !== originalSession);
   }
   function rememberDrafts(saved) {
     drafts.set(currentKind, snapshot());
     let retained = false;
     for (const [key,state] of drafts) {
       if (saved && key === currentKind) {
-        if (shelf.get(key)?.date === state.date) shelf.delete(key);
+        const stored = shelf.get(key);
+        if (stored && stored.date === state.date && normalizeSession(stored.session) === state.session) {
+          shelf.delete(key);
+        }
       } else if (dirty(state)) {
         shelf.set(key, state);
         retained = true;
@@ -266,11 +328,15 @@ function prepare(edit, focusKey) {
   }
   function loadDraft(state) {
     date.value = state?.date ?? availableDate(h.events(), currentKind);
-    proof = state?.proof || [];
+    session.value = state?.session ?? '';
+    sessionEdited = !!state?.session;
+    const rawProof = state?.proof || [];
+    proofByPart = new Map(Array.isArray(rawProof[0]) ? rawProof : (rawProof.length ? [['worship', rawProof]] : []));
+    const rawWarn = state?.worshipWarnings || [];
+    warningsByPart = new Map(Array.isArray(rawWarn[0]) ? rawWarn : (rawWarn.length ? [['worship', rawWarn]] : []));
     baseId = state?.baseId || '';
     touched = !!state?.touched;
     changes = state?.changes || new Map();
-    worshipWarnings = state?.worshipWarnings || [];
     reviewedDate = state && state.source === noticeSource() ? state.reviewedDate : '';
     draw();
     mask.querySelector('.svc-body').scrollTop = 0;
@@ -279,19 +345,30 @@ function prepare(edit, focusKey) {
     if (changes.has('notice')) return '';
     if (edit) return edit.service.noticeFrom || '';
     const base = baseEvent();
-    return base?.service.noticeFrom || base?.service.date || '';
+    if (!base) return '';
+    if (base.service.noticeFrom) return base.service.noticeFrom;
+    const bs = normalizeSession(base.service.session);
+    return bs && base.service.date === date.value ? `${base.service.date} · ${bs}` : (base.service.date || '');
   }
   const info = $('svc-info');
   function busy(on) {
     for (const b of mask.querySelectorAll('button,select,input')) b.disabled = on || b.hasAttribute('data-empty');
     kind.disabled = date.disabled = !!edit || on;
+    session.disabled = on;
     keepFocus();
   }
   function draft() {
     const base = baseEvent();
-    $('svc-source').textContent = edit ? edit.name : base ? '沿用 '+base.name+' 的固定环节，敬拜和证道需重新添加。' : '首次筹备可分次保存。下次会沿用固定环节和通知。';
-    let items = edit ? edit.items : inherited(base,h.genId);
-    for (const [key,list] of changes) items = replacePart(items,key,list);
+    const list = activeParts();
+    const validKeys = new Set(list.map(([k]) => k));
+    const hasDynamic = list.some(([k]) => isWorshipPart(k) || isSermonPart(k));
+    $('svc-source').textContent = edit ? edit.name : base
+      ? `沿用 ${base.name} 的固定环节${hasDynamic ? '，敬拜和证道需重新添加。' : '。'}`
+      : '首次筹备可分次保存。下次会沿用固定环节和通知。';
+    let items = edit ? edit.items : inherited(base,h.genId,list);
+    for (const [key,rowList] of changes) {
+      if (validKeys.has(key)) items = replacePart(items,key,rowList,list);
+    }
     return items;
   }
   let checkVersion = 0;
@@ -330,7 +407,7 @@ function prepare(edit, focusKey) {
     const ok = new Set(found);
     const missing = paths.filter(path => !ok.has(path));
     if (!missing.length) { info.textContent = summary; return; }
-    progress = servicePreparation(items, notice.dataset.review === 'yes', new Set(missing));
+    progress = servicePreparation(items, notice.dataset.review === 'yes', new Set(missing), activeParts());
     showPending();
     for (const row of mask.querySelectorAll('.svc-row')) {
       const lost = items.filter(i => i.servicePart === row.dataset.key && i.path && !ok.has(i.path));
@@ -343,13 +420,32 @@ function prepare(edit, focusKey) {
     info.textContent = missing.length + ' 个文件缺失 · 请替换后再投屏，可先保存';
   }
   function draw() {
-    const sources = edit ? [] : h.events().filter(e=>e.service?.kind===kind.value && e.service.date<date.value)
-      .sort((a,b)=>b.service.date.localeCompare(a.service.date));
+    const sources = edit ? [] : reuseCandidates();
     if (!sources.some(e=>e.id===baseId)) baseId = '';
     history.hidden = !sources.length;
     history.innerHTML = '<option value="">自动沿用最近一场</option>'+sources.map(e=>
       '<option value="'+esc(e.id)+'">复用 '+esc(e.name)+' · '+e.items.length+' 条</option>').join('');
     history.value = baseId;
+    const sameDayBar = $('svc-sameday-bar');
+    if (sameDayBar) {
+      if (edit) {
+        sameDayBar.hidden = true;
+      } else {
+        const nearest = nextDate(kind.value);
+        const onNearest = sameDayServices(h.events(), kind.value, nearest);
+        const onSelected = sameDayServices(h.events(), kind.value, date.value);
+        if (onSelected.length) {
+          sameDayBar.hidden = false;
+          sameDayBar.innerHTML = `<span>${esc(date.value)} 已有 ${onSelected.length} 场（${esc(onSelected.map(e => normalizeSession(e.service?.session) || '默认场').join('、'))}），可设「场次」同日再建一场，并自动复用固定环节</span>`;
+        } else if (onNearest.length && date.value !== nearest) {
+          const nextSug = suggestNextSession(h.events(), kind.value, nearest);
+          sameDayBar.hidden = false;
+          sameDayBar.innerHTML = `<span>${esc(nearest)} 已有 ${onNearest.length} 场</span><button type="button" id="svc-add-sameday" data-date="${esc(nearest)}" data-session="${esc(nextSug)}">＋ 在 ${esc(nearest)} 加一场（${esc(nextSug)}）</button>`;
+        } else {
+          sameDayBar.hidden = true;
+        }
+      }
+    }
     const items = draft();
     if (dirty(snapshot())) {
       touched = true;
@@ -358,13 +454,18 @@ function prepare(edit, focusKey) {
       shelf.delete(currentKind);
       touched = false;
     }
+    const list = activeParts();
+    const wKey = worshipPartKey();
+    const songlistBtn = $('svc-songlist');
+    if (songlistBtn) songlistBtn.hidden = !wKey;
+    const proofsNow = allProofs();
     const review = $('svc-proof-open');
-    review.hidden = !changes.get('worship')?.length || !proof.length;
-    review.textContent = '校对 '+proof.length+' 页 · '+proof.filter(p=>p.reason).length+' 提醒';
+    review.hidden = !proofsNow.length;
+    review.textContent = '校对 '+proofsNow.length+' 页 · '+proofsNow.filter(p=>p.reason).length+' 提醒';
     const resume = shelf.get(currentKind);
     $('svc-resume').hidden = !resume || dirty(snapshot());
     if (resume) $('svc-resume').querySelector('span').textContent =
-      kinds[currentKind]+' '+resume.date+' · 上次未保存的草稿'+(shelf.localOnly?'（仅本窗口）':'');
+      kindLabel(currentKind, edit?.service?.kindName)+' '+resume.date+(resume.session ? ' · '+resume.session : '')+' · 上次未保存的草稿'+(shelf.localOnly?'（仅本窗口）':'');
     const dateWarning = serviceDateWarning(kind.value,date.value);
     $('svc-date-warning').hidden = !dateWarning;
     $('svc-date-warning').textContent = dateWarning;
@@ -375,19 +476,21 @@ function prepare(edit, focusKey) {
     notice.classList.toggle('reviewed',reviewed);
     notice.querySelector('span').textContent = '通知来自 '+source+(reviewed ? ' · 已确认本周沿用' : ' · 请核对本周是否有更新');
     $('svc-review').textContent = reviewed ? '撤销确认' : '确认沿用';
+    const warnNow = allWorshipWarnings();
     const warning = $('svc-warnings');
-    warning.hidden = !changes.get('worship')?.length || !worshipWarnings.length;
-    warning.textContent = worshipWarnings.join('。');
-    progress = servicePreparation(items, notice.dataset.review === 'yes');
-    $('svc-list').innerHTML = parts.map(([key,title,hint],n) => {
+    warning.hidden = !warnNow.length;
+    warning.textContent = warnNow.join('。');
+    progress = servicePreparation(items, notice.dataset.review === 'yes', new Set(), list);
+    $('svc-list').innerHTML = list.map(([key,title,hint],n) => {
       const group = items.filter(i => i.servicePart === key);
       const count = group.length;
-      const worship = key === 'worship';
+      const worship = isWorshipPart(key);
+      const sermon = isSermonPart(key);
       let label;
       let countText = '';
       if (!count) {
-        label = key === 'notice' ? '本次跳过' : worship ? '选择本周敬拜 PPT' :
-          key === 'sermon' ? '选择本周证道文稿' : '选择文件';
+        label = key === 'notice' ? '本次跳过' : worship ? '选择敬拜 PPT 或点上方「粘贴歌单」' :
+          sermon ? '选择本周证道文稿' : '选择文件';
       } else if (worship) {
         const names = [];
         const seenSong = new Set();
@@ -415,13 +518,15 @@ function prepare(edit, focusKey) {
       }
       const state = !count ? '已跳过' : changes.has(key) ? '已选' :
         key === 'notice' && source && reviewed ? '已确认' : edit ? '已添加' : '沿用';
-      return `<div class="svc-row ${focusKey===key?'focus':''}" data-key="${key}" data-state="${state}">
-        <b>0${n+1}</b><div><strong>${title}</strong><small>${hint}</small></div>
+      return `<div class="svc-row ${focusKey===key?'focus':''}" data-key="${esc(key)}" data-state="${state}">
+        <b>${String(n+1).padStart(2,'0')}</b><div><strong>${esc(title)}</strong><small>${esc(hint)}</small></div>
         <span class="svc-status"></span><span class="svc-name" title="${esc(label)}">${esc(label)}</span><small>${countText}</small>
-        <button data-import="${key}" aria-label="${count?'替换':'添加'}${title}">${count?'替换':worship?'导入 PPT':'添加'}</button>
-        <button data-clear="${key}" title="${changes.has(key)?'撤销本次对'+title+'的改动':key==='notice'?'本周跳过通知':'移除'+title}" ${count||changes.has(key)?'':'disabled data-empty'}>${changes.has(key)?'撤销':key==='notice'?'跳过':'移除'}</button></div>`;
+        <button data-import="${esc(key)}" aria-label="${count?'替换':'添加'}${esc(title)}">${count?'替换':worship?'导入 PPT':'添加'}</button>
+        <button data-clear="${esc(key)}" title="${changes.has(key)?'撤销本次对'+esc(title)+'的改动':key==='notice'?'本周跳过通知':'移除'+esc(title)}" ${count||changes.has(key)?'':'disabled data-empty'}>${changes.has(key)?'撤销':key==='notice'?'跳过':'移除'}</button></div>`;
     }).join('');
-    $('svc-list').querySelector('[data-key="notice"]').after(notice);
+    const noticeRow = $('svc-list').querySelector('[data-key="notice"]');
+    if (noticeRow) noticeRow.after(notice);
+    else notice.hidden = true;
     showPending();
     const missing = progress.required - progress.ready;
     const pendingText = [missing ? missing+' 个必备环节待添加' : '', progress.pending.has('notice') ? '通知待核对' : ''].filter(Boolean);
@@ -432,13 +537,29 @@ function prepare(edit, focusKey) {
     currentKind = kind.value;
     loadDraft(drafts.get(currentKind));
   };
-  date.onchange = draw;
+  date.onchange = () => {
+    if (!edit) {
+      const existing = sameDayServices(h.events(), kind.value, date.value);
+      if (existing.length && (!sessionEdited || hasDuplicateService(h.events(), kind.value, date.value, session.value))) {
+        session.value = suggestNextSession(h.events(), kind.value, date.value);
+      } else if (!existing.length && !sessionEdited) {
+        session.value = '';
+      }
+    }
+    draw();
+  };
+  session.oninput = () => {
+    sessionEdited = true;
+  };
+  session.onchange = draw;
   history.onchange = () => { baseId=history.value; reviewedDate=''; draw(); };
   function assign(key,selection) {
     changes.set(key,selection.items);
-    if (key==='worship') {
-      worshipWarnings=selection.warnings;
-      proof=selection.proof;
+    if (isWorshipPart(key)) {
+      if (selection.warnings?.length) warningsByPart.set(key, selection.warnings);
+      else warningsByPart.delete(key);
+      if (selection.proof?.length) proofByPart.set(key, selection.proof);
+      else proofByPart.delete(key);
     }
   }
   mask.batch = async paths => {
@@ -449,8 +570,9 @@ function prepare(edit, focusKey) {
       const files = paths || await pickFiles(['ppt','pptx','pdf','png','jpg','jpeg'],'选择本周聚会文件，可多选');
       if (!files.length) return draw();
       info.textContent = '正在核对日期和重复文件…';
-      const rows = await batchRows(files,kind.value,date.value);
-      const groups = await reviewBatch(rows,kind.value,date.value,new Set(draft().map(i=>i.servicePart)));
+      const list = activeParts();
+      const rows = await batchRows(files,kind.value,date.value,list);
+      const groups = await reviewBatch(rows,kind.value,date.value,new Set(draft().map(i=>i.servicePart)),list);
       if (!groups) return draw();
       const selected = new Map();
       for (const [key,list] of groups) {
@@ -482,8 +604,54 @@ function prepare(edit, focusKey) {
   mask.onclick = async e => {
     const btn = e.target.closest('button');
     if (!btn || btn.disabled) return;
+    if (btn.id==='svc-add-sameday') {
+      date.value = btn.dataset.date || date.value;
+      session.value = btn.dataset.session || suggestNextSession(h.events(), kind.value, date.value);
+      sessionEdited = true;
+      baseId = '';
+      draw();
+      session.focus();
+      session.select();
+      return;
+    }
     if (btn.id==='svc-smart') return mask.batch();
-    if (btn.id==='svc-proof-open') return openProof(proof);
+    if (btn.id==='svc-songlist') {
+      const wKey = worshipPartKey();
+      if (!wKey) return toast('当前流程模板没有敬拜环节');
+      const { getLibrarySongsSnapshot } = await import('./lyrics-show.js');
+      const catName = formatServiceName(kind.value, date.value || '', normalizeSession(session.value), edit?.service?.kindName);
+      const songs = await openSongListBuilder({
+        title: '粘贴歌单 · 批量生成敬拜环节',
+        category: catName.trim(),
+        confirmLabel: '填入敬拜环节',
+        libSongs: getLibrarySongsSnapshot(),
+      });
+      if (!songs?.length) return;
+      const items = songs.map((song) => ({ id: h.genId(), type: 'lyrics', name: song.title, draftSong: song }));
+      assign(wKey, { items, warnings: [], proof: [] });
+      onlyPending = false;
+      draw();
+      toast(`已将 ${songs.length} 项诗歌/经文填入敬拜环节`);
+      return;
+    }
+    if (btn.id==='svc-tpl-mgr') {
+      const res = await openServiceTemplateManager(kind.value);
+      if (res?.changed) {
+        drafts.set(currentKind, snapshot());
+        refillKinds(res.selectedId || kind.value);
+        currentKind = kind.value;
+        const nextDraft = drafts.get(currentKind);
+        if (nextDraft) {
+          const validKeys = new Set(activeParts().map(([k]) => k));
+          for (const k of [...nextDraft.changes.keys()]) {
+            if (!validKeys.has(k)) nextDraft.changes.delete(k);
+          }
+        }
+        loadDraft(nextDraft);
+      }
+      return;
+    }
+    if (btn.id==='svc-proof-open') return openProof(allProofs());
     if (btn.dataset.role === 'cancel') {
       if (rememberDrafts(false)) toast(shelf.localOnly ? '空间不足 · 草稿仅保留在当前窗口' : '草稿已保存 · 重新打开同一聚会可恢复');
       return mask.remove();
@@ -530,8 +698,12 @@ function prepare(edit, focusKey) {
         return;
       }
       if (!date.value) throw new Error('请填写聚会日期');
-      if (!edit && h.events().some(e=>e.service?.kind===kind.value && e.service.date===date.value))
-        throw new Error('当天已有同类型聚会，请在聚会列表选择该场并调整流程');
+      const sessVal = normalizeSession(session.value);
+      if (hasDuplicateService(h.events(), kind.value, date.value, sessVal, edit?.id || '')) {
+        throw new Error(sessVal
+          ? `当天已有「${sessVal}」，请改用其他场次名（如「第二堂」「下午场」）`
+          : '当天已有同类型聚会，请在上方「场次」填写区分（如「第二堂」「下午场」）');
+      }
       if (!edit && !(await h.confirmSwitch())) return;
       const items = draft();
       const lyrics = items.filter(i=>i.draftSong);
@@ -539,8 +711,18 @@ function prepare(edit, focusKey) {
       if (guard()) throw new Error(guard());
       if (edit && edit !== h.current()) throw new Error('当前场次已改变，请重新打开');
       if (edit && changes.has(h.active()?.servicePart)) throw new Error('请先切离正在播放的环节');
-      const name = kinds[kind.value]+'聚会 · '+date.value;
-      const service = {...edit?.service, kind:kind.value, date:date.value};
+      const kName = kindLabel(kind.value, edit?.service?.kindName);
+      const name = formatServiceName(kind.value, date.value, sessVal, edit?.service?.kindName);
+      const service = { ...edit?.service, kind: kind.value, date: date.value };
+      if (sessVal) service.session = sessVal;
+      else delete service.session;
+      if (!Object.hasOwn(kinds, kind.value)) {
+        service.kindName = kName;
+        service.parts = activeParts().map((p) => [...p]);
+      } else {
+        delete service.kindName;
+        delete service.parts;
+      }
       const source = noticeSource();
       if (source && items.some(i=>i.servicePart==='notice')) {
         service.noticeFrom = source;
@@ -549,7 +731,10 @@ function prepare(edit, focusKey) {
         delete service.noticeFrom;
         delete service.noticeReviewed;
       }
-      const commit = (finalItems) => h.commit({...(edit || {id:h.genId(), name}), service, items:finalItems});
+      const nextEventName = edit
+        ? (edit.name === formatServiceName(edit.service.kind, edit.service.date, edit.service.session, edit.service.kindName) ? name : edit.name)
+        : name;
+      const commit = (finalItems) => h.commit({...(edit || {id:h.genId()}), name: nextEventName, service, items:finalItems});
       if (lyrics.length) {
         const {saveServiceSongs, expandLyricSongToProgramItems} = lyricsModule;
         saveServiceSongs(lyrics.map(i => ({...i.draftSong, category:name})), songs => {

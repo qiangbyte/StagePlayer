@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
-import { serviceChecks, serviceProgress, serviceDateWarning, servicePreparation } from '../src/js/service-plan.js';
-import { parts, previous, inherited, replacePart, availableDate, sermonBoundary, afterSermonIndex } from '../src/js/service-plan.js';
+import {
+  serviceChecks, serviceProgress, serviceDateWarning, servicePreparation,
+  parts, previous, inherited, replacePart, availableDate, sermonBoundary, afterSermonIndex,
+  saveCustomTemplate, deleteCustomTemplate, getServiceKinds, partsForKind, partLabel,
+  formatServiceName, hasDuplicateService, suggestNextSession,
+} from '../src/js/service-plan.js';
 
 const sunday = (date, items=[]) => ({service:{date,kind:'sunday'},items});
 const items = parts.map(([key], id) => ({
@@ -72,4 +76,42 @@ assert.equal(serviceChecks(carried).find(r=>r.action==='review-notice').level,'w
 carried.service.noticeReviewed=true;
 assert.ok(serviceChecks(carried).some(r=>r.level==='ok' && r.title.includes('已确认沿用')));
 assert.ok(!serviceChecks({...carried,items:[]}).some(r=>r.title.includes('已确认沿用')));
+
+// 自定义聚会流程模板测试
+const tpl = saveCustomTemplate({
+  name: '周三祷告会',
+  parts: [
+    ['worship', '敬拜赞美', '敬拜 · PPT 转歌词'],
+    ['sermon', '信息分享', '分享 · 翻页笔'],
+    ['part_pray', '同心祷告', '固定'],
+  ],
+});
+assert.equal(getServiceKinds()[tpl.id], '周三祷告会');
+assert.equal(partsForKind(tpl.id).length, 3);
+assert.equal(partLabel('part_pray', tpl.id), '同心祷告');
+assert.equal(serviceDateWarning(tpl.id, '2026-12-16'), '');
+const wedItems = [
+  { id: 'w1', servicePart: 'worship', type: 'lyrics' },
+  { id: 's1', servicePart: 'sermon', type: 'ppt', path: 'm.pptx', page: 0, pages: 1 },
+  { id: 'p1', servicePart: 'part_pray', type: 'image' },
+];
+const wedEv = { service: { kind: tpl.id, date: '2026-12-16', parts: tpl.parts }, items: wedItems };
+assert.equal(sermonBoundary(wedEv, 1, 2), true);
+assert.equal(servicePreparation(wedItems, false, new Set(), tpl.parts).ready, 3);
+assert.ok(serviceChecks(wedEv).every(r => r.level === 'ok'));
+assert.equal(deleteCustomTemplate(tpl.id), true);
+// 删除模板后，历史场次保留自己的 parts 快照仍能正常自检和显示名称
+assert.equal(partLabel('part_pray', tpl.id, wedEv.service.parts), '同心祷告');
+assert.ok(serviceChecks(wedEv).every(r => r.level === 'ok'));
+
+// 同日多场聚会（第一堂 / 第二堂）测试
+const s1 = { id: 'e1', service: { kind: 'sunday', date: '2026-12-20' }, items: [] };
+assert.equal(hasDuplicateService([s1], 'sunday', '2026-12-20', ''), true);
+assert.equal(hasDuplicateService([s1], 'sunday', '2026-12-20', '第二堂'), false);
+assert.equal(suggestNextSession([s1], 'sunday', '2026-12-20'), '第二堂');
+const s2 = { id: 'e2', service: { kind: 'sunday', date: '2026-12-20', session: '第二堂' }, items: [] };
+assert.equal(hasDuplicateService([s1, s2], 'sunday', '2026-12-20', '第二堂'), true);
+assert.equal(hasDuplicateService([s1, s2], 'sunday', '2026-12-20', '第二堂', 'e2'), false);
+assert.equal(suggestNextSession([s1, s2], 'sunday', '2026-12-20'), '第三堂');
+assert.equal(formatServiceName('sunday', '2026-12-20', '第二堂'), '主日聚会 · 2026-12-20 · 第二堂');
 console.log('service plan PASS');

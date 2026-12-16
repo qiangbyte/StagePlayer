@@ -1,15 +1,14 @@
-import { parts } from './service-plan.js';
+import { partLabel } from './service-plan.js';
 import { previewProgram, syncStandby } from './program-standby.js';
 
 const $ = id => document.getElementById(id);
-const partNames = new Map(parts);
 let host;
 const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
 
-function matches(item, q) {
+function matches(item, q, ev) {
   if (!item) return false;
   return [item.name, item.title, item.note, item.type, host.types[item.type]?.label,
-    partNames.get(item.servicePart), item.responseTitle, item.responseGroup ? '回应诗歌' : '',
+    partLabel(item.servicePart, ev?.service?.kind, ev?.service?.parts), item.responseTitle, item.responseGroup ? '回应诗歌' : '',
     item.sectionLabel, item.type === 'bible' ? '经文' : '', item.ref, item.subtitle,
     item.text, item.body, item.path?.split(/[\\/]/).pop()]
     .some(field => field && normalize(field).includes(q));
@@ -104,7 +103,7 @@ export function applyProgramFilter() {
   searchResults = [];
   box.querySelectorAll(':scope > .pg-item').forEach((row, index) => {
     const it = items[index];
-    const hit = !q || (number !== null ? index + 1 === number : matches(it, q));
+    const hit = !q || (number !== null ? index + 1 === number : matches(it, q, ev));
     row.classList.toggle('pg-filtered-out', !hit);
     if (q && hit) searchResults.push(row);
   });

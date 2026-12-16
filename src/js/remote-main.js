@@ -373,6 +373,99 @@ function buildState() {
     if (vLive?.d > 0) remainSec = Math.max(0, Math.floor(vLive.d - (vLive.t || 0)));
   }
 
+  // 讲台提词器（Confidence Monitor）结构化当前段 + 下一段预告
+  const prompter = (() => {
+    let currentLabel = '';
+    let currentLines = [];
+    let nextLabel = '';
+    let nextLines = [];
+    let cleared = false;
+    if (cur?.emergencyBg) {
+      currentLabel = '应急背景';
+      currentLines = [cur?.title, cur?.subtitle]
+        .map((s) => String(s || '').trim())
+        .filter((s) => s && s !== '应急背景');
+      if (!currentLines.length && Array.isArray(cur?.lines)) {
+        currentLines = cur.lines.map((s) => String(s || '').trim()).filter(Boolean);
+      }
+    } else if (kind === 'lyricshow' && Array.isArray(cur?.lines)) {
+      const idx = Math.max(0, Number(cur.active) || 0);
+      const secIdx = Array.isArray(cur.secOf) ? cur.secOf[idx] : -1;
+      const sec = (secIdx >= 0 && Array.isArray(cur.sections)) ? cur.sections[secIdx] : null;
+      const pageLike = cur.view === 'page' || sec?.type === 'bible';
+      if (cur.cleared || !cur.lines.length) {
+        cleared = true;
+        currentLabel = '已清字幕';
+        currentLines = [];
+      } else if (pageLike && sec) {
+        currentLabel = sec.name || '';
+        currentLines = cur.lines.slice(sec.start, sec.end).filter(Boolean);
+      } else {
+        const stepSize = Math.max(1, Number(cur.step) || 1);
+        const end = sec ? Math.min(sec.end, idx + stepSize) : idx + stepSize;
+        currentLabel = sec?.name || '';
+        currentLines = cur.lines.slice(idx, Math.max(idx + 1, end)).filter(Boolean);
+      }
+      if (!cleared) {
+        if (pageLike && sec && Array.isArray(cur.sections) && cur.sections[secIdx + 1]) {
+          const nSec = cur.sections[secIdx + 1];
+          nextLabel = nSec.name ? `下一段 · ${nSec.name}` : '下一段';
+          nextLines = cur.lines.slice(nSec.start, nSec.end).filter(Boolean).slice(0, 4);
+        } else if (!pageLike) {
+          const stepSize = Math.max(1, Number(cur.step) || 1);
+          const nextStart = sec ? Math.min(sec.end, idx + stepSize) : idx + stepSize;
+          const nSlice = cur.lines.slice(nextStart, nextStart + 2).filter(Boolean);
+          if (nSlice.length) {
+            nextLabel = '下一句';
+            nextLines = nSlice;
+          }
+        }
+      }
+    } else if (kind === 'bible') {
+      currentLabel = cur?.ref || cur?.title || '圣经经文';
+      if (Array.isArray(cur?.verses) && cur.verses.length) {
+        currentLines = cur.verses.map((v) => `${v.n ? v.n + ' ' : ''}${v.text || ''}`.trim()).filter(Boolean);
+      } else if (cur?.text) {
+        currentLines = String(cur.text).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      }
+    } else if (kind === 'audio' && cur?.mode === 'lyrics' && Array.isArray(cur.lines)) {
+      const idx = Math.max(0, Number(cur.active) || 0);
+      currentLabel = cur.title || snap.name || '歌词';
+      if (cur.lines[idx]) currentLines = [String(cur.lines[idx]).trim()];
+      if (cur.lines[idx + 1]) {
+        nextLabel = '下一句';
+        nextLines = [String(cur.lines[idx + 1]).trim()];
+      }
+    } else if (kind === 'ppt' || kind === 'pdf') {
+      currentLabel = (Number.isInteger(cur?.index) && cur?.total > 0)
+        ? `第 ${cur.index + 1} / ${cur.total} 页`
+        : (kind.toUpperCase());
+      const rawTxt = String(cur?.slide?.text || cur?.text || '').trim();
+      currentLines = rawTxt
+        ? rawTxt.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 6)
+        : [title || nowName || '演示文稿'];
+    } else if (kind === 'blank' || kind === 'lobby') {
+      currentLabel = kind === 'lobby' ? '开场页' : '文字页';
+      currentLines = [cur?.title, cur?.subtitle].map((s) => String(s || '').trim()).filter(Boolean);
+    } else if (title || nowName) {
+      currentLabel = MODULE_LABEL[mod] || '';
+      currentLines = [title || nowName];
+    }
+
+    if (!nextLines.length && next?.name) {
+      nextLabel = `下一条 #${next.index || ''}`.trim();
+      nextLines = [next.name];
+    }
+    return {
+      title: title || nowName || '',
+      currentLabel,
+      currentLines,
+      nextLabel,
+      nextLines,
+      cleared,
+    };
+  })();
+
   return {
     state: {
       collaboration: { peers: peerCount, cue: sharedStandby(), timing: showTiming(), feedback: cueFeedback },
@@ -398,6 +491,7 @@ function buildState() {
       next,
       media,
       pad,
+      prompter,
       hud: {
         remainSec,
         nextName: next?.name || '',

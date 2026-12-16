@@ -1,18 +1,18 @@
 // 主控的操作模式和画面回退。只持有上一帧和临时插播前的帧，不写入节目单。
 import {on} from './sp-bus.js';
-import {toast,esc,lsGet,lsSet,convertFileSrc,fileName} from './util.js';
+import {toast,esc,lsGet,lsSet,convertFileSrc,fileName,invoke} from './util.js';
 import {getCurrentProgramEvent as eventNow, programActiveItem as active, clearProgramFilter, programStep} from './program.js';
 import {activate,programTransition} from './program-activate.js';
 import {previewProgram,standbyOnClick,sharedStandby,paintMode} from './program-standby.js';
 import {mountStandbyThumb} from './program-thumbs.js';
 import {getCurrentOutput,claimOutputSeq,pushToOutput,isOutputBlack,isOutputFrozen} from './output-main.js';
 import {renderOutput} from './output-core.js';
-import {captureLyricPosition,getLyricsRemoteState,playLyricsItem,lyricsStep,isLyricsTextCleared} from './lyrics-show.js';
+import {captureLyricPosition,getLyricsRemoteState,playLyricsItem,lyricsStep,isLyricsTextCleared,addLyricSongs} from './lyrics-show.js';
 import {defaultLshowBg} from './lyrics-show-render.js';
 import {bibleQuickNavigate} from './bible-quick.js';
 import {captionReadiness,checkCaptionLink} from './lan-caption.js';
 import {resendStage,getLanClearSubState,toggleLanClearSub} from './lan-sync.js';
-import {parts,servicePreparation} from './service-plan.js';
+import {partsForKind,partLabel,servicePreparation,isSermonPart} from './service-plan.js';
 import {openMediaBgPicker} from './media-bg-picker.js';
 import {ensureLocalMedia} from './media-vault.js';
 
@@ -155,7 +155,6 @@ const $=id=>document.getElementById(id);
 let current,previous,pinned,temporary='',eventId,mode='manage',lockOwned=false;
 let viewKey='', observer, warningTimer, lastWarning='';
 const live=()=>mode==='live';
-const partNames=new Map(parts);
 
 function syncEvent() {
   const id=eventNow()?.id;
@@ -225,36 +224,143 @@ export function stageInterruptionStep(delta) {
   return false;
 }
 
+function normSongQuery(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/祢/g, '你')
+    .replace(/[祂牠]/g, '他')
+    .replace(/惟/g, '唯')
+    .replace(/[\s　·•.,，。！？!?:：;；、\-—_()（）\[\]【】《》]+/g, '');
+}
+
 function pickSong() {
   const songs=getLyricsRemoteState().songs;
   const dialog=document.createElement('dialog');
   dialog.className='director-sheet svc-dialog';
   dialog.id='room-song';
-  dialog.innerHTML='<header><strong>临时诗歌</strong><span>播放后可返回原画面</span><button class="mini-btn">取消</button></header>'+
-    '<input placeholder="输入歌名" aria-label="搜索临时诗歌"><section></section>';
-  const input=dialog.querySelector('input'), list=dialog.querySelector('section');
-  function draw() {
+  dialog.innerHTML='<header><strong>临时诗歌</strong><span>直搜本地 8.5 万首歌库，播放后可「返回原画面」</span><button class="mini-btn">取消</button></header>'+
+    '<div class="room-song-bar"><input placeholder="输入歌名、作者或歌词（支持 你/祢、他/祂）" aria-label="搜索临时诗歌">'+
+    '<label class="room-song-save" title="从 8.5 万首诗歌库点播时，顺手存入歌词库方便下次复用"><input type="checkbox" id="room-song-keep" checked> 顺手存库</label></div>'+
+    '<section></section>';
+  const input=dialog.querySelector('.room-song-bar input'), list=dialog.querySelector('section');
+  const keepChk=dialog.querySelector('#room-song-keep');
+  let dbHits=[], dbLoading=false, dbTimer=0, searchSeq=0, picking=false;
+
+  function render() {
     list.replaceChildren();
-    for (const song of songs.filter(s=>s.title.toLowerCase().includes(input.value.trim().toLowerCase()))) {
-      const btn=document.createElement('button');
-      btn.innerHTML='<strong>'+esc(song.title)+'</strong> 临时播放';
-      btn.onclick=()=>{
-        const saved={temporary,pinned};
-        try {
-          pin('诗歌');
-          if (!playLyricsItem({songId:song.id},claimOutputSeq())) throw new Error('没有可播放的歌词');
-          dialog.close();
-        } catch(err) {({temporary,pinned}=saved);toast(err.message);}
-      };
-      list.append(btn);
+    const raw=input.value.trim();
+    const qn=normSongQuery(raw);
+    const localHits=qn ? songs.filter(s=>normSongQuery(s.title).includes(qn)) : songs.slice(0,30);
+
+    if (localHits.length) {
+      const hd=document.createElement('div');
+      hd.className='room-song-sec';
+      hd.textContent='已入歌词库（'+localHits.length+'）';
+      list.append(hd);
+      for (const song of localHits) {
+        const btn=document.createElement('button');
+        btn.innerHTML='<div><strong>'+esc(song.title)+'</strong></div><span class="room-song-tag is-lib">歌词库 · 播放</span>';
+        btn.onclick=()=>{
+          const saved={temporary,pinned};
+          try {
+            pin('诗歌');
+            if (!playLyricsItem({songId:song.id},claimOutputSeq())) throw new Error('没有可播放的歌词');
+            dialog.close();
+          } catch(err) {({temporary,pinned}=saved);toast(err.message);}
+        };
+        list.append(btn);
+      }
     }
-    if (!list.children.length) list.textContent='没有匹配的歌曲';
+
+    if (raw) {
+      const hd=document.createElement('div');
+      hd.className='room-song-sec';
+      hd.textContent=dbLoading ? '本地诗歌库（8.5 万首）检索中…' : '本地诗歌库（'+dbHits.length+'）';
+      list.append(hd);
+      for (const item of dbHits) {
+        const btn=document.createElement('button');
+        const sub=[item.authorName, item.preview].filter(Boolean).join(' · ');
+        btn.innerHTML='<div><strong>'+esc(item.name)+'</strong>'+(sub?'<small>'+esc(sub)+'</small>':'')+'</div>'+
+          '<span class="room-song-tag">诗歌库 · 立即播</span>';
+        btn.onclick=async()=>{
+          if (picking) return;
+          picking=true;
+          btn.disabled=true;
+          const saved={temporary,pinned};
+          try {
+            const detail=await invoke('songdb_get',{songId:item.id});
+            if (!dialog.isConnected) return;
+            const {normalizeDbSongText}=await import('./song-db-ui.js');
+            if (!dialog.isConnected) return;
+            const norm=normalizeDbSongText(detail);
+            const draft={
+              title: norm.title || item.name,
+              text: norm.text,
+              singer: norm.singer || detail.authorName || item.authorName || '',
+              lyricist: norm.lyricist || detail.lyricist || '',
+              bg: defaultLshowBg(),
+              category: '临时诗歌',
+              source: 'songdb',
+            };
+            pin('诗歌');
+            let targetItem;
+            if (keepChk?.checked) {
+              const savedSongs=addLyricSongs([draft]);
+              targetItem={songId:savedSongs[0]?.id, name:draft.title, text:draft.text, bg:draft.bg};
+            } else {
+              targetItem={id:'tmp-'+item.id, name:draft.title, text:draft.text, bg:draft.bg};
+            }
+            if (!playLyricsItem(targetItem,claimOutputSeq())) throw new Error('没有可播放的歌词');
+            dialog.close();
+          } catch(err) {
+            btn.disabled=false;
+            ({temporary,pinned}=saved);
+            if (dialog.isConnected) toast('播放失败：'+(err?.message||err));
+          } finally {
+            picking=false;
+          }
+        };
+        list.append(btn);
+      }
+    }
+
+    if (!localHits.length && !dbHits.length && !dbLoading) {
+      const empty=document.createElement('div');
+      empty.className='room-song-empty';
+      empty.textContent=raw ? '未找到匹配歌曲，可尝试缩短关键词' : '输入歌名即可秒搜已入库与 8.5 万首本地诗歌库';
+      list.append(empty);
+    }
   }
-  input.oninput=draw;
+
+  function scheduleDbSearch() {
+    clearTimeout(dbTimer);
+    const raw=input.value.trim();
+    const seq=++searchSeq;
+    if (!raw) { dbHits=[]; dbLoading=false; render(); return; }
+    dbLoading=true;
+    render();
+    dbTimer=setTimeout(async()=>{
+      try {
+        const res=await invoke('songdb_search',{query:raw, lang:0, searchLyrics:false, limit:24});
+        if (seq!==searchSeq || !dialog.isConnected) return;
+        dbHits=Array.isArray(res)?res:[];
+      } catch {
+        if (seq!==searchSeq || !dialog.isConnected) return;
+        dbHits=[];
+      } finally {
+        if (seq===searchSeq && dialog.isConnected) {
+          dbLoading=false;
+          render();
+        }
+      }
+    },140);
+  }
+
+  input.oninput=scheduleDbSearch;
   dialog.querySelector('header button').onclick=()=>dialog.close();
-  dialog.onclose=()=>dialog.remove();
+  dialog.onclose=()=>{clearTimeout(dbTimer);dialog.remove();};
   document.body.append(dialog);
-  draw();
+  render();
   dialog.showModal();
   input.focus();
 }
@@ -513,7 +619,7 @@ function paint() {
   $('room-interrupt').textContent=temporary==='背景'?'应急背景':'临时'+temporary;
   if (mode==='prepare') {
     const ev=eventNow(), service=ev?.service;
-    const progress=service && servicePreparation(ev.items,service.noticeFrom && !service.noticeReviewed);
+    const progress=service && servicePreparation(ev.items,service.noticeFrom && !service.noticeReviewed, new Set(), partsForKind(service.kind, service.parts));
     $('room-prep-summary').textContent=progress ?
       '必备环节 '+progress.ready+' / '+progress.required+(progress.pending.has('notice')?' · 通知待核对':'') :
       '当前节目单 '+(ev?.items.length||0)+' 项';
@@ -527,8 +633,8 @@ function paint() {
   const staged=sharedStandby().id;
   const i=group.findIndex(it=>it.id===item?.id);
   $('room-context').textContent=temporary ? '临时'+temporary+' · '+(current?.out.title||current?.out.ref||'返回后继续流程') :
-    (response?'回应诗歌':partNames.get(key)||ev?.name||'节目单')+'  '+(i<0?'待开始':(i+1)+' / '+group.length)+
-    (key==='sermon' ? (i===group.length-1?' · 末页锁定':' · 翻页笔控制') : '');
+    (response?'回应诗歌':partLabel(key, ev?.service?.kind, ev?.service?.parts)||ev?.name||'节目单')+'  '+(i<0?'待开始':(i+1)+' / '+group.length)+
+    (isSermonPart(key) ? (i===group.length-1?' · 末页锁定':' · 翻页笔控制') : '');
   const sig=JSON.stringify([ev?.id,key,response,group.map(it=>it.id)]);
   if (viewKey!==sig) {
     viewKey=sig;

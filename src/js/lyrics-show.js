@@ -215,6 +215,7 @@ function emptyLyricsPayload(bgSource) {
   const bg = { ...defaultLshowBg(), ...(bgSource || {}) };
   return {
     kind: 'lyricshow',
+    cleared: true,
     songId: song?.id || '__clear__',
     title: '',
     lines: [],
@@ -2357,6 +2358,10 @@ function addPptSongs(list) {
   return fresh.length || patches.length;
 }
 
+export function getLibrarySongsSnapshot() {
+  return songs.slice();
+}
+
 export function addLyricSongs(list) {
   const {out, fresh} = prepareLyricSongs(list);
   songs.unshift(...fresh);
@@ -3095,6 +3100,19 @@ export function initLyricsShow() {
     defaultCategory: resolveDefaultImportCat(),
     onImportSongs: addLyricSongs,
   }));
+  $('lyrics-songlist')?.addEventListener('click', async () => {
+    const { openSongListBuilder } = await import('./service-songlist.js');
+    const defCat = resolveDefaultImportCat();
+    const picked = await openSongListBuilder({
+      title: '粘贴歌单 · 批量加入歌词库',
+      category: defCat === DEFAULT_CAT ? '敬拜歌单' : defCat,
+      confirmLabel: '批量加入歌词库',
+      libSongs: songs,
+    });
+    if (!picked?.length) return;
+    const added = addLyricSongs(picked);
+    toast(`已加入歌词库 ${added.length} 项`);
+  });
   $('lyrics-score')?.addEventListener('click', () => openScoreEditor(false));
   $('lshow-reedit')?.addEventListener('click', () => {
     if (!song || !libSong(song.id)) return toast('请先选一首已入库的歌');

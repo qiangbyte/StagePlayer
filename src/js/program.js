@@ -1,4 +1,4 @@
-import { parts as serviceParts, sermonBoundary, afterSermonIndex } from './service-plan.js';
+import { partLabel, sermonBoundary, afterSermonIndex, isSermonPart } from './service-plan.js';
 import { initServiceFlow, paintService, dropServiceFiles } from './service-flow.js';
 import { applyProgramFilter, bindProgramSearch, clearProgramFilter } from './program-search.js';
 export { clearProgramFilter };
@@ -744,7 +744,7 @@ export function initProgram() {
   // 供音频/歌词等模块改节目（pickEvent=true 且多场次时弹窗选目标节目单；targetCurrent=true 直接写入当前场次）
   document.addEventListener('sp:program-mutate', (e) => {
     const detail = e.detail || {};
-    const sermonLocked = () => programActiveItem()?.servicePart === 'sermon';
+    const sermonLocked = () => isSermonPart(programActiveItem()?.servicePart);
     const applyTo = (ev) => {
       const insertAt = sermonLocked() && ev.id === currentId ? afterSermonIndex(ev) : -1;
       if (insertAt >= 0) detail.insertedAfterSermon = true;
@@ -2522,13 +2522,20 @@ function renderEvents() {
     box.innerHTML = '<div class="empty-tip">暂无演出<br/><span style="font-size:11.5px;opacity:.75">点「演出管理 → 新建演出」或直接导入节目</span></div>';
     return;
   }
-  box.innerHTML = events.filter(e => !!e.service === !!curEvent()?.service).map((e) => `
+  box.innerHTML = events.filter(e => !!e.service === !!curEvent()?.service).map((e) => {
+    const sess = String(e.service?.session || '').trim();
+    const shortName = sess && String(e.name || '').endsWith(' · ' + sess)
+      ? e.name.slice(0, -(sess.length + 3))
+      : e.name;
+    return `
     <div class="file-item ${e.id === currentId ? 'active' : ''}" data-id="${esc(e.id)}">
       <svg class="ui-icon" aria-hidden="true"><use href="#ic-calendar"/></svg>
-      <span class="fi-name" title="${esc(e.name)}">${esc(e.name)}</span>
+      <span class="fi-name" title="${esc(e.name)}">${esc(shortName)}</span>
+      ${sess ? `<span class="fi-session" title="${esc(sess)}">${esc(sess)}</span>` : ''}
       <span class="fi-badge">${(e.items || []).length}项</span>
       <button type="button" class="fi-del" data-act="del" title="删除本场演出">✕</button>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 function setViewMode(mode) {
@@ -2600,8 +2607,8 @@ function trySoftRefreshItems() {
     row.classList.toggle('done', aidx >= 0 && i < aidx);
     const meta = TYPE_META[it.type] || { icon: '▪', label: '', color: '#888' };
     const pageBadge = itemPageBadge(it);
-    const part = it.servicePart && serviceParts.find(([key]) => key === it.servicePart);
-    const displayName = (part ? part[1] + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
+    const partTitle = it.servicePart && partLabel(it.servicePart, ev?.service?.kind, ev?.service?.parts);
+    const displayName = (partTitle ? partTitle + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
     const noteText = (it.note || '').trim();
     const lyricHint = (!noteText && it.type === 'lyrics')
       ? lyricPreviewSnippet(it.text || '', { maxLines: 2, maxChars: 56 })
@@ -2731,8 +2738,9 @@ function itemRowHtml(it, i, state, isGrid) {
   const subHint = lyricHint || audioHint;
   const noteShow = noteText || subHint || '无备注';
   const noteCls = (noteText || subHint) ? 'pg-note has-text' : 'pg-note is-empty';
-  const part = it.servicePart && serviceParts.find(([key]) => key === it.servicePart);
-  const displayName = (part ? part[1] + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
+  const curEv = curEvent();
+  const partTitle = it.servicePart && partLabel(it.servicePart, curEv?.service?.kind, curEv?.service?.parts);
+  const displayName = (partTitle ? partTitle + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
   const remainSlot = (it.type === 'audio' || it.type === 'video')
     ? `<span class="pg-remain hidden" title="剩余播放时间"></span>`
     : '';

@@ -475,6 +475,86 @@
   #cue-take { color: white; background: var(--accent); }
   #cue-take:disabled { opacity: .5; }
   @media(max-width: 600px) { .peer-bar { font-size: 11px; padding: 6px 10px; flex-wrap: wrap; gap: 4px; } }
+
+  /* ───── 讲台提词器模式（Confidence Monitor） ───── */
+  .prompter-view {
+    position: fixed; inset: 0; z-index: 90; background: #000; color: #fff;
+    display: flex; flex-direction: column; overflow: hidden;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .prompter-top {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 18px; border-bottom: 1px solid #222530; background: #090a0e; flex-shrink: 0;
+  }
+  .prompter-clock {
+    font-size: clamp(22px, 4vw, 38px); font-weight: 800; color: #f8fafc;
+    font-variant-numeric: tabular-nums; letter-spacing: .04em;
+  }
+  .prompter-state {
+    font-size: 12px; font-weight: 800; padding: 4px 10px; border-radius: 999px;
+    background: rgba(34, 197, 94, .18); color: #4ade80;
+  }
+  .prompter-state.is-black { background: rgba(239, 68, 68, .22); color: #f87171; }
+  .prompter-state.is-frozen { background: rgba(245, 158, 11, .22); color: #fbbf24; }
+  .prompter-meta {
+    flex: 1; min-width: 140px; display: flex; flex-direction: column; gap: 2px;
+    overflow: hidden;
+  }
+  .prompter-title { font-size: 15px; font-weight: 700; color: #d6dce8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .prompter-sub { font-size: 12px; color: #9499ad; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .prompter-tools { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+  .prompter-tools button {
+    height: 36px; padding: 0 11px; border-radius: 9px; border: 1px solid #2f3344;
+    background: #161822; color: #eef0f6; font-size: 13px; font-weight: 600;
+  }
+  .prompter-tools button.is-on { border-color: #f59e0b; color: #fbbf24; background: rgba(245, 158, 11, .16); }
+  .prompter-main {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: safe center;
+    padding: 18px 28px; text-align: center; overflow-y: auto; transition: opacity .2s ease;
+  }
+  .prompter-main.is-dim { opacity: .35; }
+  .prompter-main-inner { margin: auto 0; width: 100%; }
+  .prompter-cur-label {
+    font-size: 14px; font-weight: 700; letter-spacing: .08em; color: #60a5fa;
+    margin-bottom: 14px; text-transform: uppercase;
+  }
+  .prompter-cur-lines {
+    font-size: calc(clamp(30px, 6.2vw, 72px) * var(--pr-scale, 1));
+    font-weight: 800; line-height: 1.36; color: #ffffff;
+    max-width: 100%; word-break: break-word;
+  }
+  .prompter-cur-lines div + div { margin-top: .22em; }
+  .prompter-next {
+    flex-shrink: 0; max-height: 30vh; overflow: hidden; padding: 14px 26px 18px; background: #0c0a05;
+    border-top: 2px solid #352910; text-align: center;
+  }
+  .prompter-conn {
+    display: flex; align-items: center; justify-content: center; gap: 10px; flex-shrink: 0;
+    padding: 8px 14px; background: rgba(232, 72, 85, .24); border-bottom: 1px solid rgba(232, 72, 85, .6);
+    color: #ffd4d8; font-size: 13px; font-weight: 700;
+  }
+  .prompter-conn button {
+    padding: 4px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, .3);
+    background: rgba(232, 72, 85, .9); color: #fff; font-size: 12px; font-weight: 700;
+  }
+  .prompter-next-label {
+    font-size: 13px; font-weight: 800; letter-spacing: .08em; color: #d4a348; margin-bottom: 8px;
+  }
+  .prompter-next-lines {
+    font-size: calc(clamp(20px, 3.6vw, 40px) * var(--pr-scale, 1));
+    font-weight: 700; line-height: 1.38; color: #f6d58e; opacity: .88;
+    word-break: break-word;
+  }
+  .prompter-next-lines div + div { margin-top: .16em; }
+  .prompter-nav-bar {
+    display: flex; gap: 10px; justify-content: center; padding: 10px 18px 14px;
+    background: #090a0e; border-top: 1px solid #222530; flex-shrink: 0;
+  }
+  .prompter-nav-bar button {
+    flex: 1; max-width: 240px; height: 54px; border-radius: 12px; border: 1px solid #2f3344;
+    background: #181b26; color: #fff; font-size: 16px; font-weight: 700;
+  }
+  .prompter-nav-bar button.primary { background: var(--accent); border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -509,6 +589,7 @@
       <div class="spacer"></div>
 
       <div class="safety-bar">
+        <button id="btn-prompter" class="sbtn" title="进入全屏大字讲台提词器（防误触）">提词</button>
         <button id="btn-black" class="sbtn">黑屏</button>
         <button id="btn-freeze" class="sbtn">冻结</button>
         <button id="btn-clear" class="sbtn ghost">清屏</button>
@@ -619,6 +700,41 @@
     </main>
   </div>
 
+  <div id="prompter-view" class="prompter-view hidden" aria-label="讲台提词器模式">
+    <div class="prompter-top">
+      <div id="pr-clock" class="prompter-clock">00:00:00</div>
+      <span id="pr-state" class="prompter-state">ON AIR</span>
+      <div class="prompter-meta">
+        <div id="pr-title" class="prompter-title">等待主控同步…</div>
+        <div id="pr-sub" class="prompter-sub"></div>
+      </div>
+      <div class="prompter-tools">
+        <button id="pr-sm" type="button" title="缩小字号">A-</button>
+        <button id="pr-lg" type="button" title="放大字号">A+</button>
+        <button id="pr-touch" type="button" title="默认锁住触控防误翻，点击可临时展开上下页按键">🔒 仅看</button>
+        <button id="pr-exit" type="button">退出提词</button>
+      </div>
+    </div>
+    <div id="pr-conn" class="prompter-conn hidden" role="status" aria-live="assertive">
+      <span>与主控电脑断开连接，正在自动重连…</span>
+      <button id="pr-reconnect" type="button">立即重连</button>
+    </div>
+    <div id="pr-main" class="prompter-main">
+      <div class="prompter-main-inner">
+        <div id="pr-cur-label" class="prompter-cur-label"></div>
+        <div id="pr-cur-lines" class="prompter-cur-lines">等待主控画面…</div>
+      </div>
+    </div>
+    <div id="pr-next-box" class="prompter-next">
+      <div id="pr-next-label" class="prompter-next-label">下一段</div>
+      <div id="pr-next-lines" class="prompter-next-lines">—</div>
+    </div>
+    <div id="pr-nav-bar" class="prompter-nav-bar hidden">
+      <button id="pr-prev" type="button">⏮ 上一段 / 页</button>
+      <button id="pr-next" type="button" class="primary">⏭ 下一段 / 页</button>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
 
 <script>
@@ -702,6 +818,131 @@
     image.src = msg.frame;
   }
   let layoutPref = localStorage.getItem('sp_layout') || 'auto';
+  let prompterOn = localStorage.getItem('sp_prompter') === '1';
+  let prompterScale = Math.min(1.8, Math.max(0.65, Number(localStorage.getItem('sp_prompter_scale')) || 1));
+  let prompterUnlockNav = false;
+  let wakeLock = null;
+
+  async function syncWakeLock() {
+    const active = prompterOn && !$('app')?.classList.contains('hidden') && document.visibilityState === 'visible';
+    if (active) {
+      if (!wakeLock && navigator.wakeLock?.request) {
+        try {
+          wakeLock = await navigator.wakeLock.request('screen');
+          wakeLock.addEventListener('release', () => { wakeLock = null; });
+        } catch { /* ignore */ }
+      }
+    } else if (wakeLock) {
+      try { await wakeLock.release(); } catch { /* ignore */ }
+      wakeLock = null;
+    }
+  }
+  document.addEventListener('visibilitychange', syncWakeLock);
+
+  function updatePrompterClock() {
+    const el = $('pr-clock');
+    if (!el || !prompterOn) return;
+    const d = new Date();
+    el.textContent = [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+  }
+  setInterval(updatePrompterClock, 1000);
+
+  function applyPrompterUI() {
+    const view = $('prompter-view');
+    if (!view) return;
+    const appVisible = !$('app')?.classList.contains('hidden');
+    const show = prompterOn && appVisible;
+    view.classList.toggle('hidden', !show);
+    view.style.setProperty('--pr-scale', String(prompterScale));
+    $('btn-prompter')?.classList.toggle('is-armed', prompterOn);
+    $('pr-nav-bar')?.classList.toggle('hidden', !prompterUnlockNav);
+    const tb = $('pr-touch');
+    if (tb) {
+      tb.classList.toggle('is-on', prompterUnlockNav);
+      tb.textContent = prompterUnlockNav ? '🔓 可翻页' : '🔒 仅看';
+    }
+    syncWakeLock();
+    if (show) {
+      updatePrompterClock();
+      renderPrompter(state);
+    }
+  }
+
+  function renderPrompter(st) {
+    if (!prompterOn || $('app')?.classList.contains('hidden') || !st) return;
+    const pr = st.prompter || {};
+    const stEl = $('pr-state');
+    const mainEl = $('pr-main');
+    $('pr-conn')?.classList.toggle('hidden', synced);
+    stEl.classList.remove('is-black', 'is-frozen');
+    mainEl?.classList.toggle('is-dim', !synced || !!st.black || !!pr.cleared);
+    if (!synced) {
+      stEl.textContent = '已断开 · 重连中';
+      stEl.classList.add('is-black');
+    } else if (st.black) {
+      stEl.textContent = '黑屏中';
+      stEl.classList.add('is-black');
+    } else if (st.frozen) {
+      stEl.textContent = '已冻结';
+      stEl.classList.add('is-frozen');
+    } else if (pr.cleared) {
+      stEl.textContent = '已清字幕';
+      stEl.classList.add('is-frozen');
+    } else {
+      stEl.textContent = 'ON AIR';
+    }
+    $('pr-title').textContent = pr.title || st.now?.name || st.now?.title || 'StagePlayer 讲台提词';
+    const timing = st.collaboration?.timing;
+    const subBits = [
+      st.now?.step ? `${st.moduleLabel} ${st.now.step}` : '',
+      timing?.overtime ? '超时 ' + fmtSec(timing.overtime) : timing?.current ? '计划剩余 ' + fmtSec(timing.current - timing.elapsed) : '',
+      st.hud?.remainSec != null ? '媒体剩余 ' + fmtSec(st.hud.remainSec) : '',
+    ].filter(Boolean);
+    $('pr-sub').textContent = subBits.join(' · ');
+
+    $('pr-cur-label').textContent = pr.currentLabel || '';
+    const curLines = Array.isArray(pr.currentLines) && pr.currentLines.length
+      ? pr.currentLines
+      : [st.black ? '（大屏黑屏中）' : pr.cleared ? '（当前已清空字幕）' : (st.now?.detail || st.now?.title || '等待主控输出…')];
+    $('pr-cur-lines').innerHTML = curLines.map((l) => `<div>${esc(l)}</div>`).join('');
+
+    const nxtLines = Array.isArray(pr.nextLines) ? pr.nextLines : [];
+    $('pr-next-box').classList.toggle('hidden', !nxtLines.length);
+    if (nxtLines.length) {
+      $('pr-next-label').textContent = pr.nextLabel || '下一段';
+      $('pr-next-lines').innerHTML = nxtLines.map((l) => `<div>${esc(l)}</div>`).join('');
+    }
+  }
+
+  $('btn-prompter')?.addEventListener('click', () => {
+    prompterOn = !prompterOn;
+    localStorage.setItem('sp_prompter', prompterOn ? '1' : '0');
+    applyPrompterUI();
+    showToast(prompterOn ? '已进入讲台提词器（防误触已锁）' : '已返回导播台');
+  });
+  $('pr-exit')?.addEventListener('click', () => {
+    prompterOn = false;
+    localStorage.setItem('sp_prompter', '0');
+    applyPrompterUI();
+  });
+  $('pr-sm')?.addEventListener('click', () => {
+    prompterScale = Math.max(0.65, +(prompterScale - 0.1).toFixed(2));
+    localStorage.setItem('sp_prompter_scale', String(prompterScale));
+    applyPrompterUI();
+  });
+  $('pr-lg')?.addEventListener('click', () => {
+    prompterScale = Math.min(1.8, +(prompterScale + 0.1).toFixed(2));
+    localStorage.setItem('sp_prompter_scale', String(prompterScale));
+    applyPrompterUI();
+  });
+  $('pr-touch')?.addEventListener('click', () => {
+    prompterUnlockNav = !prompterUnlockNav;
+    applyPrompterUI();
+    showToast(prompterUnlockNav ? '已展开翻页按钮' : '已锁定为纯提词防误触');
+  });
+  $('pr-prev')?.addEventListener('click', () => { vibrate(14); sendAction('prev'); });
+  $('pr-next')?.addEventListener('click', () => { vibrate(14); sendAction('next'); });
+  applyPrompterUI();
 
   function thumbUrl(key) {
     return key ? `/thumb/${encodeURIComponent(key)}?code=${encodeURIComponent(savedCode)}` : '';
@@ -1339,6 +1580,7 @@
     }
 
     renderList();
+    renderPrompter(st);
   }
 
   let reconnTimer = 0;
@@ -1362,6 +1604,8 @@
       $('app').classList.remove('hidden');
       $('dot').classList.add('on');
       $('conn-banner').classList.add('hidden');
+      $('pr-conn')?.classList.add('hidden');
+      applyPrompterUI();
     };
     sock.onmessage = (ev) => {
       if (ws !== sock) return;
@@ -1389,14 +1633,24 @@
         $('gate-wrap').classList.remove('hidden');
         $('conn-banner').classList.add('hidden');
         $('err').textContent = ev.reason || '配对码错误或连接被拒，请重试';
+        applyPrompterUI();
       } else if (!$('app').classList.contains('hidden')) {
         $('show-pill').textContent = '重连中…';
         $('conn-banner').classList.remove('hidden');
+        $('pr-conn')?.classList.remove('hidden');
+        if (state) renderPrompter(state);
         clearTimeout(reconnTimer);
         reconnTimer = setTimeout(() => { if (savedCode) connect(savedCode); }, 2000);
       }
     };
   }
+
+  $('pr-reconnect')?.addEventListener('click', () => {
+    if (savedCode) {
+      showToast('正在尝试重新连接…');
+      connect(savedCode);
+    }
+  });
 
   $('btn-reconnect').addEventListener('click', () => {
     if (savedCode) {

@@ -1,30 +1,42 @@
-import { parts, kinds } from './service-plan.js';
+import { partsForKind, kindLabel, isWorshipPart } from './service-plan.js';
 import { fileName, esc, invoke } from './util.js';
 
-export function classifyFile(path, kind, date) {
+export function classifyFile(path, kind, date, partList) {
+  const list = partList || partsForKind(kind);
   const name = fileName(path).normalize('NFKC').replace(/\s/g,'');
   const m = name.match(/(?:^|\D)(?:20)?(\d{2})[年._-]?(\d{2})[月._-]?(\d{2})(?!\d)/);
   const day = m ? '20'+m[1]+'-'+m[2]+'-'+m[3] : '';
   const type = /安息日|周六|星期六/.test(name) ? 'sabbath' : /主日|周日|礼拜日|星期日/.test(name) ? 'sunday' : '';
   const reference = /字幕|直播|绿幕/.test(name);
-  const keys = [
-    ['notice', /通知|报告|家事|周报|公告/], ['sermon', /证道|讲道|讲章|信息分享|讲题/],
-    ['creed', /使徒信经/], ['offering', /奉献/], ['prayer', /主祷文/],
-    ['welcome', /欢迎/], ['worship', /敬拜|诗歌|赞美/],
-  ].filter(([,pattern])=>pattern.test(name));
+  const builtinPatterns = {
+    notice: /通知|报告|家事|周报|公告/,
+    sermon: /证道|讲道|讲章|信息分享|讲题/,
+    creed: /使徒信经/,
+    offering: /奉献/,
+    prayer: /主祷文/,
+    welcome: /欢迎/,
+    worship: /敬拜|诗歌|赞美/,
+  };
+  const keys = list.filter(([k, title]) => {
+    const pat = builtinPatterns[k];
+    if (pat && pat.test(name)) return true;
+    const cleanTitle = String(title || '').replace(/\s/g, '');
+    return cleanTitle.length >= 2 && name.includes(cleanTitle);
+  });
   const key = keys.length === 1 ? keys[0][0] : '';
   const ppt = /\.pptx?$/i.test(name);
-  const reason = reference ? '字幕或直播参考版' : type && type !== kind ? '聚会类型不同' :
-    day && day !== date ? '日期不同' : key==='worship' && !ppt ? '敬拜需要 PPT' :
+  const reason = reference ? '字幕或直播参考版' : (type && (kind === 'sunday' || kind === 'sabbath') && type !== kind) ? '聚会类型不同' :
+    day && day !== date ? '日期不同' : isWorshipPart(key) && !ppt ? '敬拜需要 PPT' :
     !key ? '请指定环节' : '';
   return {path, day, type, ppt, reason, key:reason ? '' : key};
 }
 
-export async function batchRows(paths,kind,date) {
+export async function batchRows(paths,kind,date,partList) {
+  const list = partList || partsForKind(kind);
   const seen = new Map(), rows = [];
   for (const path of new Set(paths)) {
     if (!/\.(pptx?|pdf|jpg|jpeg|png)$/i.test(path)) continue;
-    const row = classifyFile(path,kind,date);
+    const row = classifyFile(path,kind,date,list);
     const hash = await invoke('service_file_digest',{path}).catch(()=>null);
     if (hash && seen.has(hash)) {
       const other = seen.get(hash);
@@ -36,7 +48,7 @@ export async function batchRows(paths,kind,date) {
     else row.reason = [row.reason,'未核验重复'].filter(Boolean).join(' · ');
     rows.push(row);
   }
-  for (const [key] of parts) {
+  for (const [key] of list) {
     const same = rows.filter(r=>r.key===key);
     if (same.length>1) for (const row of same) {
       row.key = '';
@@ -47,19 +59,20 @@ export async function batchRows(paths,kind,date) {
 }
 
 // 只在确认后复制文件。调用方在所有环节解析成功后才替换草稿。
-export function reviewBatch(rows,kind,date,occupied) {
+export function reviewBatch(rows,kind,date,occupied,partList) {
   if (!rows.length) throw new Error('请选择 PPT、PDF 或图片');
+  const list = partList || partsForKind(kind);
   return new Promise(resolve=>{
     const dialog = document.createElement('dialog');
     dialog.className = 'director-sheet svc-dialog';
     dialog.id = 'svc-batch';
-    dialog.innerHTML = '<header><strong>核对本周文件</strong><span>'+kinds[kind]+' · '+esc(date)+'</span><button class="mini-btn" data-close>取消</button></header>'+
+    dialog.innerHTML = '<header><strong>核对本周文件</strong><span>'+esc(kindLabel(kind))+' · '+esc(date)+'</span><button class="mini-btn" data-close>取消</button></header>'+
       '<p>仅导入已分配的文件。同一环节选择多份时按下列顺序合并，替换该环节原有内容。</p><section>'+
       rows.map((r,i)=>'<label><div><strong title="'+esc(r.path)+'">'+esc(fileName(r.path))+'</strong><small>'+
-        esc([r.day,kinds[r.type],r.reason].filter(Boolean).join(' · ')||'根据文件名识别')+'</small></div>'+
+        esc([r.day,r.type ? kindLabel(r.type) : '',r.reason].filter(Boolean).join(' · ')||'根据文件名识别')+'</small></div>'+
         '<select aria-label="文件 '+(i+1)+' 的环节"><option value="">跳过</option>'+
-        parts.filter(([key])=>key!=='worship'||r.ppt).map(([key,name])=>
-          '<option value="'+key+'" '+(r.key===key?'selected':'')+'>'+name+(occupied.has(key)?' · 替换':'')+'</option>'
+        list.filter(([key])=>!isWorshipPart(key)||r.ppt).map(([key,name])=>
+          '<option value="'+esc(key)+'" '+(r.key===key?'selected':'')+'>'+esc(name)+(occupied.has(key)?' · 替换':'')+'</option>'
         ).join('')+'</select></label>').join('')+'</section><footer><span role="status"></span><button class="btn primary" data-apply>确认分配</button></footer>';
     const apply = dialog.querySelector('[data-apply]');
     let groups, selected;

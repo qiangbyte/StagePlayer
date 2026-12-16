@@ -199,7 +199,7 @@ function readLyricsStyle() {
 
 /** 把主控推送的任意载荷转换为「直播绿幕下三分之一字幕」载荷 */
 function toChromaSubtitlePayload(p, isBlack) {
-  if (isBlack || !p || !p.kind) return makeEmptyChromaPayload();
+  if (isBlack || !p || !p.kind || p.emergencyBg) return makeEmptyChromaPayload();
   const savedStyle = readLyricsStyle();
   const textColor = /^#[0-9a-fA-F]{6}$/.test(String(savedStyle.textColor || '')) ? savedStyle.textColor : '#ffffff';
   const chromaLayout = ['pair', 'stack', 'single'].includes(savedStyle.chromaLayout) ? savedStyle.chromaLayout : 'pair';

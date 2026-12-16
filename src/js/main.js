@@ -33,6 +33,7 @@ import { initStageRoom, stageInterruptionStep } from './stage-room.js';
 import { initNotice, openNoticeModal, isNoticeActive, clearNotice } from './notice.js';
 import { initPreShowCheck } from './preshow-check.js';
 import { sermonLoading } from './program-activate.js';
+import { isSermonPart } from './service-plan.js';
 import { initFeatures } from './features.js';
 import { uiConfirm } from './ui-dialog.js';
 import { initAiSettingsPanel } from './ai-settings.js';
@@ -1311,7 +1312,7 @@ function initKeyboard() {
     if (!pageKey) {
       if (module === 'program' && !isTyping(document.activeElement) && !isLiveUiBlocking() &&
           ['ArrowRight','ArrowLeft','ArrowDown','ArrowUp','Enter',' '].includes(e.key) &&
-          (sermonLoading() || (e.repeat && programActiveItem()?.servicePart === 'sermon'))) {
+          (sermonLoading() || (e.repeat && isSermonPart(programActiveItem()?.servicePart)))) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -1323,7 +1324,7 @@ function initKeyboard() {
       return;
     }
     const sermonItem = programActiveItem();
-    if (sermonItem?.servicePart !== 'sermon') return;
+    if (!isSermonPart(sermonItem?.servicePart)) return;
     const outKind = getCurrentOutput()?.kind || '';
     // 若主控主动临时投出了别的画种（如圣经快插或歌词），不抢夺该临时画面的翻页
     if (outKind && outKind !== sermonItem.type) return;

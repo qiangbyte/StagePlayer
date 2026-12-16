@@ -1,4 +1,4 @@
-import { sermonBoundary } from './service-plan.js';
+import { sermonBoundary, isSermonPart } from './service-plan.js';
 // 节目单 · 激活 / 上一条下一条 / 播放按钮（从 program.js 拆出）
 
 import { toast, convertFileSrc } from './util.js';
@@ -109,7 +109,7 @@ export function sermonLoading() {
   if (pending?.phase !== 'loading') return false;
   const ev = h.curEvent();
   const active = h.getActiveItemId();
-  return !!ev?.service && ev.items.some(i => i.servicePart === 'sermon' && (i.id === pending.id || i.id === active));
+  return !!ev?.service && ev.items.some(i => isSermonPart(i.servicePart) && (i.id === pending.id || i.id === active));
 }
 
 export function clearTransition() {
