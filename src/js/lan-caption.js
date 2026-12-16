@@ -66,7 +66,7 @@ function status(r) {
 
 let lastReadiness = '', pendingRefresh;
 export function captionReadiness() {
-  const ready = [...peers.values()].filter(r=>r.open && ['live','empty'].includes(status(r))).length;
+  const ready = [...peers.values()].filter(r=>r.open && ['live','empty','clear'].includes(status(r))).length;
   return {running, clients, ready};
 }
 
@@ -114,7 +114,7 @@ function paint() {
   const show = state === 'live';
   const info = $('lan-return-state');
   info.textContent = labels[state] + (r && !r.open ? ' · 未投屏' : '');
-  info.classList.toggle('ready', !!r?.open && (show || state === 'empty'));
+  info.classList.toggle('ready', !!r?.open && (show || state === 'empty' || state === 'clear'));
   const stage = $('lan-return-stage');
   const zoom = $('lan-return-zoom');
   const full = $('lan-return-full');

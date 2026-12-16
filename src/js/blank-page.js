@@ -154,8 +154,15 @@ export function renderBlankInto(container, payload, opts = {}) {
 
   if (p.bgImage) {
     const src = String(p.bgImage).replace(/\\/g, '/').replace(/"/g, '%22');
-    // 礼拜大屏：背景图再压暗一点，保证白字醒目
-    wrap.style.backgroundImage = `linear-gradient(rgba(6,6,10,.62), rgba(6,6,10,.78)), url("${src}")`;
+    if (p.dim != null && Number.isFinite(+p.dim)) {
+      const d = Math.min(0.88, Math.max(0, +p.dim));
+      wrap.style.backgroundImage = d <= 0.01
+        ? `url("${src}")`
+        : `linear-gradient(rgba(6,6,10,${(d * 0.85).toFixed(2)}), rgba(6,6,10,${d.toFixed(2)})), url("${src}")`;
+    } else {
+      // 礼拜大屏：背景图再压暗一点，保证白字醒目
+      wrap.style.backgroundImage = `linear-gradient(rgba(6,6,10,.62), rgba(6,6,10,.78)), url("${src}")`;
+    }
     wrap.style.backgroundSize = 'cover';
     wrap.style.backgroundPosition = 'center';
   } else {
@@ -181,15 +188,24 @@ export function renderBlankInto(container, payload, opts = {}) {
     body.textContent = p.body || '';
   } else {
     wrap.classList.add('is-title');
-    wrap.innerHTML = `
-      <div class="out-blank-ornament" aria-hidden="true"></div>
-      <div class="out-blank-title"></div>
-      <div class="out-blank-sub"></div>
-      <div class="out-blank-ornament out-blank-ornament-bottom" aria-hidden="true"></div>`;
-    wrap.querySelector('.out-blank-title').textContent = p.title || '歌曲名称';
-    const sub = wrap.querySelector('.out-blank-sub');
-    sub.textContent = p.subtitle || '';
-    if (!p.subtitle) sub.classList.add('is-empty');
+    const rawTitle = String(p.title || '').trim();
+    const rawSub = String(p.subtitle || '').trim();
+    if (p.allowEmptyTitle && !rawTitle && !rawSub) {
+      wrap.classList.add('is-pure-backdrop');
+    } else {
+      wrap.innerHTML = `
+        <div class="out-blank-ornament" aria-hidden="true"></div>
+        <div class="out-blank-title"></div>
+        <div class="out-blank-sub"></div>
+        <div class="out-blank-ornament out-blank-ornament-bottom" aria-hidden="true"></div>`;
+      const titleEl = wrap.querySelector('.out-blank-title');
+      const finalTitle = p.allowEmptyTitle ? rawTitle : (rawTitle || '歌曲名称');
+      titleEl.textContent = finalTitle;
+      if (!finalTitle) titleEl.classList.add('is-empty');
+      const sub = wrap.querySelector('.out-blank-sub');
+      sub.textContent = rawSub;
+      if (!rawSub) sub.classList.add('is-empty');
+    }
   }
 
   if (opts.replace !== false) {

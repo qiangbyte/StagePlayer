@@ -195,14 +195,20 @@ function previewIndex(at = active) {
   return sheet.lines.length ? 0 : -1;
 }
 
+export function isLyricsTextCleared() {
+  return !!textCleared;
+}
+
 function paintClearTextBtn() {
   const btn = $('lshow-clear-text');
-  if (!btn) return;
-  btn.classList.toggle('accent', textCleared);
-  btn.textContent = textCleared ? '恢复字幕' : '🧹 清除字幕';
-  btn.title = textCleared
-    ? '大屏字幕已清除（保留当前背景）· 点击恢复，或点任意段落/翻页自动恢复（Alt+K）'
-    : '一键清空大屏字幕文字，保留背景/纯绿幕不闪黑（点段落或翻页自动恢复 · 快捷键 Alt+K）';
+  if (btn) {
+    btn.classList.toggle('accent', textCleared);
+    btn.textContent = textCleared ? '恢复字幕' : '🧹 清除字幕';
+    btn.title = textCleared
+      ? '大屏字幕已清除（保留当前背景）· 点击恢复，或点任意段落/翻页自动恢复（Alt+K）'
+      : '一键清空大屏字幕文字，保留背景/纯绿幕不闪黑（点段落或翻页自动恢复 · 快捷键 Alt+K）';
+  }
+  document.dispatchEvent(new CustomEvent('sp:lyrics-clear-state', { detail: { cleared: textCleared } }));
 }
 
 function emptyLyricsPayload(bgSource) {

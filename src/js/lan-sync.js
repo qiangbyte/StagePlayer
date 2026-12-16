@@ -498,6 +498,39 @@ function ensureSubClearTick() {
   }, 1000);
 }
 
+let lastClearUiSig = '';
+function notifyClearSubState() {
+  const sig = `${cfg.role}|${masterStatus.running ? 1 : 0}|${masterStatus.clients}|${!!slaveWs ? 1 : 0}|${cfg.slaveMode}|${subCleared ? 1 : 0}`;
+  if (sig === lastClearUiSig) return;
+  lastClearUiSig = sig;
+  document.dispatchEvent(new CustomEvent('sp:lan-clear-sub-change'));
+}
+
+export function getLanClearSubState() {
+  return {
+    masterRunning: cfg.role === 'master' && !!masterStatus.running,
+    clients: masterStatus.clients || 0,
+    slaveChroma: cfg.role === 'slave' && !!slaveWs && cfg.slaveMode === 'chroma',
+    cleared: !!subCleared,
+  };
+}
+
+export function toggleLanClearSub() {
+  if (cfg.role === 'master' && masterStatus.running) {
+    broadcastClearSubFromMaster(!subCleared);
+    toast(subCleared ? '已清空从机直播字幕（现场大屏不变，翻下一页自动恢复）' : '已恢复从机直播字幕');
+    return { handled: true, cleared: subCleared };
+  }
+  if (cfg.role === 'slave' && cfg.slaveMode === 'chroma') {
+    markSubCleared(!subCleared);
+    applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
+    paintUi();
+    toast(subCleared ? '已清空本机绿幕字幕（翻下一页自动恢复）' : '已恢复绿幕字幕');
+    return { handled: true, cleared: subCleared };
+  }
+  return { handled: false, cleared: false };
+}
+
 async function broadcastClearSubFromMaster(cleared) {
   markSubCleared(cleared);
   paintUi();
@@ -598,6 +631,7 @@ function paintUi() {
       clearSubBtn.title = '仅清空直播绿幕字幕（保持纯绿底、不影响现场大屏），翻下一页自动恢复（快捷键 Alt+K）';
     }
   }
+  notifyClearSubState();
 
   if (masterBtn) {
     masterBtn.textContent = masterStatus.running ? '关闭主控服务' : '开启主控服务';
@@ -1127,17 +1161,7 @@ export function initLanSync() {
   });
 
   // 一键间隙清字幕（A 机可遥控 B 机清字，B 机也可本地清字；翻下一页自动恢复）
-  const toggleClearSub = () => {
-    if (cfg.role === 'master' && masterStatus.running) {
-      broadcastClearSubFromMaster(!subCleared);
-      toast(subCleared ? '已清空直播绿幕字幕（现场大屏不变，翻下一页自动恢复）' : '已恢复直播绿幕字幕');
-    } else if (cfg.role === 'slave' && cfg.slaveMode === 'chroma') {
-      markSubCleared(!subCleared);
-      applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
-      paintUi();
-      toast(subCleared ? '已清空本机绿幕字幕（翻下一页自动恢复）' : '已恢复绿幕字幕');
-    }
-  };
+  const toggleClearSub = () => { toggleLanClearSub(); };
   $('btn-lan-clear-sub')?.addEventListener('click', toggleClearSub);
   $('btn-lan-slave-clear-sub')?.addEventListener('click', toggleClearSub);
 
