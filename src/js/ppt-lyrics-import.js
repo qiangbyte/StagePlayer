@@ -288,10 +288,8 @@ function pickSongBg(titleSlide, pageSlides) {
 }
 
 function pagesToLyricText(title, singer, pages, { bible = false } = {}) {
-  const cover = bible
-    ? buildCoverPage({ title })
-    : buildCoverPage({ title, singer });
-  const parts = [cover, ''];
+  // 经文页每页顶部已自带出处（如「马太福音 2:1-2」），不额外插一页纯标题空封面
+  const parts = bible ? [] : [buildCoverPage({ title, singer }), ''];
   // 同一首歌内重复出现 >= 2 次的段落自动标 [C] 副歌，其余按顺序标 [V1][V2]...
   const normKey = (s) => String(s || '').replace(/[\s　，。！？；、,.!?]+/g, '').trim();
   const freq = new Map();
@@ -329,6 +327,53 @@ export function categoryFromPptName(name) {
     .trim() || '敬拜PPT';
 }
 
+const WATERMARK_BRAND_RE = /(?:教会$|堂会$|教堂$|礼拜堂$|church$|copyright|^©|^www\.|^[A-Z]+[·•][A-Z]+$)/i;
+
+/** 歌词基准字号（与 app.css 中 .lshow-sline 的 6.4cqh、.is-cover-title 的 9.8cqh 对齐） */
+const BASE_BODY_CQH = 6.4;
+const BASE_COVER_CQH = 9.8;
+
+/**
+ * 从 PPT 幻灯片文本框提取按字符长度加权的中位字号（单位：占幻灯片高度百分比 cqh）。
+ * 自动跳过教会水印/歌手署名行；未含有效字号信息（如旧版 .ppt 纯文本）时返回 null。
+ */
+function weightedSlideFontCqh(slides, { skipArtist = true } = {}) {
+  const samples = [];
+  let totalWeight = 0;
+  for (const slide of slides || []) {
+    for (const box of slide?.text_boxes || slide?.textBoxes || []) {
+      for (const ln of box?.lines || []) {
+        const sz = Number(ln?.size);
+        if (!Number.isFinite(sz) || sz < 2.2 || sz > 28) continue;
+        const txt = String(ln?.text || '').trim();
+        if (!txt) continue;
+        if (WATERMARK_BRAND_RE.test(txt)) continue;
+        if (skipArtist && isArtistLine(txt)) continue;
+        const w = Math.max(1, txt.replace(/\s+/g, '').length);
+        samples.push({ sz, w });
+        totalWeight += w;
+      }
+    }
+  }
+  if (!samples.length || totalWeight <= 0) return null;
+  samples.sort((a, b) => a.sz - b.sz);
+  let acc = 0;
+  const half = totalWeight / 2;
+  for (const item of samples) {
+    acc += item.w;
+    if (acc >= half) return item.sz;
+  }
+  return samples[samples.length - 1].sz;
+}
+
+/** 将 PPT 字号（cqh）映射为歌词渲染倍率（保留两位小数，合理限幅避免极端异常） */
+function cqhToScale(cqh, baseCqh) {
+  if (!Number.isFinite(cqh) || cqh <= 0) return null;
+  const raw = cqh / baseCqh;
+  const clamped = Math.min(2.2, Math.max(0.75, raw));
+  return Math.round(clamped * 100) / 100;
+}
+
 /** 过滤每页重复出现的水印/教会名/Logo 文案（出现于 >= 35% 页面且 >= 3 页） */
 function stripRepeatedWatermarkLines(entries) {
   const nonEmpty = (entries || []).filter((e) => e?.lines?.length);
@@ -341,9 +386,8 @@ function stripRepeatedWatermarkLines(entries) {
   const threshold = Math.max(3, Math.ceil(nonEmpty.length * 0.35));
   const watermarks = new Set();
   // 长歌的页眉、重复副歌、章节和歌手信息都可能高频出现。
-  const branding = /(?:教会$|堂会$|教堂$|礼拜堂$|church$|copyright|^©|^www\.|^[A-Z]+[·•][A-Z]+$)/i;
   for (const [s, cnt] of freq.entries()) {
-    if (cnt >= threshold && s.length <= 40 && branding.test(s)) {
+    if (cnt >= threshold && s.length <= 40 && WATERMARK_BRAND_RE.test(s)) {
       watermarks.add(s);
     }
   }
@@ -395,6 +439,96 @@ function inferTitleFromLines(lines) {
   return '未命名诗歌';
 }
 
+/** 视觉字宽估算（与 bible-page.js 一致：拉丁/数字按 0.55 汉字宽计） */
+function bibleVisualLen(s) {
+  let w = 0;
+  for (const ch of String(s || '')) {
+    w += ch.charCodeAt(0) <= 0x7f ? 0.55 : 1;
+  }
+  return Math.ceil(w);
+}
+
+/** 把单段长经文按大屏可读行宽断行，优先在句末/分句标点处断开，避免行首孤标点与行尾孤左引号 */
+function wrapBibleProseLine(text, width = 18) {
+  const rows = [];
+  let line = '';
+  const tokens = String(text || '').trim().match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|./gu) || [];
+  const trailPunct = /^[，。；、：！？…—”’》」』】）,.!?;:]/;
+  const openPunct = /[“‘《「『【（]+$/;
+  for (const word of tokens) {
+    if (line && bibleVisualLen(line + word) > width && !trailPunct.test(word)) {
+      const strongCuts = [...line.matchAll(/[。！？；.!?]/gu)];
+      const weakCuts = [...line.matchAll(/[，、：,:]/gu)];
+      const pickCut = (cuts, minRatio) => {
+        for (let k = cuts.length - 1; k >= 0; k--) {
+          let idx = cuts[k].index + 1;
+          while (idx < line.length && /[”’》」』】）]/.test(line[idx])) idx += 1;
+          if (bibleVisualLen(line.slice(0, idx)) >= width * minRatio) return idx;
+        }
+        return -1;
+      };
+      let at = pickCut(strongCuts, 0.35);
+      if (at < 0) at = pickCut(weakCuts, 0.38);
+      if (at < 0) at = line.length;
+      let head = line.slice(0, at);
+      let tail = line.slice(at);
+      const strayOpen = head.match(openPunct);
+      if (strayOpen && head.length > strayOpen[0].length) {
+        head = head.slice(0, -strayOpen[0].length);
+        tail = strayOpen[0] + tail;
+      }
+      if (head.trim()) rows.push(head.trim());
+      line = tail.trimStart();
+    }
+    line += word;
+  }
+  if (line.trim()) rows.push(line.trim());
+  return rows;
+}
+
+/**
+ * 敬拜 PPT 中的长经文页自动分行并拆成多页（每页出处 + 最多 3 行正文，均衡分布），
+ * 避免整段 80~150 字经文挤在一张大屏上看不清；短经文页原样保留。
+ */
+function splitLongBiblePages(title, rawPages, { maxBodyLines = 3, lineWidth = 18 } = {}) {
+  const out = [];
+  const prefix = title && title !== '经文' ? title : '';
+  const maxVisualSinglePage = lineWidth * maxBodyLines;
+  for (const page of rawPages || []) {
+    const bodyLines = String(page || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((line) => {
+        if (!line) return false;
+        if (!prefix) return true;
+        return line.replace(/^[-–—~～·•\s]+/, '').replace(/\s+/g, ' ').trim() !== prefix;
+      });
+    if (!bodyLines.length) {
+      if (prefix) out.push(prefix);
+      continue;
+    }
+    const totalVis = bodyLines.reduce((acc, l) => acc + bibleVisualLen(l), 0);
+    const maxLineVis = Math.max(...bodyLines.map((l) => bibleVisualLen(l)));
+    if (totalVis <= maxVisualSinglePage && bodyLines.length <= maxBodyLines && maxLineVis <= lineWidth + 9) {
+      out.push(prefix ? [prefix, ...bodyLines].join('\n') : bodyLines.join('\n'));
+      continue;
+    }
+    const rows = [];
+    for (const line of bodyLines) {
+      if (bibleVisualLen(line) <= lineWidth + 4) rows.push(line);
+      else rows.push(...wrapBibleProseLine(line, lineWidth));
+    }
+    const pageCount = Math.max(1, Math.ceil(rows.length / maxBodyLines));
+    for (let start = 0, rem = pageCount; start < rows.length; rem -= 1) {
+      const count = Math.ceil((rows.length - start) / rem);
+      const chunk = rows.slice(start, start + count);
+      out.push(prefix ? [prefix, ...chunk].join('\n') : chunk.join('\n'));
+      start += count;
+    }
+  }
+  return out;
+}
+
 export function groupPptSongs(entries, opts = {}) {
   const fallbackTitle = typeof opts === 'string' ? opts : (opts.fallbackTitle || '未命名');
   const category = (typeof opts === 'string' ? '' : opts.category) || '敬拜';
@@ -420,15 +554,19 @@ export function groupPptSongs(entries, opts = {}) {
     }
     const isBible = cur.kind === 'bible';
     const title = isBible ? bibleTitleFromPages(cur.pages) : cur.title;
-    // 章节可能只在末页底部出现，拆分后每页均以出处开头。
-    if (isBible && title !== '经文') {
-      cur.pages = cur.pages.map(page => {
-        const body = page.split('\n').filter(line =>
-          line.replace(/^[-–—~～·•\s]+/, '').replace(/\s+/g, ' ').trim() !== title);
-        return [title, ...body].join('\n');
+    // 章节可能只在末页底部出现，拆分后每页均以出处开头；长段经文自动分页，避免挤在一页看不清。
+    if (isBible) {
+      cur.pages = splitLongBiblePages(title, cur.pages, {
+        maxBodyLines: chroma ? 2 : 3,
       });
     }
-    songs.push({
+    const bodyCqh = weightedSlideFontCqh(cur.pageSlides, { skipArtist: true });
+    const coverCqh = !isBible && cur.titleSlide
+      ? weightedSlideFontCqh([cur.titleSlide], { skipArtist: true })
+      : null;
+    const fontScale = cqhToScale(bodyCqh, BASE_BODY_CQH);
+    const coverScale = cqhToScale(coverCqh, BASE_COVER_CQH);
+    const entry = {
       title,
       singer: isBible ? '' : (cur.singer || ''),
       text: pagesToLyricText(title, cur.singer, cur.pages, { bible: isBible }),
@@ -437,7 +575,11 @@ export function groupPptSongs(entries, opts = {}) {
       category,
       source: isBible ? 'ppt-bible' : (chroma ? 'ppt-live' : 'ppt'),
       pages: cur.pages.length,
-    });
+    };
+    if (fontScale) entry.fontScale = fontScale;
+    if (coverScale) entry.coverScale = coverScale;
+    if (opts.onGroup) opts.onGroup(entry, cur.titleSlide, cur.pageSlides);
+    songs.push(entry);
     cur = null;
   };
 
@@ -573,7 +715,11 @@ export async function readPptLyrics(path, opts = {}) {
     slide,
     lines: slideLines(slide),
   }));
-  const songs = groupPptSongs(entries, { fallbackTitle: base, category, chroma: !!opts.chroma });
+  const groups = [];
+  const indexes = new Map(entries.map((e,i)=>[e.slide,i]));
+  const songs = groupPptSongs(entries, { fallbackTitle: base, category, chroma: !!opts.chroma,
+    onGroup: opts.proof ? (song,title,slides)=>groups.push({song,titlePage:!!title,
+      pages:[...new Set([title,...slides].filter(Boolean).map(s=>indexes.get(s)))]}) : undefined });
   if (!songs.length) throw new Error('没有识别到歌词或经文（空白页或纯图片页会被跳过）');
   if (opts.seen) {
     const signature = JSON.stringify(entries.map(e => e.lines));
@@ -587,6 +733,7 @@ export async function readPptLyrics(path, opts = {}) {
     category,
     songs,
     slideCount: entries.length,
+    ...(opts.proof && {groups, lines:entries.map(e=>e.lines)}),
     emptyPages: entries.flatMap((entry, i) => entry.lines.length ? [] : [i + 1]),
     songCount,
     bibleCount,

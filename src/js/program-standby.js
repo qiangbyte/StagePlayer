@@ -45,12 +45,20 @@ let thumbTimer = 0;
 let clickToPreview = lsGet(MODE_KEY, false) === true;
 
 export function standbyOnClick() {
-  return clickToPreview;
+  return clickToPreview || document.body.classList.contains('room-prepare');
 }
 
-function paintMode() {
-  $('pg-standby-mode').setAttribute('aria-checked', String(clickToPreview));
-  $('pg-items').classList.toggle('standby-mode', clickToPreview);
+export function paintMode() {
+  const mode = $('pg-standby-mode');
+  const preview = standbyOnClick();
+  mode.disabled = document.body.classList.contains('room-prepare');
+  mode.setAttribute('aria-checked', String(preview));
+  mode.setAttribute('aria-label', '单击预选');
+  mode.textContent = preview ? '单击预选' : '单击播放';
+  mode.title = mode.disabled ? '筹备模式单击卡片仅预选，Ctrl+Enter 确认播放' :
+    preview ? '单击仅预选，Ctrl+Enter 确认播放。点此恢复直接播放' :
+    '单击直接播放，Alt+单击仅预选。点此开启单击预选';
+  $('pg-items').classList.toggle('standby-mode', preview);
 }
 
 export function initStandby(options) {

@@ -501,6 +501,9 @@ function paintStanza(wrap, p, force) {
   if (!sec) { box.innerHTML = ''; return; }
   const n = sec.end - sec.start;
   const showJp = !!(p.style?.showJianpu) && sec.type !== 'cover';
+  // 从机已将四句分成两组。用实际字体测量，尽量让每组各占一排。
+  box.classList.toggle('fit-pair-rows', p.style?.chromaLayout === 'pair' &&
+    n === 2 && sec.type !== 'bible' && sec.type !== 'cover' && !showJp);
   // 宽屏且段落较长：两栏排布；简谱模式不拆栏，谱词对齐更稳
   const cols = wrap.classList.contains('is-wide') && n > 4 && !showJp;
   const layoutKey = `${p.songId || ''}|${si}|${cols}|${sec.type || ''}|jp${showJp ? 1 : 0}`;
@@ -573,9 +576,10 @@ function fitStanza(box, minFit = 0.45) {
       if (padH > 0 && padH < availW) availW -= padH;
     } catch { /* ignore */ }
   }
-  const fits = () => {
+  const fits = (keepRows) => {
     let top = Infinity, bottom = -Infinity, maxW = 0;
     for (const el of kids) {
+      if (keepRows && el.scrollHeight > parseFloat(getComputedStyle(el).lineHeight) + 1) return false;
       top = Math.min(top, el.offsetTop);
       bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
       if (checkWidth) maxW = Math.max(maxW, el.scrollWidth || el.offsetWidth || 0);
@@ -584,21 +588,28 @@ function fitStanza(box, minFit = 0.45) {
     const wOk = !checkWidth || !(availW > 0) || maxW <= availW + 2;
     return hOk && wOk;
   };
-  if (fits()) return;
-  let lo = effectiveMin;
-  let hi = 1.0;
-  let best = effectiveMin;
-  for (let step = 0; step < 8; step++) {
-    const mid = Math.round(((lo + hi) / 2) * 100) / 100;
-    box.style.setProperty('--sfit', String(mid));
-    if (fits()) {
-      best = mid;
-      lo = mid;
-    } else {
-      hi = mid;
+  let keepRows = checkWidth && box.classList.contains('fit-pair-rows');
+  if (fits(keepRows)) return;
+  let lo = effectiveMin, hi = 1;
+  if (keepRows) {
+    // 低于画面高度的 3.5% 时优先折行，避免为了两排把字缩得过小。
+    const font = parseFloat(getComputedStyle(kids[0]).fontSize);
+    const floor = Math.min(1, Math.max(lo, wrap.clientHeight * 0.035 / font));
+    box.style.setProperty('--sfit', String(floor));
+    if (fits(true)) lo = floor;
+    else {
+      keepRows = false;
+      box.style.setProperty('--sfit', '1');
+      if (fits(false)) return;
     }
   }
-  box.style.setProperty('--sfit', String(best));
+  for (let step = 0; step < 8; step++) {
+    const mid = (lo + hi) / 2;
+    box.style.setProperty('--sfit', String(mid));
+    if (fits(keepRows)) lo = mid;
+    else hi = mid;
+  }
+  box.style.setProperty('--sfit', String(lo));
 }
 
 function refitStanza(wrap) {
@@ -743,11 +754,19 @@ function redrawStaticBg(wrap) {
 const ANIM_CLASSES = ['anim-fade', 'anim-rise', 'anim-zoom', 'anim-blur', 'anim-stagger', 'anim-none'];
 const FX_CLASSES = ['fx-depth', 'fx-stroke', 'fx-band', 'fx-glow'];
 
+function lyricScale(style, isChroma) {
+  return String(Math.min(2.4, Math.max(isChroma ? 0.6 : 0.7, +style.scale || 1)));
+}
+
 /** 原地更新纯样式 CSS 变量与类名（颜色/字号/字体/字距/行距/绿幕灰底框/动画/压暗），不拆 DOM、不重播入场动画，彻底消除闪动 */
 function applyLiveStyle(wrap, p) {
   const st = p.style || {};
   const isChroma = (p.bg?.mode || '') === 'chroma';
-  const nextScale = String(Math.min(2.4, Math.max(0.7, +st.scale || 1)));
+  const nextScale = lyricScale(st, isChroma);
+  const rawCoverScale = Number(st.coverScale);
+  const nextCoverScale = Number.isFinite(rawCoverScale) && rawCoverScale > 0
+    ? String(Math.min(2.4, Math.max(0.7, rawCoverScale)))
+    : '';
   const nextColor = /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff';
   const nextFont = LSHOW_FONTS[st.font] || LSHOW_FONTS.fzchs;
   const nextLetter = `${Math.min(0.4, Math.max(0, +st.letterSpacing || 0))}em`;
@@ -756,12 +775,17 @@ function applyLiveStyle(wrap, p) {
   const anim = ['fade', 'rise', 'zoom', 'blur', 'stagger', 'none'].includes(st.anim) ? st.anim : 'fade';
 
   const metricsChanged =
+    wrap._lshow?.style?.chromaLayout !== st.chromaLayout ||
+    wrap.classList.contains('has-chroma-box') !== (isChroma && !!st.chromaBox) ||
     wrap.style.getPropertyValue('--lscale') !== nextScale ||
+    wrap.style.getPropertyValue('--lcover-scale') !== nextCoverScale ||
     wrap.style.getPropertyValue('--lfont') !== nextFont ||
     wrap.style.getPropertyValue('--lletter') !== nextLetter ||
     wrap.style.getPropertyValue('--lline') !== nextLine;
 
   wrap.style.setProperty('--lscale', nextScale);
+  if (nextCoverScale) wrap.style.setProperty('--lcover-scale', nextCoverScale);
+  else wrap.style.removeProperty('--lcover-scale');
   wrap.style.setProperty('--lcolor', nextColor);
   wrap.style.setProperty('--lfont', nextFont);
   wrap.style.setProperty('--lletter', nextLetter);
@@ -822,7 +846,11 @@ export function rebuildLyricShowKeepChroma(stage, p) {
 
   wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''} is-chroma${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''} fx-${fx} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
-  wrap.style.setProperty('--lscale', String(Math.min(2.4, Math.max(0.7, +st.scale || 1))));
+  wrap.style.setProperty('--lscale', lyricScale(st, true));
+  const initCoverScale = Number(st.coverScale);
+  if (Number.isFinite(initCoverScale) && initCoverScale > 0) {
+    wrap.style.setProperty('--lcover-scale', String(Math.min(2.4, Math.max(0.7, initCoverScale))));
+  }
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
   wrap.style.setProperty('--chroma', chromaCol);
   wrap.style.setProperty('--glow', 'none');
@@ -885,7 +913,11 @@ export function renderLyricShowInto(stage, p, opts = {}) {
   const chromaCol = isChroma ? chromaKeyColor(bg) : '';
   wrap.className = `out-lshow view-${isStanzaView(p) ? 'stanza' : 'scroll'}${p.view === 'page' ? ' is-page' : ''}${isChroma ? ' is-chroma' : ''}${hasChromaBox ? ' has-chroma-box' : ''}${isChromaPair ? ' is-chroma-pair' : ''}${valignCls} fx-${fx} anim-${anim}`;
   wrap.dataset.sig = layoutSig(p);
-  wrap.style.setProperty('--lscale', String(Math.min(2.4, Math.max(0.7, +st.scale || 1))));
+  wrap.style.setProperty('--lscale', lyricScale(st, isChroma));
+  const initCoverScale = Number(st.coverScale);
+  if (Number.isFinite(initCoverScale) && initCoverScale > 0) {
+    wrap.style.setProperty('--lcover-scale', String(Math.min(2.4, Math.max(0.7, initCoverScale))));
+  }
   wrap.style.setProperty('--lcolor', /^#[0-9a-fA-F]{6}$/.test(String(st.textColor || '')) ? st.textColor : '#ffffff');
   wrap.style.setProperty('--chroma', chromaCol || '#00b140');
   wrap.style.setProperty('--glow', isChroma ? 'none' : paletteFromColor(bg.color).glow);
@@ -1003,6 +1035,19 @@ export function mountLyricsPreview(el, item) {
     ? ''
     : (sec?.name || (sheet.sections.length > 1 ? `共 ${sheet.sections.length} 段` : ''));
 
+  // 缩略图字号按容器比例（cqh）跟随原版 PPT 字号或用户全局歌词字号，与旁边 PPT 卡片视觉一致
+  let globalScale = 1;
+  try {
+    const saved = JSON.parse(localStorage.getItem('sp.lyrics.style') || 'null');
+    if (saved && Number(saved.scale) > 0) globalScale = Number(saved.scale);
+  } catch { /* ignore */ }
+  const rawScale = Number(item.fontScale) > 0 ? Number(item.fontScale) : globalScale;
+  const thumbScale = Math.min(1.55, Math.max(0.75, rawScale));
+  const rawCover = Number(item.coverScale) > 0 ? Number(item.coverScale) : Math.min(1.35, thumbScale);
+  const thumbCoverScale = Math.min(1.55, Math.max(0.85, rawCover));
+  stage.style.setProperty('--tscale', String(thumbScale));
+  stage.style.setProperty('--tcover-scale', String(thumbCoverScale));
+
   const isChroma = bg.mode === 'chroma';
   const chromaCol = /^#[0-9a-fA-F]{6}$/.test(String(bg.color || '')) ? bg.color : '#00b140';
   let bgLayer = isChroma
@@ -1013,13 +1058,18 @@ export function mountLyricsPreview(el, item) {
   }
   const dim = isChroma ? 0 : Math.min(0.85, Math.max(0.25, +bg.dim || 0.45));
 
+  // 封面页只展示干净歌名 + 署名，不重复显示两遍歌名；展开后的单段页底部已有标题，缩略图留给大字歌词
+  const coverTitle = isCover ? (bodyLines[0] || title) : title;
+  const renderBodyLines = isCover ? bodyLines.slice(1) : bodyLines;
+  const showTitleRow = isCover || !Number.isInteger(item.sectionIndex);
+
   stage.innerHTML = `
     ${bgLayer}
     ${dim > 0 ? `<div class="pg-lyrics-thumb-dim" style="--dim:${dim}"></div>` : ''}
     <div class="pg-lyrics-thumb-frame${isCover ? ' is-cover' : ''}${isChroma ? ' is-chroma' : ''}">
       ${isChroma ? '<div class="pg-lyrics-thumb-label">🟢 直播绿幕</div>' : (secLabel ? `<div class="pg-lyrics-thumb-label">${esc(secLabel)}</div>` : '')}
-      <div class="pg-lyrics-thumb-title">${esc(title)}</div>
-      <div class="pg-lyrics-thumb-body">${bodyLines.map((t) => `<div>${esc(t)}</div>`).join('')}</div>
+      ${showTitleRow ? `<div class="pg-lyrics-thumb-title">${esc(coverTitle)}</div>` : ''}
+      ${renderBodyLines.length ? `<div class="pg-lyrics-thumb-body">${renderBodyLines.map((t) => `<div>${esc(t)}</div>`).join('')}</div>` : ''}
     </div>`;
 
   el.appendChild(stage);

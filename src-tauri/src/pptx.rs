@@ -548,10 +548,12 @@ fn read_text_body(sp: Node, (x, y, w, h): (f64, f64, f64, f64), cy: i64) -> Opti
         // 段落内可能多个 run；若无 run 但有 a:br/a:fld 仍取文本
         let mut text = String::new();
         let mut size: Option<f64> = None;
+        let mut def_size: Option<f64> = None;
         let mut color: Option<String> = None;
         let mut bold = false;
         for r in para.descendants() {
-            if r.tag_name().name() == "rPr" {
+            let tag = r.tag_name().name();
+            if tag == "rPr" {
                 if size.is_none() {
                     size = font_size_from(r);
                 }
@@ -561,15 +563,22 @@ fn read_text_body(sp: Node, (x, y, w, h): (f64, f64, f64, f64), cy: i64) -> Opti
                 if r.attribute("b") == Some("1") {
                     bold = true;
                 }
+            } else if tag == "defRPr" || tag == "endParaRPr" {
+                if def_size.is_none() {
+                    def_size = font_size_from(r);
+                }
             }
-            if r.tag_name().name() == "t" {
+            if tag == "t" {
                 if let Some(t) = r.text() {
                     text.push_str(t);
                 }
             }
-            if r.tag_name().name() == "br" {
+            if tag == "br" {
                 text.push('\n');
             }
+        }
+        if size.is_none() {
+            size = def_size;
         }
         if !text.trim().is_empty() {
             // 字号转换为占幻灯片高度的百分比（1pt = 12700 EMU）

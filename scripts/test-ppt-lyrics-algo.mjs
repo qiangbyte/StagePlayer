@@ -123,18 +123,24 @@ const res28 = groupPptSongs(church28, { fallbackTitle: '圣诞敬拜', category:
 const summary28 = res28.map((s) => `${s.source}:${s.title}(${s.pages})`);
 console.log('\n--- 28-slide real worship PPT ---', summary28);
 const expect28 = [
-  'ppt-bible:马太福音 2:1-2 和合本(1)',
+  'ppt-bible:马太福音 2:1-2 和合本(2)',
   'ppt:圣诞佳音歌(9)',
-  'ppt-bible:马太福音 16:15-17 和合本(1)',
+  'ppt-bible:马太福音 16:15-17 和合本(2)',
   'ppt:祂是耶稣(3)',
-  'ppt-bible:以弗所书 3:14,16-19(1)',
+  'ppt-bible:以弗所书 3:14,16-19(3)',
   'ppt:再充满我(2)',
-  'ppt-bible:提摩太前书 1:12-17(2)',
+  'ppt-bible:提摩太前书 1:12-17(6)',
   'ppt:近主十架(4)',
 ];
 if (JSON.stringify(summary28) !== JSON.stringify(expect28)) {
   console.error('28-slide worship PPT mismatch!\nexpected:', expect28, '\ngot:', summary28);
   process.exit(1);
+}
+for (const b of res28.filter((s) => s.source === 'ppt-bible')) {
+  if (b.text.includes('[封面]')) {
+    console.error('Bible entry should not include empty [封面]:', b.title);
+    process.exit(1);
+  }
 }
 const chorusCnt = (res28[1].text.match(/^\[C\]$/gm) || []).length;
 if (chorusCnt !== 4) {
@@ -171,3 +177,43 @@ if (sharedOpening.length !== 2 || sharedOpening[0].pages !== 3 ||
   throw Error('相邻首句、演唱字样或经文前的末段被误删');
 }
 console.log('Repeated openings and verse before scripture PASS');
+
+// 原版 PPT 字号保留：96pt/1080pt = 8.89cqh -> fontScale 1.39；138pt = 12.78cqh -> coverScale 1.30
+const withFontSizes = [
+  {
+    lines: ['当希律王的时候，耶稣生在犹太的伯利恒。有几个博士从东方来到耶路撒冷，说：“那生下来作犹太人之王的在哪里？我们在东方看见他的星，特来拜他。”', '马太福音 2:1-2 和合本'],
+    slide: {
+      text_boxes: [{
+        lines: [
+          { text: '杭州·美丽洲基督教会', size: 2.5 },
+          { text: '当希律王的时候，耶稣生在犹太的伯利恒。有几个博士从东方来到耶路撒冷，说：“那生下来作犹太人之王的在哪里？我们在东方看见他的星，特来拜他。”', size: 8.89 },
+          { text: '马太福音 2:1-2 和合本', size: 5.56 },
+        ],
+      }],
+    },
+  },
+  {
+    lines: ['圣诞佳音歌'],
+    slide: { text_boxes: [{ lines: [{ text: '圣诞佳音歌', size: 12.78 }] }] },
+  },
+  {
+    lines: ['天使初报 圣诞佳音', '先向田间 贫苦牧人', '牧人正当 看守羊群', '严冬方冷 长夜已深'],
+    slide: {
+      text_boxes: [{
+        lines: [
+          { text: '天使初报 圣诞佳音', size: 8.89 },
+          { text: '先向田间 贫苦牧人', size: 8.89 },
+          { text: '牧人正当 看守羊群', size: 8.89 },
+          { text: '严冬方冷 长夜已深', size: 8.89 },
+        ],
+      }],
+    },
+  },
+];
+const sized = groupPptSongs(withFontSizes);
+if (sized.length !== 2 || sized[0].fontScale !== 1.39 || sized[0].coverScale != null
+    || sized[1].fontScale !== 1.39 || sized[1].coverScale !== 1.3) {
+  console.error('PPT fontScale/coverScale mismatch:', sized.map((s) => ({ title: s.title, fontScale: s.fontScale, coverScale: s.coverScale })));
+  process.exit(1);
+}
+console.log('PPT original font size preservation PASS (fontScale=1.39, coverScale=1.30)');

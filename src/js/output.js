@@ -184,7 +184,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     // 其余按键（上下换行、翻页、黑屏、段落跳转…）交给主控处理
     if (e.key.length === 1 || /^(Arrow|Page|Home|End|Enter)/.test(e.key)) {
       e.preventDefault();
-      emit('output:key', { key: e.key, shiftKey: e.shiftKey }).catch(() => {});
+      emit('output:key', { key: e.key, shiftKey: e.shiftKey, repeat: e.repeat }).catch(() => {});
     }
   });
 

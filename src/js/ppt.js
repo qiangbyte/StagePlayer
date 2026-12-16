@@ -40,7 +40,13 @@ const $ = (id) => document.getElementById(id);
 function parseOnce(path) {
   let p = parsing.get(path);
   if (!p) {
-    p = invoke('parse_pptx', { path }).finally(() => parsing.delete(path));
+    p = invoke('parse_pptx', { path }).then(doc => {
+      // 预热和缩略图也走这里。空结果不能进入缓存，否则重新播放时总是“页码越界”。
+      if (!Array.isArray(doc?.slides) || !doc.slides.length) {
+        throw new Error('未读取到幻灯片，请检查文稿后重试');
+      }
+      return doc;
+    }).finally(() => parsing.delete(path));
     parsing.set(path, p);
   }
   return p;

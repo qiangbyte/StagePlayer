@@ -10,10 +10,13 @@ import {
   getCurrentOutput,
   isOutputBlack,
   isOutputFrozen,
+  isOutputWindowOpen,
 } from './output-main.js';
 import { exportShowPackToPath, importShowPackFromPath } from './program-io.js';
 import { getCurrentProgramEvent, appendImportedProgramEvent } from './program.js';
 import { bibleChromaLines, compactChromaLines, sliceLyricChromaWindow } from './chroma-format.js';
+import { emitBus } from './sp-bus.js';
+import { captionPacket, monitorHost, receiveCaption } from './lan-caption.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -37,6 +40,21 @@ let applyingRemote = false;
 let lastPackNotice = null;
 let pendingRemoteOutput = null;
 let pendingRemoteBlack = false;
+let remoteSeq = 0, appliedCaption = null, captionTimer = 0;
+
+// 合并快速翻页和拖动字号时的回传，不在主控本地推屏。
+function queueCaption() {
+  if (cfg.role !== 'slave' || !slaveConnected || captionTimer) return;
+  captionTimer = setTimeout(() => {
+    captionTimer = 0;
+    if (!slaveConnected || slaveWs?.readyState !== WebSocket.OPEN) return;
+    const state = slavePaused ? 'paused' : cfg.slaveMode !== 'chroma' ? 'mirror'
+      : isOutputFrozen() ? 'frozen' : isOutputBlack() || appliedCaption !== getCurrentOutput() ? 'local'
+      : pendingRemoteBlack ? 'black' : subCleared ? 'clear' : 'live';
+    const packet = captionPacket(remoteSeq, state, isOutputWindowOpen(), state === 'live' ? appliedCaption : null);
+    try { slaveWs.send(packet); } catch { /* 心跳负责重连 */ }
+  }, 55);
+}
 let subCleared = false;
 let subClearedSince = 0;
 let subClearTick = 0;
@@ -408,11 +426,11 @@ function itemToChromaSeed(it) {
 
 let masterBroadcastSeq = 0;
 
-async function broadcastOutputFromMaster(payload, { force = false } = {}) {
+async function broadcastOutputFromMaster(payload, { force = false, preserveClear = false } = {}) {
   if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
   const seq = ++masterBroadcastSeq;
   // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
-  if (subCleared) {
+  if (subCleared && !preserveClear) {
     markSubCleared(false);
     paintUi();
   }
@@ -430,19 +448,23 @@ async function broadcastOutputFromMaster(payload, { force = false } = {}) {
     const frozen = isOutputFrozen();
     const msg = JSON.stringify({
       type: 'output',
+      seq,
       payload: wire,
       nextChroma,
+      cleared: subCleared,
       chromaKey: '#00b140',
       // 镜像从机跟随「现场大屏」：冻结时不换画面；绿幕从机仍用 payload 翻字
       frozen,
       force: !!force,
     });
+    monitorHost(true, masterStatus.clients, seq);
     await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: true, black: null });
     appLog(
       'INFO',
       'lan-master',
       `broadcast seq=${seq} kind=${payload?.kind || 'none'} song=${payload?.songId || ''} active=${payload?.active ?? '-'} frozen=${frozen} force=${!!force}`,
     );
+    return true;
   } catch (err) {
     appLog('ERROR', 'lan-master', `broadcast failed: ${err?.message || err}`);
   }
@@ -482,7 +504,7 @@ async function broadcastClearSubFromMaster(cleared) {
   if (cfg.role !== 'master' || !masterStatus.running) return;
   try {
     const msg = JSON.stringify({ type: 'clear-sub', cleared: subCleared });
-    await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: false, black: null });
+    await invoke('lan_sync_broadcast', { msgJson: msg, isOutput: false, black: null, clearSub: subCleared });
   } catch { /* ignore */ }
 }
 
@@ -512,6 +534,7 @@ function applyRemoteState(payload, black) {
         // 保持纯绿，不要闪黑
         chromaPayload = makeEmptyChromaPayload();
       }
+      appliedCaption = chromaPayload;
       pushToOutput(chromaPayload, claimOutputSeq());
       appLog(
         'INFO',
@@ -534,6 +557,8 @@ function applyRemoteState(payload, black) {
 }
 
 function paintUi() {
+  monitorHost(cfg.role === 'master' && masterStatus.running, masterStatus.clients, masterBroadcastSeq);
+  queueCaption();
   const roleSel = $('lan-role');
   const masterBox = $('lan-master-box');
   const slaveBox = $('lan-slave-box');
@@ -628,7 +653,7 @@ function paintUi() {
       if (n > 0) {
         masterWaitSince = 0;
         pill.classList.remove('is-waiting');
-        pill.textContent = `已同步 · ${n} 台${pinBit}`;
+        pill.textContent = `已连接 · ${n} 台${pinBit}`;
       } else {
         if (!masterWaitSince) {
           masterWaitSince = Date.now();
@@ -714,6 +739,10 @@ function stopSlaveHeartbeat() {
 }
 
 function disconnectSlave(silent = false) {
+  clearTimeout(captionTimer);
+  captionTimer = 0;
+  remoteSeq = 0;
+  appliedCaption = pendingRemoteOutput = null;
   clearTimeout(slaveReconnectTimer);
   slaveReconnectTimer = 0;
   stopSlaveHeartbeat();
@@ -771,6 +800,7 @@ function connectSlave() {
         try { ws.close(); } catch { /* ignore */ }
         return;
       }
+      queueCaption();
       try { ws.send('ping'); } catch {
         try { ws.close(); } catch { /* ignore */ }
       }
@@ -796,11 +826,14 @@ function connectSlave() {
       return;
     }
     if (msg.type === 'output') {
+      const incoming = Number.isSafeInteger(msg.seq) && msg.seq >= 0 ? msg.seq : 0;
+      if (incoming && incoming < remoteSeq) return;
+      remoteSeq = incoming;
       pendingRemoteOutput = msg.payload || null;
       if (msg.nextChroma) nextChromaReady = msg.nextChroma;
       // 主控翻到新页时自动恢复显示字幕（间隙清字仅针对当前停顿期间）
-      if (subCleared) {
-        markSubCleared(false);
+      if (subCleared !== !!msg.cleared) {
+        markSubCleared(!!msg.cleared);
         paintUi();
       }
       // 镜像热备 = 跟现场大屏：主控冻结时保持最后一帧；绿幕直播字幕仍继续跟字
@@ -939,7 +972,18 @@ async function pullShowPackFromMaster() {
   }
 }
 
+export async function resendStage() {
+  if (cfg.role !== 'master' || !masterStatus.running || !masterStatus.clients) return toast('请先连接从机');
+  const sent = await broadcastOutputFromMaster(getCurrentOutput(), {preserveClear:true});
+  if (!sent) return toast('未能补发，请检查连接或当前画面是否已经切换');
+  toast(subCleared ? '已补发，保留直播清字' : '已补发当前内容，请核对从机回传');
+}
+
 export function initLanSync() {
+  listen('lan-sync:caption', e => receiveCaption(e.payload)).catch(() => {});
+  for (const event of ['sp:output-changed', 'sp:output-open-change', 'sp:output-freeze-change', 'sp:output-black-change']) {
+    document.addEventListener(event, queueCaption);
+  }
   loadCfg();
 
   // 场景卡：手机遥控 vs 副机直播字幕
@@ -1027,10 +1071,10 @@ export function initLanSync() {
   const updateChromaStyle = (patch) => {
     const cur = { ...readLyricsStyle(), ...patch };
     lsSet('sp.lyrics.style', cur);
+    emitBus('sp:lan-chroma-style', patch);
     if (patch.scale != null) {
       if ($('lan-chroma-scale')) $('lan-chroma-scale').value = String(patch.scale);
       if ($('lan-chroma-scale-val')) $('lan-chroma-scale-val').textContent = Number(patch.scale).toFixed(2);
-      if ($('lshow-scale')) $('lshow-scale').value = String(patch.scale);
     }
     if (patch.chromaBottom != null) {
       if ($('lan-chroma-bottom')) $('lan-chroma-bottom').value = String(patch.chromaBottom);

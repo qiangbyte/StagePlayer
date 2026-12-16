@@ -179,7 +179,7 @@ export function openScoreSearchDialog(opts = {}) {
               <option value="0">整段不拆</option>
             </select>
           </label>
-          <label class="check" style="margin-right:auto" title="入库后自动加入当前演出节目单"><input type="checkbox" id="score-add-program" />同时加入节目单</label>
+          <label class="check" style="margin-right:auto" title="入库后自动加入当前演出节目单"><input type="checkbox" id="score-add-program" ${opts.defaultAddToProgram ? 'checked' : ''} />同时加入节目单</label>
           <button type="button" class="btn" data-role="cancel">取消</button>
           <button type="button" class="btn" data-role="gen-pptx" disabled title="把当前歌词直接生成 16:9 .pptx">生成 PPT…</button>
           ${canUpdate ? '<button type="button" class="btn" data-role="update" disabled>更新当前歌</button>' : ''}
@@ -1165,7 +1165,7 @@ export function openScoreSearchDialog(opts = {}) {
           }))
           : [];
 
-        // 本地 songs.db 毫秒检索 + 在线歌谱并发查询（断网时本地诗歌库照常可用）
+        // 本地 songs.db / 歌谱库检索 + 在线歌谱并发查询（断网时本地诗歌库照常可用）
         const dbPromise = invoke('songdb_search', {
           query: key || null,
           authorId: null,
@@ -1518,6 +1518,7 @@ export async function runScoreSearchToSong(addSong, hooks = {}) {
     allowUpdate: typeof hooks.updateSong === 'function' && !!current,
     categories: hooks.categories || [],
     defaultCategory: hooks.defaultCategory || '',
+    defaultAddToProgram: !!hooks.defaultAddToProgram,
     onCreateCategory: hooks.onCreateCategory,
   });
   if (!res) return null;

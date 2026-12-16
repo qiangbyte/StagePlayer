@@ -21,6 +21,7 @@ flowchart LR
 | 内容 | 位置 |
 |------|------|
 | 主数据 | 安装旁 `data/store.json`（不可写则 `%APPDATA%\com.stageplayer.app\store.json`） |
+| 本地歌谱库 | `data/score-library/`：`songs.db`、`scores.db`、`images/`（不进 git） |
 | 备份 | `data/backups/`（约 10 分钟轮转） |
 | AI Key | `%APPDATA%\com.stageplayer.app\ai.json`（不进导出） |
 | 转写正文 | `data/transcribe/<id>.txt`（store 只存索引） |
@@ -79,6 +80,7 @@ flowchart LR
 | `program-cue.js` | 定时开播 |
 | `program-lobby.js` | 开场倒计时页 |
 | `program-standby.js` | 预选（不改当前播放） |
+| `program-search.js` | 节目单筛选、定位、预选 |
 | `program-bible.js` | 经文加入面板 |
 | `program-blank.js` | 空白歌词页加入 |
 | `program-bridge.js` | 他模块→节目单桥（防循环 import） |
@@ -86,6 +88,9 @@ flowchart LR
 | `program-relink.js` | 找回素材（只改本场路径） |
 | `service-plan.js` | 每周聚会环节定义与复用算法 |
 | `service-flow.js` | 聚会筹备 UI / 流程 |
+| `service-batch.js`, `service-drafts.js` | 批量识别、敬拜校对、筹备草稿 |
+| `stage-room.js`, `../css/service-console.css` | 节目单操作模式、现场卡片、应急回退 |
+| `show-warmup.js` | 全场离屏素材检查与预加载 |
 | `show-plan.js` | 演出时间轴相关 |
 | `preshow-check.js` | 演前自检 |
 
@@ -154,6 +159,7 @@ flowchart LR
 | `remote-main.js` | Pad 遥控主控侧 |
 | `remote-preview.js` | 输出舞台 JPEG 监看 |
 | `lan-sync.js` | 双机联动 / 绿幕跟随 |
+| `lan-caption.js` | 从机字幕回传 / 主控预览 / 就绪数 |
 
 ### 转写 / 讲话 / 声压
 
@@ -225,8 +231,8 @@ flowchart LR
 | `ebook.rs` | TXT/EPUB/MOBI → 纯文本 |
 | `ocr.rs` | Windows OCR |
 | `score_search.rs` | 搜歌谱 API + 识词 |
-| `score_library.rs` | 本地歌谱库 |
-| `song_bible_db.rs` | songs.db / 圣经 db |
+| `score_library.rs` | 本地歌谱库（优先于在线搜谱） |
+| `song_bible_db.rs` | songs.db / 圣经 db（内存检索歌名歌词） |
 
 ### ASR / LLM / 遥控
 
@@ -239,4 +245,4 @@ flowchart LR
 | `dictation_polish.rs` | 讲话定稿精修 |
 | `llm.rs` | DeepSeek/千问等总结精修 |
 | `remote.rs` | Pad HTTP/WebSocket |
-| `lan_sync.rs` | 局域网双机同步 |
+| `lan_sync.rs` | 局域网双机同步 / 字幕回传 |

@@ -43,6 +43,7 @@
 | 任务 | 先看 |
 |------|------|
 | 节目单走台 / 激活 | `program-activate.js`, `program.js` |
+| 节目单搜索 / 定位 | `program-search.js`, `program.js` |
 | 定时开播 / 开场页 | `program-cue.js`, `program-lobby.js` |
 | 每周聚会筹备 | `service-plan.js`, `service-flow.js` |
 | 投屏 / 输出窗 | `output-main.js`, `output-core.js`, `output.js`, `output.rs` |
@@ -55,7 +56,8 @@
 | 圣经 | `bible-page.js`, `bible-quick.js`, `program-bible.js`, `song_bible_db.rs` |
 | 转写 / AI 总结 | `transcribe*.js`, `transcribe.rs`, `llm.rs` |
 | Pad 遥控 | `remote-main.js`, `remote-preview.js`, `remote.rs` |
-| 双机 LAN / 绿幕字幕 | `lan-sync.js`, `chroma-format.js`, `lan_sync.rs` |
+| 双机 LAN / 绿幕字幕 | `lan-sync.js`, `lan-caption.js`, `chroma-format.js`, `lan_sync.rs` |
+| 本地诗歌库 / 歌谱库 | `song_bible_db.rs`, `score_library.rs`, `score-search-ui.js` |
 | 演前自检 / 找回素材 | `preshow-check.js`, `program-relink.js` |
 | 功能开关 / 精简界面 | `features.js` |
 | 版本号 / 发布 | `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` |

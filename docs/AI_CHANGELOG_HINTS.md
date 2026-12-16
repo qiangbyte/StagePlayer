@@ -38,6 +38,12 @@
 | 大屏渲染 | `output-core.js`（必要时 `output-main.js`） |
 | 遥控列表 | `program.js` 的 remote 列表字段 + `remote-main.js` |
 
+## 节目单搜索 / 从机字幕
+
+- 节目单筛选：`program-search.js`，宿主仍是 `program.js`
+- 从机字幕回传：`lan-caption.js` + `lan-sync.js` + `lan_sync.rs`
+- 本地搜谱：`score_library.rs` 优先，未命中再 `score_search.rs`
+
 ## 新主控页签 / 模块
 
 - `main.js`：`MODULES` / `SIDEBAR_MAP` / init  

@@ -1,5 +1,7 @@
-import { parts as serviceParts, sermonBoundary } from './service-plan.js';
-import { initServiceFlow, paintService } from './service-flow.js';
+import { parts as serviceParts, sermonBoundary, afterSermonIndex } from './service-plan.js';
+import { initServiceFlow, paintService, dropServiceFiles } from './service-flow.js';
+import { applyProgramFilter, bindProgramSearch, clearProgramFilter } from './program-search.js';
+export { clearProgramFilter };
 import { initShowPlan } from './show-plan.js';
 // 节目单 = 一场演出的时间轴（按顺序混排：音频/视频/图片/PPT页/PDF页，逐条播放）
 
@@ -54,7 +56,7 @@ import {
 } from './program-lobby.js';
 import { exportEvent, exportShowPack, importEvent } from './program-io.js';
 import { lyricPreviewSnippet, parseLyricSheet } from './lyrics-show-render.js';
-import { getLyricsLiveProgress } from './lyrics-show.js';
+import { getLyricsLiveProgress, expandLyricSongToProgramItems } from './lyrics-show.js';
 import { pushUndo } from './undo.js';
 import { ensureLocalMedia } from './media-vault.js';
 import {
@@ -547,15 +549,17 @@ export function initProgram() {
   }
   initServiceFlow({
     events: () => events, current: curEvent, active: programActiveItem, genId, buildMediaItems,
+    splitAudio: getSplitAvMode,
+    standby: standbyOnClick, staged: sharedStandby,
     loading: () => programTransition()?.phase === 'loading',
     async confirmSwitch() {
       if (!isOutputWindowOpen() || lsGet('sp.pg.skipEventSwitchConfirm', false)) return true;
       return uiConfirm('大屏已打开，切换场次将清空当前走台选中。继续吗？', { title:'切换场次', okText:'切换' });
     },
     select(id) { clearProgramFilter(); cancelStandby(); programSelectEvent(id); },
-    jump(item) {
+    jump(item, previewOnly = false) {
       clearProgramFilter();
-      if (standbyOnClick()) previewProgram(item.id);
+      if (previewOnly || standbyOnClick()) previewProgram(item.id);
       else activate(item);
     },
     commit(ev) {
@@ -630,6 +634,72 @@ export function initProgram() {
     if (programActiveType() === 'lyrics') updateNowBar();
   });
 
+  // 歌词库修改了背景 / 字号 / 正文：实时同步到所有场次里关联该 songId 的节目单卡片
+  document.addEventListener('sp:lyrics-songs-updated', (e) => {
+    const list = e.detail?.songs || [];
+    if (!list.length) return;
+    const byId = new Map(list.filter((s) => s?.id).map((s) => [s.id, s]));
+    if (!byId.size) return;
+    let changed = false;
+    let touchedCurrent = false;
+    const expandedCache = new Map();
+    const cardsOf = (s) => {
+      if (!expandedCache.has(s.id)) expandedCache.set(s.id, expandLyricSongToProgramItems(s, genId));
+      return expandedCache.get(s.id);
+    };
+    for (const ev of events) {
+      let evChanged = false;
+      for (const it of ev.items || []) {
+        if (it.type !== 'lyrics' || !it.songId) continue;
+        const s = byId.get(it.songId);
+        if (!s) continue;
+        if (s.bg) it.bg = { ...s.bg };
+        if (Number(s.fontScale) > 0) it.fontScale = Number(s.fontScale);
+        else delete it.fontScale;
+        if (Number(s.coverScale) > 0) it.coverScale = Number(s.coverScale);
+        else delete it.coverScale;
+        if (Number.isInteger(it.sectionIndex)) {
+          const cards = cardsOf(s);
+          const match = cards[it.sectionIndex];
+          if (match) {
+            it.text = match.text;
+            it.name = match.name;
+            it.sectionLabel = match.sectionLabel;
+            it.totalSections = cards.length;
+          }
+        } else {
+          it.name = s.title || it.name;
+          it.text = s.text || it.text;
+        }
+        evChanged = true;
+      }
+      if (evChanged) {
+        changed = true;
+        if (ev.id === currentId) touchedCurrent = true;
+      }
+    }
+    if (!changed) return;
+    save();
+    if (touchedCurrent) {
+      cancelThumbs();
+      renderItems({ soft: false });
+      updateNowBar();
+    }
+  });
+
+  // 歌词全局字号/样式变动：防抖刷新当前节目单里的歌词卡片缩略图
+  let lshowStyleThumbTimer = 0;
+  document.addEventListener('sp:lshow-style-change', () => {
+    const ev = curEvent();
+    if (!ev?.items?.some((it) => it.type === 'lyrics')) return;
+    if (lshowStyleThumbTimer) clearTimeout(lshowStyleThumbTimer);
+    lshowStyleThumbTimer = setTimeout(() => {
+      lshowStyleThumbTimer = 0;
+      cancelThumbs();
+      renderItems({ soft: false });
+    }, 140);
+  });
+
   // 切走节目单时退出多选，避免回来误删
   document.addEventListener('sp:module-change', (e) => {
     if (e.detail !== 'program' && selectMode) setSelectMode(false);
@@ -671,15 +741,22 @@ export function initProgram() {
   initAudioFloat();
   initBgAudioDock();
 
-  // 供音频/歌词等模块改节目（pickEvent=true 且多场次时弹窗选目标节目单）
+  // 供音频/歌词等模块改节目（pickEvent=true 且多场次时弹窗选目标节目单；targetCurrent=true 直接写入当前场次）
   document.addEventListener('sp:program-mutate', (e) => {
     const detail = e.detail || {};
-    if (detail.pickEvent && events.length > 1) {
+    const sermonLocked = () => programActiveItem()?.servicePart === 'sermon';
+    const applyTo = (ev) => {
+      const insertAt = sermonLocked() && ev.id === currentId ? afterSermonIndex(ev) : -1;
+      if (insertAt >= 0) detail.insertedAfterSermon = true;
+      if (typeof detail.fn === 'function') detail.fn(ev, insertAt);
+      detail.eventName = ev.name || '节目单';
+    };
+    if (detail.pickEvent && !detail.targetCurrent && events.length > 1) {
       detail.promise = pickTargetProgramEvent({ title: '选择要加入的节目单' }).then((ev) => {
         if (!ev) { detail.ok = false; return false; }
-        if (typeof detail.fn === 'function') detail.fn(ev);
-        detail.eventName = ev.name || '节目单';
-        currentId = ev.id;
+        applyTo(ev);
+        // 证道正在用翻页笔翻页时，即使往别的场次加歌也不切走 currentId，避免打断当前证道翻页
+        if (!(sermonLocked() && ev.id !== currentId)) currentId = ev.id;
         save();
         renderEvents();
         renderItems();
@@ -700,11 +777,11 @@ export function initProgram() {
       return;
     }
     try {
-      if (typeof detail.fn === 'function') detail.fn(ev);
-      detail.eventName = ev.name || '节目单';
+      applyTo(ev);
       save();
       renderEvents();
       renderItems();
+      updateNowBar();
       detail.ok = true;
     } catch (err) {
       detail.ok = false;
@@ -883,6 +960,14 @@ export function initProgram() {
   $('pg-add-image')?.addEventListener('click', () => addItems('image'));
   $('pg-add-ppt').addEventListener('click', () => addItems('ppt'));
   $('pg-add-pdf').addEventListener('click', () => addItems('pdf'));
+  $('pg-add-song')?.addEventListener('click', async () => {
+    try {
+      const { openScoreSearchForProgram } = await import('./lyrics-show.js');
+      await openScoreSearchForProgram();
+    } catch (err) {
+      toast('打开搜诗歌失败：' + (err?.message || err), 4500);
+    }
+  });
   initBlankPanels();
   initBiblePanel();
 
@@ -1288,7 +1373,7 @@ export function initProgram() {
   fillLobbyForm();
   syncLobbyRemain();
 
-  bindProgramSearch();
+  bindProgramSearch({ curEvent, types: TYPE_META, selecting: () => selectMode, syncSelectionUi, reveal: revealProgramRow });
   $('preview-next')?.addEventListener('click', () => {
     programStep(1);
   });
@@ -1973,6 +2058,8 @@ function initProgramDragDrop() {
     const list = (paths || []).filter(Boolean);
     clearDropStyle();
     if (!list.length) return;
+    if (dropServiceFiles(list)) return;
+    if (document.body.classList.contains('live-locked')) return toast('现场锁已开启，不能拖入节目');
     const tab = document.querySelector('.tab.active')?.dataset.module || 'program';
     if (tab === 'program') {
       ingestPaths(list);
@@ -2157,86 +2244,6 @@ export function programInsertItems(items, { play = false, focus = true } = {}) {
     updateNowBar();
   }
   return { ok: true, items, eventName: ev.name || '本场演出', index: at + 1 };
-}
-
-let filterEventId = null;
-let searchResults = [];
-let searchCursor = -1;
-
-function bindProgramSearch() {
-  const input = $('pg-search');
-  input.addEventListener('input', () => {
-    applyProgramFilter();
-    $('pg-items').scrollTop = 0;
-  });
-  $('pg-filter-clear').addEventListener('click', () => clearProgramFilter());
-  input.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (!['Escape', 'Enter', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
-    e.stopPropagation();
-    e.preventDefault();
-    if (e.key === 'Escape') {
-      clearProgramFilter();
-      input.blur();
-      return;
-    }
-    if (!searchResults.length) return;
-    if (e.key === 'Enter') {
-      const target = searchResults[Math.max(0, searchCursor)];
-      clearProgramFilter();
-      revealProgramRow(target);
-      return;
-    }
-    searchResults[searchCursor]?.classList.remove('search-current');
-    const n = searchResults.length;
-    searchCursor = e.key === 'ArrowDown' ? (searchCursor + 1) % n
-      : (searchCursor <= 0 ? n - 1 : searchCursor - 1);
-    const row = searchResults[searchCursor];
-    row.classList.add('search-current');
-    row.scrollIntoView({ block: 'nearest' });
-    $('pg-filter-count').textContent = `${searchCursor + 1} / ${n} · ${row.querySelector('.pg-name')?.textContent || ''}`;
-  });
-}
-
-export function clearProgramFilter() {
-  const input = $('pg-search');
-  if (!input?.value) return false;
-  input.value = '';
-  applyProgramFilter();
-  return true;
-}
-
-/** 筛选不改动节目顺序、当前播放或缩略图缓存。 */
-function applyProgramFilter() {
-  const box = $('pg-items');
-  const input = $('pg-search');
-  const ev = curEvent();
-  if (!box || !input) return;
-  const items = ev?.items || [];
-  if (filterEventId !== ev?.id || !items.length) input.value = '';
-  filterEventId = ev?.id;
-  const q = input.value.trim().toLowerCase();
-  const number = /^#\d+$/.test(q) ? Number(q.slice(1)) : null;
-  searchResults[searchCursor]?.classList.remove('search-current');
-  searchCursor = -1;
-  searchResults = [];
-  box.querySelectorAll(':scope > .pg-item').forEach((row, index) => {
-    const it = items[index];
-    const hit = !q || (number !== null ? index + 1 === number :
-      [it?.name, it?.title, it?.note, TYPE_META[it?.type]?.label, it?.type]
-        .some(value => value && String(value).toLowerCase().includes(q)));
-    row.classList.toggle('pg-filtered-out', !hit);
-    if (q && hit) searchResults.push(row);
-  });
-  $('pg-filter-state').classList.toggle('hidden', !q);
-  if (q) {
-    $('pg-filter-count').textContent = searchResults.length
-      ? `匹配 ${searchResults.length} / ${items.length} 条` : '没有匹配的节目';
-    $('pg-filter-hint').textContent = searchResults.length
-      ? '↑↓ 浏览 · Enter 定位，不播放' : '试试节目名称、备注或 #序号';
-  }
-  if (selectMode) syncSelectionUi();
-  syncStandby();
 }
 
 function updatePreviewNext(ev, nextIdx) {
@@ -2424,7 +2431,7 @@ function updateNowBar() {
   now.innerHTML = `
     <div class="pg-now-main">
       <span class="pg-now-meta" style="color:${meta.color}">${idx + 1}/${total} · ${meta.label}${pageHint}</span>
-      <span class="pg-now-title" title="${esc(it.name)}">${esc(it.name)}</span>
+      <button type="button" id="pg-now-locate" class="pg-now-title" title="定位当前节目 · ${esc(it.name)}（不重新播放）"><span>${esc(it.name)}</span><small>定位</small></button>
       ${missHint}${pushHint}${tallyHtml}
       <button type="button" class="mini-btn pg-now-note-btn" id="pg-now-note" title="${esc(noteBtnTitle)}">${noteText ? '备' : '备注'}</button>
     </div>
@@ -2437,6 +2444,11 @@ function updateNowBar() {
       ${noteText ? `<span class="pg-now-note has-text" title="${esc(noteText)}">${esc(noteText)}</span>` : ''}
       ${lobbyHtml}${cueHtml}
     </div>`;
+  $('pg-now-locate').onclick = e => {
+    e.stopPropagation();
+    e.currentTarget.blur();
+    revealProgramItem(it.id);
+  };
   $('pg-now-note')?.addEventListener('click', (e) => {
     e.stopPropagation();
     editItemNote(it);
@@ -2660,7 +2672,8 @@ function itemPageBadge(it) {
   }
   if (it.type === 'lyrics') {
     if (Number.isInteger(it.sectionIndex) && Number(it.totalSections) > 1) {
-      return `歌词 · ${it.sectionIndex + 1}/${it.totalSections}`;
+      const kind = /^经文/.test(String(it.sectionLabel || '')) ? '经文' : '歌词';
+      return `${kind} · ${it.sectionIndex + 1}/${it.totalSections}`;
     }
     const secs = parseLyricSheet(it.text || '').sections || [];
     const n = secs.filter((s) => s.type !== 'cover').length || secs.length;
@@ -2861,9 +2874,10 @@ function buildProgramOutline(items) {
       const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PDF');
       title = cleanOutlineTitle(base);
     } else if (it.type === 'lyrics') {
-      icon = '词';
-      typeCls = 't-lyrics';
-      const rawName = String(it.name || '歌词').replace(/\s*·\s*(歌名|歌名页|T\s*封面|T\s*歌名页|第\d+段|V\d*\s*主歌|C\d*\s*副歌|经文\d*).*$/i, '');
+      const isBibleSec = /^经文/.test(String(it.sectionLabel || '')) || /^\s*\[经文/m.test(String(it.text || ''));
+      icon = isBibleSec ? '经' : '词';
+      typeCls = isBibleSec ? 't-bible' : 't-lyrics';
+      const rawName = String(it.name || '歌词').replace(/\s*·\s*(歌名|歌名页|T\s*封面|T\s*歌名页|第\d+段|V\d*\s*主歌|C\d*\s*副歌|经文\s*\d*).*$/i, '');
       title = cleanOutlineTitle(rawName || it.name || '歌词');
     } else if (it.type === 'video') {
       icon = '▶';
@@ -3056,7 +3070,7 @@ function renderProgramOutline(ev) {
     const badge = g.type === 'ppt' || g.type === 'pdf'
       ? `${g.count}页`
       : g.type === 'lyrics'
-        ? (g.count > 1 ? `${g.count}段` : '词')
+        ? (g.count > 1 ? `${g.count}页` : (g.icon === '经' ? '经' : '词'))
         : '';
     return `
       <div class="pg-outline-row ${g.active ? 'is-active' : ''}" data-gi="${gi}" title="${esc(g.title)}${badge ? `（${badge}）` : ''}&#10;单击定位 · 双击播第一页 · 按住上下拖动调序 · 右键删除或移到别的节目单">

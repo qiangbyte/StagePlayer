@@ -43,8 +43,23 @@ def check_interactions(page):
     press("Enter")
     assert find("#pg-search").input_value() == ""
     assert find("#pg-items .pg-item.active").get_attribute("data-id") == "t0"
-    find("#pg-search").fill("#5")
+    assert not find("#pg-search:focus").count()
+    page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true}))")
+    assert find(".pg-item.active").get_attribute("data-id") == "t0"
+    find("#pg-search").fill("经文正文")
+    assert find("#pg-items .pg-item:visible").get_attribute("data-id") == "t2"
+    find("#pg-filter-locate").click()
+    assert find(".pg-item.active").get_attribute("data-id") == "t0"
+    find("#pg-search").fill("＃５")
     assert find("#pg-items .pg-item:visible").get_attribute("data-id") == "t4"
+    find("#pg-filter-preview").click()
+    assert find(".pg-item.is-standby").get_attribute("data-id") == "t4"
+    assert find(".pg-item.active").get_attribute("data-id") == "t0"
+    press("Escape")
+    find("#pg-search").fill("#5")
+    find("#pg-now-locate").click()
+    assert find(".pg-item.active.pg-item-jump-flash").get_attribute("data-id") == "t0"
+    find("#pg-search").fill("#5")
     press("Escape")
     assert not find("#pg-filter-state").is_visible()
 
@@ -60,6 +75,7 @@ def check_interactions(page):
     press("Control+a")
     assert find(".pg-item.is-selected").count() == 3
     find("#pg-search").fill("无此节目")
+    assert find("#pg-filter-preview").is_disabled() and find("#pg-filter-locate").is_disabled()
     assert find("#pg-select-all").is_disabled()
     assert find("#pg-del-sel").is_disabled()
     find("#pg-search").fill("合唱")
@@ -125,7 +141,9 @@ def check_standby(page):
     }""")
     mode = find("#pg-standby-mode")
     assert mode.get_attribute("aria-checked") == "false"
+    assert mode.inner_text() == "单击播放"
     mode.click()
+    assert mode.inner_text() == "单击预选"
     find('.pg-item[data-id="t1"] .pg-name').click()
     assert find("#pg-standby-note").inner_text() == "合唱"
     find("#pg-inspect .pg-blank-thumb").wait_for()
@@ -222,7 +240,7 @@ def run(page):
     page.evaluate("""() => {
       const items = Array.from({length: 6}, (_, i) => ({
         id: 't' + i, type: 'blank', title: '节目' + i, name: '节目' + i, bgPreset: 'auto',
-        note: i % 2 ? '合唱' : ''
+        note: i % 2 ? '合唱' : '', body: i === 2 ? '经文 正文' : ''
       }));
       localStorage.setItem('sp.program.events', JSON.stringify([{id:'show', name:'测试', items}]));
       localStorage.setItem('sp.program.current', JSON.stringify('show'));

@@ -391,6 +391,7 @@ export function renderCurrent(payload = liveVideoPayload()) {
  */
 export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
+  if (current?.kind === 'video') emitBus('sp:leaving-video', liveVideoPayload());
   current = payload;
   if (payload?.kind === 'video') {
     lastVideoReport = null;

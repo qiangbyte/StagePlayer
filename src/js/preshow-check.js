@@ -7,6 +7,10 @@ import { getCurrentProgramEvent, relinkShowFiles, revealProgramItem } from './pr
 import { upsertMediaMeta } from './media-index.js';
 import { auditProgram, missingFiles } from './program-audit.js';
 import { resolveTargetMonitor } from './venue.js';
+import { serviceChecks } from './service-plan.js';
+import { reviewServicePart } from './service-flow.js';
+import { warmShow } from './show-warmup.js';
+import { checkCaptionLink } from './lan-caption.js';
 
 const labels = { err: '异常', warn: '提醒', ok: '通过' };
 
@@ -37,6 +41,7 @@ async function checkShow(ev) {
     probe('output_window_is_open'),
   ]);
   const rows = [...issues];
+  if (ev?.service) rows.push(...serviceChecks(ev), checkCaptionLink());
   if (!items.length) rows.push({ level: 'warn', title: '节目单为空', detail: '请先加入本场节目。' });
   if (existRes.status === 'fulfilled' && Array.isArray(existRes.value)) {
     const available = new Set(existRes.value);
@@ -150,7 +155,7 @@ async function checkShow(ev) {
 }
 
 const levels = Object.keys(labels);
-export async function runPreShowCheck() {
+export async function runPreShowCheck(preload = false) {
   if (document.getElementById('preshow')) return;
   const lastFocus = document.activeElement;
   const dialog = document.createElement('dialog');
@@ -167,6 +172,7 @@ export async function runPreShowCheck() {
       <button type="button" class="btn hidden" data-back>返回自检</button>
       <button type="button" class="btn primary hidden" data-apply>确认更新</button>
       <button type="button" class="btn" data-copy>复制报告</button>
+      <button type="button" class="btn" data-warm>全场预加载</button>
       <button type="button" class="btn primary" data-rerun>重新自检</button></footer>`;
   const find = selector => dialog.querySelector(selector);
   const list = find('.check-list');
@@ -174,6 +180,8 @@ export async function runPreShowCheck() {
   const status = find('[role=status]');
   const copy = find('[data-copy]');
   const retry = find('[data-rerun]');
+  const warm = find('[data-warm]');
+  let controller;
   const locate = find('[data-find]');
   const back = find('[data-back]');
   const apply = find('[data-apply]');
@@ -196,7 +204,12 @@ export async function runPreShowCheck() {
     }).join('');
     list.scrollTop = 0;
   }
-  async function run(success = '') {
+  async function run(success = '', preload = false) {
+    if (controller) return;
+    controller = new AbortController();
+    const signal = controller.signal;
+    warm.disabled = !preload;
+    warm.textContent = preload ? '取消预加载' : '全场预加载';
     const ev = getCurrentProgramEvent();
     reviewMode(false);
     locate.classList.add('hidden');
@@ -210,6 +223,14 @@ export async function runPreShowCheck() {
     try {
       rows = await checkShow(ev);
       if (!dialog.open) return;
+      if (preload) {
+        const snapshot = [...(ev?.items||[])];
+        const results = await warmShow(snapshot,signal,(i,n)=>list.textContent='离屏检查与预加载 · '+i+' / '+n);
+        if (!dialog.open) return;
+        if (getCurrentProgramEvent() !== ev || snapshot.length !== ev.items.length || snapshot.some((it,i)=>ev.items[i]!==it))
+          throw new Error('场次内容已改变，请重新自检');
+        rows.push(...results);
+      }
       rows.sort((a, b) => levels.indexOf(a.level) - levels.indexOf(b.level));
       const counts = Object.fromEntries(levels.map(level => [level, rows.filter(r => r.level === level).length]));
       tabs.innerHTML = ['all', ...levels].map(level => {
@@ -225,13 +246,16 @@ export async function runPreShowCheck() {
       show('all');
       if (success) status.textContent = success;
     } catch (err) {
-      list.textContent = '检查未完成 · ' + (err?.message || err);
+      list.textContent = signal.aborted ? '已取消预加载，可重新自检' : '检查未完成 · ' + (err?.message || err);
     } finally {
+      controller = null;
+      warm.textContent = '全场预加载';
+      warm.disabled = !ev?.items?.length;
       retry.disabled = false;
     }
   }
   function reviewMode(on) {
-    for (const el of [copy, retry, tabs]) el.classList.toggle('hidden', on);
+    for (const el of [copy, retry, tabs, warm]) el.classList.toggle('hidden', on);
     for (const el of [back, apply]) el.classList.toggle('hidden', !on);
     find('h2').textContent = on ? '核对素材路径' : '演前自检';
     locate.textContent = on ? '重新选择' : '找回素材 · ' + missing.size;
@@ -333,6 +357,9 @@ export async function runPreShowCheck() {
       dialog.close();
       document.querySelector('.tab[data-module="program"]')?.click();
       requestAnimationFrame(() => revealProgramItem(row.itemId));
+    } else if (row.action === 'review-notice' || row.action === 'prepare-missing') {
+      dialog.close();
+      reviewServicePart(eventId, row.action === 'review-notice' ? 'notice' : 'pending');
     } else if (row.action === 'fullscreen') {
       dialog.close();
       document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
@@ -359,14 +386,16 @@ export async function runPreShowCheck() {
     }
   };
   retry.onclick = () => run();
+  warm.onclick = () => controller ? controller.abort() : run('',true);
   find('[data-close]').onclick = () => dialog.close();
   dialog.onclose = () => {
+    controller?.abort();
     dialog.remove();
     lastFocus?.focus({ preventScroll: true });
   };
   document.body.appendChild(dialog);
   dialog.showModal();
-  await run();
+  await run('',preload === true);
 }
 
 export function initPreShowCheck() {

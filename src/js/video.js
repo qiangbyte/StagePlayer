@@ -1669,7 +1669,7 @@ export function restartVideo() {
 }
 
 // 先用静音临时元素验证首帧，不替换正在播放的视频或输出预览。
-async function verifyVideoFrame(path, signal) {
+export async function verifyVideoFrame(path, signal) {
   const src = await mediaUrl(path).catch(() => null);
   signal?.throwIfAborted();
   const probe = document.createElement('video');

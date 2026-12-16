@@ -12,6 +12,10 @@ import { mediaPageKey, overrideStamp, applyOverlayToContainer } from './page-ove
 const $ = (id) => document.getElementById(id);
 
 let thumbToken = 0;
+let lyricsStyleRev = 0;
+if (typeof document !== 'undefined') {
+  document.addEventListener('sp:lshow-style-change', () => { lyricsStyleRev += 1; });
+}
 /** 节目缩略图缓存（LRU），避免切换/重绘时重复解码 */
 const thumbCache = new Map();
 const THUMB_CONCURRENCY = 2; // 2 路并发：兼顾速度与内存
@@ -55,6 +59,7 @@ export function thumbCacheKey(item) {
     return [
       'lyrics', item.id, item.songId || '', item.sectionIndex ?? '', item.name || '',
       textStamp(item.text),
+      item.fontScale ?? `g:${lyricsStyleRev}`, item.coverScale ?? '',
       bg.mode || '', bg.color || '', bg.image || '', bg.video || '', bg.dim ?? '',
     ].join('|');
   }

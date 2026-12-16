@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="css/app.css?v=th1" />
   <link rel="stylesheet" href="css/themes.css?v=th1" />
   <link rel="stylesheet" href="css/console.css" />
+  <link rel="stylesheet" href="css/service-console.css" />
   <script>
     // 首屏前先套上上次选的主题，避免从深色闪到浅色（正式逻辑在 js/theme.js）
     try {
@@ -416,7 +417,7 @@
                       <div class="pop-row" style="margin-top:4px">
                         <label for="lan-chroma-layout">字幕排版</label>
                         <select id="lan-chroma-layout" style="flex:1">
-                          <option value="pair">两句一行横排（4句→2行，推荐）</option>
+                          <option value="pair">两句一行（4句优先排2行，自动调字号）</option>
                           <option value="stack">保持原样竖排（与主屏一致）</option>
                           <option value="single">单行横排（短句优先）</option>
                         </select>
@@ -459,7 +460,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.92</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.93</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -562,6 +563,7 @@
             <button type="button" class="mini-btn" id="lyrics-songdb" title="选择本地 songs.db，按作者浏览、批量导入或生成 PPT">离线诗歌库</button>
             <button type="button" class="mini-btn" id="lyrics-import" title="导入歌词库 JSON">导入库</button>
             <button type="button" class="mini-btn accent" id="lyrics-import-chooser" title="选择导入方式：敬拜拆歌 / 直播绿幕字幕 / 去文稿模块按页播">导入 PPT…</button>
+            <button type="button" class="mini-btn hidden" id="lyrics-last-proof" title="对照原稿检查最近一次导入的 PPT"></button>
             <button type="button" class="mini-btn hidden" id="lyrics-import-ppt" tabindex="-1" aria-hidden="true">导入PPT</button>
             <button type="button" class="mini-btn hidden" id="lyrics-import-live-ppt" tabindex="-1" aria-hidden="true">直播PPT</button>
           </div>
@@ -998,6 +1000,9 @@
                   <label class="lshow-check"><input type="checkbox" id="lshow-bg-anim" checked /> 渐变流动</label>
                   <label>流动周期（秒，越小越快）<input type="range" id="lshow-bg-speed" min="6" max="60" step="2" value="24" /></label>
                   <label>图片 / 视频压暗 <input type="range" id="lshow-bg-dim" min="0" max="0.85" step="0.05" value="0.45" /></label>
+                  <div class="lshow-row2">
+                    <button type="button" class="mini-btn" id="lshow-bg-apply-cat" title="把当前歌的背景应用到本分类全部歌曲/经文，并同步更新节目单">背景同步到本分类全部</button>
+                  </div>
                 </div>
               </details>
               <details class="lshow-box" open>
@@ -1029,7 +1034,10 @@
                     </select>
                   </label>
                   <span class="lshow-font-tip hidden" id="lshow-font-tip">本机未安装「方正粗黑宋简体」，暂用微软雅黑显示。安装字体后重启软件即可生效</span>
-                  <label class="lshow-range"><span class="lshow-range-hd">字号 <em class="mono" id="lshow-scale-val">1.00x</em></span><input type="range" id="lshow-scale" min="0.85" max="2.2" step="0.05" value="1" /></label>
+                  <label class="lshow-range"><span class="lshow-range-hd">字号 <em class="mono" id="lshow-scale-val">1.00x</em></span><input type="range" id="lshow-scale" min="0.75" max="2.2" step="0.05" value="1" /></label>
+                  <div class="lshow-row2">
+                    <button type="button" class="mini-btn" id="lshow-scale-apply-cat" title="把当前字号应用到本分类全部歌曲/经文，并同步更新节目单">字号同步到本分类全部</button>
+                  </div>
                   <label>
                     <span>歌词位置（现场大屏）</span>
                     <select id="lshow-valign">
@@ -1113,6 +1121,7 @@
                   <button type="button" class="pg-menu-item" id="pg-add-ppt">文 添加文稿（PPT）</button>
                   <button type="button" class="pg-menu-item" id="pg-add-pdf">文 添加文稿（PDF）</button>
                   <div class="pg-menu-sep"></div>
+                  <button type="button" class="pg-menu-item" id="pg-add-song" title="搜索本地诗歌库或歌谱，展开加入当前节目单（证道翻页笔不受影响）">词 搜诗歌 / 加歌词</button>
                   <button type="button" class="pg-menu-item" id="pg-add-blank" title="新建歌名片或歌词段空白页">＋ 空白页 / 歌名片</button>
                   <button type="button" class="pg-menu-item" id="pg-add-songset" title="歌名 + 歌词空行分段，一次生成多页">＋ 歌曲页组</button>
                 </div>
@@ -1132,7 +1141,7 @@
             </div>
             <span class="grow"></span>
             <div class="pg-tool-group pg-tool-secondary" id="pg-tool-secondary">
-              <input type="search" id="pg-search" class="pg-search" placeholder="筛选节目" aria-label="筛选节目" aria-controls="pg-items" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索名称、备注、类型或 #序号，↑↓ 浏览，Enter 定位（不播放）" />
+              <input type="search" id="pg-search" class="pg-search" placeholder="搜节目" aria-label="筛选节目" aria-controls="pg-items" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索环节、歌词、经文、名称、备注、类型或 #序号，↑↓ 选择，Enter 定位，Alt+Enter 预选" />
               <button type="button" class="mini-btn pg-chip pg-split-chip" id="pg-split-av" title="音画分离（背景音乐模式，快捷键 Alt+V）：点音乐只在后台播放不抢大屏">音画分离</button>
               <button type="button" class="mini-btn pg-chip" id="pg-lobby-toggle" title="开场页：到点大屏倒计时，可自动播节目单第一条">开场页</button>
               <div class="pg-menu-wrap">
@@ -1165,6 +1174,8 @@
           <div class="pg-filter-state hidden" id="pg-filter-state">
             <span id="pg-filter-count" role="status"></span>
             <span id="pg-filter-hint"></span>
+            <button type="button" class="mini-btn" id="pg-filter-locate" title="定位所选或首条结果，不播放（Enter）">定位</button>
+            <button type="button" class="mini-btn" id="pg-filter-preview" title="预选所选或首条结果，不切换大屏（Alt+Enter）">预选</button>
             <button type="button" class="mini-btn" id="pg-filter-clear" title="清除筛选（Esc）">清除筛选</button>
           </div>
           <div class="panel-toolbar rename-row hidden" id="pg-rename-row">
@@ -1725,6 +1736,21 @@
           <div id="preview-stage"></div>
           <div class="monitor-idle" aria-hidden="true"><svg class="ui-icon"><use href="#ic-monitor"/></svg>等待播放</div>
           <div id="preview-notice-bar" class="preview-notice-bar hidden"></div>
+        </div>
+        <details id="lan-return" class="hidden" open>
+          <summary title="从机回传当前页文字与样式，按 16:9 模拟字幕区。点击收起或展开">从机字幕 <span id="lan-return-state"></span></summary>
+          <select hidden id="lan-return-peer" aria-label="选择预览的从机"></select>
+          <div class="lan-return-crop" hidden>
+            <div id="lan-return-stage"></div>
+            <button type="button" class="lan-zoom-open" popovertarget="lan-return-zoom" aria-label="放大从机字幕预览">放大 ↗</button>
+          </div>
+        </details>
+        <div id="lan-return-zoom" popover aria-label="从机字幕放大预览">
+          <div id="lan-return-full"></div>
+          <div class="lan-zoom-head">
+            <span id="lan-zoom-status"></span>
+            <button type="button" popovertarget="lan-return-zoom" popovertargetaction="hide">收起 · Esc</button>
+          </div>
         </div>
         <div id="monitor-video" class="monitor-video hidden" role="group" aria-label="当前视频控制">
           <span id="monitor-route"></span>

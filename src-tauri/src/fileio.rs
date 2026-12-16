@@ -160,6 +160,23 @@ pub async fn existing_files(paths: Vec<String>) -> Vec<String> {
 #[path = "media_compare.rs"]
 mod media_compare;
 
+/// 批量筹备先比对原件，不复制用户尚未确认的附件。
+#[tauri::command]
+pub async fn service_file_digest(path: String) -> Result<String, String> {
+  tauri::async_runtime::spawn_blocking(move || {
+    use sha2::{Digest, Sha256};
+    let file = std::path::Path::new(&path);
+    let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "ppt" | "pptx" | "pdf" | "jpg" | "jpeg" | "png") || !file.is_file() {
+      return Err("请选择聚会文稿或图片".to_owned());
+    }
+    let mut input = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut input, &mut hash).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hash.finalize()))
+  }).await.map_err(|e| e.to_string())?
+}
+
 /// 把外部文件复制进应用数据目录 media/{kind}/，避免源文件被误删后播不了。
 /// 已在本库里的路径直接返回；同名文件内容相同时才复用。
 #[tauri::command]

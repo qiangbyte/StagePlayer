@@ -103,6 +103,15 @@ function announce() {
   document.dispatchEvent(new CustomEvent('sp:program-transition'));
 }
 
+// 进出证道或切页尚未完成时，翻页笔不能拿加载中的目标再往后跳一页。
+export function sermonLoading() {
+  const pending = programTransition();
+  if (pending?.phase !== 'loading') return false;
+  const ev = h.curEvent();
+  const active = h.getActiveItemId();
+  return !!ev?.service && ev.items.some(i => i.servicePart === 'sermon' && (i.id === pending.id || i.id === active));
+}
+
 export function clearTransition() {
   if (!transition) return;
   clearTimeout(loadingTimer);
@@ -119,7 +128,7 @@ async function decodeImage(src) {
   catch { throw new Error('图片缺失或无法读取'); }
 }
 
-export async function activate(item) {
+export async function activate(item, restoreFrame = null) {
   if (!item) return false;
   // 音画分离模式：点击音乐只切背景声，绝不抢走当前大屏 PPT/PDF/经文/歌词的焦点
   if (h.getSplitAvMode() && item.type === 'audio') {
@@ -147,7 +156,9 @@ export async function activate(item) {
   const valid = () => transition === request && seq === currentOutputSeq() && !!programTransition();
   const stay = { stay: true, outputSeq: seq };
   try {
-    if (item.type === 'image') {
+    if (typeof restoreFrame === 'function') {
+      if (!valid() || !restoreFrame(seq)) return false;
+    } else if (item.type === 'image') {
       const src = convertFileSrc(item.path);
       await decodeImage(src);
       if (!valid() || !pushToOutput({ kind: 'image', path: item.path, src }, seq)) return false;

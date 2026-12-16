@@ -4,10 +4,13 @@
 //!   - 圣经库：bible_books (bookId, bookName, bookAbbName, chapterCount) + bible_verses (Book, Chapter, Verse, Scripture)
 //! - 只读打开 SQLite，零写锁、不改动原库；优先读取便携目录 data/，并自动探测本机 PerfectCast 目录。
 
+use parking_lot::Mutex;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 use tauri::Manager;
 
 const DB_PATHS_FILE: &str = "db_paths.json";
@@ -284,6 +287,175 @@ fn parse_lyric_credits(content: &str) -> (String, String) {
     (lyricist, composer)
 }
 
+#[derive(Clone)]
+struct SongNameRow {
+    id: i64,
+    name: String,
+    author_id: i64,
+    author_name: String,
+    lang: i64,
+    name_lc: String,
+    author_lc: String,
+    name_len: usize,
+    preview: String,
+    lyric_lc: String,
+}
+
+struct SongNameCache {
+    path: PathBuf,
+    stamp: String,
+    rows: Vec<SongNameRow>,
+}
+
+fn songs_stamp(path: &Path) -> String {
+    let meta = std::fs::metadata(path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{}|{len}|{mtime}", path.display())
+}
+
+fn load_song_name_cache(path: &Path) -> Result<SongNameCache, String> {
+    let con = open_ro(path)?;
+    let mut stmt = con
+        .prepare(
+            "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
+             FROM song_info s \
+             INNER JOIN song_content c ON c.songId = s.id \
+             LEFT JOIN song_author_info a ON a.id = s.authorId",
+        )
+        .map_err(|e| format!("加载诗歌索引失败: {e}"))?;
+    let rows_iter = stmt
+        .query_map([], |r| {
+            let name: String = r.get::<_, String>(1)?.trim().to_string();
+            let author_name: String = r.get::<_, String>(3)?.trim().to_string();
+            let content: String = r.get(5)?;
+            Ok(SongNameRow {
+                id: r.get(0)?,
+                name_lc: name.to_lowercase(),
+                author_lc: author_name.to_lowercase(),
+                name_len: name.chars().count(),
+                preview: make_lyric_preview(&content),
+                lyric_lc: content.to_lowercase(),
+                name,
+                author_id: r.get(2)?,
+                author_name,
+                lang: r.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let rows = rows_iter.flatten().collect();
+    Ok(SongNameCache {
+        path: path.to_path_buf(),
+        stamp: songs_stamp(path),
+        rows,
+    })
+}
+
+fn cached_song_names(path: &Path) -> Result<Arc<SongNameCache>, String> {
+    static CACHE: OnceLock<Mutex<Option<Arc<SongNameCache>>>> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    let stamp = songs_stamp(path);
+    {
+        let guard = slot.lock();
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == path && cached.stamp == stamp {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let loaded = Arc::new(load_song_name_cache(path)?);
+    *slot.lock() = Some(loaded.clone());
+    Ok(loaded)
+}
+
+fn song_item_from_row(row: &SongNameRow) -> SongSearchItem {
+    SongSearchItem {
+        id: row.id,
+        name: row.name.clone(),
+        author_id: row.author_id,
+        author_name: row.author_name.clone(),
+        lang: row.lang,
+        preview: row.preview.clone(),
+    }
+}
+
+fn search_cached_titles(
+    cache: &SongNameCache,
+    q: &str,
+    author_id: Option<i64>,
+    lang: i64,
+    lim: usize,
+) -> Vec<SongSearchItem> {
+    let q_lc = q.to_lowercase();
+    let mut hits: Vec<(u8, usize, i64, usize)> = Vec::new();
+    for (idx, row) in cache.rows.iter().enumerate() {
+        if lang != 0 && row.lang != lang {
+            continue;
+        }
+        if author_id.is_some_and(|aid| row.author_id != aid) {
+            continue;
+        }
+        let name_hit = row.name_lc.contains(&q_lc);
+        let author_hit = row.author_lc.contains(&q_lc);
+        if !name_hit && !author_hit {
+            continue;
+        }
+        let rank = if row.name == q {
+            0
+        } else if row.name_lc.starts_with(&q_lc) {
+            1
+        } else if name_hit {
+            2
+        } else {
+            3
+        };
+        hits.push((rank, row.name_len, row.id, idx));
+    }
+    hits.sort_unstable();
+    hits.into_iter()
+        .take(lim)
+        .map(|(_, _, _, idx)| song_item_from_row(&cache.rows[idx]))
+        .collect()
+}
+
+fn warmup_song_search(path: &Path) {
+    let _ = cached_song_names(path);
+}
+
+fn append_cached_lyrics(
+    cache: &SongNameCache,
+    q: &str,
+    author_id: Option<i64>,
+    lang: i64,
+    lim: usize,
+    results: &mut Vec<SongSearchItem>,
+    seen: &mut HashSet<i64>,
+) {
+    let q_lc = q.to_lowercase();
+    for row in &cache.rows {
+        if results.len() >= lim {
+            break;
+        }
+        if seen.contains(&row.id) {
+            continue;
+        }
+        if lang != 0 && row.lang != lang {
+            continue;
+        }
+        if author_id.is_some_and(|aid| row.author_id != aid) {
+            continue;
+        }
+        if row.lyric_lc.contains(&q_lc) {
+            seen.insert(row.id);
+            results.push(song_item_from_row(row));
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn songdb_status(app: tauri::AppHandle) -> Result<SongDbStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -295,6 +467,7 @@ pub async fn songdb_status(app: tauri::AppHandle) -> Result<SongDbStatus, String
                 author_count: 0,
             });
         };
+        warmup_song_search(&path);
         let con = open_ro(&path)?;
         let song_count: i64 = con
             .query_row(
@@ -403,6 +576,7 @@ pub async fn songdb_search(
         let lang_val = lang.unwrap_or(2);
         let lim = limit.unwrap_or(80).clamp(1, 300) as i64;
         let include_lyrics = search_lyrics.unwrap_or(false);
+        warmup_song_search(&path);
 
         let mut results: Vec<SongSearchItem> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
@@ -434,9 +608,6 @@ pub async fn songdb_search(
             }
             Ok(())
         };
-
-        let like = format!("%{q}%");
-        let prefix = format!("{q}%");
 
         if q.is_empty() {
             // 无关键字：按作者或按热门顺序列出
@@ -482,46 +653,24 @@ pub async fn songdb_search(
             return Ok(results);
         }
 
-        // 第一阶段：歌名 + 作者匹配（精确/前缀优先）
-        let lang_clause = if lang_val == 0 { "" } else { " AND s.lang = ?4" };
-        let author_clause = if author_id.is_some() {
-            " AND s.authorId = ?5"
-        } else {
-            ""
-        };
-        let sql_title = format!(
-            "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
-             FROM song_info s INNER JOIN song_content c ON c.songId = s.id LEFT JOIN song_author_info a ON a.id = s.authorId \
-             WHERE (s.name LIKE ?1 OR a.name LIKE ?1){lang_clause}{author_clause} \
-             ORDER BY CASE WHEN s.name = ?2 THEN 0 WHEN s.name LIKE ?3 THEN 1 WHEN s.name LIKE ?1 THEN 2 ELSE 3 END, \
-                      LENGTH(s.name), s.id \
-             LIMIT ?6"
-        );
-        let aid_val = author_id.unwrap_or(0);
-        push_rows(
-            &con,
-            &sql_title,
-            &[&like, &q, &prefix, &lang_val, &aid_val, &lim],
-            &mut results,
-            &mut seen,
-        )?;
+        // 第一阶段：歌名 + 作者。名称缓存在内存里做包含匹配，避免每次扫库并拖出整份歌词。
+        let cache = cached_song_names(&path)?;
+        results = search_cached_titles(&cache, &q, author_id, lang_val, lim as usize);
+        for item in &results {
+            seen.insert(item.id);
+        }
 
         // 第二阶段：勾选「搜歌词」或歌名命中偏少时，补充正文搜索
         if (include_lyrics || results.len() < 12) && (results.len() as i64) < lim {
-            let remain = lim - results.len() as i64;
-            let sql_body = format!(
-                "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2), COALESCE(c.content,'') \
-                 FROM song_info s INNER JOIN song_content c ON c.songId = s.id LEFT JOIN song_author_info a ON a.id = s.authorId \
-                 WHERE c.content LIKE ?1{lang_clause}{author_clause} \
-                 LIMIT ?6"
-            );
-            push_rows(
-                &con,
-                &sql_body,
-                &[&like, &q, &prefix, &lang_val, &aid_val, &remain],
+            append_cached_lyrics(
+                &cache,
+                &q,
+                author_id,
+                lang_val,
+                lim as usize,
                 &mut results,
                 &mut seen,
-            )?;
+            );
         }
 
         Ok(results)
@@ -945,4 +1094,59 @@ pub async fn bible_import_db_files(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod song_search_tests {
+    use super::*;
+
+    fn temp_songs_db(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stageplayer-song-search-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("songs.db");
+        let _ = std::fs::remove_file(&db);
+        let con = Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE song_author_info (id INTEGER PRIMARY KEY, name TEXT, orderBy TEXT);
+             CREATE TABLE song_info (id INTEGER PRIMARY KEY, name TEXT, authorId INTEGER, lang INTEGER);
+             CREATE TABLE song_content (songId INTEGER PRIMARY KEY, content TEXT);
+             INSERT INTO song_author_info VALUES (1, '赞美之泉', '1');
+             INSERT INTO song_info VALUES (1, '奇异恩典', 1, 2);
+             INSERT INTO song_info VALUES (2, '恩典之路', 1, 2);
+             INSERT INTO song_info VALUES (3, '奇異恩典', 1, 1);
+             INSERT INTO song_content VALUES (1, '奇异恩典 何等甘甜');
+             INSERT INTO song_content VALUES (2, '我要走在恩典的路上');
+             INSERT INTO song_content VALUES (3, '奇異恩典 何等甘甜');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn cached_title_search_ranks_exact_then_prefix() {
+        let db = temp_songs_db("title");
+        let cache = load_song_name_cache(&db).unwrap();
+        let hits = search_cached_titles(&cache, "奇异恩典", None, 2, 10);
+        assert_eq!(hits[0].name, "奇异恩典");
+        let grace = search_cached_titles(&cache, "恩典", None, 2, 10);
+        assert_eq!(grace.len(), 2);
+        assert_eq!(grace[0].name, "恩典之路");
+        assert!(hits[0].preview.contains("何等甘甜"));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn cached_lyric_search_finds_phrase() {
+        let db = temp_songs_db("lyric");
+        let cache = load_song_name_cache(&db).unwrap();
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        append_cached_lyrics(&cache, "何等甘甜", None, 2, 10, &mut results, &mut seen);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, 1);
+        let _ = std::fs::remove_file(&db);
+    }
 }

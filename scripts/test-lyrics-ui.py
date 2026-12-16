@@ -26,7 +26,7 @@ def capture(page, selector, name):
         page.locator(selector).screenshot(path=out / (name + '.png'))
 
 
-def run(page):
+def init_page(page):
     page.set_default_timeout(5000)
     errors = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -40,8 +40,9 @@ def run(page):
             if(cmd==='lan_sync_broadcast' && args.isOutput) window.lanFrame=JSON.parse(args.msgJson);
             if(cmd==='ensure_pptx') return args.path;
             if(cmd==='parse_pptx' && args.path==='songs.pptx') return {slides:[
-              {text_boxes:[{lines:[{text:'奇异恩典'}]}]},
-              {text_boxes:[{lines:[{text:'奇异恩典何等甘甜'},{text:'我罪已得赦免'}]}]}]};
+              {bg_color:'#162941',text_boxes:[{x:5,y:40,w:90,h:20,lines:[{text:'奇异恩典',color:'#fff',size:10,align:'ctr'}]}]},
+              {bg_color:'#162941',text_boxes:[{x:5,y:25,w:90,h:65,lines:['奇异恩典何等甘甜','我罪已得赦免','前我失丧今被寻回','瞎眼今得看见'].map(text=>({text,color:'#fff',size:9,align:'ctr'}))}]}]};
+            if(cmd==='service_file_digest') return args.path.replace('(1)','');
             if(cmd==='import_media') return args.path;
             if(cmd==='audio_play') (window.plays ??= []).push(args);
             if(cmd==='media_url' && args.path==='test.mp4') return window.testVideo;
@@ -91,6 +92,10 @@ def run(page):
     """)
     page.goto("http://stage.test/")
     page.wait_for_function("window.__spMainReady")
+    return errors
+
+def run(page):
+    errors=init_page(page)
     if getenv("STAGE_SLAVE_ONLY"):
         check_slave(page)
         assert not errors,errors
@@ -205,13 +210,13 @@ def run(page):
       localStorage.setItem('sp.program.current', JSON.stringify('show'));
       document.dispatchEvent(new CustomEvent('sp:program-changed',{detail:{source:'storage'}}));
     }""")
-    find('#show-clock button').click()
+    find('#show-clock > button').click()
     find('#plan-editor [data-fill]').click()
     find('#plan-editor [data-time]').first.fill('1:30')
     assert '3:00' in find('#plan-editor [data-total]').inner_text()
     capture(page, '#plan-editor', 'plan-editor')
     find('#plan-editor [data-save]').click()
-    find('#show-clock button').click()
+    find('#show-clock > button').click()
     assert find('#plan-editor [data-time]').first.input_value() == '1:30'
     find('#plan-editor [data-cancel]').click()
     assert '预计' in find('#show-clock span').inner_text()
@@ -315,6 +320,11 @@ def check_worship_samples(page):
         assert sum(s['source']=='ppt-bible' for s in rows)==expected
         assert all(s['title']!='未命名' and (s['bg']['mode']=='chroma')==(mode=='live') for s in rows)
         assert len(library)==(33 if mode=='worship' else 52),len(library)
+        page.click('#lyrics-last-proof')
+        page.wait_for_selector('#svc-proof .proof-left button')
+        page.locator('#svc-proof input').uncheck()
+        assert page.locator('#svc-proof .proof-left button').count()==sum(len(docs[str(i)]) for i in ids)
+        page.click('#svc-proof header button')
         print(mode,len(rows),'entries PASS')
     capture(page,'#panel-lyrics','worship-import')
     page.evaluate('''async()=>{
@@ -341,7 +351,7 @@ def check_worship_samples(page):
     page.click('#service-modal [data-role=cancel]')
     check_slave(page, [s for s in library if s.get('source') in ['ppt','ppt-bible','ppt-live']])
 
-def check_slave(page, samples=None):
+def connect_slave(page):
     page.evaluate("localStorage.clear()")
     page.reload()
     page.wait_for_function("window.__spMainReady")
@@ -350,7 +360,7 @@ def check_slave(page, samples=None):
         static OPEN=1;
         constructor(){window.fakeSlave=this;this.readyState=1}
         close(){}
-        send(){}
+        send(text){if(text.startsWith('caption:'))window.captionReport=JSON.parse(text.slice(8))}
       };
       const {getCurrentOutput}=await import('/js/output-main.js');
       window.receive=(msg)=>{
@@ -365,6 +375,36 @@ def check_slave(page, samples=None):
     page.fill('#lan-slave-host','127.0.0.1')
     page.click('#btn-lan-slave-toggle')
     page.evaluate('fakeSlave.onopen()')
+
+def check_slave(page, samples=None):
+    connect_slave(page)
+    page.evaluate("""() => receive({type:'output',seq:12,payload:{
+      kind:'lyricshow',view:'page',lines:['上段','甲','乙','丙','丁','下段'],active:1,
+      secOf:[0,1,1,1,1,2],sections:[{start:0,end:1},{type:'verse',start:1,end:5},{start:5,end:6}]
+    }})""")
+    page.wait_for_function("window.captionReport?.seq===12 && captionReport.state==='live'")
+    assert page.evaluate("captionReport.lines.map(l=>l.trim().split(/\\s+/))")==[['甲','乙'],['丙','丁']]
+    page.click('#btn-lan-slave-pause')
+    page.wait_for_function("captionReport.state==='paused' && !captionReport.lines.length")
+    page.click('#btn-lan-slave-pause')
+    page.wait_for_function("captionReport.state==='live'")
+    page.evaluate("receive({type:'black',black:true})")
+    page.wait_for_function("captionReport.state==='black' && !captionReport.lines.length")
+    page.evaluate("receive({type:'black',black:false})")
+    page.evaluate("""() => {
+      const payload={kind:'bible',ref:'诗30:4',body:'4 字幕测试'};
+      receive({type:'output',seq:13,payload,cleared:true});
+      receive({type:'output',seq:12,payload});
+    }""")
+    page.wait_for_function("captionReport.seq===13 && captionReport.state==='clear' && !captionReport.lines.length")
+    page.evaluate("receive({type:'output',seq:14,payload:{kind:'bible',ref:'诗30:5',body:'5 下一页'}})")
+    page.wait_for_function("captionReport.seq===14 && captionReport.lines.includes('5 下一页')")
+    page.evaluate("""async () => {
+      const out=await import('/js/output-main.js');
+      out.pushToOutput({kind:'clear'},out.claimOutputSeq());
+    }""")
+    page.wait_for_function("captionReport.state==='local' && !captionReport.lines.length")
+    print('Slave current frame, pause and blackout return PASS',flush=True)
     def output(payload):
         return page.evaluate("payload=>receive({type:'output',payload})",payload)
     def song(lines):
@@ -383,6 +423,64 @@ def check_slave(page, samples=None):
         assert frame['lines'][0]=='诗篇 30:4-6' and '第三节' in frame['lines'][-1],frame
         assert page.evaluate("receive({type:'black',black:true}).lines")==['']
         assert page.evaluate("receive({type:'black',black:false}).lines")==frame['lines']
+    # 更改从机设置后，在歌词面板切换底框不能把排版和字号冲回初始值。
+    page.select_option('#lan-chroma-layout','single')
+    page.evaluate("""() => {
+      const slider=document.querySelector('#lan-chroma-scale');
+      slider.value='1.25';
+      slider.dispatchEvent(new Event('input'));
+      document.querySelector('#lshow-chroma-box').click();
+    }""")
+    saved=page.evaluate("JSON.parse(localStorage['sp.lyrics.style'])")
+    assert saved.get('chromaLayout')=='single' and saved['scale']==1.25 and saved['chromaBox'],saved
+    page.evaluate("""() => {
+      document.querySelector('#lshow-chroma-box').click();
+      const slider=document.querySelector('#lan-chroma-scale');
+      slider.value='1';
+      slider.dispatchEvent(new Event('input'));
+    }""")
+    # 点击歌词面板会关闭设置浮层。
+    if not page.is_visible('#lan-chroma-layout'):
+        page.click('#btn-settings')
+        page.click('[data-pop-tab=audio]')
+        page.click('[data-lan-scene=lan]')
+    page.select_option('#lan-chroma-layout','pair')
+    lines=['甲'*15,'乙'*15,'丙'*13,'丁'*13]
+    frame=output(song(lines))
+    assert [s.split() for s in frame['lines']]==[lines[:2],lines[2:]]
+    page.evaluate(r"""async frame=>{
+      const {renderLyricShowInto,updateLyricShowInPlace,rebuildLyricShowKeepChroma}=await import('/js/lyrics-show-render.js');
+      const stage=document.createElement('div');
+      stage.style.cssText='position:fixed;inset:0;width:1280px;height:720px;container-type:size';
+      document.body.append(stage);
+      try {
+        renderLyricShowInto(stage,frame);
+        await document.fonts.ready;
+        for(const scale of [1,1.6,0.6,1.2]) {
+          const changed={...frame,style:{...frame.style,scale,chromaBox:scale===1.6}};
+          if(!updateLyricShowInPlace(stage,changed)) throw Error('style reset');
+          const rows=[...stage.querySelectorAll('.lshow-stanza .lshow-sline')];
+          if(rows.length!==2 || rows.some(el=>el.scrollHeight>parseFloat(getComputedStyle(el).lineHeight)+1 ||
+             el.getBoundingClientRect().left<0 || el.getBoundingClientRect().right>1280)) throw Error('two-row fit '+scale);
+          if(scale===0.6 && Math.abs(parseFloat(getComputedStyle(rows[0]).fontSize)-720*.056*.6)>.1) throw Error('scale floor');
+        }
+        // 4:3 画面超长句应换行，下一张短句恢复设定的字号，切页全程保留绿底。
+        stage.style.width='960px';
+        const bg=stage.querySelector('.lshow-bg');
+        const next=(id,lines)=>{
+          if(!rebuildLyricShowKeepChroma(stage,{...frame,songId:id,lines})) throw Error('green screen lost');
+          if(stage.querySelector('.lshow-bg')!==bg) throw Error('background replaced');
+          const box=stage.querySelector('.lshow-stanza');
+          if(box.textContent!==lines.join('')) throw Error('text lost');
+          return [...box.children];
+        };
+        const longRows=next('wide',['甲'.repeat(19)+'　　'+'乙'.repeat(19),'丙　　丁']);
+        if(longRows[0].offsetHeight<1.5*parseFloat(getComputedStyle(longRows[0]).lineHeight) ||
+           longRows.some(el=>el.getBoundingClientRect().left<0 || el.getBoundingClientRect().right>960)) throw Error('wrap fallback');
+        const shortRows=next('short',['第一句　　第二句','第三句　　第四句']);
+        if(Math.abs(parseFloat(getComputedStyle(shortRows[0]).fontSize)-720*.056)>.1) throw Error('size not restored');
+      } finally { stage.remove(); }
+    }""",frame)
     if samples:
         result=page.evaluate(r"""async samples=>{
           const {songSheet}=await import('/js/lyrics-layout.js');
@@ -391,6 +489,8 @@ def check_slave(page, samples=None):
           stage.style.cssText='position:fixed;inset:0;width:960px;height:540px;container-type:size;z-index:999999';
           document.body.append(stage);
           let count=0;const bad=[];
+          const pairs={checked:0,wrapped:0,largeWrapped:0};
+          const rowCount=box=>[...box.children].reduce((n,el)=>n+Math.round(el.offsetHeight/parseFloat(getComputedStyle(el).lineHeight)),0);
           for (const mode of ['single','pair','stack']) {
             const select=document.querySelector('#lan-chroma-layout');
             select.value=mode;
@@ -411,16 +511,78 @@ def check_slave(page, samples=None):
                   return r.top<0||r.bottom>541||r.left<0||r.right>961||el.scrollWidth>962;
                 });
                 if(overflow||actual!==expected) bad.push([mode,song.title,sec.name,overflow,actual.length,expected.length]);
+                if(mode==='pair' && sec.type!=='bible' && sec.end-sec.start===4){
+                  pairs.checked++;
+                  if(rowCount(box)!==2) pairs.wrapped++;
+                  stage.replaceChildren();
+                  renderLyricShowInto(stage,{...frame,style:{...frame.style,scale:1.6}});
+                  if(rowCount(stage.querySelector('.lshow-stanza'))!==2) pairs.largeWrapped++;
+                }
                 count++;
               }
             }
           }
           stage.remove();
-          return {count,bad};
+          return {count,bad,pairs};
         }""",samples)
+        print('Four-line pages',result['pairs'],flush=True)
+        assert result['pairs']['checked']>0 and not result['pairs']['wrapped'] and not result['pairs']['largeWrapped'],result['pairs']
         assert result['count']>0 and not result['bad'],result
         print(result['count'],'rendered slave pages PASS')
     print('Slave page coverage, scripture body and blackout PASS',flush=True)
+
+def check_caption_round_trip(master):
+    # 两个独立浏览器上下文，仅用测试端转交 IPC / WebSocket 数据。
+    slave=master.context.browser.new_page(viewport={'width':1366,'height':768})
+    try:
+        errors=init_page(slave)
+        connect_slave(slave)
+        wire=master.evaluate('lanFrame')
+        assert wire['payload']['view']=='page'
+        slave.evaluate('msg=>receive(msg)',wire)
+        slave.wait_for_function("n=>window.captionReport?.seq===n && captionReport.state==='live'",arg=wire['seq'])
+        def relay():
+            report=slave.evaluate('captionReport')
+            master.evaluate("report=>handlers['lan-sync:caption']({payload:{client:1,report}})",report)
+            return report
+        first=relay()
+        assert '未投屏' in master.inner_text('#lan-return-state')
+        assert [s.split() for s in first['lines']]==[['奇异恩典何等甘甜','我罪已得赦免'],['前我失丧今被寻回','瞎眼今得看见']],first
+        slave.evaluate("""async()=>{
+          (await import('/js/output-main.js')).noteOutputWindowOpen(true);
+          document.dispatchEvent(new Event('sp:output-open-change'));
+        }""")
+        slave.wait_for_function('captionReport.open')
+        relay()
+        assert master.locator('#lan-return-stage .lshow-sline').all_text_contents()==first['lines']
+        assert '未投屏' not in master.inner_text('#lan-return-state')
+        master.wait_for_timeout(480)
+        capture(master,'#preview','lan-return')
+        master.click('.lan-zoom-open')
+        master.wait_for_selector('#lan-return-full .lshow-sline')
+        assert master.locator('#lan-return-full .lshow-sline').all_text_contents()==first['lines']
+        capture(master,'#lan-return-zoom','lan-expanded')
+        slave.select_option('#lan-chroma-layout','stack')
+        slave.wait_for_function("captionReport.layout==='stack' && captionReport.lines.length===4")
+        relay()
+        assert master.locator('#lan-return-stage .lshow-sline').count()==4
+        assert master.locator('#lan-return-full .lshow-sline').count()==4
+        master.keyboard.press('Escape')
+        master.wait_for_selector('#lan-return-zoom',state='hidden')
+        assert master.evaluate('lanFrame')==wire
+        master.click('.lan-zoom-open')
+        master.wait_for_selector('#lan-return-full .lshow-sline')
+        slave.click('#btn-lan-slave-pause')
+        slave.wait_for_function("captionReport.state==='paused'")
+        relay()
+        master.wait_for_selector('#lan-return-zoom',state='hidden')
+        slave.click('#btn-lan-slave-pause')
+        slave.wait_for_function("captionReport.state==='live'")
+        relay()
+        assert not errors,errors
+        print('Two isolated clients: four lyrics, pair/stack feedback and output open PASS',flush=True)
+    finally:
+        slave.close()
 
 def check_service(page):
     page.evaluate("localStorage.clear()")
@@ -430,12 +592,75 @@ def check_service(page):
     page.click('[data-scene=service]')
     page.fill('#service-modal input','2026-12-13')
     page.evaluate("window.pageCount=2;window.available=['D:/show.pptx']")
+    page.evaluate("""handlers['tauri://drag-drop']({payload:{paths:[
+      'D:/20261213敬拜现场final.pptx','D:/20261213敬拜现场final(1).pptx','D:/20261213敬拜字幕.pptx',
+      'D:/261213家事报告主日.pdf','D:/261212安息日敬拜.ppt','D:/证道.pptx','D:/证道新版.pptx'
+    ]}})""")
+    page.wait_for_selector('#svc-batch')
+    assert page.locator('#svc-batch select').evaluate_all('els=>els.map(e=>e.value)')==['worship','','','notice','','','']
+    capture(page,'#svc-batch','weekly-batch')
+    page.click('#svc-batch [data-close]')
+    page.evaluate("window.picked=['songs.pptx','D:/show.pptx']")
+    page.click('#svc-smart')
+    page.locator('#svc-batch select').nth(0).select_option('worship')
+    page.locator('#svc-batch select').nth(1).select_option('sermon')
+    page.click('#svc-batch [data-apply]')
+    page.wait_for_selector('[data-clear=sermon]:enabled')
+    assert page.locator('#svc-list [data-clear]:enabled').count()==2
+    page.click('#svc-proof-open')
+    page.wait_for_selector('#svc-proof .proof-slide > div > *')
+    page.locator('#svc-proof .proof-left button').last.click()
+    assert '奇异恩典何等甘甜' in page.inner_text('#svc-proof pre')
+    page.click('#svc-proof summary')
+    assert '奇异恩典何等甘甜' in page.inner_text('#svc-proof details div')
+    capture(page,'#svc-proof','weekly-proof')
+    page.click('#svc-proof header button')
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    page.evaluate("window.pageCount=2;window.available=['D:/show.pptx']")
+    page.click('.tab[data-module=program]')
+    page.click('#service-new')
+    page.click('#svc-restore')
+    assert page.locator('#svc-list [data-clear]:enabled').count()==2
+    assert page.is_visible('#svc-proof-open')
+    assert page.input_value('#service-modal input')=='2026-12-13'
     for key in ['worship','creed','welcome','sermon','offering','notice','prayer']:
         page.evaluate("p=>window.picked=[p]",'songs.pptx' if key=='worship' else 'D:/show.pptx')
         page.click('[data-import='+key+']')
         page.wait_for_selector('[data-key='+key+'] [data-clear]:enabled')
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件检查通过')")
+    assert '6 / 6' in page.inner_text('#svc-progress')
+    assert page.is_disabled('#svc-filter')
+    page.click('#service-modal [data-role=cancel]')
+    page.click('#service-new')
+    assert page.is_visible('#svc-restore')
+    capture(page,'.svc-card','service-resume')
+    assert page.locator('#svc-list [data-clear]:enabled').count()==0
+    page.click('#svc-restore')
+    assert page.input_value('#service-modal input')=='2026-12-13'
+    assert page.locator('#svc-list [data-clear]:enabled').count()==7
+    page.select_option('#service-modal select','sabbath')
+    assert page.locator('#svc-list [data-clear]:enabled').count()==0,'主日文件串到安息日'
+    page.fill('#service-modal input','2026-12-13')
+    page.locator('#service-modal input').blur()
+    assert '星期六' in page.inner_text('#svc-date-warning')
+    page.evaluate("window.picked=['D:/show.pptx']")
+    page.click('[data-import=sermon]')
+    page.wait_for_selector('[data-clear=sermon]:enabled')
+    page.select_option('#service-modal select','sunday')
+    assert page.input_value('#service-modal input')=='2026-12-13'
+    assert page.locator('#svc-list [data-clear]:enabled').count()==7
+    page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件检查通过')")
     capture(page,'.svc-card','service')
+    size=page.viewport_size
+    page.set_viewport_size({'width':960,'height':580})
+    page.locator('.svc-body').evaluate('el=>el.scrollTop=el.scrollHeight')
+    assert page.evaluate("""() => ['.svc-card header','#svc-save'].every(s=>{
+        const r=document.querySelector(s).getBoundingClientRect();
+        return r.top>=0 && r.bottom<=innerHeight;
+    })""")
+    capture(page,'.svc-card','service-small-edit')
+    page.set_viewport_size(size)
     page.evaluate("""() => {
         window.originalSongs = localStorage['sp.lyrics.songs'];
         window.originalCurrent = localStorage['sp.lyrics.current'];
@@ -459,20 +684,150 @@ def check_service(page):
     assert page.evaluate("JSON.parse(localStorage['sp.lyrics.songs']).length===JSON.parse(originalSongs).length+1")
     assert page.evaluate("localStorage['sp.lyrics.current']===originalCurrent")
     assert original['items'][0]['type']=='lyrics' and original['items'][0]['songId']
+    page.click('#service-check')
+    page.locator('#preshow article').filter(has_text='主控同步未启用').wait_for()
+    assert '聚会流程齐全' in page.inner_text('#preshow') and '页序连续' in page.inner_text('#preshow')
+    page.click('#preshow [data-warm]')
+    page.locator('#preshow article').filter(has_text='素材预加载完成').wait_for()
+    assert '文稿 2 页' in page.inner_text('#preshow')
+    assert page.evaluate("async()=>!(await import('/js/program.js')).programActiveItem()")
+    page.click('#preshow [data-close]')
     page.click('#service-sync')
     page.select_option('#lan-role','master')
     page.click('#btn-lan-master-toggle')
     page.click('#btn-settings-close')
     page.wait_for_function("document.querySelector('#service-sync').textContent.includes('等待从机')")
     page.evaluate("window.handlers['lan-sync:clients']({payload:1})")
-    page.wait_for_selector('#service-sync.connected')
+    page.wait_for_selector('#service-sync.attention')
+    assert '0/1' in page.inner_text('#service-sync')
+    page.evaluate("""() => {
+      const mode=document.querySelector('#lshow-mode');
+      mode.value='page';
+      mode.dispatchEvent(new Event('change'));
+    }""")
     page.click('[data-part=worship]')
     page.wait_for_selector('[data-part=worship].current')
     page.wait_for_function("window.lanFrame?.payload?.kind==='lyricshow'")
+    page.select_option('#room-mode','prepare')
+    assert '必备环节' in page.inner_text('#room-prep-summary')
+    assert page.is_disabled('#pg-standby-mode') and page.inner_text('#pg-standby-mode')=='单击预选'
+    before_prepare=page.evaluate('JSON.stringify(lanFrame.payload)')
+    page.locator('#pg-items .pg-item').nth(1).click()
+    page.wait_for_selector('#pg-standby:visible')
+    assert page.evaluate('JSON.stringify(lanFrame.payload)')==before_prepare
+    page.click('#pg-standby-cancel')
+    capture(page,'#panel-program','weekly-prepare')
+    page.click('#room-check')
+    page.locator('#preshow article').filter(has_text='素材预加载完成').wait_for()
+    page.click('#preshow [data-close]')
+    page.click('#room-go')
+    assert not page.is_disabled('#pg-standby-mode')
+    assert page.is_visible('#room-board') and not page.is_visible('#pg-toolbar')
+    assert page.locator('body.live-locked').count()==1
+    page.click('#room-board button:nth-child(2)')
+    page.wait_for_function("lanFrame.payload.active>0")
+    capture(page,'#panel-program','weekly-live')
+    page.evaluate('window.originalLyric=JSON.stringify(lanFrame.payload)')
+    page.click('#room-reading')
+    page.fill('#bible-quick-input','创世记 4:8-26')
+    page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-heading')?.textContent==='创世记 4:8-26'")
+    page.click('#bible-quick-project')
+    page.wait_for_function("lanFrame.payload.kind==='bible'")
+    page.click('#room-next')
+    page.click('#room-return')
+    page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    page.click('#room-song-open')
+    page.locator('#room-song section button').filter(has_text='测试').first.click()
+    page.wait_for_function("lanFrame.payload.songId==='a'")
+    page.click('#room-return')
+    page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    page.click('#room-bg')
+    page.wait_for_function("lanFrame.payload.kind==='blank'")
+    page.click('#room-return')
+    page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    page.click('[data-part=sermon]')
+    page.wait_for_selector('[data-part=sermon].current')
+    page.click('#room-return')
+    page.wait_for_selector('[data-part=worship].current')
+    page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    oldseq=page.evaluate('lanFrame.seq')
+    page.click('#room-resend')
+    page.wait_for_function('n=>lanFrame.seq>n',arg=oldseq)
+    page.evaluate("document.getElementById('btn-lan-clear-sub').click()")
+    page.click('#room-resend')
+    page.wait_for_function('lanFrame.cleared===true')
+    assert page.evaluate('JSON.stringify(lanFrame.payload)===originalLyric')
+    page.evaluate("document.getElementById('btn-lan-clear-sub').click()")
+    page.click('#btn-black')
+    page.click('#room-normal')
+    page.wait_for_selector('#room-normal',state='hidden')
+    assert page.evaluate("async()=>!(await import('/js/output-main.js')).isOutputBlack()")
+    page.select_option('#room-mode','manage')
+    assert not page.locator('body.live-locked').count()
+    page.click('[data-part=worship]')
+    page.wait_for_function('lanFrame.payload.active===0')
+    print('Weekly import, persistent drafts, preloading, live room, interruption recovery and resend PASS',flush=True)
+    page.evaluate("""() => {
+      window.sendReport=(state,client=1,seq=lanFrame.seq)=>handlers['lan-sync:caption']({payload:{client,report:state && {
+        seq,state,open:true,layout:'pair',section:'verse',lines:['第一句　　第二句','第三句　　第四句'],
+        color:'#ffe45e',scale:1,font:'fzchs',spacing:0,bottom:4.5,boxed:false
+      }}});
+      sendReport('live');
+    }""")
+    page.wait_for_selector('#lan-return-stage .lshow-sline')
+    assert page.locator('#lan-return-stage .lshow-sline').count()==2
+    assert '跟随中' in page.inner_text('#lan-return-state')
+    assert '1/1' in page.inner_text('#service-sync')
+    page.evaluate("""() => {
+      window.realNow=Date.now;
+      Date.now=()=>realNow()+14000;
+    }""")
+    page.wait_for_function("document.querySelector('#lan-return-state').textContent.includes('回传超时')")
+    assert '0/1' in page.inner_text('#service-sync')
+    assert not page.is_visible('#lan-return-stage')
+    page.evaluate("Date.now=realNow;sendReport('live')")
+    page.wait_for_selector('#lan-return-stage .lshow-sline')
+    page.click('#service-check')
+    page.locator('#preshow article').filter(has_text='1 台已跟随并打开输出窗').wait_for()
+    page.click('#preshow [data-close]')
+    page.evaluate("handlers['lan-sync:clients']({payload:2});sendReport('paused',2)")
+    page.select_option('#lan-return-peer','2')
+    assert '1/2' in page.inner_text('#service-sync')
+    assert '暂停跟随' in page.inner_text('#lan-return-state') and not page.is_visible('#lan-return-stage')
+    page.evaluate("sendReport(null,2);handlers['lan-sync:clients']({payload:1})")
+    page.wait_for_selector('#lan-return-stage .lshow-sline')
+    seq=page.evaluate('lanFrame.seq')
     page.keyboard.press('PageDown')
     page.wait_for_function("window.lanFrame?.payload?.active>0")
+    page.evaluate("old=>sendReport('live',1,old)",seq)
+    assert '等待当前页' in page.inner_text('#lan-return-state') and not page.is_visible('#lan-return-stage')
+    check_caption_round_trip(page)
+    page.wait_for_selector('#lan-return-stage .lshow-sline')
     page.evaluate("window.handlers['lan-sync:clients']({payload:0})")
+    assert not page.is_visible('#lan-return-stage')
     page.wait_for_function("document.querySelector('#service-sync').textContent.includes('等待从机')")
+    page.fill('#pg-search','前我失丧 今被寻回')
+    assert page.locator('#pg-items .pg-item:visible').count()==1
+    page.fill('#pg-search','证 道')
+    assert page.locator('#pg-items .pg-item:visible').count()==2
+    capture(page,'#panel-program','service-search')
+    page.keyboard.press('Alt+Enter')
+    page.wait_for_selector('[data-part=sermon].is-standby')
+    assert page.is_visible('[data-part=worship].current')
+    assert page.evaluate("lanFrame.payload.kind==='lyricshow'")
+    page.keyboard.press('Escape')
+    assert not page.is_visible('#pg-standby')
+    page.click('[data-part=sermon]',modifiers=['Alt'])
+    page.wait_for_selector('[data-part=sermon].is-standby')
+    assert page.is_visible('[data-part=worship].current')
+    capture(page,'#panel-program','service-preselect')
+    page.set_viewport_size({'width':960,'height':580})
+    capture(page,'#panel-program','service-compact')
+    assert page.locator('.svc-steps button').evaluate_all("""els=>
+        new Set(els.map(e=>e.offsetTop)).size===1 && els.every(e=>e.scrollWidth<=e.clientWidth+1)""")
+    page.set_viewport_size(size)
+    page.keyboard.press('Escape')
+    assert not page.is_visible('[data-part=sermon].is-standby')
     page.click('[data-part=sermon]')
     page.wait_for_selector('[data-part=sermon].current')
     page.wait_for_function("window.lanFrame?.payload?.kind==='ppt'")
@@ -482,26 +837,50 @@ def check_service(page):
         page.wait_for_function("async i=> (await import('/js/program.js')).programActiveItem()?.page===i",arg=index)
         assert page.locator('[data-part=sermon].current').count()==1
     check(0)
+    assert '证道 1/2' in page.inner_text('#service-progress')
+    assert not page.is_visible('#service-continue')
+    page.evaluate("handlers['output:key']({payload:{key:'PageDown',repeat:true}})")
+    page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',repeat:true,bubbles:true}))")
+    page.wait_for_timeout(120)
+    check(0)
     page.keyboard.press('PageUp')
     page.wait_for_timeout(180)
     check(0)
-    page.keyboard.press('PageDown')
+    page.evaluate("""() => {
+      for (const key of ['PageDown','PageUp']) {
+        document.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+      }
+    }""")
     check(1)
     page.keyboard.press('PageDown')
     page.wait_for_timeout(180)
     check(1)
     assert '证道末页' in page.inner_text('#pg-now')
+    assert '末页锁定' in page.inner_text('#service-progress') and '乐意奉献' in page.inner_text('#service-progress')
     assert not page.is_visible('#preview-next')
     assert page.evaluate("async()=> (await import('/js/program.js')).programNeighbors().next===null")
     page.click('#service-edit')
     page.click('[data-clear=sermon]')
     page.click('#svc-save')
-    assert '正在播放' in page.inner_text('#svc-info')
+    page.wait_for_function("document.querySelector('#svc-info').textContent.includes('正在播放')")
     page.click('#service-modal [data-role=cancel]')
-    page.click('[data-part=offering]')
+    page.click('#service-edit')
+    assert page.is_visible('#svc-restore')
+    assert '已添加' in page.inner_text('[data-key=sermon]')
+    page.click('#svc-discard')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('#service-modal',state='detached')
+    page.click('#service-edit')
+    assert not page.is_visible('#svc-restore')
+    page.click('#service-modal [data-role=cancel]')
+    page.click('#service-continue')
     page.wait_for_selector('[data-part=offering].current')
     page.click('#service-new')
     page.select_option('#service-modal select','sabbath')
+    assert page.is_visible('#svc-restore')
+    page.click('#svc-restore')
+    assert page.locator('#svc-list [data-clear]:enabled').count()==1
+    page.click('[data-clear=sermon]')
     page.fill('#service-modal input','2026-12-19')
     page.locator('#service-modal input').blur()
     assert page.locator('#svc-list [data-clear]:enabled').count()==0
@@ -512,16 +891,62 @@ def check_service(page):
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件缺失')")
     assert '文件缺失' in page.inner_text('[data-key=creed]')
     assert '文件缺失' not in page.inner_text('[data-key=sermon]')
+    assert page.locator('.svc-row.todo').count()==7
+    assert '2026-12-13' in page.inner_text('#svc-notice')
     page.evaluate("window.available=['D:/show.pptx']")
     page.click('#svc-save')
     page.wait_for_selector('#service-modal',state='detached')
     second=get_events()[-1]
+    assert second['service']['noticeReviewed'] is False
     assert [i['servicePart'] for i in second['items']]==[key for key in ['creed','welcome','offering','notice','prayer'] for _ in range(2)]
+    page.click('#service-check')
+    page.locator('#preshow article').filter(has_text='聚会流程待补充').locator('button').click()
+    assert page.get_attribute('#svc-filter','aria-pressed')=='true'
+    assert '4 / 6' in page.inner_text('#svc-progress')
+    assert page.locator('.svc-row:visible').evaluate_all('els=>els.map(e=>e.dataset.key)')==['worship','sermon','notice']
+    capture(page,'.svc-card','service-pending')
+    page.click('#svc-review')
+    assert page.locator('.svc-row:visible').count()==2
+    page.click('#svc-filter')
+    assert page.locator('.svc-row:visible').count()==7
+    assert page.inner_text('#svc-review')=='撤销确认'
+    page.click('#svc-review')
+    page.click('#service-modal [data-role=cancel]')
+    page.click('#service-check')
+    page.locator('#preshow article').filter(has_text='上次通知待确认').locator('button').click()
+    page.click('#svc-review')
+    assert '已确认' in page.inner_text('#svc-notice')
+    capture(page,'.svc-card','service-notice')
+    assert page.locator('#svc-review:focus').count()==1
+    page.keyboard.press('Control+Enter')
+    page.wait_for_selector('#service-modal',state='detached')
+    assert get_events()[-1]['service']['noticeReviewed'] is True
+    page.click('#service-check')
+    page.locator('#preshow article').filter(has_text='已确认沿用通知').wait_for()
+    page.click('#preshow [data-close]')
+    page.click('#service-new')
+    page.fill('#service-modal input','2026-12-27')
+    page.locator('#service-modal input').blur()
+    assert page.locator('#svc-history option').count()>=3
+    page.select_option('#svc-history',original['id'])
+    assert original['name'] in page.inner_text('#svc-source')
+    assert page.locator('[data-clear=worship]').is_disabled() and page.locator('[data-clear=sermon]').is_disabled()
+    page.select_option('#svc-history','')
+    assert '2026-12-13' in page.inner_text('#svc-notice') and '确认沿用'==page.inner_text('#svc-review')
+    page.click('#service-modal [data-role=cancel]')
     page.click('#service-edit')
     page.click('[data-clear=notice]')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('#service-modal',state='detached')
+    assert len(get_events()[-1]['items'])==10
+    page.click('#service-edit')
+    page.click('#svc-restore')
+    assert '本次跳过' in page.inner_text('[data-key=notice]')
+    assert page.locator('.svc-card:focus').count()==1
     page.click('#svc-save')
     page.wait_for_selector('#service-modal',state='detached')
     old = get_events()[-2]
+    assert 'noticeFrom' not in get_events()[-1]['service']
     assert len(get_events()[-1]['items'])==8
     for event in [old, original]:
         for item in event['items']:
@@ -550,6 +975,40 @@ def check_service(page):
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('已有')")
     assert len(get_events())==3
     page.click('#service-modal [data-role=cancel]')
+    page.evaluate("""async () => {
+        window.pageCount=0;
+        const {getPageCount}=await import('/js/ppt.js');
+        try { await getPageCount('D:/show.pptx'); }
+        catch (err) { if(err.message.includes('未读取到幻灯片')) return; throw err; }
+        throw Error('empty preview was cached');
+    }""")
+    page.evaluate("window.pageCount=2;window.available=['D:/show.pptx','songs.pptx']")
+    page.click('#program-events .file-item:first-child')
+    page.wait_for_selector('#program-events .file-item:first-child.active')
+    page.click('[data-part=sermon]')
+    page.wait_for_selector('[data-part=sermon].current')
+    page.keyboard.press('PageDown')
+    check(1)
+    for song_id in ['a','b']:
+        page.evaluate("""async id=>{
+            const lyrics=await import('/js/lyrics-show.js');
+            lyrics.lyricsSelectSong(id);
+            document.querySelector('#lshow-to-program').click();
+        }""",song_id)
+        page.click('.pg-pick-btn.is-cur')
+    responses=[i for i in get_events()[1]['items'] if i.get('responseGroup')]
+    assert list(dict.fromkeys(i['songId'] for i in responses))==['a','b'],responses
+    assert '回应诗歌' in page.inner_text('#service-progress')
+    page.keyboard.press('PageDown')
+    check(1)
+    page.click('#pg-standby-mode')
+    assert '预选' in page.inner_text('#service-continue')
+    page.click('#service-continue')
+    check(1)
+    page.click('#pg-standby-take')
+    page.wait_for_function("async id=>(await import('/js/program.js')).programActiveItem()?.id===id",arg=responses[0]['id'])
+    assert '回应诗歌' in page.inner_text('#service-progress')
+    print('Separate drafts, notice review, sermon response order and standby transfer PASS',flush=True)
     print('service flow PASS')
 
 def check_reimport(page):

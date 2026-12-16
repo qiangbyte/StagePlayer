@@ -1,9 +1,12 @@
 //! 项目内歌谱缓存库：data/score-library/scores.db + images/
 //! 搜谱时优先返回已落地的本地多版本谱图。
 
+use parking_lot::Mutex;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::score_search::ScoreHit;
 
@@ -67,6 +70,84 @@ fn open_ro(path: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("无法打开歌谱库 {}: {e}", path.display()))
 }
 
+fn ensure_search_indexes(path: &Path) {
+    static DONE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let guard = done.lock();
+        if guard.contains(path) {
+            return;
+        }
+    }
+    // 旧库可能还没有 title 索引；建好后精确搜谱才能走索引，而不是扫整张关联表。
+    if let Ok(con) = Connection::open(path) {
+        if con
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_songs_query ON songs(query_name);
+                 CREATE INDEX IF NOT EXISTS idx_songs_clean ON songs(clean_name);
+                 CREATE INDEX IF NOT EXISTS idx_sheets_title ON sheets(title);",
+            )
+            .is_ok()
+        {
+            done.lock().insert(path.to_path_buf());
+        }
+    }
+}
+
+fn search_local_db(db: &Path, key: &str) -> Result<Vec<ScoreHit>, String> {
+    ensure_search_indexes(db);
+    let lib_dir = db
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let con = open_ro(db)?;
+    let mut stmt = con
+        .prepare(
+            "SELECT sh.title, sh.hymnal, sh.img_url, sh.word, sh.local_path
+             FROM (
+               SELECT ss.sheet_id AS id
+               FROM songs s
+               INNER JOIN song_sheets ss ON ss.song_id = s.song_id
+               WHERE s.query_name = ?1
+               UNION
+               SELECT ss.sheet_id
+               FROM songs s
+               INNER JOIN song_sheets ss ON ss.song_id = s.song_id
+               WHERE s.clean_name = ?1
+               UNION
+               SELECT id FROM sheets WHERE title = ?1
+             ) x
+             INNER JOIN sheets sh ON sh.id = x.id
+             ORDER BY sh.hymnal, sh.title
+             LIMIT 30",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![key], |r| {
+            let title: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
+            let hymnal: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let img_url: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let word: Option<String> = r.get(3)?;
+            let local_path: Option<String> = r.get(4)?;
+            Ok(ScoreHit {
+                title: title.trim().to_string(),
+                img: local_img(&lib_dir, local_path, img_url),
+                hymnal: hymnal.trim().to_string(),
+                word: word.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in rows.flatten() {
+        if item.img.is_empty() || !seen.insert(item.img.clone()) {
+            continue;
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
 fn clean_keyword(keyword: &str) -> String {
     keyword
         .trim()
@@ -100,46 +181,7 @@ pub fn search_local(keyword: &str) -> Result<Vec<ScoreHit>, String> {
     let Some(db) = resolve_scores_db() else {
         return Ok(vec![]);
     };
-    let lib_dir = db
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let con = open_ro(&db)?;
-    let mut stmt = con
-        .prepare(
-            "SELECT DISTINCT sh.title, sh.hymnal, sh.img_url, sh.word, sh.local_path
-             FROM songs s
-             INNER JOIN song_sheets ss ON ss.song_id = s.song_id
-             INNER JOIN sheets sh ON sh.id = ss.sheet_id
-             WHERE s.query_name = ?1 OR s.clean_name = ?1 OR sh.title = ?1
-             ORDER BY sh.hymnal, sh.title
-             LIMIT 30",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![key], |r| {
-            let title: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
-            let hymnal: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let img_url: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-            let word: Option<String> = r.get(3)?;
-            let local_path: Option<String> = r.get(4)?;
-            Ok(ScoreHit {
-                title: title.trim().to_string(),
-                img: local_img(&lib_dir, local_path, img_url),
-                hymnal: hymnal.trim().to_string(),
-                word: word.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()),
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for item in rows.flatten() {
-        if item.img.is_empty() || !seen.insert(item.img.clone()) {
-            continue;
-        }
-        out.push(item);
-    }
-    Ok(out)
+    search_local_db(&db, &key)
 }
 
 #[tauri::command]
@@ -157,6 +199,7 @@ pub async fn score_library_status() -> Result<ScoreLibraryStatus, String> {
                 sheets_downloaded: 0,
             });
         };
+        ensure_search_indexes(&path);
         let con = open_ro(&path)?;
         let count = |sql: &str| -> i64 { con.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
         Ok(ScoreLibraryStatus {
@@ -172,4 +215,66 @@ pub async fn score_library_status() -> Result<ScoreLibraryStatus, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_scores_db() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stageplayer-score-search-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("scores.db");
+        let _ = std::fs::remove_file(&db);
+        let con = Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE songs (
+                song_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                query_name TEXT NOT NULL,
+                clean_name TEXT NOT NULL
+             );
+             CREATE TABLE sheets (
+                id INTEGER PRIMARY KEY,
+                img_url TEXT NOT NULL,
+                title TEXT,
+                hymnal TEXT,
+                word TEXT,
+                local_path TEXT
+             );
+             CREATE TABLE song_sheets (
+                song_id INTEGER NOT NULL,
+                sheet_id INTEGER NOT NULL,
+                PRIMARY KEY (song_id, sheet_id)
+             );
+             INSERT INTO songs VALUES (1, '奇异恩典', '奇异恩典', '奇异恩典');
+             INSERT INTO songs VALUES (2, '奇异恩典 伴奏', '奇异恩典 伴奏', '奇异恩典');
+             INSERT INTO sheets VALUES (10, 'http://example/a.jpg', '奇异恩典', '新编', NULL, NULL);
+             INSERT INTO sheets VALUES (11, 'http://example/b.jpg', 'Amazing Grace', '赞美诗', 'grace', NULL);
+             INSERT INTO song_sheets VALUES (1, 10);
+             INSERT INTO song_sheets VALUES (2, 11);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn local_score_search_hits_query_clean_and_title() {
+        let db = temp_scores_db();
+        let by_query = search_local_db(&db, "奇异恩典").unwrap();
+        assert_eq!(by_query.len(), 2);
+        let by_title = search_local_db(&db, "Amazing Grace").unwrap();
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].hymnal, "赞美诗");
+        let miss = search_local_db(&db, "没有这首").unwrap();
+        assert!(miss.is_empty());
+        let _ = std::fs::remove_file(&db);
+    }
 }

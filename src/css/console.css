@@ -202,6 +202,13 @@ html[data-theme="sepia"] {
 }
 #pg-now .pg-now-empty { font-size: 14px; color: var(--ink); font-weight: 600; flex: 1; }
 #pg-now .pg-now-title { color: var(--ink); font-size: 15px; }
+#pg-now-locate {
+  display: flex; align-items: center; gap: 6px; background: none; border: 0;
+  font-family: inherit; padding: 2px 0; cursor: pointer;
+}
+#pg-now-locate span { overflow: hidden; text-overflow: ellipsis; }
+#pg-now-locate small { color: var(--link); font-size: 12px; font-weight: 500; }
+#pg-now-locate:hover span { text-decoration: underline; }
 #pg-now .pg-now-meta { max-width: 38%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #pg-now .pg-now-next { color: var(--muted); font-size: 12px; }
 #pg-now .pg-now-tally.is-off { border-color: var(--line); color: var(--muted); background: var(--canvas); opacity: 1; }
@@ -258,7 +265,11 @@ html[data-theme="sepia"] {
   min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 #pg-filter-hint { flex: none; }
-#pg-filter-clear { margin-left: auto; flex: none; color: var(--link); background: none; border-color: transparent; }
+#pg-filter-state button { flex: none; }
+#pg-filter-locate { margin-left: auto; }
+#pg-filter-preview { color: var(--standby); }
+#panel-program:has(#pg-items.select-mode) #pg-filter-preview { display: none; }
+#pg-filter-clear { color: var(--link); background: none; border-color: transparent; }
 #pg-filter-clear:hover { background: var(--tint); }
 #pg-items .pg-item.search-current { outline: 2px dashed var(--link); outline-offset: 2px; }
 #pg-items .pg-item:focus-within .pg-hover-bar { opacity: 1; transform: none; pointer-events: auto; }
@@ -266,9 +277,11 @@ html[data-theme="sepia"] {
 #pg-items.select-mode .pg-item.is-selected { border-color: var(--primary); background: var(--tint); }
 #panel-program:has(#pg-items.select-mode) .program-keys > span:not(.select-key),
 #panel-program:not(:has(#pg-items.select-mode)) .program-keys > .select-key { display: none; }
-@container program (max-width: 410px) {
+@container program (max-width: 610px) {
   #pg-filter-hint { display: none; }
+  #pg-filter-state { gap: 5px; }
 }
+#panel-program:has(#pg-items.select-mode) #pg-filter-hint { display: none; }
 #pg-items { min-height: 0; padding: var(--pad); }
 #pg-items.view-grid.auto-size:not(:has(.program-start)) {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));

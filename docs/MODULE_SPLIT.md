@@ -23,6 +23,7 @@
 | `program-cue.js` / `program-lobby.js` / … | 既有子模块（bindHost 注入） |
 | `program-seek-ui.js` | 顶栏 + 卡片进度条（seek 状态 / 拖动 / 同步） |
 | `program-audio-dock.js` | 背景音乐坞、漂浮播控、音画分离、播完策略 |
+| `program-search.js` | 节目单筛选、结果定位与预选 |
 
 ### audio
 

@@ -198,7 +198,44 @@ async fn handle_ws(
     ws.on_upgrade(move |socket| serve_ws_client(socket, ctx))
 }
 
+// 仅接收当前字幕和排版，不把从机传来的任意输出指令或文件路径转发给主控。
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CaptionReport {
+    seq: u64,
+    state: String,
+    open: bool,
+    lines: Vec<String>,
+    section: String,
+    layout: String,
+    font: String,
+    color: String,
+    scale: f32,
+    spacing: f32,
+    bottom: f32,
+    boxed: bool,
+}
+
+fn parse_caption_report(text: &str) -> Option<CaptionReport> {
+    if text.len() > 16384 {
+        return None;
+    }
+    let report: CaptionReport = serde_json::from_str(text.strip_prefix("caption:")?).ok()?;
+    if report.lines.len() > 64
+        || !matches!(
+            report.state.as_str(),
+            "live" | "empty" | "black" | "clear" | "paused" | "mirror" | "frozen" | "local" | "large"
+        )
+    {
+        return None;
+    }
+    Some(report)
+}
+
 async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
+    static NEXT_CLIENT: AtomicUsize = AtomicUsize::new(1);
+    let client = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+    let mut last_report: Option<Instant> = None;
     let count = ctx.clients.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = ctx.app.emit("lan-sync:clients", count);
     crate::logger::info("lan-sync", format!("ws client connected, total={count}"));
@@ -281,6 +318,13 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                             if let Some(msg) = latest {
                                 let _ = socket.send(Message::Text(msg.into())).await;
                             }
+                        } else if last_report.is_none_or(|at| at.elapsed() >= Duration::from_millis(20)) {
+                            if let Some(report) = parse_caption_report(t.as_str()) {
+                                last_report = Some(Instant::now());
+                                let _ = ctx.app.emit_to("main", "lan-sync:caption", serde_json::json!({
+                                    "client": client, "report": report
+                                }));
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -291,6 +335,7 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
         }
     }
 
+    let _ = ctx.app.emit_to("main", "lan-sync:caption", serde_json::json!({"client": client, "report": null}));
     let left = ctx.clients.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
     let _ = ctx.app.emit("lan-sync:clients", left);
     crate::logger::info("lan-sync", format!("ws client disconnected, remaining={left}"));
@@ -513,12 +558,22 @@ pub fn lan_sync_status(st: State<'_, LanSyncState>) -> LanSyncStatus {
     build_status(&guard)
 }
 
+// 清字是当前页的状态。重连、主动 sync 和落后追帧都从同一份快照读取。
+fn set_snapshot_clear(snapshot: &mut Option<String>, cleared: bool) {
+    let Some(raw) = snapshot else { return };
+    if let Ok(serde_json::Value::Object(mut msg)) = serde_json::from_str(raw) {
+        msg.insert("cleared".into(), serde_json::Value::Bool(cleared));
+        *raw = serde_json::Value::Object(msg).to_string();
+    }
+}
+
 #[tauri::command]
 pub fn lan_sync_broadcast(
     st: State<'_, LanSyncState>,
     msg_json: String,
     is_output: Option<bool>,
     black: Option<bool>,
+    clear_sub: Option<bool>,
 ) -> Result<usize, String> {
     let guard = st.inner.lock();
     let Some(srv) = guard.as_ref() else {
@@ -526,6 +581,8 @@ pub fn lan_sync_broadcast(
     };
     if is_output.unwrap_or(false) {
         *srv.ctx.last_output.lock() = Some(msg_json.clone());
+    } else if let Some(cleared) = clear_sub {
+        set_snapshot_clear(&mut srv.ctx.last_output.lock(), cleared);
     }
     if let Some(b) = black {
         srv.ctx.last_black.store(b, Ordering::Relaxed);
@@ -755,6 +812,28 @@ pub fn lan_sync_temp_pack_path() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_survives_snapshot_replay() {
+        let mut snapshot = Some(r#"{"type":"output","seq":8,"payload":{"lines":["甲"]}}"#.into());
+        for cleared in [true, false] {
+            set_snapshot_clear(&mut snapshot, cleared);
+            let msg: serde_json::Value = serde_json::from_str(snapshot.as_ref().unwrap()).unwrap();
+            assert_eq!(msg["cleared"], cleared);
+            assert_eq!(msg["seq"], 8);
+            assert_eq!(msg["payload"]["lines"][0], "甲");
+        }
+    }
+
+    #[test]
+    fn caption_return_is_bounded_and_read_only() {
+        let msg = r##"caption:{"seq":4,"state":"live","open":true,"lines":["甲","乙"],"section":"verse","layout":"pair","font":"fzchs","color":"#ffffff","scale":1,"spacing":0,"bottom":4.5,"boxed":false}"##;
+        assert_eq!(parse_caption_report(msg).unwrap().lines.len(), 2);
+        assert!(parse_caption_report(&msg.replace("live", "output")).is_none());
+        assert!(parse_caption_report(&msg.replace("甲", &"甲".repeat(6000))).is_none());
+        assert!(parse_caption_report(&msg.replace("{", r#"{"path":"x","#)).is_none());
+        assert!(parse_caption_report("sync").is_none());
+    }
 
     #[test]
     fn pin_check_works() {

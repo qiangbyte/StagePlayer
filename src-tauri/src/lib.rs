@@ -187,6 +187,7 @@ pub fn run() {
             fileio::pick_save_path,
             fileio::copy_file,
             fileio::import_media,
+            fileio::service_file_digest,
             fileio::media_library_dir,
             fileio::bg_assets_dir,
             fileio::list_media_files,

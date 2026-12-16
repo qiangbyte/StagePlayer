@@ -361,6 +361,7 @@ async function projectNow() {
     returnDoc = ['ppt','pdf'].includes(out?.kind) ? out : out === sessionOutput ? returnDoc : null;
     session = items;
     sessionIdx = 0;
+    document.dispatchEvent(new CustomEvent('sp:temporary-reading'));
     projectItem(items[0]);
     closeBibleQuick();
     const hint = returnDoc ? ' · 翻过末页返回原文稿' : '';

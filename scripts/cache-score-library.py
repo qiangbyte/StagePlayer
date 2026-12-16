@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS sheets (
   download_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sheets_dl ON sheets(download_status);
+CREATE INDEX IF NOT EXISTS idx_sheets_title ON sheets(title);
 
 CREATE TABLE IF NOT EXISTS query_sheets (
   query_key TEXT NOT NULL,

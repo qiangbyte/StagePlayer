@@ -29,8 +29,10 @@ import { getMediaLibraryStats, cleanupMediaLibrary } from './media-vault.js';
 import { initCaptions } from './captions.js';
 import { initRemote } from './remote-main.js';
 import { initLanSync } from './lan-sync.js';
+import { initStageRoom, stageInterruptionStep } from './stage-room.js';
 import { initNotice, openNoticeModal, isNoticeActive, clearNotice } from './notice.js';
 import { initPreShowCheck } from './preshow-check.js';
+import { sermonLoading } from './program-activate.js';
 import { initFeatures } from './features.js';
 import { uiConfirm } from './ui-dialog.js';
 import { initAiSettingsPanel } from './ai-settings.js';
@@ -903,6 +905,7 @@ let liveLocked = false;
 function setLiveLock(next, silent = false) {
   liveLocked = !!next;
   document.body.classList.toggle('live-locked', liveLocked);
+  if (!liveLocked) document.dispatchEvent(new CustomEvent('sp:room-unlock'));
   const btn = $('btn-live-lock');
   if (btn) {
     btn.classList.toggle('is-locked', liveLocked);
@@ -1295,11 +1298,44 @@ function initKeyboard() {
     if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
       active.blur();
     }
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: k.key, shiftKey: !!k.shiftKey, bubbles: true, cancelable: true }));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: k.key, shiftKey: !!k.shiftKey, repeat: !!k.repeat, bubbles: true, cancelable: true }));
   }).catch(() => {});
+
+  // 证道翻页笔直通（capture 阶段）：牧师在「证道」环节用翻页笔（PageDown / PageUp）翻 PPT 时，
+  // 即使主控同工正在切到「歌词」页、打开「搜诗歌」弹窗或在搜索框打字准备回应诗歌，
+  // 翻页笔按键依然优先直达证道翻页（并受 sermonBoundary 锁在证道内，绝不误跳其它环节）。
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    const pageKey = e.key === 'PageDown' || e.key === 'PageUp';
+    // 方向键、空格和 Enter 只在节目单走台时抑制长按，不干扰其他模块及文本输入。
+    if (!pageKey) {
+      if (module === 'program' && !isTyping(document.activeElement) && !isLiveUiBlocking() &&
+          ['ArrowRight','ArrowLeft','ArrowDown','ArrowUp','Enter',' '].includes(e.key) &&
+          (sermonLoading() || (e.repeat && programActiveItem()?.servicePart === 'sermon'))) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (sermonLoading()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    const sermonItem = programActiveItem();
+    if (sermonItem?.servicePart !== 'sermon') return;
+    const outKind = getCurrentOutput()?.kind || '';
+    // 若主控主动临时投出了别的画种（如圣经快插或歌词），不抢夺该临时画面的翻页
+    if (outKind && outKind !== sermonItem.type) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat) programStep(e.key === 'PageDown' ? 1 : -1);
+  }, true);
 
   document.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    // Esc 交给浏览器收起从机放大预览，不能同时取消预选或影响大屏。
+    if (e.key === 'Escape' && $('lan-return-zoom')?.getClientRects().length) return;
     // Ctrl+L：切换现场防误触锁（即使光标在输入框中也可随时锁定/解锁）
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
@@ -1490,6 +1526,12 @@ function initKeyboard() {
       if (k === 'v') { e.preventDefault(); toggleSplitAvMode(); return; }
     }
 
+    if (module==='program' && !e.ctrlKey && !e.metaKey && !e.altKey &&
+        ['ArrowLeft','ArrowUp','PageUp','ArrowRight','ArrowDown','PageDown',' ','Enter'].includes(e.key) &&
+        stageInterruptionStep(['ArrowLeft','ArrowUp','PageUp'].includes(e.key) || (e.key==='Enter' && e.shiftKey) ? -1 : 1)) {
+      e.preventDefault();
+      return;
+    }
     // 歌词投屏：换行 / 段落跳转（B、F、Esc 等全局键不拦）
     if (module === 'lyrics' && lyricsHandleKey(e)) {
       e.preventDefault();
@@ -1510,6 +1552,8 @@ function initKeyboard() {
     // 演出节目单：Enter = 下一条；Shift+Enter = 上一条
     if (module === 'program' && e.key === 'Enter') {
       e.preventDefault();
+      // 搜索定位后焦点回到走台，长按同一次回车不能继续切换大屏。
+      if (e.repeat) return;
       if (e.shiftKey) programStep(-1);
       else programStep(1);
       return;
@@ -1804,6 +1848,7 @@ function boot() {
   safeInit('实时字幕', initCaptions);
   safeInit('远程控制', initRemote);
   safeInit('局域网联动', initLanSync);
+  safeInit('现场操作', () => initStageRoom(setLiveLock));
   safeInit('通知条', initNotice);
   safeInit('演前自检', initPreShowCheck);
   // 每日自动静默快照备份（存入 data/backups，防误删或断电丢配置）

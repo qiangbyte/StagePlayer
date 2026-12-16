@@ -6,6 +6,7 @@ commands.allow = [
   "pick_save_path",
   "copy_file",
   "import_media",
+  "service_file_digest",
   "media_library_dir",
   "bg_assets_dir",
   "list_media_files",
