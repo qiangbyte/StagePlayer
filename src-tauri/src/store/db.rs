@@ -33,19 +33,52 @@ pub(crate) struct Patch {
     changes: BTreeMap<String, Option<String>>,
 }
 
-fn open(dir: &Path) -> Result<Connection> {
-    let db = Connection::open(dir.join(FILE)).map_err(err)?;
-    db.busy_timeout(Duration::from_secs(3)).map_err(err)?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
-        .map_err(err)?;
-    let version: i64 = db
+pub(super) fn valid_legacy(raw: &str) -> Result<bool> {
+    let Ok(old) = serde_json::from_str::<Snapshot>(raw) else {
+        return Ok(false);
+    };
+    if old.version > 2 {
+        return Err("旧存档版本不支持".into());
+    }
+    Ok(true)
+}
+
+fn schema_version(db: &Connection) -> Result<i64> {
+    match db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(err)?;
-    if version > 1 {
-        return Err("数据库来自更高版本，请升级播放器".into());
+        .map_err(err)?
+    {
+        v @ 0..=1 => Ok(v),
+        _ => Err("数据库版本不支持，请升级播放器".into()),
+    }
+}
+
+fn open(dir: &Path, initialize: bool) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    if initialize {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let mut db = Connection::open_with_flags(dir.join(FILE), flags).map_err(err)?;
+    db.busy_timeout(Duration::from_secs(3)).map_err(err)?;
+    let version = schema_version(&db)?;
+    if version == 0 && !initialize {
+        return Err("存档尚未初始化".into());
     }
     if version == 0 {
-        db.execute_batch("BEGIN IMMEDIATE;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        if schema_version(&tx)? == 0 {
+            if tx
+                .prepare("SELECT 1 FROM sqlite_schema")
+                .map_err(err)?
+                .exists([])
+                .map_err(err)?
+            {
+                return Err("无法识别已有数据库，已停止初始化".into());
+            }
+            tx.execute_batch("
             CREATE TABLE metadata(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, saved_at INTEGER NOT NULL);
             INSERT INTO metadata VALUES(1,0,0);
             CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);
@@ -54,9 +87,12 @@ fn open(dir: &Path) -> Result<Connection> {
                 parent INTEGER NOT NULL, position INTEGER NOT NULL, payload TEXT NOT NULL,
                 PRIMARY KEY(key,parent,position)
             ) WITHOUT ROWID;
-            PRAGMA user_version=1;
-            COMMIT;").map_err(err)?;
+            PRAGMA user_version=1;").map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
     }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+        .map_err(err)?;
     Ok(db)
 }
 
@@ -129,7 +165,9 @@ fn snapshot(db: &Connection) -> Result<Snapshot> {
     let mut data = BTreeMap::new();
     let mut keys = db.prepare("SELECT key,value FROM kv").map_err(err)?;
     let mut records = db
-        .prepare("SELECT parent,payload FROM entries WHERE key=?1 ORDER BY parent,position")
+        .prepare(
+            "SELECT parent,payload,position FROM entries WHERE key=?1 ORDER BY parent,position",
+        )
         .map_err(err)?;
     let pairs = keys
         .query_map([], |r| {
@@ -148,15 +186,19 @@ fn snapshot(db: &Connection) -> Result<Snapshot> {
             let parent: i64 = row.get(0).map_err(err)?;
             let value =
                 serde_json::from_str(&row.get::<_, String>(1).map_err(err)?).map_err(err)?;
-            if parent == -1 {
-                list.push(value);
+            let position: i64 = row.get(2).map_err(err)?;
+            let dest = if parent == -1 {
+                &mut list
             } else {
                 list.get_mut(parent as usize)
                     .and_then(|v| v.get_mut("items"))
                     .and_then(Value::as_array_mut)
                     .ok_or("节目与场次不匹配")?
-                    .push(value);
+            };
+            if position != dest.len() as i64 {
+                return Err("存档列表序号不连续".into());
             }
+            dest.push(value);
         }
         data.insert(key, serde_json::to_string(&list).map_err(err)?);
     }
@@ -175,39 +217,59 @@ fn check(db: &Connection) -> Result<()> {
     if status != "ok" {
         return Err(format!("数据库检查失败：{status}"));
     }
+    if db
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(err)?
+        .exists([])
+        .map_err(err)?
+    {
+        return Err("存档外键校验失败".into());
+    }
     Ok(())
+}
+
+// AppData 中也可能只有刚建表、尚未完成首次迁移的空库。
+pub(super) fn has_saved_data(path: &Path) -> Result<bool> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(err)?;
+    schema_version(&db)?;
+    db.query_row("SELECT revision <> 0 FROM metadata WHERE id=1", [], |row| {
+        row.get(0)
+    })
+    .map_err(err)
 }
 
 // 读取 WAL 在内的一致快照，不直接复制活动数据库文件。
 pub(super) fn copy_online(source: &Path, target: &Path) -> Result<()> {
     let db = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(err)?;
+    schema_version(&db)?;
     check(&db)?;
     let dir = target.parent().ok_or("备份路径无效")?;
     let tmp = disk::unique_tmp_path(dir, FILE);
+    std::fs::File::create_new(&tmp).map_err(err)?;
     let result = (|| {
         db.backup("main", &tmp, None::<fn(rusqlite::backup::Progress)>)
             .map_err(err)?;
         let copy = Connection::open(&tmp).map_err(err)?;
         check(&copy)?;
+        snapshot(&copy)?;
         drop(copy);
-        std::fs::rename(&tmp, target).map_err(err)
+        disk::publish(&tmp, target)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
+    let _ = std::fs::remove_file(tmp);
     result
 }
 
-pub(super) fn load(dir: &Path, legacy: impl FnOnce() -> Option<String>) -> Result<String> {
-    let mut db = open(dir)?;
+pub(super) fn load(dir: &Path, legacy: impl FnOnce() -> Result<Option<String>>) -> Result<String> {
+    let mut db = open(dir, true)?;
     check(&db)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
     let mut state = snapshot(&tx)?;
     if state.revision == 0 {
-        if let Some(raw) = legacy() {
+        if let Some(raw) = legacy()? {
             let old: Snapshot = serde_json::from_str(&raw).map_err(err)?;
             if old.version > 2 {
                 return Err("旧存档版本不支持".into());
@@ -240,7 +302,7 @@ pub(super) fn load(dir: &Path, legacy: impl FnOnce() -> Option<String>) -> Resul
 }
 
 pub(super) fn save(dir: &Path, patch: Patch, force: bool) -> Result<i64> {
-    let mut db = open(dir)?;
+    let mut db = open(dir, false)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
@@ -251,6 +313,9 @@ pub(super) fn save(dir: &Path, patch: Patch, force: bool) -> Result<i64> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(err)?;
+    if rev == 0 && dir.join(STORE_FILE).try_exists().map_err(err)? {
+        return Err("旧存档尚未完成迁移，已停止保存".into());
+    }
     if patch.base != rev || patch.saved_at <= at {
         return Err("存档已由其它窗口更新，请保留本机数据并重新核对".into());
     }
@@ -275,16 +340,23 @@ pub(super) fn save(dir: &Path, patch: Patch, force: bool) -> Result<i64> {
 }
 
 pub(super) fn export(dir: &Path) -> Result<String> {
-    let db = open(dir)?;
-    let mut data = snapshot(&db)?;
+    let mut db = open(dir, false)?;
+    let tx = db.transaction().map_err(err)?;
+    check(&tx)?;
+    let mut data = snapshot(&tx)?;
+    tx.commit().map_err(err)?;
     data.version = 1;
-    let name = format!("store-export-{}-{}.json", data.saved_at, data.revision);
+    let name = format!(
+        "store-export-{}-{}-{}.json",
+        data.saved_at,
+        data.revision,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(err)?
+            .as_nanos()
+    );
     let path = dir.join(&name);
-    disk::atomic_write(
-        &disk::unique_tmp_path(dir, &name),
-        &path,
-        &serde_json::to_vec(&data).map_err(err)?,
-    )?;
+    disk::write_new(&path, &serde_json::to_vec(&data).map_err(err)?)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -301,7 +373,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     fn read(dir: &Path) -> Snapshot {
-        serde_json::from_str(&load(dir, || None).unwrap()).unwrap()
+        serde_json::from_str(&load(dir, || Ok(None)).unwrap()).unwrap()
     }
     fn patch(base: i64, changes: Value) -> Patch {
         Patch {
@@ -313,7 +385,7 @@ mod tests {
     #[test]
     fn migration_round_trip_and_online_copy() {
         isolated(|dir| {
-            assert!(rusqlite::version_number() >= 3_051_003);
+            assert!(rusqlite::version_number() >= 3_055_000);
             let old=json!({"version":1,"savedAt":10,"data":{
                 "sp.program.events":r#"[{"id":"a","items":[{"id":"1","_bodyRef":"1"},{"id":"2"}]},{"id":"b","items":[]}]"#,
                 "sp.program.bodies":r#"{"1":"中文正文"}"#,
@@ -321,7 +393,7 @@ mod tests {
                 "sp.audio.library":"[]","sp.ui.theme":"\"light\""
             }}).to_string();
             fs::write(dir.join(STORE_FILE), &old).unwrap();
-            load(dir, || Some(old.clone())).unwrap();
+            load(dir, || Ok(Some(old.clone()))).unwrap();
             assert_eq!(fs::read_to_string(dir.join(STORE_FILE)).unwrap(), old);
             assert_eq!(read(dir).revision, 1);
             load(dir, || panic!("不能重复导入")).unwrap();
@@ -369,7 +441,7 @@ mod tests {
             assert!(!snap.data.contains_key("sp.x"));
             assert_eq!(snap.data[EVENTS], r#"[{"items":[4]}]"#);
             assert_eq!(
-                open(dir)
+                open(dir, false)
                     .unwrap()
                     .query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
@@ -382,11 +454,162 @@ mod tests {
         isolated(|dir| {
             fs::write(dir.join(BACKUP_DIR), b"blocked").unwrap();
             let old = json!({"data":{"sp.keep":"old"}}).to_string();
-            assert!(load(dir, || Some(old)).is_err());
+            assert!(load(dir, || Ok(Some(old))).is_err());
             assert_eq!(read(dir).revision, 0);
             save(dir, patch(0, json!({"sp.keep":"first"})), false).unwrap();
             assert!(save(dir, patch(1, json!({"sp.keep":"new"})), true).is_err());
             assert_eq!(read(dir).data["sp.keep"], "first");
+        });
+    }
+
+    #[test]
+    fn legacy_recovery_preserves_original_and_retries_after_failure() {
+        isolated(|dir| {
+            let raw = json!({"data":{"sp.keep":"来自备份"}}).to_string();
+            let primary = dir.join(STORE_FILE);
+            fs::write(&primary, r#"{"data":{"sp.x":123}}"#).unwrap();
+            let original = fs::read(&primary).unwrap();
+            assert!(super::super::load_from(dir, None).is_err());
+            assert!(save(dir, patch(0, json!({"sp.keep":"wrong"})), false).is_err());
+            let backups = dir.join(BACKUP_DIR);
+            fs::create_dir(&backups).unwrap();
+            fs::write(backups.join("store-old.json"), &raw).unwrap();
+            super::super::load_from(dir, None).unwrap();
+            assert_eq!(read(dir).data["sp.keep"], "来自备份");
+            assert_eq!(fs::read(&primary).unwrap(), original);
+            for _ in 0..22 {
+                disk::write_backup(dir, "auto", raw.as_bytes()).unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(backups.join("store-old.json")).unwrap(),
+                raw
+            );
+            assert_eq!(disk::list_backups(&backups).unwrap().len(), 22);
+        });
+    }
+
+    #[test]
+    fn appdata_json_is_read_only_and_migrated_once() {
+        isolated(|dir| {
+            let ad = dir.join("ad");
+            fs::create_dir(&ad).unwrap();
+            let raw = json!({"version":1,"data":{"sp.x":"old"}}).to_string();
+            fs::write(ad.join(STORE_FILE), &raw).unwrap();
+            super::super::load_from(dir, Some(&ad)).unwrap();
+            assert!(!dir.join(STORE_FILE).exists());
+            assert_eq!(fs::read_to_string(ad.join(STORE_FILE)).unwrap(), raw);
+            save(dir, patch(1, json!({"sp.x":"new"})), false).unwrap();
+            super::super::load_from(dir, Some(&ad)).unwrap();
+            assert_eq!(read(dir).data["sp.x"], "new");
+        });
+    }
+
+    #[test]
+    fn refuse_unknown_schema_and_never_replace_existing_copy() {
+        isolated(|dir| {
+            let path = dir.join(FILE);
+            assert!(save(dir, patch(0, json!({})), false).is_err());
+            assert!(!path.exists());
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE other(x)").unwrap();
+            assert!(load(dir, || panic!()).is_err());
+            db.execute_batch("PRAGMA user_version=9").unwrap();
+            assert!(load(dir, || panic!()).is_err());
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                9
+            );
+            let source = dir.join("src");
+            fs::create_dir(&source).unwrap();
+            read(&source);
+            assert!(copy_online(&source.join(FILE), &path).is_err());
+            assert!(disk::write_new(&path, b"replacement").is_err());
+            assert!(db.prepare("SELECT x FROM other").is_ok());
+        });
+    }
+
+    #[test]
+    fn rejects_broken_entry_order_and_orphans() {
+        isolated(|dir| {
+            read(dir);
+            save(dir, patch(0, json!({"sp.program.events":"[1,2]"})), false).unwrap();
+            let db = open(dir, false).unwrap();
+            db.execute_batch("DELETE FROM entries WHERE position=0")
+                .unwrap();
+            assert!(load(dir, || panic!()).is_err());
+            assert!(export(dir).is_err());
+            db.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM kv")
+                .unwrap();
+            assert!(check(&db).is_err());
+        });
+    }
+
+    #[test]
+    fn resume_unfinished_appdata_import() {
+        isolated(|dir| {
+            let ad = dir.join("ad");
+            fs::create_dir(&ad).unwrap();
+            read(&ad);
+            let old = json!({"data":{"sp.keep":"before"}}).to_string();
+            fs::write(ad.join(STORE_FILE), &old).unwrap();
+            super::super::load_from(dir, Some(&ad)).unwrap();
+            assert_eq!(read(dir).data["sp.keep"], "before");
+            assert!(!has_saved_data(&ad.join(FILE)).unwrap());
+            assert_eq!(fs::read_to_string(ad.join(STORE_FILE)).unwrap(), old);
+        });
+    }
+
+    #[test]
+    fn missing_database_preserves_orphan_wal() {
+        isolated(|dir| {
+            let wal = dir.join("stage.db-wal");
+            fs::write(&wal, b"recoverable").unwrap();
+            assert!(super::super::load_from(dir, None).is_err());
+            assert!(!dir.join(FILE).exists());
+            assert_eq!(fs::read(wal).unwrap(), b"recoverable");
+        });
+    }
+
+    #[test]
+    fn restart_after_interrupted_wal_write() {
+        const CHILD: &str = "STAGE_TEST_WAL_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let mut db = open(Path::new(&path), false).unwrap();
+            db.execute_batch("PRAGMA cache_size=5").unwrap();
+            let tx = db.transaction().unwrap();
+            put(&tx, EVENTS, Some(r#"[{"items":[42]}]"#)).unwrap();
+            put(&tx, "sp.keep", Some(&"x".repeat(1_000_000))).unwrap();
+            tx.execute("UPDATE metadata SET revision=99", []).unwrap();
+            // 不运行析构和回滚，模拟写入期间进程被终止。
+            std::process::exit(77);
+        }
+        isolated(|dir| {
+            read(dir);
+            save(
+                dir,
+                patch(0, json!({"sp.keep":"committed","sp.program.events":"[]"})),
+                false,
+            )
+            .unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::db::tests::restart_after_interrupted_wal_write",
+                ])
+                .env(CHILD, dir)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(77));
+            assert!(dir.join("stage.db-wal").metadata().unwrap().len() > 0);
+            let snap = read(dir);
+            assert_eq!((snap.revision, snap.saved_at), (1, 100));
+            assert_eq!(snap.data["sp.keep"], "committed");
+            assert_eq!(snap.data[EVENTS], "[]");
+            assert_eq!(
+                save(dir, patch(1, json!({"sp.keep":"retry"})), false).unwrap(),
+                2
+            );
         });
     }
 }

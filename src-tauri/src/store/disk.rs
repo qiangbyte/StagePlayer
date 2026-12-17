@@ -22,7 +22,7 @@ const BACKUP_KEEP: usize = 20;
 pub(super) fn atomic_write(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(tmp).map_err(|e| format!("写入失败: {e}"))?;
+        let mut f = std::fs::File::create_new(tmp).map_err(|e| format!("写入失败: {e}"))?;
         if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(tmp);
             return Err(format!("写入失败: {e}"));
@@ -46,6 +46,36 @@ pub(super) fn atomic_write(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<()
     ))
 }
 
+// 同目录原子发布，目标已存在时绝不替换。Windows 可移动盘可能不支持硬链接。
+#[cfg(windows)]
+pub(super) fn publish(tmp: &Path, target: &Path) -> Result<(), String> {
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
+    unsafe { MoveFileW(&HSTRING::from(tmp), &HSTRING::from(target)) }.map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+pub(super) fn publish(tmp: &Path, target: &Path) -> Result<(), String> {
+    std::fs::hard_link(tmp, target).map_err(|e| e.to_string())
+}
+
+pub(super) fn write_new(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = unique_tmp_path(target.parent().ok_or("无效路径")?, "snapshot");
+    let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        if std::fs::read(&tmp).map_err(|e| e.to_string())? != bytes {
+            return Err("存档回读校验失败".into());
+        }
+        publish(&tmp, target)
+    })();
+    let _ = std::fs::remove_file(tmp);
+    result
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -54,29 +84,52 @@ fn unix_now() -> u64 {
 }
 
 /// backups/ 下按修改时间从新到旧
-pub(super) fn list_backups(dir: &Path) -> Vec<(SystemTime, PathBuf)> {
-    let mut v: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
-    v
+pub(super) fn list_backups(dir: &Path) -> std::io::Result<Vec<(SystemTime, PathBuf)>> {
+    let mut files = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "json") && entry.file_type()?.is_file() {
+            files.push((entry.metadata()?.modified()?, path));
+        }
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(files)
 }
 
 pub(super) fn write_backup(dir: &Path, tag: &str, contents: &[u8]) -> Result<(), String> {
     let bdir = dir.join(BACKUP_DIR);
     std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
     let name = format!(
-        "store-{}-{}-{}-{tag}.json",
+        "stage-v2-{}-{}-{}-{tag}.json",
         unix_now(),
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    atomic_write(&unique_tmp_path(&bdir, &name), &bdir.join(name), contents)?;
-    for (_, old) in list_backups(&bdir).into_iter().skip(BACKUP_KEEP) {
+    write_new(&bdir.join(name), contents)?;
+    for (_, old) in list_backups(&bdir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, path)| {
+            // 只轮转本版产生的常规快照，保留旧备份、迁移原件和冲突缓存。
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            let Some(rest) = name.strip_prefix("stage-v2-") else {
+                return false;
+            };
+            let mut parts = rest.split('-');
+            (0..3).all(|_| parts.next().is_some_and(|n| n.parse::<u64>().is_ok()))
+                && matches!(parts.next(), Some("auto.json" | "pre.json" | "daily.json"))
+                && parts.next().is_none()
+        })
+        .skip(BACKUP_KEEP)
+    {
         let _ = std::fs::remove_file(old);
     }
     // 新备份已落盘：刷新缓存，避免 10 分钟 due 误判成「刚备份过」或反过来
@@ -101,7 +154,7 @@ fn latest_backup_mtime(dir: &Path) -> Option<SystemTime> {
                 return *mt;
             }
         }
-        let mt = list_backups(dir).first().map(|(t, _)| *t);
+        let mt = list_backups(dir).ok()?.first().map(|(t, _)| *t);
         *cache = Some((dir.to_owned(), Instant::now(), mt));
         mt
     })

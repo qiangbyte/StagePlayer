@@ -2,12 +2,12 @@
 mod db;
 mod disk;
 
-use std::path::{Path, PathBuf};
 use disk::{atomic_write, list_backups, unique_tmp_path, write_backup, BACKUP_DIR, STORE_FILE};
 use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
 use tauri::Manager;
 
-/// 串行化 store.json 与转写正文的原子读写，防止 Windows 并发覆盖触发 ERROR_SHARING_VIOLATION 或写花
+/// 串行化 stage.db 与转写正文的原子读写，防止 Windows 并发覆盖触发 ERROR_SHARING_VIOLATION 或写花
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 const PORTABLE_DIR: &str = "data";
 
@@ -47,84 +47,77 @@ pub(crate) fn portable_dir() -> Option<PathBuf> {
         .clone()
 }
 
-/// 从 AppData 迁到安装目录 data/（只在目标还没有有效 store 时）
-fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
-    if dest.join(db::FILE).exists() { return; }
-    let dest_store = dest.join(STORE_FILE);
-    if dest_store.is_file() {
-        if let Ok(s) = std::fs::read_to_string(&dest_store) {
-            if is_valid(&s) {
-                return;
+pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    portable_dir().map(Ok).unwrap_or_else(|| appdata_dir(app))
+}
+
+// 只读旧目录。即使本地 JSON 损坏，也保留原件供人工核对。
+fn legacy(dir: &Path, fallback: Option<&Path>) -> Result<Option<String>, String> {
+    let mut damaged = false;
+    for root in std::iter::once(dir).chain(fallback) {
+        let primary = root.join(STORE_FILE);
+        let backups = root.join(BACKUP_DIR);
+        if Some(root) == fallback
+            && root
+                .join(db::FILE)
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            && db::has_saved_data(&root.join(db::FILE))?
+        {
+            return Err("发现另一份 stage.db，请核对数据目录后再恢复".into());
+        }
+        let candidates = std::iter::once(primary).chain(
+            list_backups(&backups)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|(_, p)| p),
+        );
+        for path in candidates {
+            if !path.try_exists().map_err(|e| e.to_string())? {
+                continue;
             }
-        }
-    }
-    let Ok(src_dir) = appdata_dir(app) else {
-        return;
-    };
-    if src_dir == dest {
-        return;
-    }
-    if src_dir.join(db::FILE).exists() { return; }
-    let src_store = src_dir.join(STORE_FILE);
-    if let Ok(bytes) = std::fs::read(&src_store) {
-        if is_valid(&String::from_utf8_lossy(&bytes)) {
-            let tmp = unique_tmp_path(dest, STORE_FILE);
-            let _ = atomic_write(&tmp, &dest_store, &bytes);
-        }
-    }
-    // 顺带把 backups 拷一份（不覆盖已有）
-    let src_b = src_dir.join(BACKUP_DIR);
-    let dest_b = dest.join(BACKUP_DIR);
-    if src_b.is_dir() {
-        let _ = std::fs::create_dir_all(&dest_b);
-        if let Ok(rd) = std::fs::read_dir(&src_b) {
-            for e in rd.flatten() {
-                let to = dest_b.join(e.file_name());
-                if !to.exists() {
-                    let _ = std::fs::copy(e.path(), to);
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+            if let Ok(raw) = String::from_utf8(bytes) {
+                if db::valid_legacy(&raw)? {
+                    return Ok(Some(raw));
                 }
             }
+            damaged = true;
         }
     }
-}
-
-pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    // 迁移会整份读旧 store.json 并校验，每进程只做一次（OnceLock::get_or_init 保证并发安全）
-    static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if let Some(dir) = portable_dir() {
-        MIGRATED.get_or_init(|| {
-            migrate_from_appdata(app, &dir);
-        });
-        return Ok(dir);
+    if damaged {
+        return Err("旧存档及备份无法解析，已停止自动覆盖".into());
     }
-    appdata_dir(app)
+    Ok(None)
 }
 
-/// 轻量校验：整份文档可解析且顶层有 data 对象。不建 Value DOM——
-/// 几十 MB 存档每次保存都全量建树要数百 ms，流式校验快 5–10 倍
-fn is_valid(s: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Check {
-        #[serde(rename = "data")]
-        _data: std::collections::HashMap<String, serde::de::IgnoredAny>,
-    }
-    serde_json::from_str::<Check>(s).is_ok()
-}
-
-fn try_load_from(dir: &Path) -> Option<String> {
-    if let Ok(s) = std::fs::read_to_string(dir.join(STORE_FILE)) {
-        if is_valid(&s) {
-            return Some(s);
+fn load_from(dir: &Path, fallback: Option<&Path>) -> Result<String, String> {
+    let target = dir.join(db::FILE);
+    if !target.try_exists().map_err(|e| e.to_string())? {
+        // 新库不能接管另一份数据库遗留的日志。
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if dir
+                .join(format!("{}{suffix}", db::FILE))
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err("主库缺失但仍有 SQLite 日志，请保留数据目录并核对原库".into());
+            }
         }
-    }
-    for (_, p) in list_backups(&dir.join(BACKUP_DIR)) {
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            if is_valid(&s) {
-                return Some(s);
+        if let Some(ad) = fallback {
+            let source = ad.join(db::FILE);
+            if source.try_exists().map_err(|e| e.to_string())?
+                && !dir
+                    .join(STORE_FILE)
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+            {
+                db::copy_online(&source, &target)?;
             }
         }
     }
-    None
+    db::load(dir, || legacy(dir, fallback))
 }
 
 /// 首次启动从旧数据目录迁移；有效的本地数据库永远优先。
@@ -133,25 +126,25 @@ pub async fn store_load(app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = STORE_LOCK.lock();
         let dir = data_dir(&app)?;
-        let target = dir.join(db::FILE);
-        let fallback = appdata_dir(&app).ok().filter(|ad| ad != &dir);
-        if !target.exists() && !dir.join(STORE_FILE).exists() {
-            if let Some(ad) = &fallback {
-                if ad.join(db::FILE).exists() {
-                    db::copy_online(&ad.join(db::FILE), &target)?;
-                }
-            }
-        }
-        db::load(&dir, || try_load_from(&dir).or_else(|| fallback.and_then(|ad| try_load_from(&ad))))
-    }).await.map_err(|e| e.to_string())?
+        let fallback = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        load_from(&dir, (fallback != dir).then_some(fallback.as_path()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn store_save(app: tauri::AppHandle, patch: db::Patch, backup: Option<bool>) -> Result<i64, String> {
+pub async fn store_save(
+    app: tauri::AppHandle,
+    patch: db::Patch,
+    backup: Option<bool>,
+) -> Result<i64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = STORE_LOCK.lock();
         db::save(&data_dir(&app)?, patch, backup.unwrap_or(false))
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -159,16 +152,29 @@ pub async fn store_export(app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = STORE_LOCK.lock();
         db::export(&data_dir(&app)?)
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 单独存一份备份（例如被文件数据覆盖前的本机旧数据）
 #[tauri::command]
 pub async fn store_backup(app: tauri::AppHandle, json: String, tag: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+        let tag: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
+            .collect();
         let _guard = STORE_LOCK.lock();
-        write_backup(&data_dir(&app)?, if tag.is_empty() { "manual" } else { &tag }, json.as_bytes())
+        if !db::valid_legacy(&json)? {
+            return Err("备份格式错误".into());
+        }
+        write_backup(
+            &data_dir(&app)?,
+            if tag.is_empty() { "manual" } else { &tag },
+            json.as_bytes(),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -190,7 +196,9 @@ fn transcribe_txt_path(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, Stri
     if safe.is_empty() || safe != id {
         return Err("记录 id 不合法".into());
     }
-    Ok(data_dir(app)?.join("transcribe").join(format!("{safe}.txt")))
+    Ok(data_dir(app)?
+        .join("transcribe")
+        .join(format!("{safe}.txt")))
 }
 
 #[tauri::command]
@@ -204,7 +212,11 @@ pub async fn transcribe_read_text(app: tauri::AppHandle, id: String) -> Result<S
 }
 
 #[tauri::command]
-pub async fn transcribe_write_text(app: tauri::AppHandle, id: String, text: String) -> Result<(), String> {
+pub async fn transcribe_write_text(
+    app: tauri::AppHandle,
+    id: String,
+    text: String,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = STORE_LOCK.lock();
         let path = transcribe_txt_path(&app, &id)?;
