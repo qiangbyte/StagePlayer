@@ -3,7 +3,7 @@ import { sermonBoundary, isSermonPart } from './service-plan.js';
 
 import { toast, convertFileSrc } from './util.js';
 import {
-  pushToOutput, claimOutputSeq, currentOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput, getLiveVideoProgress,
+  pushToOutput, outputConfirmation, claimOutputSeq, currentOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput, getLiveVideoProgress,
 } from './output-main.js';
 import {
   playByPath as audioPlay,
@@ -180,6 +180,8 @@ export async function activate(item, restoreFrame = null) {
     } else {
       throw new Error('未知类型：' + item.type);
     }
+    const confirmed = outputConfirmation(seq);
+    if (confirmed && !await confirmed) throw new Error('画面指令未被采纳，请核对后重试');
     if (!valid()) return false;
     clearTimeout(loadingTimer);
     transition = null;

@@ -7,7 +7,7 @@ import {getCurrentProgramEvent as eventNow, programActiveItem as active, clearPr
 import {activate,programTransition} from './program-activate.js';
 import {previewProgram,standbyOnClick,sharedStandby,paintMode} from './program-standby.js';
 import {mountStandbyThumb} from './program-thumbs.js';
-import {getCurrentOutput,claimOutputSeq,pushToOutput,isOutputBlack,isOutputFrozen} from './output-main.js';
+import {getCurrentOutput,claimOutputSeq,pushToOutput,outputConfirmation,isOutputBlack,isOutputFrozen} from './output-main.js';
 import {renderOutput} from './output-core.js';
 import {captureLyricPosition,getLibrarySongsSnapshot,playLyricsItem,lyricsStep,isLyricsTextCleared,saveServiceSongs} from './lyrics-show.js';
 import {defaultLshowBg} from './lyrics-show-render.js';
@@ -207,7 +207,11 @@ async function restore() {
     frame.lyric?.();
     return pushToOutput(frame.out,seq);
   };
-  const ok=item ? await activate(item,send) : send(claimOutputSeq());
+  const restoreWithoutItem = async () => {
+    const seq=claimOutputSeq();
+    return send(seq) && (await (outputConfirmation(seq) ?? true));
+  };
+  const ok=item ? await activate(item,send) : await restoreWithoutItem();
   if (ok) {
     pinned=null;
     temporary='';

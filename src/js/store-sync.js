@@ -252,7 +252,7 @@ export async function hydrateFromFile(timeout = 12000) {
     toast('存档版本有变动，将先备份本机未同步的内容，再使用数据库版本。', 8000);
   } else if (dirty) {
     action = 'local';
-  } else if (databaseRevision !== null && (fileAt >= localAt || localStorage.getItem(BASE) !== null)) {
+  } else if (databaseRevision !== null && (fileAt >= localAt || localStorage.getItem(BASE) !== null || !hasLocalData())) {
     const local = snapshotData();
     if (fileAt !== localAt || Object.keys(local).length !== Object.keys(file.data).length ||
         Object.keys(local).some(key => local[key] !== file.data[key])) action = 'restore';
@@ -261,7 +261,7 @@ export async function hydrateFromFile(timeout = 12000) {
   } else if (!localAt && hasLocalData()) {
     // 旧版本留下的本地数据，从未写过存档：以本地为准，存档内容转为备份
     action = 'migrate';
-  } else if (fileAt > localAt || (databaseRevision !== null && !hasLocalData())) {
+  } else if (fileAt > localAt) {
     action = 'restore';
   }
 

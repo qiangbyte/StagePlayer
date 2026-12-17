@@ -334,5 +334,49 @@ try {
   })
   assert.deepEqual(cache,{restoredLength:0,insertReportedOk:false,flushed:false,inMemory:true,saved:false,cancelSafe:true,retry:true,restored:true})
   assert.deepEqual(errors,[])
+  // 桌面端 stage_apply 异步确认。拒绝时不得提前更新当前节目和走台计时。
+  await page.addInitScript(() => {
+    window.__TAURI_INTERNALS__ = {}
+    document.addEventListener('readystatechange', () => {
+      const original = window.__TAURI__.core.invoke
+      window.__TAURI__.core.invoke = (cmd,args) => cmd === 'stage_read'
+        ? {revision:0,selection_revision:0,preview_revision:0,frame:0,manual:false,
+           pending:false,frozen:false,black:false,preview:{kind:'clear'},program:{kind:'clear'}}
+        : original(cmd,args)
+    }, {once:true})
+  })
+  await page.reload()
+  await ready()
+  const activation = await page.evaluate(async () => {
+    const stage = await import('/js/stage-bus.js')
+    const program = await import('/js/program-activate.js')
+    const item = {id:'deferred', type:'blank', title:'待确认'}
+    const event = {id:'test',items:[item]}
+    const activated = []
+    program.bindActivateHost({curEvent:()=>event,setActiveItemId:id=>activated.push(id)})
+    let respond
+    const original = window.__TAURI__.core.invoke
+    window.__TAURI__.core.invoke = (cmd,args) => {
+      if (cmd !== 'stage_apply') return original(cmd,args)
+      const {id,change} = args.request
+      return new Promise(resolve => {
+        respond = ok => {
+          const revision = stage.mixer.revision+1
+          resolve(ok ? {id,state:{...stage.mixer,revision,selection_revision:revision,
+            preview_revision:revision,preview:change.preview}} : {id,state:stage.mixer,error:'指令过期'})
+        }
+      })
+    }
+    const run = async ok => {
+      const pending = program.activate(item)
+      await new Promise(resolve=>setTimeout(resolve,0))
+      const before = activated.length
+      respond(ok)
+      return [before,await pending,activated.length]
+    }
+    return [await run(false),await run(true)]
+  })
+  assert.deepEqual(activation,[[0,false,0],[0,true,1]])
+  assert.deepEqual(errors,[])
   console.log('Stage buses, reconnect, stale events, cache retry PASS')
 } finally {await browser.close()}

@@ -34,7 +34,7 @@ function fault(err) {
 
 function label(p) {
   return p.title || p.name || p.path?.split(/[\\/]/).pop() || ({
-    clear:'空屏', blank:'文字', lyrics:'歌词', image:'图片', video:'视频', bible:'经文',
+    clear:'空屏', blank:'文字', lyricshow:'歌词', image:'图片', video:'视频', bible:'经文',
   })[p.kind] || p.kind;
 }
 
@@ -158,6 +158,10 @@ export function applyStage(change) {
     confirmed = result.state.revision;
     if (result.error) {
       generation++;
+      // 引擎重启会重置会话号，拒绝的指令不推进舞台版本。只校正同版本的直播会话，不重放。
+      if (command.audio && result.state.revision === mixer.revision && result.state.audio_live) {
+        mixer = {...mixer, audio_live:result.state.audio_live};
+      }
       toast((command.audio ? '音频' : '画面') + '操作未执行，请核对后重试。' + result.error);
     }
     accept(result);

@@ -1003,7 +1003,11 @@ impl AudioHandle {
             }
             "pause" => self.send(AudioCmd::Pause)?,
             "resume" => self.send(AudioCmd::Resume)?,
-            "stop" => self.send(AudioCmd::Stop(state.session))?,
+            "stop" => {
+                self.send(AudioCmd::Stop(state.session))?;
+                // 切出空轨时也要提交预监推子。先停旧轨，避免改变淡出音量。
+                self.send(AudioCmd::Volume(state.volume))?;
+            }
             "repeat" => self.send(AudioCmd::Repeat(state.repeat_at))?,
             "set_volume" => self.send(AudioCmd::Volume(state.volume))?,
             "set_vocal_cancel" => self.send(AudioCmd::SetVocalCancel(state.vocal_cancel))?,
@@ -1060,6 +1064,39 @@ pub(crate) fn simulated() -> AudioState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopped_preview_commits_volume_before_snapshot() {
+        let (tx, rx) = channel();
+        let engine = AudioHandle {
+            tx: Mutex::new(tx),
+            volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        };
+        let worker = std::thread::spawn(move || {
+            assert!(matches!(rx.recv().unwrap(), AudioCmd::Stop(2)));
+            let AudioCmd::Volume(v) = rx.recv().unwrap() else {
+                panic!()
+            };
+            let AudioCmd::State { reply } = rx.recv().unwrap() else {
+                panic!()
+            };
+            let mut snapshot = simulated();
+            snapshot.volume = v;
+            reply.send(snapshot).unwrap();
+        });
+        let mut state = simulated();
+        for edit in [
+            serde_json::json!({"session":1,"bus":"pvw","action":"stop"}),
+            serde_json::json!({"session":2,"bus":"pvw","action":"set_volume","v":0.2}),
+        ] {
+            state
+                .edit(&serde_json::from_value(edit).unwrap(), 2)
+                .unwrap();
+        }
+        assert!(!state.exists);
+        assert_eq!(engine.execute(&state, "stop").unwrap().volume, 0.2);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn silent_preview_loops_pauses_and_ends() {
         let mut st = simulated();

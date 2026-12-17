@@ -77,6 +77,11 @@ export function initStageBuses() {
 }
 /** 快速切条时只采纳最新一次输出 */
 let outputSeq = 0;
+// 保留最近一次有序推屏的确认。同步返回值只表示已入队，不能据此提交走台状态。
+let submission;
+export function outputConfirmation(seq) {
+  return submission?.seq === seq ? submission.confirmed : null;
+}
 /** 输出屏宽高比：预览框按它显示（2048×896 这类长条屏与 16:9 差别很大） */
 const LS_OUT_AR = 'sp.output.aspect';
 function applyOutputAspect(ar) {
@@ -474,9 +479,11 @@ export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
   const original = payload;
   if (payload.kind === 'video') payload = {...payload, deviceName:lsGet('sp.audio.deviceName','')};
-  applyStage(mixer.manual ? {preview:payload} : {preview:payload, take:'auto'}).then(state => {
+  const confirmed = applyStage(mixer.manual ? {preview:payload} : {preview:payload, take:'auto'}).then(state => {
     if (state) previewVersions.set(original, state.selection_revision);
+    return !!state && state.selection_revision === mixer.selection_revision;
   });
+  if (seq != null && window.__TAURI_INTERNALS__) submission = {seq, confirmed};
   return true;
 }
 

@@ -178,3 +178,20 @@ console.log('Invalid SQLite snapshots preserve cache and block writes PASS');
   assert.ok(!state.has('sp.__dirty'));
   console.log('Retry committed database stamp without duplicate save PASS');
 }
+
+{
+  // v0.1.x 没有数据库版本号，单独残留的时间戳不能代表整场删除。
+  const store=await import('../src/js/store-sync.js?legacy-empty');
+  state.clear();
+  state.set('sp.__savedAt','99');
+  const calls=[];
+  invoke=async cmd=>{
+    calls.push(cmd);
+    return JSON.stringify({version:2,revision:1,savedAt:20,data:{'sp.program.events':'[{"id":"old"}]'}});
+  };
+  assert.equal(await store.hydrateFromFile(),'restore');
+  assert.equal(state.get('sp.program.events'),'[{"id":"old"}]');
+  assert.equal(await store.flushStore(),true);
+  assert.deepEqual(calls,['store_load']);
+}
+console.log('Legacy timestamp without cached data preserves migrated events PASS');

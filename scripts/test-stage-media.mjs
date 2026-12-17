@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 const calls = [];
 const elements = [];
 globalThis.document = {
-  getElementById: () => null,
+  getElementById: id => id === 'sp-toast-box' ? {querySelectorAll:()=>[],appendChild(){}} : null,
   createElement: tag => {
-    const el = {tag,isConnected:true,append(){},appendChild(){},classList:{add(){}}};
+    const el = {tag,remove(){},isConnected:true,append(){},appendChild(){},classList:{add(){}}};
     elements.push(el);
     return el;
   },
@@ -24,6 +24,8 @@ globalThis.window = {
       assert.equal(cmd,'stage_apply');
       const {request} = args;
       calls.push(request);
+      if (calls.length === 3) return {id:request.id,error:'音频已切换',
+        state:{...stage.mixer,audio_live:{session:0,exists:false}}};
       const revision = request.expectedRevision+1;
       const state = {...stage.mixer,revision};
       if (request.change.audio.bus === 'pgm') state.audio_live = {session:revision,path:'A'};
@@ -46,6 +48,13 @@ await audioCommand('audio_seek',{t:40});
 assert.equal(calls[1].change.audio.bus,'pvw');
 assert.equal(stage.mixer.audio_preview.position,40);
 assert.deepEqual(stage.mixer.audio_live,{session:9,path:'A'});
+stage.mixer.manual=false;
+stage.mixer.audio_preview=null;
+await assert.rejects(audioCommand('audio_play',{path:'A'}),/音频操作未执行/);
+clearTimeout(elements.find(el=>el._dismissTimer)._dismissTimer);
+assert.equal(calls.length,3);
+await audioCommand('audio_play',{path:'A'});
+assert.equal(calls[3].change.audio.session,0);
 const {mountNativeVideo} = await import('../src/js/native-video.js');
 const report=await new Promise(resolve=>mountNativeVideo({appendChild(){}},
   {nativeFrame:6,nativePreview:true,path:'A'},resolve));

@@ -440,6 +440,52 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_v01_then_reopen_first_stage_schema() {
+        isolated(|dir| {
+            let raw = json!({"version":1,"savedAt":17,"data":{
+                "sp.program.events":r#"[{"id":"a","items":[{"id":"x"},{"id":"x"}]}]"#,
+                "sp.program.bodies":r#"{"x":"经文与歌词"}"#,
+                "sp.video.list":"[]","sp.audio.library":"[]"
+            }})
+            .to_string();
+            fs::write(dir.join(STORE_FILE), &raw).unwrap();
+            let load_current = || -> Snapshot {
+                serde_json::from_str(&super::super::load_from(dir, None).unwrap()).unwrap()
+            };
+            let migrated = load_current();
+            assert_eq!(
+                migrated.data,
+                serde_json::from_str::<Snapshot>(&raw).unwrap().data
+            );
+            assert_eq!(load_current().revision, 1);
+            assert_eq!(fs::read_to_string(dir.join(STORE_FILE)).unwrap(), raw);
+        });
+        isolated(|dir| {
+            // 40537d3 的建表格式，独立构造，不走当前初始化代码。
+            let db = Connection::open(dir.join(FILE)).unwrap();
+            db.execute_batch(r#"
+                CREATE TABLE metadata(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, saved_at INTEGER NOT NULL);
+                INSERT INTO metadata VALUES(1,7,40);
+                CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE entries(key TEXT NOT NULL REFERENCES kv(key) ON DELETE CASCADE,
+                  parent INTEGER NOT NULL, position INTEGER NOT NULL, payload TEXT NOT NULL,
+                  PRIMARY KEY(key,parent,position)) WITHOUT ROWID;
+                INSERT INTO kv VALUES('sp.program.events',NULL);
+                INSERT INTO entries VALUES('sp.program.events',-1,0,'{"id":"a","items":[]}');
+                INSERT INTO entries VALUES('sp.program.events',0,0,'{"id":"x"}');
+                PRAGMA user_version=1;"#).unwrap();
+            drop(db);
+            let before = read(dir);
+            assert_eq!(before.revision, 7);
+            assert_eq!(before.data[EVENTS], r#"[{"id":"a","items":[{"id":"x"}]}]"#);
+            save(dir, patch(7, json!({"sp.theme":"1"})), false).unwrap();
+            let after = read(dir);
+            assert_eq!(after.revision, 8);
+            assert_eq!(after.data[EVENTS], before.data[EVENTS]);
+        });
+    }
+
+    #[test]
     fn migration_round_trip_and_online_copy() {
         isolated(|dir| {
             assert!(rusqlite::version_number() >= 3_055_000);
