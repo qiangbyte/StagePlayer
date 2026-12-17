@@ -389,7 +389,7 @@ async function broadcastOutputFromMaster({ preserveClear = false } = {}) {
       wire = payload;
     }
     // 异步媒体注册期间若主控已翻到更新的一页，丢弃旧页，绝不倒退覆盖
-    if (seq !== masterBroadcastSeq) return;
+    if (seq !== masterBroadcastSeq || cfg.role !== 'master' || !masterStatus.running) return;
     const frozen = isOutputFrozen();
     // 兼容旧版镜像从机，冻结时补发的也是已切出的 PGM。
     const force = frozen;
@@ -702,6 +702,7 @@ async function startMaster() {
 async function stopMaster() {
   try {
     masterStatus = await invoke('lan_sync_stop_master');
+    masterBroadcastSeq++;
   } catch { /* ignore */ }
   paintUi();
 }
@@ -726,6 +727,7 @@ function disconnectSlave(silent = false) {
   stopSlaveHeartbeat();
   if (slaveWs) {
     try {
+      slaveWs.onopen = null;
       slaveWs.onclose = null;
       slaveWs.onerror = null;
       slaveWs.onmessage = null;
@@ -805,11 +807,13 @@ function connectSlave() {
     }
     if (msg.type === 'output') {
       const incoming = Number.isSafeInteger(msg.seq) && msg.seq >= 0 ? msg.seq : 0;
-      if (incoming && incoming < remoteSeq) return;
-      remoteSeq = incoming;
+      // 旧版无序号只在整条连接都未使用序号时兼容，不能把已确认的序号清零。
+      if (incoming < remoteSeq) return;
       // 旧版主控冻结时可能发送尚未切出的预监，不能缓存给后续黑幕或重连使用。
       if (msg.frozen && !msg.force) return;
-      pendingRemoteOutput = msg.payload || null;
+      if (!msg.payload || typeof msg.payload.kind !== 'string') return;
+      remoteSeq = incoming;
+      pendingRemoteOutput = msg.payload;
       // 主控翻到新页时自动恢复显示字幕（间隙清字仅针对当前停顿期间）
       if (subCleared !== !!msg.cleared) {
         markSubCleared(!!msg.cleared);

@@ -131,3 +131,50 @@ for (const scenario of ['patch','conflict','failed-read']) {
   }
   console.log('SQLite',scenario,'PASS');
 }
+
+for (const [index,invalid] of [
+  {revision:-1}, {revision:2**53}, {savedAt:0}, {revision:0,savedAt:0},
+  {data:null}, {data:[]}, {data:{'sp.program':null}},
+].entries()) {
+  const store=await import('../src/js/store-sync.js?invalid-'+index);
+  state.clear();
+  state.set('sp.program','keep');
+  const calls=[];
+  invoke=async cmd=>{
+    calls.push(cmd);
+    return JSON.stringify({version:2,revision:2,savedAt:5,data:{'sp.program':'bad'},...invalid});
+  };
+  assert.equal(await store.hydrateFromFile(),'failed');
+  assert.equal(state.get('sp.program'),'keep');
+  assert.equal(await store.flushStore(),false);
+  assert.deepEqual(calls,['store_load']);
+}
+console.log('Invalid SQLite snapshots preserve cache and block writes PASS');
+
+{
+  const store=await import('../src/js/store-sync.js?stamp-retry');
+  state.clear();
+  saves.length=0;
+  invoke=async(cmd,args)=>{
+    if (cmd==='store_load') return JSON.stringify({version:2,revision:1,savedAt:1,data:{}});
+    assert.equal(cmd,'store_save');
+    saves.push(args.patch);
+    return args.patch.base+1;
+  };
+  await store.hydrateFromFile();
+  lsSet('sp.program','changed');
+  const set=localStorage.setItem;
+  localStorage.setItem=(k,v)=>{
+    if(k==='sp.__dbRevision') throw Error('quota');
+    set(k,v);
+  };
+  assert.equal(await store.flushStore(),false);
+  assert.ok(state.has('sp.__dirty'));
+  localStorage.setItem=set;
+  assert.equal(await store.flushStore(),true);
+  assert.equal(saves.length,1);
+  assert.equal(state.get('sp.__dbRevision'),'2');
+  assert.equal(state.get('sp.__savedAt'),String(saves[0].savedAt));
+  assert.ok(!state.has('sp.__dirty'));
+  console.log('Retry committed database stamp without duplicate save PASS');
+}

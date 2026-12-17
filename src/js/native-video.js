@@ -1,7 +1,7 @@
 import { invoke } from './util.js';
 
 // 每个窗口最多一条在途请求，落后的窗口直接跳到最新帧。
-export function mountNativeVideo(stage, source, report, present) {
+export function mountNativeVideo(stage, source, report, present, onError) {
   const frame = source.nativeFrame;
   const preview = !!source.nativePreview;
   const img = document.createElement('img');
@@ -52,6 +52,7 @@ export function mountNativeVideo(stage, source, report, present) {
       }
       const key = [state.revision,state.paused,state.ended,state.error].join('/');
       if (key !== previous || (!state.paused && performance.now() - lastReport > 150)) {
+        if (!report && state.error && key !== previous) onError?.(state.error);
         report?.({...state, path:source.path, frame, preview});
         previous = key;
         lastReport = performance.now();
@@ -59,6 +60,7 @@ export function mountNativeVideo(stage, source, report, present) {
       if (state.paused && state.serial) delay = 100;
     } catch (err) {
       if (img.isConnected && previous !== 'error') {
+        if (!report && String(err) !== '视频已切换') onError?.(String(err));
         report?.({path:source.path,frame,preview,error:String(err),paused:true});
         previous = 'error';
       }

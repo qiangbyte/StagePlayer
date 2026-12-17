@@ -19,7 +19,9 @@ pub struct Player {
     frame: u64,
     inner: Arc<Mutex<Transport>>,
 }
+#[derive(Default)]
 struct Transport {
+    decoders: Vec<Weak<Mutex<Child>>>,
     epoch: u64,
     revision: u64,
     t: f64,
@@ -34,7 +36,20 @@ struct Transport {
     jpeg: Vec<u8>,
 }
 
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.cancel_decoders();
+    }
+}
+
 impl Transport {
+    // 解码线程可能阻塞在 stdout 或 PCM，不能等它读到下一帧才响应换源。
+    fn cancel_decoders(&mut self) {
+        for child in self.decoders.drain(..).filter_map(|weak| weak.upgrade()) {
+            let _ = child.lock().kill();
+        }
+    }
+
     fn control(&mut self, source: &Value, action: &str, revision: u64) {
         self.revision = revision;
         self.volume = source["volume"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
@@ -43,11 +58,15 @@ impl Transport {
         if matches!(action, "load" | "play" | "pause" | "stop" | "restart") {
             self.paused = source["autoplay"] == false;
         }
-        if replay || matches!(action, "load" | "seek" | "restart" | "stop") {
+        let retry = action == "play" && self.error.is_some();
+        if retry || replay || matches!(action, "load" | "seek" | "restart" | "stop") {
+            self.cancel_decoders();
             self.epoch += 1;
             self.ended = false;
             self.error = None;
-            self.t = if replay {
+            self.t = if retry {
+                self.t
+            } else if replay {
                 self.paused = false;
                 0.
             } else {
@@ -68,6 +87,7 @@ impl Player {
             .filter(|n| !n.is_empty())
             .map(str::to_owned);
         let mut state = Transport {
+            decoders: Vec::new(),
             epoch: 0,
             revision,
             t: 0.,
@@ -134,11 +154,22 @@ impl Player {
     }
 }
 
-struct Process(Child);
+struct Process(Arc<Mutex<Child>>);
+impl Process {
+    fn wait_success(&self) -> Result<bool, String> {
+        loop {
+            if let Some(status) = self.0.lock().try_wait().map_err(|e| e.to_string())? {
+                return Ok(status.success());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let mut child = self.0.lock();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 fn spawn(bin: &Path, path: &str, offset: f64, args: &[&str]) -> Result<Process, String> {
@@ -165,15 +196,20 @@ fn spawn(bin: &Path, path: &str, offset: f64, args: &[&str]) -> Result<Process, 
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .spawn()
-    .map(Process)
+    .map(|child| Process(Arc::new(Mutex::new(child))))
     .map_err(|e| format!("无法启动视频解码：{e}"))
 }
 
 fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    // 限制异常管道的头部长度，避免无换行或无帧时无限累积。
+    let mut header = reader.take(8192);
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if header.read_line(&mut line)? == 0 {
+            if header.limit() == 0 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
             return Ok(None);
         }
         if let Some(len) = line.strip_prefix("Content-length:") {
@@ -183,7 +219,11 @@ fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
                 .ok()
                 .filter(|n| (1..=32 * 1024 * 1024).contains(n))
                 .ok_or(std::io::ErrorKind::InvalidData)?;
-            reader.read_line(&mut line)?;
+            line.clear();
+            header.read_line(&mut line)?;
+            if line != "\r\n" && line != "\n" {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
             let mut data = vec![0; n];
             reader.read_exact(&mut data)?;
             return Ok(Some(data));
@@ -197,26 +237,28 @@ fn audio_pipe(
     offset: f64,
     tx: std::sync::mpsc::SyncSender<Vec<i16>>,
 ) -> Result<Process, String> {
-    let mut child = spawn(
+    let child = spawn(
         bin,
         path,
         offset,
         &["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le"],
     )?;
-    let mut pcm = child.0.stdout.take().unwrap();
+    let mut pcm = child.0.lock().stdout.take().ok_or("音频管道不可用")?;
 
-    thread::spawn(move || {
-        let mut buf = [0; 6400];
-        while pcm.read_exact(&mut buf).is_ok() {
-            let samples: Vec<i16> = buf
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                .collect();
-            if tx.send(samples).is_err() {
-                break;
+    thread::Builder::new()
+        .spawn(move || {
+            let mut buf = [0; 6400];
+            while pcm.read_exact(&mut buf).is_ok() {
+                let samples: Vec<i16> = buf
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                if tx.send(samples).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        })
+        .map_err(|e| format!("启动音频读取失败：{e}"))?;
     Ok(child)
 }
 
@@ -229,18 +271,33 @@ fn decode(
     audible: bool,
     device: Option<String>,
 ) -> Result<(), String> {
-    let mut video = spawn(
+    let video = spawn(
         bin,
         path,
         offset,
         &["-an", "-vf", "fps=30", "-q:v", "3", "-f", "mpjpeg"],
     )?;
-    let mut reader = BufReader::new(video.0.stdout.take().unwrap());
+    let mut reader = BufReader::new(video.0.lock().stdout.take().ok_or("视频管道不可用")?);
     // 独立管道让无音轨素材也可播放。PCM 预读有上限，暂停时由管道背压阻塞。
     let (tx, rx) = std::sync::mpsc::sync_channel(5);
-    let mut _audio = None;
-    if audible {
-        _audio = Some(audio_pipe(bin, path, offset, tx)?);
+    let audio = if audible {
+        Some(audio_pipe(bin, path, offset, tx)?)
+    } else {
+        None
+    };
+    {
+        let Some(shared) = weak.upgrade() else {
+            return Ok(());
+        };
+        let mut s = shared.lock();
+        if s.epoch != epoch {
+            return Ok(());
+        }
+        s.decoders.clear();
+        s.decoders.push(Arc::downgrade(&video.0));
+        if let Some(pipe) = &audio {
+            s.decoders.push(Arc::downgrade(&pipe.0));
+        }
     }
     let mut output = None;
     let mut count = 0;
@@ -274,9 +331,13 @@ fn decode(
                     s.serial += 1;
                 } else {
                     drop(s);
-                    if !video.0.wait().is_ok_and(|status| status.success()) || count == 0 {
+                    drop(shared);
+                    if !video.wait_success()? || count == 0 {
                         return Err("视频解码失败或定位超出片尾".into());
                     }
+                    let Some(shared) = weak.upgrade() else {
+                        return Ok(());
+                    };
                     let mut current = shared.lock();
                     if current.epoch == epoch {
                         current.t = offset + count as f64 / 30.;
@@ -304,7 +365,7 @@ fn decode(
                     output = Some(crate::audio::video_sink(device.clone())?);
                     next = Instant::now() + Duration::from_secs_f64(1. / 30.);
                 }
-                let sink = &output.as_ref().unwrap().1;
+                let (_, sink) = output.as_ref().ok_or("视频声卡不可用")?;
                 let Some(shared) = weak.upgrade() else {
                     return Ok(());
                 };
@@ -377,6 +438,64 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(6), "等待解码超时");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn stalled_decoder_fixture() {
+        if std::env::var_os("SP_STALLED_DECODER").is_some() {
+            thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn blocked_decoders_are_interrupted_on_seek_and_drop() {
+        for seek in [true, false] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "native_video::tests::stalled_decoder_fixture"])
+                .env("SP_STALLED_DECODER", "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let process = Process(Arc::new(Mutex::new(child)));
+            let mut state = Transport::default();
+            state.decoders.push(Arc::downgrade(&process.0));
+            if seek {
+                state.control(&json!({"startAt":3}), "seek", 1);
+            } else {
+                drop(state);
+            }
+            let start = Instant::now();
+            loop {
+                if let Some(status) = process.0.lock().try_wait().unwrap() {
+                    assert!(!status.success());
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn play_after_decoder_error_retries_only_on_request() {
+        let mut state = Transport::default();
+        state.error = Some("素材丢失".into());
+        state.t = 3.;
+        state.paused = true;
+        state.control(&json!({}), "play", 1);
+        assert_eq!((state.epoch, state.t, state.paused), (1, 3., false));
+        assert!(state.error.is_none());
+        state.control(&json!({}), "play", 2);
+        assert_eq!(state.epoch, 1);
+    }
+
+    #[test]
+    fn decoder_pipe_rejects_unbounded_and_truncated_headers() {
+        assert!(read_frame(&mut &vec![b'x'; 8193][..]).is_err());
+        assert!(read_frame(&mut &b"Content-length: 1\r\nx"[..]).is_err());
+        let mut frames = &b"Content-length: 1\r\n\r\nxContent-length: 1\n\ny"[..];
+        assert_eq!(read_frame(&mut frames).unwrap().unwrap(), b"x");
+        assert_eq!(read_frame(&mut frames).unwrap().unwrap(), b"y");
     }
 
     #[test]

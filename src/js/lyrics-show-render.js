@@ -579,7 +579,8 @@ function fitStanza(box, minFit = 0.45) {
   const fits = (keepRows) => {
     let top = Infinity, bottom = -Infinity, maxW = 0;
     for (const el of kids) {
-      if (keepRows && el.scrollHeight > parseFloat(getComputedStyle(el).lineHeight) + 1) return false;
+      // 字形可能略超出行框，scrollHeight 会把单行误判为折行，导致短句也被缩小。
+      if (keepRows && el.offsetHeight > parseFloat(getComputedStyle(el).lineHeight) + 1) return false;
       top = Math.min(top, el.offsetTop);
       bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
       if (checkWidth) maxW = Math.max(maxW, el.scrollWidth || el.offsetWidth || 0);

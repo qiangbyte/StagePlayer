@@ -94,14 +94,28 @@ fn attempt(mut cmd: Command, request: Vec<u8>, timeout: Duration) -> Reply {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let deadline = Instant::now() + timeout;
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut writer = child.stdin.take().unwrap();
-    let reader = child.stdout.take().unwrap();
+    exchange(child, request, deadline)
+}
+
+pub(super) fn exchange(
+    mut child: std::process::Child,
+    request: Vec<u8>,
+    deadline: Instant,
+) -> Reply {
     let result = (|| {
+        let mut writer = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("工作进程输入管道不可用"))?;
+        let reader = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("工作进程输出管道不可用"))?;
         let (tx, rx) = mpsc::channel();
         thread::Builder::new().spawn(move || {
             let reply = writer.write_all(&request).and_then(|_| receive(reader));

@@ -45,12 +45,16 @@ function paint() {
   const pending = mixer.pending || !!mixer.audio_preview;
   root.classList.toggle('manual', manual);
   root.classList.toggle('pending', pending);
-  root.querySelector('#stage-manual').setAttribute('aria-pressed', String(manual));
-  root.querySelector('#stage-receipt').textContent = failed ? '同步异常' : receipt;
-  root.querySelector('#stage-program').textContent = label(program);
-  root.querySelector('#stage-preview').textContent = label(preview) + (mixer.audio_preview ? ' · 音频静音预监' : '');
+  root.querySelector('#stage-manual')?.setAttribute('aria-pressed', String(manual));
+  const receiptEl = root.querySelector('#stage-receipt');
+  if (receiptEl) receiptEl.textContent = failed ? '同步异常' : receipt;
+  const programEl = root.querySelector('#stage-program');
+  if (programEl) programEl.textContent = label(program);
+  const previewEl = root.querySelector('#stage-preview');
+  if (previewEl) previewEl.textContent = label(preview) + (mixer.audio_preview ? ' · 音频静音预监' : '');
   for (const el of root.querySelectorAll('[data-take]')) el.disabled = failed || frozen || !pending;
-  root.querySelector('#stage-discard').disabled = failed || !pending;
+  const discardEl = root.querySelector('#stage-discard');
+  if (discardEl) discardEl.disabled = failed || !pending;
 }
 
 export function setConnected(open) {
@@ -65,8 +69,10 @@ export function setConnected(open) {
 let onState;
 export function bindStage({toggle, take, discard, changed}) {
   onState = changed;
-  document.getElementById('stage-manual').onclick = toggle;
-  document.getElementById('stage-discard').onclick = discard;
+  const manualEl = document.getElementById('stage-manual');
+  if (manualEl) manualEl.onclick = toggle;
+  const discardEl = document.getElementById('stage-discard');
+  if (discardEl) discardEl.onclick = discard;
   for (const el of document.querySelectorAll('#stage-buses [data-take]')) {
     el.onclick = () => take(el.dataset.take);
   }
@@ -128,7 +134,7 @@ export function applyStage(change) {
       return Promise.resolve(null);
     }
     accept(result);
-    if (result.message) emit('output:set', result.message);
+    if (result.message) emit('output:set', result.message).catch(err => toast('输出发送失败：' + err));
     return Promise.resolve(mixer);
   }
   const selection = mixer.selection_revision;

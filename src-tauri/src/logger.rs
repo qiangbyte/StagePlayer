@@ -140,7 +140,7 @@ pub(crate) fn updater_log_path() -> PathBuf {
     dir.join("updater.log")
 }
 
-fn cleanup_old_logs(dir: &Path) {
+fn cleanup_old_logs(dir: &Path, active: &Path) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -159,37 +159,37 @@ fn cleanup_old_logs(dir: &Path) {
             Some((mt, p))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|(time, path)| (path != active, std::cmp::Reverse(*time)));
     for (_, old) in files.into_iter().skip(KEEP_FILES) {
         let _ = fs::remove_file(old);
     }
 }
 
-fn rotate_if_large(path: &Path) {
+fn rotate_if_large(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
-        return;
+        return true;
     };
     if meta.len() < MAX_FILE_BYTES {
-        return;
+        return false;
     }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("app");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
     let rotated = path.with_file_name(format!("{stem}.{ts}.log"));
-    let _ = fs::rename(path, rotated);
+    fs::rename(path, rotated).is_ok()
 }
 
 pub(crate) fn write_line(level: &str, tag: &str, msg: &str) {
-    let dir = log_dir();
+    append_line(&log_dir(), level, tag, msg);
+}
+
+fn append_line(dir: &Path, level: &str, tag: &str, msg: &str) {
     let _guard = WRITE_LOCK.lock();
     let _ = fs::create_dir_all(&dir);
     let file_path = dir.join(today_file_name());
-    rotate_if_large(&file_path);
+    let created = rotate_if_large(&file_path);
 
     let clean_msg = msg.replace('\r', " ").replace('\n', " \\n ");
     let line = format!(
@@ -206,6 +206,9 @@ pub(crate) fn write_line(level: &str, tag: &str, msg: &str) {
     {
         let _ = f.write_all(line.as_bytes());
         let _ = f.flush();
+        if created {
+            cleanup_old_logs(dir, &file_path);
+        }
     }
 }
 
@@ -231,7 +234,7 @@ pub(crate) fn init(app: &tauri::AppHandle) {
     };
     let _ = fs::create_dir_all(&dir);
     let _ = LOG_DIR.set(dir.clone());
-    cleanup_old_logs(&dir);
+    cleanup_old_logs(&dir, &dir.join(today_file_name()));
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -327,4 +330,33 @@ pub fn app_open_log_dir() -> Result<String, String> {
             .map_err(|e| format!("打开日志目录失败：{e}"))?;
     }
     Ok(dir.to_string_lossy().into_owned())
+}
+
+#[test]
+fn prune_during_rotation_without_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "stage-log-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    for n in 0..KEEP_FILES {
+        fs::write(dir.join(format!("app-{n}.log")), "").unwrap();
+    }
+    fs::write(dir.join("updater.log"), "keep").unwrap();
+    let active = dir.join(today_file_name());
+    for _ in 0..2 {
+        fs::File::create(&active)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES)
+            .unwrap();
+        append_line(&dir, "INFO", "test", "ok");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), KEEP_FILES + 1);
+        assert!(fs::read_to_string(&active).unwrap().contains("ok"));
+        assert!(dir.join("updater.log").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

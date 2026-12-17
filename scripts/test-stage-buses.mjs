@@ -130,7 +130,9 @@ try {
     const core = window.__TAURI__.core
     const invoke = core.invoke
     const frames = []
+    let resumeRegistration
     core.invoke = async (cmd,args) => {
+      if (cmd === 'lan_sync_register_media') return new Promise(resolve=>{resumeRegistration=resolve})
       if (cmd === 'lan_sync_start_master') return {running:true,clients:1,ip:'localhost',port:0}
       if (cmd === 'lan_sync_stop_master') return {running:false,clients:0}
       if (cmd === 'lan_sync_broadcast' && args.isOutput) frames.push(JSON.parse(args.msgJson))
@@ -154,12 +156,141 @@ try {
     await new Promise(requestAnimationFrame)
     document.querySelector('[data-take=none]').click()
     await new Promise(requestAnimationFrame)
+    out.pushToOutput({kind:'image',path:'temporary.png',src:'data:image/png,invalid'})
+    document.querySelector('[data-take=none]').click()
+    await new Promise(requestAnimationFrame)
     toggle.click()
+    await new Promise(requestAnimationFrame)
+    resumeRegistration('http://stage.test/late.png')
     await new Promise(requestAnimationFrame)
     core.invoke = invoke
     return frames.map(m => [m.payload.title, m.frozen, 'nextChroma' in m])
   })
   assert.deepEqual(lan,[['D',true,false],['D',true,false],['approved',false,false]])
+  // 打开期间被销毁，迟到的 IPC 不能复活 ON AIR，重复点击只创建一个窗。
+  const windowRace = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const {core,event} = window.__TAURI__
+    const {invoke} = core
+    const {emit} = event
+    const closed = () => window.hooks['output:closed'].forEach(fn => fn({}))
+    closed()
+    let opens = 0, finish
+    core.invoke = async (cmd,args) => {
+      if (cmd !== 'open_output_window') return invoke(cmd,args)
+      opens++
+      return new Promise(resolve => { finish = resolve })
+    }
+    const open = () => document.querySelector('#btn-open-output').click()
+    open()
+    open()
+    await new Promise(requestAnimationFrame)
+    if (!finish) throw Error('未发起开屏')
+    closed()
+    finish()
+    await new Promise(resolve => setTimeout(resolve, 400))
+    core.invoke = invoke
+    await Promise.all(window.hooks['output:ready'].map(fn=>fn({payload:{}})))
+    event.emit = async () => { throw Error('模拟 IPC 断开') }
+    out.resyncOutput()
+    await new Promise(requestAnimationFrame)
+    event.emit = emit
+    return [opens, out.isOutputWindowOpen(),document.body.textContent.includes('输出设置同步失败')]
+  })
+  assert.deepEqual(windowRace,[1,false,true])
+
+  const media = await page.evaluate(async () => {
+    const iframe = document.createElement('iframe')
+    iframe.src = '/output.html'
+    const loaded = new Promise(resolve => iframe.onload = resolve)
+    document.body.appendChild(iframe)
+    await loaded
+    const w = iframe.contentWindow
+    const stage = w.document.querySelector('#output-stage')
+    const send = (src,revision,frame) => w.hooks['output:set'].forEach(fn => fn({payload:{
+      kind:'image',src,__stage:{revision,frame}
+    }}))
+    const good = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>')
+    send(good,1,1)
+    const img = stage.querySelector('img')
+    await img.decode()
+    send('data:image/png,invalid',2,2)
+    for (let i=0;i<30 && !w.sent.some(([n])=>n==='output:error');i++) await new Promise(requestAnimationFrame)
+    const retained = img.isConnected && w.sent.some(([n])=>n==='output:error')
+    send(good+'#retry',3,2)
+    for (let i=0;i<30 && img.isConnected;i++) await new Promise(requestAnimationFrame)
+    const retried = !img.isConnected && stage.querySelector('img').naturalWidth === 3
+    // 首次加载失败后同路径补发，也必须重新请求。
+    const raw = stage.querySelector('img')
+    Object.defineProperty(raw,'naturalWidth',{value:0})
+    send(good+'#retry',4,3)
+    for (let i=0;i<30 && raw.isConnected;i++) await new Promise(requestAnimationFrame)
+    if (raw.isConnected) throw Error('损坏图片未重新解码')
+    iframe.remove()
+
+    const {renderOutput,controlVideo,stopActiveVideo} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const reports = []
+    const video = path => renderOutput(host,{kind:'video',path,src:'data:video/mp4,',autoplay:false},
+      {muted:true,send:rep=>reports.push(rep)})
+    video('a')
+    video('buffering')
+    controlVideo('seek',8)
+    video('b')
+    const next = host.querySelectorAll('video')[1]
+    next.dispatchEvent(new Event('loadeddata'))
+    if (next.currentTime === 8) throw Error('过期定位套用了新片')
+    controlVideo('restart')
+    const signal = next._restartAbort.signal
+    controlVideo('pause')
+    next.dispatchEvent(new Event('error'))
+    const active = next.isConnected && host.querySelectorAll('video').length === 1
+    stopActiveVideo(host)
+    host.remove()
+    return [retained,retried,signal.aborted,active,reports.filter(r=>r.error).length]
+  })
+  assert.deepEqual(media,[true,true,true,true,1])
+
+  const mirror = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const change = (id,value) => {
+      const el = document.getElementById(id)
+      el.value = value
+      el.dispatchEvent(new Event('change'))
+    }
+    if (out.isManualPreview()) document.getElementById('stage-manual').click()
+    const original = window.WebSocket
+    let socket
+    window.WebSocket = class {
+      constructor(){ socket = this }
+      close(){}
+    }
+    change('lan-role','slave')
+    change('lan-slave-mode','mirror')
+    change('lan-slave-host','stage.test')
+    const toggle = () => document.getElementById('btn-lan-slave-toggle').click()
+    toggle()
+    const push = (seq,title) => socket.onmessage({data:JSON.stringify({
+      type:'output',seq,payload:title ? {kind:'blank',title} : null
+    })})
+    push(8,'live')
+    push(undefined,'legacy')
+    push(4,'stale')
+    if (out.getProgramOutput().title !== 'live') throw Error('无序号消息重置了进度')
+    push(100,null)
+    push(9,'current')
+    const current = out.getProgramOutput().title
+    const old = socket
+    toggle()
+    toggle()
+    push(1,'reconnected')
+    const after = out.getProgramOutput().title
+    change('lan-role','off')
+    window.WebSocket = original
+    return [current,after,old.onopen,old.onmessage]
+  })
+  assert.deepEqual(mirror,['current','reconnected',null,null])
   const cache = await page.evaluate(async()=>{
     const pg=await import('/js/program.js')
     const {flushStore}=await import('/js/store-sync.js')

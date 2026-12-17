@@ -38,6 +38,22 @@ fn fixture(mode: &str) -> Command {
 }
 
 #[test]
+fn missing_worker_pipes_are_reaped_without_panic() {
+    use std::process::Stdio;
+    for input in [false, true] {
+        let child = fixture("hang")
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let now = Instant::now();
+        let err = ipc::exchange(child, vec![], now + TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("管道不可用"));
+        assert!(now.elapsed() < TIMEOUT);
+    }
+}
+
+#[test]
 fn crash_reconnects_to_fresh_plugin_host() {
     let mut count = 0;
     let data = ipc::call(

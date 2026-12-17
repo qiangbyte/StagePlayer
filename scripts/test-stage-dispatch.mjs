@@ -125,3 +125,11 @@ assert.ok(rehearse(simulated,{take:'none',previewRevision}).error);
 assert.equal(step({take:'none',previewRevision:simulated.preview_revision}).startAt,0);
 assert.equal(simulated.frame,2);
 console.log('Stage rehearsal preview isolation and video controls PASS');
+
+const partial = await import('../src/js/stage-bus.js?partial');
+document.getElementById = id => id === 'stage-buses'
+  ? {classList:{toggle(){}},querySelector:()=>null,querySelectorAll:()=>[]} : null;
+partial.bindStage({});
+partial.setConnected(true);
+partial.setConnected(false);
+console.log('Partial stage controls PASS');

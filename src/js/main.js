@@ -420,6 +420,14 @@ function initSettings() {
 }
 
 let outputReadyAt = 0;
+let outputGeneration = 0;
+let openingOutput = null;
+let outputSyncTimer;
+
+function invalidateOutput() {
+  outputGeneration++;
+  clearTimeout(outputSyncTimer);
+}
 /** 上次主动/被动关屏时间：二次打开时给 Windows 收回独占全屏留一点时间 */
 let lastOutputClosedAt = 0;
 /** 当前输出是否落在主屏（常驻提醒，避免盖住主控） */
@@ -552,9 +560,14 @@ function maybeToastGateLong(state) {
  * @param {number|null} [forceIndex] 强制指定显示器索引
  */
 async function openOutput(fullscreen, forceIndex = null) {
+  if (openingOutput === outputGeneration || closingOutputIntentional) return;
+  invalidateOutput();
+  const generation = outputGeneration;
+  openingOutput = generation;
   try {
     const startedAt = performance.now();
     const monitors = await invoke('list_monitors');
+    if (generation !== outputGeneration) return;
     const extCount = (monitors || []).filter((m) => !m.is_primary).length;
     // 首次全屏或无扩展屏：轻向导说明选屏路径（与顶栏 F / 设置里「投屏到所选显示器」同一套）
     if (fullscreen && forceIndex === null && !lsGet('sp.output.wizardDone', false)) {
@@ -589,24 +602,29 @@ async function openOutput(fullscreen, forceIndex = null) {
     if (target !== null) lsSet('sp.output.monitor', target);
     if (mon) lsSet('sp.output.monitorSig', monitorSigOf(mon));
 
+    if (generation !== outputGeneration) return;
     // 创建时就落到目标屏，避免先出现在主屏再跳。
     // 刚关过屏再开：Windows 收回独占全屏需要一点时间，过早钉屏会只剩黑桌面+任务栏。
     const recentlyClosed = Date.now() - lastOutputClosedAt < 8000;
     await invoke('open_output_window', { monitorIndex: target });
     await new Promise((r) => setTimeout(r, recentlyClosed ? 320 : 180));
 
+    if (generation !== outputGeneration) return;
     if (target !== null) {
       const info = await invoke('place_output_on_monitor', {
         index: target,
         fullscreen: !!fullscreen,
       });
+      if (generation !== outputGeneration) return;
       if (recentlyClosed && fullscreen) {
         await new Promise((r) => setTimeout(r, 180));
+        if (generation !== outputGeneration) return;
         await invoke('place_output_on_monitor', {
           index: target,
           fullscreen: true,
         }).catch(() => {});
       }
+      if (generation !== outputGeneration) return;
       lastCastIsPrimary = !!info?.is_primary;
       const tag = info?.is_primary ? '主屏' : '扩展屏';
       toast(`已投到${tag}${info?.name ? ' ' + info.name : ''}（${info?.width || ''}×${info?.height || ''}）`);
@@ -619,26 +637,28 @@ async function openOutput(fullscreen, forceIndex = null) {
       await invoke('set_output_fullscreen', { fullscreen: true });
     }
 
+    if (generation !== outputGeneration) return;
     // 置顶（扩展屏投屏默认建议置顶，防止被遮挡）
     const topmost = lsGet('sp.output.topmost', false);
     if (topmost || (mon && !mon.is_primary)) {
       try { await invoke('set_output_always_on_top', { onTop: true }); } catch { /* ignore */ }
     }
 
+    if (generation !== outputGeneration) return;
     setOutputOpenState(true);
     updateOnAirBadge();
 
     // 优先由输出窗口 output:ready 事件握手同步；若新建冷启动尚未触发 ready，仅做一次 450ms 兜底
-    if (outputReadyAt >= startedAt) {
-      resyncOutput();
-    } else {
-      resyncOutput();
-      setTimeout(() => {
-        if (outputReadyAt < startedAt) resyncOutput();
+    resyncOutput();
+    if (outputReadyAt < startedAt) {
+      outputSyncTimer = setTimeout(() => {
+        if (generation === outputGeneration && outputReadyAt < startedAt) resyncOutput();
       }, 450);
     }
   } catch (err) {
-    toast('打开输出窗口失败：' + err);
+    if (generation === outputGeneration) toast('打开输出窗口失败：' + err);
+  } finally {
+    if (openingOutput === generation) openingOutput = null;
   }
 }
 
@@ -661,14 +681,17 @@ async function closeOutputFromMain({ skipConfirm = false } = {}) {
     if (!ok) return;
   }
   try {
+    if (closingOutputIntentional || !workspace.outputOpen) return;
+    invalidateOutput();
     closingOutputIntentional = true;
     await invoke('close_output_window');
     setOutputOpenState(false);
     updateOnAirBadge();
     toast('已关闭输出窗口');
   } catch (err) {
-    closingOutputIntentional = false;
     toast('关闭失败：' + err);
+  } finally {
+    closingOutputIntentional = false;
   }
 }
 
@@ -898,7 +921,15 @@ function initOutputControls() {
   }).catch(() => {});
 
   // 输出窗口加载完成后自动同步画面并更新 ON AIR 徽标
-  listen('output:ready', () => {
+  listen('output:ready', async () => {
+    if (closingOutputIntentional) return;
+    // 销毁事件后迟到的 ready 不能重新点亮 ON AIR。
+    if (!workspace.outputOpen && openingOutput !== outputGeneration && lastOutputClosedAt) {
+      const generation = outputGeneration;
+      const open = await invoke('output_window_is_open').catch(() => false);
+      if (!open || generation !== outputGeneration) return;
+    }
+    clearTimeout(outputSyncTimer);
     outputReadyAt = performance.now();
     setOutputOpenState(true);
     updateOnAirBadge();
@@ -907,9 +938,10 @@ function initOutputControls() {
 
   // 无论从主控按钮、扩展屏右上角还是 Alt+F4 关闭输出窗口，ON AIR 与 Tally 灯边均立刻归位
   listen('output:closed', () => {
+    invalidateOutput();
+    lastOutputClosedAt = Date.now();
     const wasOpen = workspace.outputOpen;
     const intentional = closingOutputIntentional;
-    closingOutputIntentional = false;
     setOutputOpenState(false);
     updateOnAirBadge();
     if (wasOpen && !intentional) {

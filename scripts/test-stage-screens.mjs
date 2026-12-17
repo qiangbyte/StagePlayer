@@ -37,7 +37,7 @@ try {
       },
       core:{convertFileSrc:path=>path,invoke:async (name,{after}) => {
         if (name !== 'video_frame') return;
-        const header = new TextEncoder().encode(JSON.stringify({serial:1,paused:true,publishedMs:Date.now()-10})+'\n');
+        const header = new TextEncoder().encode(JSON.stringify({serial:1,paused:true,error:window.decoderError,publishedMs:Date.now()-10})+'\n');
         if (after) return header;
         const c = document.createElement('canvas');
         c.width = 160; c.height = 90;
@@ -70,6 +70,8 @@ try {
   await live.waitForFunction(() => sample.white);
   assert.equal(await live.locator('.video-mix').evaluate(c=>c.width),1280);
   await live.waitForFunction(() => events.some(([k,p]) => k==='screen:stats' && p.latency>=50 && p.frameMs>=10 && p.backend==='WebGL2'));
+  await live.evaluate(() => { window.decoderError='直播素材读取失败'; });
+  await live.waitForFunction(() => events.some(([k,p])=> k==='output:error' && p.message==='直播素材读取失败'));
   await live.evaluate(() => send('output:captions',{on:false}));
   assert.equal(await live.evaluate(() => sample.white),false);
   await live.evaluate(() => {

@@ -247,6 +247,9 @@ listen(VIDEO_TIME_EVENT, (e) => {
   if (rep && mixer.program.kind === 'video' && rep.path === mixer.program.path) {
     programReport = {path:rep.path, t:Number(rep.t) || 0, playing:!rep.paused && !rep.ended};
   }
+  if (mixer.pending && rep?.error && mixer.program.kind === 'video' && rep.path === mixer.program.path) {
+    toast('大屏视频无法播放：' + rep.error, 7000);
+  }
   if (mixer.pending || !outputWindowOpen || !rep || current.kind !== 'video' || rep.path !== current.path) return;
   receiveVideoTime(rep);
 }).catch(() => {});
@@ -392,7 +395,7 @@ export function pushLowSpecMode(on) {
   const v = !!on;
   lsSet('sp.ui.lowSpec', v);
   document.documentElement.toggleAttribute('data-low-spec', v);
-  emit('output:config', { lowSpec: v });
+  sendOutputConfig({ lowSpec: v });
   renderCurrent();
 }
 
@@ -449,7 +452,9 @@ export function clearOutput() {
 export function renderCurrent(payload = liveVideoPayload()) {
   if (previewEl) {
     const localVideo = current.kind === 'video' && !outputWindowOpen && !mixer.pending;
-    renderOutput(previewEl, payload, { muted: !localVideo, videoPoster: true, nativeReport });
+    renderOutput(previewEl, payload, { muted: !localVideo, videoPoster: true, nativeReport,
+      onMediaError: message => toast('预览：' + message),
+    });
     if (localVideo) setOutputAudioDevice(lsGet('sp.audio.deviceName', ''));
     applyFitMode(previewEl, fitMode());
     if (current.kind === 'video') {
@@ -496,9 +501,14 @@ function showPreview(payload) {
   emitBus('sp:output-changed', payload);
 }
 
+async function sendOutputConfig(config) {
+  try { await emit('output:config', config); }
+  catch (err) { toast('输出设置同步失败，请核对大屏：' + err); }
+}
+
 /** 强制把当前内容同步到输出窗口（打开窗口后调用） */
 export function resyncOutput() {
-  emit('output:config', {
+  sendOutputConfig({
     fitMode: fitMode(),
     transition: transitionMode(),
     lowSpec: isLowSpecMode(),
@@ -524,18 +534,18 @@ export function pushAudioOutputDevice(name) {
     sendVideoControl('device', String(name || ''));
   }
   setOutputAudioDevice(name);
-  emit('output:config', { audioDeviceName: String(name || '') });
+  sendOutputConfig({ audioDeviceName: String(name || '') });
 }
 
 /** 推送适配模式设置到输出窗口 */
 export function pushFitMode(mode) {
-  emit('output:config', { fitMode: mode });
+  sendOutputConfig({ fitMode: mode });
   if (previewEl) applyFitMode(previewEl, mode);
 }
 
 /** 推送切屏转场模式到输出窗口 */
 export function pushTransitionMode(mode) {
-  emit('output:config', { transition: mode });
+  sendOutputConfig({ transition: mode });
   if (previewEl) applyTransitionMode(previewEl, mode);
 }
 

@@ -74,6 +74,19 @@ let saveChain = Promise.resolve();
 let failWarned = false;
 let revision = 0;
 let requireBackup = false;
+let cacheStampPending = false;
+
+// SQLite 已提交后若缓存满，下一次 flush 只补写标记，不能再提交一次补丁。
+function confirmCache(startRevision) {
+  if (cacheStampPending) {
+    if (databaseRevision !== null) localStorage.setItem(BASE, String(databaseRevision));
+    localStorage.setItem(SAVED_AT, String(diskTime));
+    cacheStampPending = false;
+  }
+  if (revision === startRevision) localStorage.removeItem(DIRTY);
+  failWarned = false;
+  return true;
+}
 
 function saveNow(opts = {}) {
   clearTimeout(timer);
@@ -86,6 +99,7 @@ function saveNow(opts = {}) {
 /** 轮到这次时才取快照，保证写下去的总是最新数据 */
 async function saveOnce({ backup = false } = {}) {
   const startRevision = revision;
+  let confirming = false;
   requireBackup ||= backup;
   if (blocked) return false;
   try {
@@ -98,8 +112,8 @@ async function saveOnce({ backup = false } = {}) {
     for (const [k,v] of Object.entries(data)) if (lastSaved[k] !== v) changes[k] = v;
     for (const k of Object.keys(lastSaved)) if (!(k in data)) changes[k] = null;
     if (!Object.keys(changes).length && !requireBackup) {
-      localStorage.removeItem(DIRTY);
-      return true;
+      confirming = true;
+      return confirmCache(startRevision);
     }
     const savedAt = Math.max(Date.now(), diskTime + 1);
     if (databaseRevision !== null) {
@@ -115,17 +129,16 @@ async function saveOnce({ backup = false } = {}) {
     requireBackup = false;
     lastSaved = data;
     diskTime = savedAt;
-    localStorage.setItem(SAVED_AT, String(savedAt));
-    if (databaseRevision !== null) localStorage.setItem(BASE, String(databaseRevision));
-    if (revision === startRevision) localStorage.removeItem(DIRTY);
-    failWarned = false;
-    return true;
+    confirming = true;
+    cacheStampPending = true;
+    return confirmCache(startRevision);
   } catch (err) {
     console.warn('[store] 保存失败', err);
     // 连续失败只提醒一次（磁盘满 / 文件被占用等），成功后再失败会重新提醒
     if (!failWarned) {
       failWarned = true;
-      toast('数据保存到磁盘失败：' + err + '（改动暂存在本机缓存，请检查磁盘空间）', 8000);
+      toast(confirming ? '已写入磁盘，本机缓存标记更新失败，请检查存储空间：' + err
+        : '数据保存到磁盘失败：' + err + '（改动暂存在本机缓存，请检查磁盘空间）', 8000);
     }
     return false;
   }
@@ -204,7 +217,16 @@ export async function hydrateFromFile(timeout = 12000) {
   try {
     const raw = await readBeforeStartup('store_load', {}, timeout);
     if (raw) file = JSON.parse(raw);
+    if (file?.version === 2 && (
+      !Number.isSafeInteger(file.revision) || file.revision < 0 ||
+      !Number.isSafeInteger(file.savedAt) || file.savedAt < 0 ||
+      (file.revision === 0) !== (file.savedAt === 0) ||
+      !file.data || typeof file.data !== 'object' || Array.isArray(file.data) ||
+      Object.values(file.data).some(v => typeof v !== 'string') ||
+      (!file.revision && Object.keys(file.data).length)
+    )) throw Error('数据库快照无效');
   } catch (err) {
+    file = null;
     console.warn('[store] 读取失败', err);
     readFailed = true;
     toast('存档读取失败，当前使用本机缓存，请检查数据目录。', 8000);

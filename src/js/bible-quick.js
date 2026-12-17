@@ -308,11 +308,12 @@ async function refreshPreview() {
 
 function schedulePreview() {
   clearTimeout(previewTimer);
-  previewRevision++;
+  const revision = ++previewRevision;
   previewTimer = setTimeout(async () => {
     try {
       if (!inputPending) return await refreshPreview();
       await ensureBible();
+      if (revision !== previewRevision) return;
       const raw = $('bible-quick-input').value.trim();
       if (!await applyInputText(raw)) {
         setPreview(null);
@@ -477,6 +478,9 @@ async function fillVersionSelects({ refresh = false } = {}) {
 export function openBibleQuick(forLyrics = false) {
   const modal = $('bible-quick-modal');
   if (!modal) return;
+  clearTimeout(previewTimer);
+  inputPending = false;
+  const opening = ++previewRevision;
   lyricMode = forLyrics;
   setExpanded(false);
   updateSize(100);
@@ -495,15 +499,21 @@ export function openBibleQuick(forLyrics = false) {
   ensureBible()
     .then(async () => {
       await fillVersionSelects();
+      // 首次加载期间可能已输入新出处或关闭弹窗，不能再用默认选区覆盖输入。
+      if (opening !== previewRevision) return;
       paintPicker();
       schedulePreview();
+      const scheduled = previewRevision;
       requestAnimationFrame(() => {
+        if (scheduled !== previewRevision) return;
         const input = $('bible-quick-input');
         input?.focus();
         input?.select();
       });
     })
-    .catch((err) => setStatus('圣经数据加载失败：' + err, true));
+    .catch((err) => {
+      if (opening === previewRevision) setStatus('圣经数据加载失败：' + err, true);
+    });
 }
 
 /** 临时会话翻页（未入节目单 / 或刚快投时） */

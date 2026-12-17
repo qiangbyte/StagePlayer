@@ -403,6 +403,13 @@ def check_slave(page, samples=None):
     page.wait_for_function("captionReport.seq===13 && captionReport.state==='clear' && !captionReport.lines.length")
     page.evaluate("receive({type:'output',seq:14,payload:{kind:'bible',ref:'诗30:5',body:'5 下一页'}})")
     page.wait_for_function("captionReport.seq===14 && captionReport.lines.includes('5 下一页')")
+    # 同一连接已使用序号，迟到的旧版消息不能覆盖当前帧。后续模拟主机继续递增。
+    page.evaluate("""() => {
+      const stale = receive({type:'output',payload:{kind:'bible',ref:'诗30:4',body:'4 旧页'}});
+      if (!stale.lines.includes('5 下一页')) throw Error('无序号消息覆盖了当前帧');
+      let seq = 14;
+      window.nextOutput = payload => receive({type:'output',seq:++seq,payload});
+    }""")
     page.evaluate("""async () => {
       const out=await import('/js/output-main.js');
       out.pushToOutput({kind:'clear'},out.claimOutputSeq());
@@ -410,7 +417,7 @@ def check_slave(page, samples=None):
     page.wait_for_function("captionReport.state==='local' && !captionReport.lines.length")
     print('Slave current frame, pause and blackout return PASS',flush=True)
     def output(payload):
-        return page.evaluate("payload=>receive({type:'output',payload})",payload)
+        return page.evaluate("payload=>nextOutput(payload)",payload)
     def song(lines):
         return dict(kind='lyricshow',view='page',lines=['封面',*lines,'下一段'],active=1,
                     secOf=[0]+[1]*len(lines)+[2],sections=[dict(type='cover',start=0,end=1),
@@ -464,7 +471,7 @@ def check_slave(page, samples=None):
           const changed={...frame,style:{...frame.style,scale,chromaBox:scale===1.6}};
           if(!updateLyricShowInPlace(stage,changed)) throw Error('style reset');
           const rows=[...stage.querySelectorAll('.lshow-stanza .lshow-sline')];
-          if(rows.length!==2 || rows.some(el=>el.scrollHeight>parseFloat(getComputedStyle(el).lineHeight)+1 ||
+          if(rows.length!==2 || rows.some(el=>el.offsetHeight>parseFloat(getComputedStyle(el).lineHeight)+1 ||
              el.getBoundingClientRect().left<0 || el.getBoundingClientRect().right>1280)) throw Error('two-row fit '+scale);
           if(scale===0.6 && Math.abs(parseFloat(getComputedStyle(rows[0]).fontSize)-720*.056*.6)>.1) throw Error('scale floor');
         }
@@ -504,7 +511,7 @@ def check_slave(page, samples=None):
               for(const sec of sheet.sections){
                 if(sec.type==='cover')continue;
                 const payload={...sheet,kind:'lyricshow',songId:song.id,view:'page',active:sec.start};
-                const frame=receive({type:'output',payload});
+                const frame=nextOutput(payload);
                 stage.replaceChildren();
                 renderLyricShowInto(stage,frame);
                 const box=stage.querySelector('.lshow-stanza');
@@ -812,14 +819,20 @@ def check_service(page):
         window.originalCurrent = localStorage['sp.lyrics.current'];
         const set = Storage.prototype.setItem;
         Storage.prototype.setItem = function(key,value) {
-            if (key === window.failKey) throw new DOMException('quota','QuotaExceededError');
+            if (key === window.failKey) {
+                window.failedWriteKey = key;
+                throw new DOMException('quota','QuotaExceededError');
+            }
             return set.call(this,key,value);
         };
     }""")
     for key in ['sp.lyrics.songs','sp.program.events']:
         page.evaluate("k=>window.failKey=k",key)
         page.click('#svc-save')
-        page.wait_for_function("document.querySelector('#svc-info').textContent.includes('空间不足')")
+        # 两轮错误提示都含“空间不足”，要等本轮写入失败并完成回滚才可撤销故障。
+        page.wait_for_function("""key => window.failedWriteKey === key &&
+            document.querySelector('#svc-save:enabled') &&
+            document.querySelector('#svc-info').textContent.includes('空间不足')""", arg=key)
         assert page.evaluate("localStorage['sp.lyrics.songs']===originalSongs && localStorage['sp.lyrics.current']===originalCurrent")
         assert page.evaluate("JSON.parse(localStorage['sp.program.events']).length===1")
     page.evaluate("window.failKey=null")
@@ -888,8 +901,13 @@ def check_service(page):
     assert page.is_visible('#room-board[data-part=worship]')
     assert page.is_visible('#pg-standby')
     page.click('#pg-standby-cancel')
+    # 模拟首次加载较慢，确保初始化不会把已输入的出处改回默认经文。
+    pending_bible = []
+    page.route('**/data/bible-cuv.json', pending_bible.append, times=1)
     page.click('#room-reading')
     page.fill('#bible-quick-input','创世记 4:8-26')
+    assert pending_bible, '未拦截到首次译本加载'
+    serve(pending_bible.pop())
     page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-heading')?.textContent==='创世记 4:8-26'")
     page.click('#bible-quick-project')
     page.wait_for_function("lanFrame.payload.kind==='bible'")

@@ -88,6 +88,8 @@ function syncPageOverlay(holder, payload) {
 
 function bumpPlayGen(v) {
   if (!v) return 0;
+  v._restartAbort?.abort();
+  v._restartAbort = null;
   const next = (v._playGen || 0) + 1;
   v._playGen = next;
   return next;
@@ -115,14 +117,18 @@ function unloadVideoEl(v) {
 function restartVideoEl(v, t = 0) {
   if (!v) return;
   const gen = bumpPlayGen(v);
+  v._restartAbort = new AbortController();
+  const {signal} = v._restartAbort;
   const target = Math.max(0, Number(t) || 0);
   const doSeekAndPlay = () => {
     if (!v.isConnected || v._playGen !== gen) return;
     try { v.pause(); } catch { /* ignore */ }
     let started = false;
+    let timer;
     const go = () => {
       if (started || !v.isConnected || v._playGen !== gen) return;
       started = true;
+      clearTimeout(timer);
       v.play().catch(() => {});
     };
     if (Math.abs((v.currentTime || 0) - target) < 0.05 && !v.ended) {
@@ -130,14 +136,18 @@ function restartVideoEl(v, t = 0) {
       go();
       return;
     }
-    v.addEventListener('seeked', go, { once: true });
+    v.addEventListener('seeked', go, { once: true, signal });
     try { v.currentTime = target; } catch { /* ignore */ }
-    setTimeout(go, 140);
+    timer = setTimeout(() => {
+      v.removeEventListener('seeked', go);
+      go();
+    }, 140);
+    signal.addEventListener('abort', () => clearTimeout(timer), {once:true});
   };
   if (v.readyState >= 1) {
     doSeekAndPlay();
   } else {
-    v.addEventListener('loadedmetadata', doSeekAndPlay, { once: true });
+    v.addEventListener('loadedmetadata', doSeekAndPlay, { once: true, signal });
   }
 }
 
@@ -431,7 +441,7 @@ export function renderOutput(stage, payload, opts = {}) {
       stopLobbyTimer(stage);
       const next = payload.dataUrl || payload.src || '';
       const seq = (holder._imgSeq = (holder._imgSeq || 0) + 1);
-      if (img.dataset.rawSrc !== next && img.src !== next) {
+      if ((img.complete && !img.naturalWidth) || (img.dataset.rawSrc !== next && img.src !== next)) {
         // 双缓冲解码后原子替换，不触发黑底淡入，PDF/图片翻页零黑闪
         const pre = document.createElement('img');
         pre.className = 'out-fit';
@@ -444,14 +454,18 @@ export function renderOutput(stage, payload, opts = {}) {
           else holder.prepend(pre);
           syncPageOverlay(holder, payload);
         };
-        pre.src = next;
+        const failed = () => {
+          if (holder._imgSeq === seq && holder.isConnected) {
+            opts.onMediaError?.('图片或文稿页读取失败，已保留上一页，请检查素材');
+          }
+        };
         if (typeof pre.decode === 'function') {
-          pre.decode().then(swap).catch(() => {
-            if (holder._imgSeq === seq) swap();
-          });
+          pre.src = next;
+          pre.decode().then(swap).catch(failed);
         } else {
           pre.onload = swap;
-          pre.onerror = swap;
+          pre.onerror = failed;
+          pre.src = next;
         }
       } else {
         syncPageOverlay(holder, payload);
@@ -688,6 +702,9 @@ export function renderOutput(stage, payload, opts = {}) {
     wrap.className = 'out-page-stage';
     const img = document.createElement('img');
     img.className = 'out-fit';
+    img.onerror = () => {
+      if (img.isConnected) opts.onMediaError?.('图片或文稿页读取失败，请检查素材');
+    };
     img.src = payload.dataUrl || payload.src || '';
     img.draggable = false;
     wrap.appendChild(img);
@@ -698,7 +715,7 @@ export function renderOutput(stage, payload, opts = {}) {
   }
 
   if (nativeVideo) {
-    mountNativeVideo(stage, payload, opts.nativeReport, opts.present);
+    mountNativeVideo(stage, payload, opts.nativeReport, opts.present, opts.onMediaError);
     setKind(stage, 'video');
     return;
   }
@@ -975,6 +992,8 @@ function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
   stage.querySelectorAll('video.out-fit').forEach((v) => {
     if (v !== old) unloadVideoEl(v);
   });
+  // 上一条缓冲中视频的暂停/定位，不能套用到下一条。
+  pendingVideoCtrl = null;
   old.pause(); // 定格当前帧
   const nv = buildVideoEl(payload, opts);
   nv.style.opacity = '0';
@@ -984,6 +1003,8 @@ function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
       unloadVideoEl(nv);
       return;
     }
+    // 换片完成后的播放错误由 reportVideoTime 处理，旧片已卸载。
+    nv.removeEventListener('error', failed);
     unloadVideoEl(old);
     nv.style.opacity = '';
     activeVideo = nv;
@@ -996,9 +1017,8 @@ function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
     }
     if (opts.send) reportVideoTime(stage, payload.path, opts.send);
   };
-  if (nv.readyState >= 2) swap();
-  else nv.addEventListener('loadeddata', swap, { once: true });
-  nv.addEventListener('error', () => {
+  const failed = () => {
+    nv.removeEventListener('loadeddata', swap);
     unloadVideoEl(nv);
     if (seq !== videoSwitchSeq) return;
     // 新片打不开：撤掉隐藏的新元素并清掉缓冲期挂起指令，保留旧画面可播
@@ -1010,7 +1030,10 @@ function switchVideoLater(stage, payload, opts, seq, oldEl = null) {
         error: '新视频读取失败，已保留原画面',
       });
     }
-  }, { once: true });
+  };
+  nv.addEventListener('error', failed, { once: true });
+  if (nv.readyState >= 2) swap();
+  else nv.addEventListener('loadeddata', swap, { once: true });
   return true;
 }
 

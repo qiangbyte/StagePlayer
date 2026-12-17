@@ -21,10 +21,10 @@ let lastErrNotify = 0;
 function reportError(where, err) {
   console.error(`[输出窗口] ${where}:`, err);
   const msg = String(err?.message || err || '未知错误');
-  appLog('ERROR', 'output-win', `${where}: ${msg}`);
   const now = Date.now();
   if (now - lastErrNotify < 10000) return;
   lastErrNotify = now;
+  appLog('ERROR', 'output-win', `${where}: ${msg}`);
   emit('output:error', { where, message: msg }).catch(() => {});
 }
 window.addEventListener('error', (e) => reportError('脚本错误', e.error || e.message));
@@ -49,6 +49,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   let frame = -1;
   let videoRevision = -1;
   let nativeVideo = false;
+  let failedFrame = -1;
   await reg(OUTPUT_EVENT, (e) => {
     const meta = e.payload?.__stage;
     const acknowledge = () => emit('stage:applied', {revision, frame}).catch(() => {});
@@ -71,7 +72,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (!nativeVideo) controlVideo(meta.video.action, meta.video.value);
       return acknowledge();
     }
-    if (!e.payload.kind || frame === meta.frame) return acknowledge();
+    if (!e.payload.kind || (frame === meta.frame && failedFrame !== frame)) return acknowledge();
     if (meta.transition) stage().classList.remove('is-fading');
     applyTransitionMode(stage(), meta.transition || lsGet('sp.output.transition', 'fast'));
     try {
@@ -83,7 +84,12 @@ window.addEventListener('DOMContentLoaded', async () => {
       screen.frame(0);
       let first = true;
       // 等待首帧再淡入，避免解码耗时把原生视频转场吃掉。
+      failedFrame = -1;
       renderOutput(stage(), e.payload, {
+        onMediaError(message) {
+          failedFrame = meta.frame;
+          reportError('素材加载', message);
+        },
         present(img, serial, publishedMs) {
           mix.upload(img);
           screen.frame(serial, publishedMs);

@@ -102,7 +102,7 @@ fn put(db: &Connection, key: &str, raw: Option<&str>) -> Result<()> {
     let rows = raw
         .filter(|_| COLLECTIONS.contains(&key))
         .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok());
-    if rows.is_none() {
+    let Some(rows) = rows else {
         db.execute("DELETE FROM kv WHERE key=?1", [key])
             .map_err(err)?;
         if let Some(value) = raw {
@@ -110,8 +110,7 @@ fn put(db: &Connection, key: &str, raw: Option<&str>) -> Result<()> {
                 .map_err(err)?;
         }
         return Ok(());
-    }
-    let rows = rows.unwrap();
+    };
     db.execute("INSERT INTO kv VALUES(?1,NULL) ON CONFLICT(key) DO UPDATE SET value=NULL WHERE value IS NOT NULL",[key]).map_err(err)?;
     let mut upsert = db
         .prepare_cached(
@@ -154,6 +153,19 @@ fn put(db: &Connection, key: &str, raw: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+// IPC 使用 JS Number，版本和时间戳必须能精确递增。
+const MAX_SAFE: i64 = (1 << 53) - 1;
+
+fn validate_metadata(revision: i64, saved_at: i64) -> Result<()> {
+    if !(0..=MAX_SAFE).contains(&revision)
+        || !(0..=MAX_SAFE).contains(&saved_at)
+        || (revision == 0) != (saved_at == 0)
+    {
+        return Err("存档版本或时间戳异常，已停止自动覆盖".into());
+    }
+    Ok(())
+}
+
 fn snapshot(db: &Connection) -> Result<Snapshot> {
     let (revision, saved_at) = db
         .query_row(
@@ -162,6 +174,7 @@ fn snapshot(db: &Connection) -> Result<Snapshot> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(err)?;
+    validate_metadata(revision, saved_at)?;
     let mut data = BTreeMap::new();
     let mut keys = db.prepare("SELECT key,value FROM kv").map_err(err)?;
     let mut records = db
@@ -201,6 +214,9 @@ fn snapshot(db: &Connection) -> Result<Snapshot> {
             dest.push(value);
         }
         data.insert(key, serde_json::to_string(&list).map_err(err)?);
+    }
+    if revision == 0 && !data.is_empty() {
+        return Err("未初始化的存档已有数据，已停止自动迁移".into());
     }
     Ok(Snapshot {
         version: 2,
@@ -313,6 +329,17 @@ pub(super) fn save(dir: &Path, patch: Patch, force: bool) -> Result<i64> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(err)?;
+    validate_metadata(rev, at)?;
+    validate_metadata(rev + 1, patch.saved_at)?;
+    if rev == 0
+        && tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM kv)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(err)?
+    {
+        return Err("未初始化的存档已有数据，已停止保存".into());
+    }
     if rev == 0 && dir.join(STORE_FILE).try_exists().map_err(err)? {
         return Err("旧存档尚未完成迁移，已停止保存".into());
     }
@@ -382,6 +409,36 @@ mod tests {
             changes: serde_json::from_value(changes).unwrap(),
         }
     }
+    #[test]
+    fn corrupt_metadata_never_triggers_migration_or_overwrite() {
+        isolated(|dir| {
+            read(dir);
+            save(dir, patch(0, json!({"sp.program":"original"})), false).unwrap();
+            let db = open(dir, false).unwrap();
+            for (rev, at) in [(0, 0), (-1, 1), (1, 0), (i64::MAX, 1), (1, i64::MAX)] {
+                db.execute(
+                    "UPDATE metadata SET revision=?1,saved_at=?2",
+                    params![rev, at],
+                )
+                .unwrap();
+                assert!(load(dir, || panic!("must not migrate")).is_err());
+                assert!(save(
+                    dir,
+                    Patch {
+                        base: rev,
+                        saved_at: 200,
+                        changes: BTreeMap::new()
+                    },
+                    false
+                )
+                .is_err());
+            }
+            db.execute("UPDATE metadata SET revision=1,saved_at=100", [])
+                .unwrap();
+            assert_eq!(read(dir).data["sp.program"], "original");
+        });
+    }
+
     #[test]
     fn migration_round_trip_and_online_copy() {
         isolated(|dir| {
