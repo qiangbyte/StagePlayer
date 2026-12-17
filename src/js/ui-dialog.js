@@ -7,7 +7,7 @@ let activeCloser = null;
 
 function openDialog({ title = '确认', message = '', mode = 'confirm', defaultValue = '', placeholder = '', okText = '确定', cancelText = '取消', danger = false }) {
   // 若已有旧模态框未关闭，先取消旧的避免重叠
-  if (activeCloser) activeCloser(mode === 'prompt' ? null : false);
+  if (activeCloser) activeCloser();
 
   return new Promise((resolve) => {
     const mask = document.createElement('div');
@@ -40,7 +40,7 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
       mask.remove();
       resolve(val);
     };
-    activeCloser = finish;
+
 
     const inputEl = mask.querySelector('#sp-modal-input');
     const okBtn = mask.querySelector('[data-role="ok"]');
@@ -49,6 +49,7 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
     const submit = () => finish(mode === 'prompt' ? (inputEl?.value ?? '') : true);
     const cancel = () => finish(mode === 'prompt' ? null : false);
 
+    activeCloser = cancel;
     okBtn?.addEventListener('click', submit);
     cancelBtn?.addEventListener('click', cancel);
     mask.addEventListener('click', (e) => {
@@ -57,7 +58,15 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
 
     const onKey = (e) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
+      if (e.key === 'Tab') {
+        const controls = [inputEl, cancelBtn, okBtn].filter(Boolean);
+        const i = controls.indexOf(document.activeElement);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const next = i < 0 ? (e.shiftKey ? controls.length - 1 : 0)
+          : (i + (e.shiftKey ? -1 : 1) + controls.length) % controls.length;
+        controls[next].focus();
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
         cancel();
@@ -73,6 +82,7 @@ function openDialog({ title = '确认', message = '', mode = 'confirm', defaultV
 
     document.body.appendChild(mask);
     requestAnimationFrame(() => {
+      if (done) return;
       if (inputEl) {
         inputEl.focus();
         inputEl.select();

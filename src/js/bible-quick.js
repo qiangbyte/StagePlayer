@@ -13,7 +13,7 @@ import {
   buildBibleItems, bibleToOutputPayload,
   BIBLE_THEME_LIST, DEFAULT_BIBLE_THEME, renderBibleInto,
 } from './bible-page.js';
-import { pushToOutput, claimOutputSeq, isCurrentOutput, getCurrentOutput } from './output-main.js';
+import { pushToOutput, outputConfirmation, claimOutputSeq, isCurrentOutput, getCurrentOutput } from './output-main.js';
 import { programInsertItems } from './program.js';
 import { renderLyricShowInto, defaultLshowBg, parseLyricSheet } from './lyrics-show-render.js';
 import { readingPageLines } from './lyrics-layout.js';
@@ -28,6 +28,7 @@ const $ = (id) => document.getElementById(id);
 /** 仅投屏、未入节目单时的临时分页会话（←/→ 翻页） */
 let session = [];
 let sessionIdx = 0;
+let pendingPage = null;
 let returnDoc = null;
 let sessionOutput = null;
 let lyricMode = false;
@@ -61,13 +62,22 @@ let pickOpen = false;
 function clearSession() {
   session = [];
   sessionIdx = 0;
+  pendingPage = null;
   returnDoc = sessionOutput = null;
 }
 
-function projectItem(item) {
-  if (!item) return false;
-  sessionOutput = bibleToOutputPayload(item);
-  return pushToOutput(sessionOutput, claimOutputSeq()) !== false;
+// 连翻按已请求的页码计算，失败后从最后确认的页码继续。
+function sendPage(output, index, accepted) {
+  const seq = claimOutputSeq();
+  const request = {index};
+  pendingPage = request;
+  pushToOutput(output, seq, state => {
+    if (pendingPage === request) pendingPage = null;
+    accepted(state);
+  });
+  outputConfirmation(seq)?.then(ok => {
+    if (!ok && pendingPage === request) pendingPage = null;
+  });
 }
 
 let previewItems = [];
@@ -355,18 +365,24 @@ async function resolveItems(forLyrics = false) {
 }
 
 async function projectNow() {
+  if (pendingPage) return;
   try {
     const items = await resolveItems();
     if (!items) return;
     const out = getCurrentOutput();
-    returnDoc = ['ppt','pdf'].includes(out?.kind) ? out : isCurrentOutput(sessionOutput) ? returnDoc : null;
-    session = items;
-    sessionIdx = 0;
-    document.dispatchEvent(new CustomEvent('sp:temporary-reading'));
-    projectItem(items[0]);
-    closeBibleQuick();
-    const hint = returnDoc ? ' · 翻过末页返回原文稿' : '';
-    toast('已投屏 ' + items[0].ref + ' · 共 ' + items.length + ' 页' + hint);
+    const doc = ['ppt','pdf'].includes(out?.kind) ? out : isCurrentOutput(sessionOutput) ? returnDoc : null;
+    const output = bibleToOutputPayload(items[0]);
+    const revision = previewRevision;
+    sendPage(output, 0, state => {
+      returnDoc = doc;
+      session = items;
+      sessionIdx = 0;
+      sessionOutput = output;
+      document.dispatchEvent(new CustomEvent('sp:temporary-reading'));
+      if (revision === previewRevision) closeBibleQuick();
+      const hint = returnDoc ? ' · 翻过末页返回原文稿' : '';
+      toast((state.pending ? '预监待切出 ' : '已送至直播总线 ') + items[0].ref + ' · 共 ' + items.length + ' 页' + hint);
+    });
   } catch (err) {
     toast('投屏失败：' + err, 5000);
     setStatus(String(err?.message || err), true);
@@ -520,20 +536,25 @@ export function openBibleQuick(forLyrics = false) {
 export function bibleQuickNavigate(delta) {
   if (!session.length) return false;
   if (!isCurrentOutput(sessionOutput)) { clearSession(); return false; }
-  const next = sessionIdx + delta;
+  if (pendingPage?.index === null) return true;
+  const next = (pendingPage?.index ?? sessionIdx) + delta;
   if (next < 0 || next >= session.length) {
     if (returnDoc) {
       const doc = returnDoc;
-      clearSession();
-      pushToOutput(doc, claimOutputSeq());
-      toast('已返回原文稿页', 1400);
+      sendPage(doc, null, () => {
+        clearSession();
+        toast('已返回原文稿页', 1400);
+      });
       return true;
     }
     if (session.length > 1) toast(next < 0 ? '已是第一页' : '已是最后一页', 1000);
     return true;
   }
-  sessionIdx = next;
-  projectItem(session[sessionIdx]);
+  const output = bibleToOutputPayload(session[next]);
+  sendPage(output, next, () => {
+    sessionIdx = next;
+    sessionOutput = output;
+  });
   return true;
 }
 
@@ -706,6 +727,8 @@ export function initBibleQuick() {
   });
 
   $('bible-quick-input')?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && e.repeat) { e.preventDefault(); return; }
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();

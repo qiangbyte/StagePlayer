@@ -1127,6 +1127,7 @@ function initKeyboard() {
   // 即使主控同工正在切到「歌词」页、打开「搜诗歌」弹窗或在搜索框打字准备回应诗歌，
   // 翻页笔按键依然优先直达证道翻页（并受 sermonBoundary 锁在证道内，绝不误跳其它环节）。
   document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || $('studio-find')?.open) return;
     if ($('pg-card-actions')?.open) return;
     const pageKey = e.key === 'PageDown' || e.key === 'PageUp';
@@ -1162,13 +1163,14 @@ function initKeyboard() {
     // Ctrl+L：切换现场防误触锁（即使光标在输入框中也可随时锁定/解锁）
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
-      setLiveLock(!workspace.liveLocked);
+      if (!e.repeat) setLiveLock(!workspace.liveLocked);
       return;
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
     if (document.querySelector('.director-sheet[open]')) return;
     if (workspace.menuOpen || $('pg-inspect-dialog')?.open || $('preshow')?.open || $('import-wait')?.open || $('pg-card-actions')?.open) {
-      if (e.key === 'b' || e.key === 'B' || e.key === '.' || e.key === '。') {
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && !isTyping(document.activeElement) &&
+          ['b', 'B', '.', '。'].includes(e.key)) {
         e.preventDefault();
         if (!e.repeat) $('btn-black')?.click();
       }
@@ -1177,6 +1179,7 @@ function initKeyboard() {
     // Ctrl+J：任意模块打开圣经快插（输入框里也能开，方便现场临时插经文）
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'j' || e.key === 'J')) {
       e.preventDefault();
+      if (e.repeat) return;
       if (isBibleQuickOpen()) closeBibleQuick();
       else openBibleQuick();
       return;
@@ -1231,6 +1234,16 @@ function initKeyboard() {
         return;
       }
     }
+
+    // 未绑定的系统组合键不能继续触发单键黑屏、关屏、走台或播放。
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      if (!isLiveUiBlocking()) {
+        e.preventDefault();
+        if (!e.repeat) undoLast();
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) return;
 
     // 打开下拉菜单时，空格、Enter 和方向键只操作菜单。
     if (workspace.active === 'program' && document.querySelector('[data-pg-menu][aria-expanded="true"]')
@@ -1307,16 +1320,12 @@ function initKeyboard() {
       active = document.activeElement;
       if (isTyping(active) || active?.tagName === 'SELECT') return;
       // Enter 聚焦按钮时只保留按钮自身点击，避免同时切歌或推进节目
-      if (active?.tagName === 'BUTTON' && isEnter) return;
+      if (active?.tagName === 'BUTTON' && isEnter) {
+        if (e.repeat) e.preventDefault();
+        return;
+      }
       // 其它模块：焦点在文本以外的 INPUT（如音量滑块）上时不抢快捷键
       if (workspace.active !== 'lyrics' && active?.tagName === 'INPUT') return;
-    }
-
-    // Ctrl+Z：撤销最近一次移除 / 清空（文字输入框里仍是普通的撤销输入）
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
-      e.preventDefault();
-      if (!e.repeat) undoLast();
-      return;
     }
 
     // Alt+1~6：快速切换 6 个主演播模块（节目单/歌词/音频/视频/PPT/PDF）
@@ -1333,6 +1342,7 @@ function initKeyboard() {
     // Alt+N/S/P/T/K：折叠导航/侧栏/预览/计时 & 直播清字；Alt+O：大屏通知；Alt+D：压低；Alt+V：开关音画分离
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       const k = e.key.toLowerCase();
+      if (e.repeat && ['n','s','p','t','k','o','d','v'].includes(k)) { e.preventDefault(); return; }
       if (k === 'n') { e.preventDefault(); $('btn-rail-toggle')?.click(); return; }
       if (k === 's') { e.preventDefault(); $('sidebar-toggle')?.click(); return; }
       if (k === 'p') { e.preventDefault(); $('preview-toggle')?.click(); return; }
@@ -1347,6 +1357,15 @@ function initKeyboard() {
       if (k === 'o') { e.preventDefault(); openNoticeModal(); return; }
       if (k === 'd') { e.preventDefault(); toggleAudioDuck(); return; }
       if (k === 'v') { e.preventDefault(); toggleSplitAvMode(); return; }
+    }
+
+    if (e.altKey) return;
+    // 按住开关键只执行一次。翻页、音量微调仍允许连续输入。
+    if (e.repeat && (['b','B','.','。','f','F','x','X','、','\\'].includes(e.key) ||
+        (isSpace && (e.shiftKey || ['audio','video'].includes(workspace.active) ||
+          (workspace.active === 'program' && ['audio','video'].includes(programActiveType())))))) {
+      e.preventDefault();
+      return;
     }
 
     if (workspace.active==='program' && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.shiftKey && e.key===' ') &&

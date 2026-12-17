@@ -33,8 +33,10 @@ assert.equal(element('#stage-program').textContent,'歌词');
 const send = (name,payload) => hooks.get(name)({payload});
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const receipt = () => element('#stage-receipt').textContent;
-const first = bus.applyStage({toggle:'black'});
-const second = bus.applyStage({toggle:'black'});
+const accepted = [];
+const record = state => accepted.push(state.revision);
+const first = bus.applyStage({toggle:'black'}, record);
+const second = bus.applyStage({toggle:'black'}, record);
 await tick();
 assert.equal(calls.length,1);
 assert.equal(calls[0].request.expectedRevision,7);
@@ -59,12 +61,13 @@ assert.equal(receipt(),'同步中');
 send('stage:applied',{revision:9,frame:0});
 assert.equal(receipt(),'输出已接收');
 assert.deepEqual(updates,[7,8]);
-const denied = bus.applyStage({toggle:'manual'});
+const denied = bus.applyStage({toggle:'manual'}, record);
 const dependent = bus.applyStage({preview:{kind:'blank'}});
 await tick();
 calls[2].resolve({id:calls[2].request.id,state:{...bus.mixer,revision:10,frozen:true},error:'版本冲突'});
 assert.equal(await denied,null);
 assert.equal(await dependent,null);
+assert.deepEqual(accepted,[8,9]);
 assert.equal(calls.length,3);
 assert.equal(bus.mixer.frozen,true);
 assert.equal(bus.mixer.manual,false);
@@ -127,6 +130,19 @@ assert.ok(rehearse(simulated,{take:'none',previewRevision}).error);
 assert.equal(step({take:'none',previewRevision:simulated.preview_revision}).startAt,0);
 assert.equal(simulated.frame,2);
 console.log('Stage rehearsal preview isolation and video controls PASS');
+
+const hung = await import('../src/js/stage-bus.js?hung');
+const originalTimer = globalThis.setTimeout;
+const count = calls.length;
+try {
+  globalThis.setTimeout = (fn, ms) => originalTimer(fn, ms === 10000 ? 1 : ms);
+  const timeout = hung.applyStage({toggle:'black'}, record);
+  const queued = hung.applyStage({toggle:'frozen'}, record);
+  assert.deepEqual(await Promise.all([timeout,queued]), [null,null]);
+  assert.equal(calls.length, count+1);
+  assert.equal(receipt(),'同步异常');
+  assert.deepEqual(accepted,[8,9]);
+} finally { globalThis.setTimeout = originalTimer; }
 
 const partial = await import('../src/js/stage-bus.js?partial');
 document.getElementById = id => id === 'stage-buses'

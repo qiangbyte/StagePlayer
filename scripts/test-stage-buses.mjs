@@ -37,6 +37,91 @@ try {
   await ready()
   assert.ok(await page.evaluate(() => !!window.hooks['sp-audio-ended']?.length), '音频模块须成功初始化')
 
+  const keys = await page.evaluate(async () => {
+    const {mixer} = await import('/js/stage-bus.js')
+    const {uiPrompt,uiConfirm} = await import('/js/ui-dialog.js')
+    const {showCtxMenu} = await import('/js/ctx-menu.js')
+    const notice = await import('/js/notice.js')
+    const key = (key,opts={},el=document) => el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...opts}))
+    const start = mixer.revision
+    document.activeElement.blur()
+    for (const k of ['b','B','.','。','F']) {
+      key(k,{repeat:true,shiftKey:k==='F'})
+      if (k !== 'F') key(k,{ctrlKey:true})
+      key(k,{altKey:true})
+    }
+    const ignored = (await import('/js/stage-bus.js')).mixer.revision === start
+    key('b')
+    key('b',{repeat:true})
+    const black = (await import('/js/stage-bus.js')).mixer.black
+    key('b')
+    key('F',{shiftKey:true})
+    key('F',{shiftKey:true,repeat:true})
+    const frozen = (await import('/js/stage-bus.js')).mixer.frozen
+    key('F',{shiftKey:true})
+    const prompt = uiPrompt('名称')
+    const confirm = uiConfirm('删除？',{danger:true})
+    await new Promise(requestAnimationFrame)
+    key('Tab')
+    const tab = document.activeElement.dataset.role
+    key('Tab')
+    const wrapped = document.activeElement.dataset.role
+    key('Enter')
+    notice.openNoticeModal()
+    const input = document.querySelector('#notice-text')
+    input.value='临时通知'
+    for (const opts of [{isComposing:true},{keyCode:229},{repeat:true}]) key('Enter',opts,input)
+    const unsent = !notice.isNoticeActive()
+    showCtxMenu(new MouseEvent('contextmenu'),[{label:'临时菜单'}])
+    key('Escape')
+    const layered = !!document.querySelector('.sp-ctx.hidden') && !document.querySelector('#notice-modal.hidden')
+    const original = window.__TAURI__.event.emit
+    window.__TAURI__.event.emit = async () => { throw Error('测试失败') }
+    key('Enter',{},input)
+    await new Promise(resolve=>setTimeout(resolve,0))
+    const feedback = document.querySelector('#sp-toast-box').textContent
+    const button = document.querySelector('#btn-notice-open')
+    if (button.dataset.label !== '通知未同步') throw Error('缺少通知失败标记')
+    button.click()
+    await new Promise(resolve=>setTimeout(resolve,0))
+    if (button.dataset.label !== '关闭未同步') throw Error('关闭失败不能伪装成已关闭')
+    window.__TAURI__.event.emit = original
+    button.click()
+    if (window.sent.at(-1)?.[1]?.on !== false || button.dataset.label) throw Error('未重新发送关闭指令')
+    return [ignored,black,frozen,await prompt,tab,wrapped,await confirm,unsent,layered,
+      feedback.includes('通知同步失败') && !feedback.includes('已发送通知条')]
+  })
+  assert.deepEqual(keys,[true,true,true,null,'ok','cancel',false,true,true,true])
+  const duck = await page.evaluate(async () => {
+    const audio = await import('/js/audio.js')
+    const transport = await import('/js/audio-transport.js')
+    document.querySelector('#audio-volume').value='0'
+    transport.setEngineVolState(0)
+    await audio.toggleAudioDuck()
+    const result = transport.getEngineVol()
+    await audio.toggleAudioDuck()
+    return result
+  })
+  assert.equal(duck,0)
+  const highlights = await page.evaluate(async () => {
+    const lyrics = await import('/js/lyrics-show.js')
+    document.dispatchEvent(new CustomEvent('sp:switch-module',{detail:'lyrics'}))
+    const text = Array.from({length:300},(_,i)=>'[经文'+(i+1)+']\n第一行'+i+'\n第二行\n第三行\n第四行').join('\n\n')
+    lyrics.insertBibleLyricPages({title:'临时压力',text})
+    const result = []
+    for (const delta of [1,1,-1,-1]) {
+      lyrics.lyricsStep(delta)
+      result.push([
+        ...Array.from(document.querySelectorAll('#lshow-lines .lshow-row.active'),el=>+el.dataset.i),
+        ...Array.from(document.querySelectorAll('#lshow-lines .is-active'),el=>+el.dataset.secCard),
+        ...Array.from(document.querySelectorAll('#lshow-secs .active'),el=>+el.dataset.sec),
+      ])
+    }
+    return result
+  })
+  assert.deepEqual(highlights,[[4,5,6,7,1,1],[8,9,10,11,2,2],[4,5,6,7,1,1],[0,1,2,3,0,0]])
+  await page.reload()
+  await ready()
   const result = await page.evaluate(async()=>{
     const out=await import('/js/output-main.js')
     const push=title=>out.pushToOutput({kind:'blank',title},out.claimOutputSeq())
@@ -55,6 +140,26 @@ try {
     window.__TAURI__.event.emitTo = async (target,name,payload) => routed.push([target,name,payload.current])
     for (const fn of window.hooks['prompt:ready']) fn({})
     const one=await show()
+    const output = one.win.contentWindow
+    const windowCalls = []
+    let full = true
+    output.__TAURI__.window.getCurrentWindow = () => ({
+      isFullscreen:async()=>full,
+      setFullscreen:async value=>{ full=value; windowCalls.push(value) },
+    })
+    output.__TAURI__.core.invoke = async cmd => windowCalls.push(cmd)
+    const key = async (key, opts={}) => {
+      output.document.dispatchEvent(new output.KeyboardEvent('keydown',{key,...opts}))
+      await new Promise(resolve=>setTimeout(resolve,0))
+    }
+    await key('Escape')
+    await key('Escape',{repeat:true})
+    await key('f',{ctrlKey:true})
+    await key('f',{repeat:true})
+    await key('F',{shiftKey:true})
+    if (windowCalls.join() !== 'false' || !output.sent.some(([name,k])=>name==='output:key' && k.shiftKey && k.key==='F')) {
+      throw Error('输出窗口全屏、冻结或 Esc 重复触发')
+    }
     push('A-public');one.deliver()
     const first=one.read()
     out.setOutputFrozen(true);one.deliver()
@@ -377,6 +482,43 @@ try {
     return [await run(false),await run(true)]
   })
   assert.deepEqual(activation,[[0,false,0],[0,true,1]])
+  await page.evaluate(async () => {
+    const stage = await import('/js/stage-bus.js')
+    window.readings = 0
+    document.addEventListener('sp:temporary-reading',()=>window.readings++)
+    const original = window.__TAURI__.core.invoke
+    window.__TAURI__.core.invoke = (cmd,args) => {
+      if (cmd !== 'stage_apply') return original(cmd,args)
+      const {id,change} = args.request
+      return new Promise(resolve => {
+        window.replyReading = ok => {
+          window.replyReading = null
+          const revision = stage.mixer.revision+1
+          resolve(ok ? {id,state:{...stage.mixer,revision,selection_revision:revision,
+            pending:true,preview_revision:revision,preview:change.preview}} : {id,state:stage.mixer,error:'指令过期'})
+        }
+      })
+    }
+    const quick = await import('/js/bible-quick.js')
+    quick.openBibleQuick()
+  })
+  const input = page.locator('#bible-quick-input')
+  await input.fill('诗23:1-2')
+  await page.waitForFunction(()=>document.querySelector('#bible-quick-preview').textContent.includes('23:'))
+  await input.dispatchEvent('keydown',{key:'Enter',isComposing:true})
+  await input.dispatchEvent('keydown',{key:'Enter',repeat:true})
+  await page.waitForTimeout(100)
+  assert.equal(await page.evaluate(()=>!!window.replyReading),false)
+  for (const ok of [false,true]) {
+    await input.press('Enter')
+    await page.waitForFunction(()=>!!window.replyReading)
+    assert.equal(await page.evaluate(()=>window.readings),0)
+    assert.ok(await input.isVisible())
+    await page.evaluate(ok=>window.replyReading(ok),ok)
+    await page.waitForFunction(ok=>document.querySelector('#sp-toast-box').textContent.includes(ok?'预监待切出':'指令过期'),ok)
+    assert.equal(await input.isVisible(),!ok)
+    assert.equal(await page.evaluate(()=>window.readings),Number(ok))
+  }
   assert.deepEqual(errors,[])
   console.log('Stage buses, reconnect, stale events, cache retry PASS')
 } finally {await browser.close()}

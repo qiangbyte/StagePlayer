@@ -17,11 +17,26 @@ let awaiting = 0;
 let failed = false;
 let timeout;
 
+// IPC 无响应时走现有同步异常路径，不能自动重发可能已生效的指令。
+async function stageRequest(command, args) {
+  let timer;
+  try {
+    return await Promise.race([
+      invoke(command, args),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error('舞台请求超时，执行结果未知')), 10000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function restoreStage() {
   if (!native) return;
   try {
     await listen('stage:state', ({payload}) => accept(payload));
-    const state = await invoke('stage_read');
+    const state = await stageRequest('stage_read');
     if (state.revision >= mixer.revision) mixer = state;
   } catch (err) { fault(err); }
 }
@@ -96,10 +111,17 @@ function confirmOutput() {
   paint();
 }
 
-function accept({state, output, delivery_error}) {
+// 同一条指令可能先收到事件，也可能先收到 invoke 回执。仅在首次采纳时通知。
+let pendingHook;
+function accept({id, state, output, delivery_error, error}, hook) {
   if (state.revision <= mixer.revision) return;
   const previous = mixer;
   mixer = state;
+  const beforeChange = hook || (pendingHook?.id === id ? pendingHook?.beforeChange : null);
+  if (!error && beforeChange) {
+    try { beforeChange(state); }
+    catch (err) { toast('画面已更新，操作面板刷新失败：' + err, 6000); }
+  }
   if (delivery_error) {
     clearTimeout(timeout);
     awaiting = 0;
@@ -124,7 +146,7 @@ let queued = 0;
 let confirmed = 0;
 
 // 同批指令只能接在上一条成功回执之后，冲突时丢弃依赖它的排队操作。
-export function applyStage(change) {
+export function applyStage(change, beforeChange) {
   if (failed) return Promise.resolve(null);
   const command = structuredClone(change);
   if (rehearsal) {
@@ -133,7 +155,7 @@ export function applyStage(change) {
       toast(result.error);
       return Promise.resolve(null);
     }
-    accept(result);
+    accept(result, beforeChange);
     if (result.message) emit('output:set', result.message).catch(err => toast('输出发送失败：' + err));
     return Promise.resolve(mixer);
   }
@@ -151,7 +173,8 @@ export function applyStage(change) {
       command.previewRevision = mixer.preview_revision;
     }
     const request = {id, issuedAt, expectedRevision:confirmed, change:command};
-    const result = await invoke('stage_apply', {request});
+    if (beforeChange) pendingHook = {id, beforeChange};
+    const result = await stageRequest('stage_apply', {request});
     if (result.id !== id || (!result.error && result.state.revision !== confirmed + 1)) {
       throw Error('画面指令回执不匹配');
     }
@@ -170,6 +193,6 @@ export function applyStage(change) {
     generation++;
     fault(err);
     return null;
-  }).finally(() => { queued--; });
+  }).finally(() => { pendingHook = null; queued--; });
   return queue;
 }

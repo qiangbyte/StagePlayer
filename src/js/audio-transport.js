@@ -4,6 +4,7 @@ import { audioCommand } from './audio-dispatch.js';
 let engineVol = 0.9;
 let fadeGen = 0;
 let fadeTimer = null;
+let finishFade = null;
 let syncVolReadout = () => {};
 
 export function bindTransportHost(h) {
@@ -20,10 +21,8 @@ export function setEngineVolState(v) {
 
 export function cancelFade() {
   fadeGen += 1;
-  if (fadeTimer) {
-    clearInterval(fadeTimer);
-    fadeTimer = null;
-  }
+  // 被推子或切歌中断时也要唤醒等待者，由代次检查阻止旧的暂停。
+  finishFade?.();
 }
 
 export function setEngineVol(v) {
@@ -47,21 +46,17 @@ export function fadeTo(target, durationSec) {
   const dt = (durationSec * 1000) / steps;
   let i = 0;
   return new Promise((resolve) => {
+    finishFade = () => {
+      clearInterval(fadeTimer);
+      fadeTimer = null;
+      finishFade = null;
+      resolve();
+    };
     fadeTimer = setInterval(() => {
-      if (gen !== fadeGen) {
-        clearInterval(fadeTimer);
-        fadeTimer = null;
-        resolve();
-        return;
-      }
+      if (gen !== fadeGen) return;
       i += 1;
-      setEngineVol(from + (to - from) * (i / steps));
-      if (i >= steps) {
-        clearInterval(fadeTimer);
-        fadeTimer = null;
-        setEngineVol(to);
-        resolve();
-      }
+      setEngineVol(i >= steps ? to : from + (to - from) * (i / steps));
+      if (i >= steps && gen === fadeGen) finishFade();
     }, dt);
   });
 }

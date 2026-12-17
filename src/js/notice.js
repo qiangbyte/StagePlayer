@@ -9,6 +9,7 @@ const LS_NOTICE_SIZE = 'sp.notice.size';
 const LS_NOTICE_POS = 'sp.notice.pos';
 
 let active = false;
+let syncFailed = false;
 let currentText = '';
 let currentScroll = true;
 let currentSize = lsGet(LS_NOTICE_SIZE, 'large') || 'large';
@@ -37,7 +38,12 @@ function paintUi() {
   if (topBtn) {
     topBtn.classList.toggle('is-live-notice', active);
     const left = remainSecLeft();
-    if (active) {
+    if (syncFailed) {
+      const label = active ? '通知未同步' : '关闭未同步';
+      topBtn.dataset.label = label;
+      (topBtn.querySelector('span') || topBtn).textContent = label;
+      topBtn.title = '请核对大屏。单击重试关闭，Shift+单击编辑并重新发送';
+    } else if (active) {
       const label = left >= 0 ? `通知 ${left}s` : '通知中';
       if (topBtn.dataset.label !== label) {
         topBtn.dataset.label = label;
@@ -68,7 +74,7 @@ function paintUi() {
     }
   }
   const stopBtn = $('notice-stop');
-  if (stopBtn) stopBtn.disabled = !active;
+  if (stopBtn) stopBtn.disabled = !active && !syncFailed;
 }
 
 function ensureRemainTick() {
@@ -83,10 +89,31 @@ function ensureRemainTick() {
   }, 500);
 }
 
-function pushNotice() {
-  emit('output:notice', payload()).catch(() => {});
+let sendRevision = 0;
+async function pushNotice(message) {
+  const revision = ++sendRevision;
+  syncFailed = false;
   paintUi();
   if (active && hideAt) ensureRemainTick();
+  else if (remainTick) {
+    clearInterval(remainTick);
+    remainTick = 0;
+  }
+  let timer;
+  try {
+    await Promise.race([
+      emit('output:notice', payload()),
+      new Promise((_, reject) => { timer = setTimeout(reject, 5000); }),
+    ]);
+    if (message && revision === sendRevision) toast(message);
+  } catch {
+    if (revision !== sendRevision) return;
+    syncFailed = true;
+    paintUi();
+    toast('通知同步失败，请核对大屏并重新发送或关闭通知', 8000);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function clearNotice(silent = false) {
@@ -97,11 +124,10 @@ export function clearNotice(silent = false) {
     clearInterval(remainTick);
     remainTick = 0;
   }
-  if (!active) return;
+  if (!active && !syncFailed) return;
   active = false;
   currentText = '';
-  pushNotice();
-  if (!silent) toast('已关闭大屏通知条');
+  pushNotice(silent ? '' : '已发送关闭通知指令');
 }
 
 export function showNotice(text, { durationSec = 30, scroll = true, size, pos } = {}) {
@@ -128,12 +154,10 @@ export function showNotice(text, { durationSec = 30, scroll = true, size, pos } 
       hideAt = 0;
       pushNotice();
     }, durationSec * 1000);
-    toast(`已推送通知条（${durationSec} 秒后自动关闭）`);
   } else {
     hideAt = 0;
-    toast('已推送通知条（需手动关闭）');
   }
-  pushNotice();
+  pushNotice(durationSec > 0 ? `已发送通知条（${durationSec} 秒后自动关闭）` : '已发送通知条（需手动关闭）');
 }
 
 export function isNoticeActive() {
@@ -176,7 +200,7 @@ export function initNotice() {
 
   // 通知已上大屏时：单击顶栏按钮一键关闭；按住 Shift 再点仍打开编辑
   $('btn-notice-open')?.addEventListener('click', (e) => {
-    if (active && !e.shiftKey) {
+    if ((active || syncFailed) && !e.shiftKey) {
       clearNotice();
       return;
     }
@@ -211,6 +235,8 @@ export function initNotice() {
   });
 
   input?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && e.repeat) { e.preventDefault(); return; }
     if (e.key === 'Enter') {
       e.preventDefault();
       $('notice-send')?.click();
@@ -222,7 +248,7 @@ export function initNotice() {
 
   // 输出窗口新开/重连时自动同步通知条状态
   listen('output:ready', () => {
-    if (active) emit('output:notice', payload()).catch(() => {});
+    if (active || syncFailed) pushNotice();
   }).catch(() => {});
 
   paintUi();

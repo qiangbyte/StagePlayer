@@ -474,12 +474,14 @@ export function renderCurrent(payload = liveVideoPayload()) {
  * 推送到输出窗口并更新预览（冻结时仅更新预览，不改输出）
  * @param {object} payload
  * @param {number} [seq] 传入时必须等于当前 outputSeq，否则忽略（防乱序）
+ * @param {Function} [beforeChange] 采纳后、刷新预监前同步执行
  */
-export function pushToOutput(payload, seq) {
+export function pushToOutput(payload, seq, beforeChange) {
   if (seq != null && seq !== outputSeq) return false;
   const original = payload;
   if (payload.kind === 'video') payload = {...payload, deviceName:lsGet('sp.audio.deviceName','')};
-  const confirmed = applyStage(mixer.manual ? {preview:payload} : {preview:payload, take:'auto'}).then(state => {
+  const change = mixer.manual ? {preview:payload} : {preview:payload, take:'auto'};
+  const confirmed = applyStage(change, beforeChange).then(state => {
     if (state) previewVersions.set(original, state.selection_revision);
     return !!state && state.selection_revision === mixer.selection_revision;
   });

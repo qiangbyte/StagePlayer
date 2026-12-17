@@ -1362,7 +1362,12 @@ function bindCardZoom() {
   for (const btn of bar.querySelectorAll('[data-delta]')) btn.onclick = () => apply(+slider.value + +btn.dataset.delta);
 }
 
+// 歌词列表重建时同步换索引，翻页只更新上一次和本次高亮的节点。
+let lineRows = [];
+let highlighted = [];
 function renderLines() {
+  lineRows = [];
+  highlighted = [];
   setCue(-1);
   const order = song?.order && validOrder(song, parseLyricSheet(song.text));
   $('lyric-order').textContent = order ? '编排 · ' + order.length + ' 段' : song?.order ? '编排待核对' : '演唱编排';
@@ -1398,6 +1403,7 @@ function renderLines() {
         return `<div class="lshow-row" data-i="${i}">${esc(t)}</div>`;
       }).join('')}
     </div>`).join('');
+  for (const row of box.querySelectorAll('.lshow-row')) lineRows[+row.dataset.i] = row;
   paintLines(true);
 }
 
@@ -1415,26 +1421,25 @@ function paintLines(instant = false) {
   }
   const pi = previewIndex();
   const showNext = hasActive && autoPlay && autoArmed && pi >= 0 && !lit.has(pi);
-  let first = null;
-  box.querySelectorAll('.lshow-row').forEach((el) => {
-    const i = +el.dataset.i;
-    const on = lit.has(i);
-    el.classList.toggle('active', on);
-    el.classList.toggle('is-next', showNext && i === pi);
-    if (on && !first) first = el;
-  });
+  for (const el of highlighted) el.classList.remove('active', 'is-next', 'is-active');
+  highlighted = [];
+  const mark = (el, cls) => {
+    if (!el) return;
+    el.classList.add(cls);
+    highlighted.push(el);
+  };
+  for (const i of lit) mark(lineRows[i], 'active');
+  if (showNext) mark(lineRows[pi], 'is-next');
   const si = hasActive ? (sheet.secOf[active] | 0) : -1;
-  box.querySelectorAll('.lshow-sec').forEach((el) => {
-    el.classList.toggle('is-active', hasActive && +el.dataset.secCard === si);
-  });
-  document.querySelectorAll('#lshow-secs .lshow-secbtn').forEach((el) => el.classList.toggle('active', hasActive && +el.dataset.sec === si));
+  const card = box.children[si];
+  mark(card, 'is-active');
+  mark($('lshow-secs')?.children[si], 'active');
   $('lshow-live')?.classList.toggle('on', isLive());
   if (!hasActive) {
     box.scrollTop = 0;
     return;
   }
   // 多列卡片：滚到整块段落，避免只把单行顶到正中挤跑别的块
-  const card = box.querySelector(`.lshow-sec[data-sec-card="${si}"]`) || first;
   if (card) {
     const behavior = instant ? 'auto' : 'smooth';
     try {

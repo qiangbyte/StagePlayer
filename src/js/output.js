@@ -229,13 +229,18 @@ window.addEventListener('DOMContentLoaded', async () => {
     toggleFs();
   });
   document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey) return;
     if (e.key === 'Escape') {
       e.preventDefault();
-      // Esc：全屏时先退出全屏；非全屏则关闭窗口
-      exitFsOrClose();
+      // 退出全屏后，按住同一次 Esc 不能继续关闭窗口。
+      if (!e.repeat) exitFsOrClose();
+      return;
     }
-    if (e.key === 'f' || e.key === 'F') { toggleFs(); return; }
-    if (e.key === 'Escape' || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (!e.shiftKey && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault();
+      if (!e.repeat) toggleFs();
+      return;
+    }
     // 其余按键（上下换行、翻页、黑屏、段落跳转…）交给主控处理
     if (e.key.length === 1 || /^(Arrow|Page|Home|End|Enter)/.test(e.key)) {
       e.preventDefault();

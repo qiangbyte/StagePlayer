@@ -3000,7 +3000,7 @@ export async function toggleAudioDuck() {
     duckLongToastAt = 0;
     paintDuckBtns();
     ensureDuckTick();
-    const target = Math.max(0.08, Math.min(base, +(base * 0.22).toFixed(2)));
+    const target = Math.min(base, Math.max(0.08, +(base * 0.22).toFixed(2)));
     toast('🎙 已压低背景音乐（再按 Alt+D 平滑恢复）', 2200);
     await fadeTo(target, 0.7);
   } else {
@@ -3045,14 +3045,17 @@ export async function fadeOutPauseAudio(durationSec = 2.5) {
   try {
     await fadeTo(0, durationSec);
     if (getFadeGen() !== genBefore || !playing) return false;
+    const control = ++ctlGen;
+    const load = loadGen;
     await audioCommand('audio_pause');
+    if (control !== ctlGen || load !== loadGen) return false;
     playing = false;
-    setEngineVol(savedVol);
+    if (getFadeGen() === genBefore) setEngineVol(savedVol);
     updatePlayBtn();
     paintSongActive();
     return true;
   } catch (err) {
-    setEngineVol(savedVol);
+    if (getFadeGen() === genBefore) setEngineVol(savedVol);
     toast('淡出暂停失败：' + err);
     return false;
   } finally {

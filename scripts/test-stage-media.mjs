@@ -65,3 +65,20 @@ assert.equal(report.t,12);
 assert.equal(report.preview,true);
 assert.equal(report.frame,6);
 console.log('Media dispatch, stale and duplicate endings, native preview frame PASS');
+
+// 取消淡出后必须释放 fadeOutPauseAudio 的 finally，旧代次不得继续暂停。
+const transport = await import('../src/js/audio-transport.js');
+const fading = transport.fadeTo(0, 10);
+const generation = transport.getFadeGen();
+const interrupted = Array.from({length:500}, (_, i) => transport.fadeTo((i % 100) / 100, 1));
+transport.cancelFade();
+assert.notEqual(transport.getFadeGen(), generation);
+assert.equal(transport.isFading(), false);
+await Promise.all([fading, ...interrupted]);
+const before = calls.length;
+await transport.fadeTo(0.25, 0.06);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(calls.length - before, 6);
+assert.equal(calls.at(-1).change.audio.v, 0.25);
+assert.equal(transport.isFading(), false);
+console.log('Interrupted fades and final volume PASS');

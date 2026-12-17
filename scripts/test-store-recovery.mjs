@@ -195,3 +195,28 @@ console.log('Invalid SQLite snapshots preserve cache and block writes PASS');
   assert.deepEqual(calls,['store_load']);
 }
 console.log('Legacy timestamp without cached data preserves migrated events PASS');
+
+{
+  // 强制退出时仅缓存有新改动，重启后同一数据库版本应先备份、只补写一次。
+  const store = await import('../src/js/store-sync.js?interrupted');
+  state.clear();
+  state.set('sp.__dbRevision','5');
+  state.set('sp.__dirty','1');
+  state.set('sp.program.events','[{"id":"临时场次"}]');
+  saves.length = 0;
+  invoke = async (cmd,args) => {
+    if (cmd === 'store_load') return JSON.stringify({version:2,revision:5,savedAt:30,data:{'sp.program.events':'[]'}});
+    assert.equal(cmd,'store_save');
+    saves.push(args);
+    return 6;
+  };
+  assert.equal(await store.hydrateFromFile(),'local');
+  assert.equal(await store.flushStore({drain:true}),true);
+  assert.equal(saves.length,1);
+  assert.equal(saves[0].backup,true);
+  assert.equal(saves[0].patch.base,5);
+  assert.deepEqual(saves[0].patch.changes,{'sp.program.events':'[{"id":"临时场次"}]'});
+  assert.equal(state.get('sp.__dbRevision'),'6');
+  assert.ok(!state.has('sp.__dirty'));
+  console.log('Interrupted edits recovered and drained once PASS');
+}

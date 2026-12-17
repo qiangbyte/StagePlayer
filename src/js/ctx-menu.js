@@ -18,6 +18,7 @@ export function hideCtxMenu() {
   if (!el) return;
   el.classList.add('hidden');
   el.innerHTML = '';
+  el.onclick = null;
   if (onDoc) {
     document.removeEventListener('pointerdown', onDoc, true);
     document.removeEventListener('keydown', onDoc, true);
@@ -61,13 +62,15 @@ export function showCtxMenu(e, items) {
   };
 
   onDoc = (ev) => {
-    if (ev.type === 'keydown' && ev.key !== 'Escape') return;
+    if (ev.type === 'keydown') {
+      if (ev.key !== 'Escape' || ev.isComposing || ev.keyCode === 229) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }
     if (ev.type === 'pointerdown' && menu.contains(ev.target)) return;
     hideCtxMenu();
   };
-  // 下一帧再挂，避免本次右键立刻被关掉
-  requestAnimationFrame(() => {
-    document.addEventListener('pointerdown', onDoc, true);
-    document.addEventListener('keydown', onDoc, true);
-  });
+  // 当前 contextmenu 事件的 pointerdown 已结束，立即接管 Esc。
+  document.addEventListener('pointerdown', onDoc, true);
+  document.addEventListener('keydown', onDoc, true);
 }
