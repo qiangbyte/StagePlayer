@@ -13,6 +13,7 @@ import { readPptLyrics } from './ppt-lyrics-import.js';
 import { inspectLyrics,openProof } from './service-batch.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { ensureLocalMedia } from './media-vault.js';
+import { runImport } from './import-progress.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { runScoreSearchToSong } from './score-search-ui.js';
 import { editSongOrder } from './song-order.js';
@@ -39,8 +40,7 @@ const LS_CATS = 'sp.lyrics.cats';
 const DEFAULT_CAT = '未分类';
 /** 记录当前所在分类，新建/导入/搜歌谱默认归入当前分类而非落到未分类 */
 let currentActiveCat = '';
-function activeCategory() {
-  const cats = allCategories();
+function activeCategory(cats = allCategories()) {
   if (currentActiveCat && cats.includes(currentActiveCat)) return currentActiveCat;
   if (song) {
     const c = songCategory(song);
@@ -1089,13 +1089,10 @@ function allCategories() {
   });
 }
 
-function songMatchesFilter(s, q) {
+function songMatchesFilter(s, q, category = songCategory(s)) {
   if (!q) return true;
-  const cat = songCategory(s).toLowerCase();
-  return (s.title || '').toLowerCase().includes(q)
-    || (s.text || '').toLowerCase().includes(q)
-    || cat.includes(q)
-    || (s.hymnal || '').toLowerCase().includes(q);
+  return [s.title,category,s.hymnal,s.singer,s.lyricist,s.text]
+    .some(value => value && String(value).toLowerCase().includes(q));
 }
 
 function paintBatchBar() {
@@ -1144,8 +1141,7 @@ function exportSongsList(list, label = '歌词库') {
   }).catch((err) => toast('导出失败：' + (err?.message || err), 6000));
 }
 
-function songRowHtml(s) {
-  const ord = songs.findIndex((x) => x.id === s.id) + 1;
+function songRowHtml({song: s, ord}) {
   const title = s.title || '未命名';
   return `
     <div class="file-item ${song && s.id === song.id ? 'active' : ''} ${selectedIds.has(s.id) ? 'is-checked' : ''}" data-id="${s.id}" title="拖拽排序 · 双击改名">
@@ -1156,9 +1152,7 @@ function songRowHtml(s) {
     </div>`;
 }
 
-function paintCatFoot() {
-  const act = activeCategory();
-  const hasAny = allCategories().length > 0;
+function paintCatFoot(act, hasAny) {
   const ren = $('lyrics-cat-rename');
   const del = $('lyrics-cat-del');
   if (ren) {
@@ -1175,12 +1169,20 @@ function renderList() {
   const box = $('lyrics-songs');
   if (!box) return;
   paintBatchBar();
-  paintCatFoot();
   const q = filter.trim().toLowerCase();
   const allCats = allCategories();
-  const matched = songs.filter((s) => songMatchesFilter(s, q));
+  const actCat = activeCategory(allCats);
+  paintCatFoot(actCat, allCats.length > 0);
+  // 保留原曲序号，避免每一行和每个分类都重新扫描整个歌词库。
+  const groups = new Map();
+  songs.forEach((s, index) => {
+    const cat = songCategory(s);
+    if (!songMatchesFilter(s, q, cat)) return;
+    if (!groups.has(cat)) groups.set(cat, []);
+    groups.get(cat).push({song:s, ord:index+1});
+  });
   const cats = q
-    ? allCats.filter((c) => matched.some((s) => songCategory(s) === c) || c.toLowerCase().includes(q))
+    ? allCats.filter((c) => groups.has(c) || c.toLowerCase().includes(q))
     : allCats;
   if (!cats.length) {
     if (songs.length || customCats.size) {
@@ -1206,12 +1208,11 @@ function renderList() {
     }
     return;
   }
-  const actCat = activeCategory();
   box.innerHTML = cats.map((cat) => {
-    const kids = matched.filter((s) => songCategory(s) === cat);
+    const kids = groups.get(cat) || [];
     const open = isCatOpen(cat);
     const isAct = cat === actCat;
-    const bodyHtml = kids.length
+    const bodyHtml = !open ? '' : kids.length
       ? kids.map(songRowHtml).join('')
       : `<button type="button" class="lyrics-cat-empty" data-cat-new-song="${esc(cat)}" title="点击在此分类新建歌曲，或直接将其他歌曲拖到此处">暂无歌曲 · 点此新建或拖歌到此</button>`;
     return `
@@ -1615,6 +1616,11 @@ function newSong(title = '新歌', text = '', extra = {}) {
   }
   if (collapsedCats.delete(chosenCat)) saveCollapsedCats();
   currentActiveCat = chosenCat;
+  if (filter && !songMatchesFilter(s, filter.trim().toLowerCase())) {
+    filter = '';
+    const search = $('lyrics-search');
+    if (search) search.value = '';
+  }
   songs.unshift(s);
   saveSongs();
   syncSongToScoreCache(s);
@@ -2379,7 +2385,10 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
     toast(skipped ? '当前是歌词页，请拖入 txt / lrc / pect / ppt / pptx' : '没有可导入的歌词文件');
     return 0;
   }
-  toast(files.length > 1 ? `正在复制 ${files.length} 个文件到应用库…` : (chroma ? '正在导入直播 PPT…' : '正在导入…'));
+  return runImport(chroma ? '正在导入直播字幕' : '正在导入歌词',files,p => readLyricFiles(files,chroma,skipped,p));
+}
+
+async function readLyricFiles(files,chroma,skipped,progress) {
   let n = 0;
   const seenPpt = new Set();
   const proof = [];
@@ -2391,10 +2400,12 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
   let pptBibles = 0;
   let pptSlides = 0;
   let pptCategory = '';
-  for (const raw of files) {
+  for (const [index,raw] of files.entries()) {
+    progress.file(index,'正在复制到素材库…');
     let p = raw;
     try {
       p = await ensureLocalMedia(raw, 'lyrics');
+      progress.stage('正在提取歌词…');
     } catch (err) {
       failed.push(fileName(raw));
       toast(`复制失败：${fileName(raw)}（${err?.message || err}）`, 6000);
@@ -2407,7 +2418,7 @@ async function importLyricPaths(paths, { chroma = false } = {}) {
         continue;
       }
       if (/\.pptx?$/i.test(p)) {
-        toast(chroma ? '正在识别直播 PPT 并生成绿幕字幕…' : '正在按翻页解析为歌曲/经文…');
+        progress.stage(chroma ? '正在识别直播 PPT 并生成绿幕字幕…' : '正在识别诗歌与经文…');
         const deck = await readPptLyrics(p, { chroma, originalPath: raw, seen: seenPpt, proof:true });
         if (!deck) { duplicatePpt++; continue; }
         const { songs: list, songCount, bibleCount, slideCount, category } = deck;
@@ -2924,8 +2935,15 @@ export function initLyricsShow() {
       },
     ]);
   });
-  $('lyrics-search')?.addEventListener('input', (e) => { filter = e.target.value; renderList(); });
+  const applySongFilter = e => {
+    if (e.isComposing || filter === e.target.value) return;
+    filter = e.target.value;
+    renderList();
+  };
+  $('lyrics-search')?.addEventListener('input', applySongFilter);
+  $('lyrics-search')?.addEventListener('compositionend', applySongFilter);
   $('lyrics-search')?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();

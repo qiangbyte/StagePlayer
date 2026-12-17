@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { showFileRefs, matchShowFiles, checkPageCount, resolveShowChanges } from '../src/js/program-relink.js';
+import { showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '../src/js/program-relink.js';
 
 const show = { id:'one', lobby:{bgImage:'P:/old/sky.png'}, items:[
   {id:'a',type:'pdf',page:2,pages:4,path:'P:/old/book.pdf',note:'保留',planSec:22},
@@ -33,3 +33,25 @@ show.items[2].path='E:/manual.pdf';
 assert.throws(()=>change(false));
 assert.equal(show.items[0].path,'P:/old/book.pdf');
 console.log('Show relink, conflicting paths, page counts and undo PASS');
+
+const old = 'X:/礼拜/abcdef1200001234_';
+const files = (...names) => new Map(names.map(name=>[name,[]]));
+const moved = files('X:/礼拜/证道.pptx','x:\\礼拜\\欢迎.jpg',old+'奉献.mp3','X:/其他/结束.mp3',
+  'X:/礼拜/..','X:/礼拜/CON.png','X:/礼拜/secret:foo.txt');
+const found = await findShowFiles(moved,['D:\\本周\\证道.pptx'], async paths=>{
+  assert.deepEqual(paths,['D:\\本周\\欢迎.jpg','D:\\本周\\奉献.mp3']);
+  return [...paths,'D:\\本周\\结束.mp3'];
+});
+assert.deepEqual(found.map(m=>m.suggested).slice(0,3),['','同目录发现','同目录 · 旧版文件名']);
+assert.equal(found.filter(m=>!m.reason).length,3);
+const rejectProbe = () => assert.fail('不应查找其他目录');
+await findShowFiles(moved,['D:/A/证道.pptx','D:/B/欢迎.jpg'],rejectProbe);
+await findShowFiles(moved,['D:/奉献.mp3'],rejectProbe);
+const legacy = files(old+'讲章.pdf');
+assert.equal(matchShowFiles(legacy,['D:/讲章.pdf'])[0].suggested,'旧版文件名');
+assert.equal(matchShowFiles(legacy,['D:/讲章.pdf','D:/abcdef1200001234_讲章.pdf'])[0].suggested,'');
+assert.ok(matchShowFiles(legacy,['D:/讲章.pdf','E:/讲章.pdf'])[0].reason);
+const collision = files(old+'讲章.pdf','X:/另一个/讲章.pdf');
+assert.deepEqual(matchShowFiles(collision,['D:/讲章.pdf']).map(m=>!!m.reason),[true,false]);
+assert.ok(matchShowFiles(files('X:/讲章_1.pdf'),['D:/讲章.pdf'])[0].reason);
+console.log('Sibling discovery, legacy filenames and ambiguous moves PASS');

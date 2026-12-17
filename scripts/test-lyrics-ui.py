@@ -109,6 +109,7 @@ def run(page):
         assert not errors,errors
         return
     if getenv("STAGE_REIMPORT_ONLY"):
+        check_import_feedback(page)
         check_reimport(page)
         assert not errors, errors
         return
@@ -226,6 +227,7 @@ def run(page):
     find('#pg-preshow-check-quick').click()
     find('#preshow [data-filter=err]').wait_for()
     assert find('#preshow').get_by_text('指定声卡未连接').count() == 1
+    assert find('#preshow').get_by_text('离线诗歌库可用').count() == 1
     assert find('#preshow').get_by_text('节目素材缺失', exact=False).count() == 1
     assert find('#preshow').get_by_text('歌词背景缺失').count() == 1
     find('#preshow [data-filter=err]').click()
@@ -274,6 +276,7 @@ def run(page):
     check_video_controls(page)
     check_scripture(page)
     check_reading_layout(page)
+    check_import_feedback(page)
     check_reimport(page)
     check_service(page)
     check_slave(page)
@@ -585,19 +588,69 @@ def check_caption_round_trip(master):
         slave.close()
 
 def check_service(page):
+    # 旧版主日把欢迎放在同一文稿，旧版安息日分开登记。检查读取和下一周复用。
+    for kind,split in [('sunday',False),('sabbath',True)]:
+        page.evaluate("""([kind,split])=>{
+          localStorage.clear();
+          const items=Array.from({length:17},(_,i)=>({
+            id:'p'+i,type:'ppt',name:'使徒信经与欢迎新人',path:'D:/show.pptx',page:i,pages:17,
+            servicePart:split && i>=15?'welcome':'creed'
+          }));
+          const service={kind,date:split?'2026-12-12':'2026-12-13'};
+          localStorage['sp.program.events']=JSON.stringify([{id:'old',name:'聚会',service,items}]);
+          localStorage['sp.program.current']=JSON.stringify('old');
+        }""",[kind,split])
+        page.reload()
+        page.wait_for_function("window.__spMainReady")
+        page.evaluate("window.pageCount=17;window.available=['D:/show.pptx']")
+        page.click('.tab[data-module=program]')
+        page.wait_for_selector('[data-part=creed]')
+        assert page.locator('[data-part=welcome]').count()==0
+        assert page.text_content('[data-part=creed] small')=='17'
+        assert '欢迎新人' in page.get_attribute('[data-part=creed]','aria-label')
+        assert page.text_content('[data-part=prayer] small')=='1'
+        if not split:
+            capture(page,'#service-strip','weekly-combined')
+        page.click('[data-part=creed]')
+        page.wait_for_selector('[data-part=creed].current')
+        page.select_option('#room-mode','live')
+        assert page.locator('#room-board button').count()==17
+        page.locator('#room-board button').nth(14).click()
+        page.wait_for_function("document.querySelector('#service-progress').textContent.includes('15/17')")
+        page.click('#room-next')
+        page.wait_for_function("document.querySelector('#service-progress').textContent.includes('16/17')")
+        page.click('[data-part=prayer]')
+        page.wait_for_function("document.querySelector('#preview-stage .out-prayer')?.naturalWidth>0")
+        page.wait_for_function("document.querySelector('#room-board .out-prayer')?.naturalWidth>0")
+        page.locator('#preview-stage').evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
+        capture(page,'#preview-stage','prayer-output')
+        page.select_option('#room-mode','manage')
+        page.click('#service-new')
+        page.fill('#svc-date','2026-12-19' if split else '2026-12-20')
+        page.locator('#svc-date').blur()
+        assert '17 页' in page.inner_text('[data-key=creed]')
+        assert page.locator('[data-key=welcome]').count()==0
+        page.click('#svc-prayer-view')
+        page.wait_for_function("document.querySelector('#svc-prayer-preview img')?.naturalWidth>0")
+        capture(page,'#svc-prayer-preview section','prayer-slide')
+        page.click('#svc-prayer-preview button')
+        page.click('#service-modal [data-role=cancel]')
+    print('17-page creed and welcome, old split pages, navigation and next week reuse PASS',flush=True)
     page.evaluate("localStorage.clear()")
     page.reload()
     page.wait_for_function("window.__spMainReady")
     page.click('.tab[data-module=program]')
     page.click('[data-scene=service]')
-    page.fill('#service-modal input','2026-12-13')
+    page.fill('#svc-date','2026-12-13')
+    assert page.is_visible('#svc-prayer-view')
+    capture(page,'.svc-card','prayer-default')
     page.evaluate("window.pageCount=2;window.available=['D:/show.pptx']")
     page.evaluate("""handlers['tauri://drag-drop']({payload:{paths:[
       'D:/20261213敬拜现场final.pptx','D:/20261213敬拜现场final(1).pptx','D:/20261213敬拜字幕.pptx',
-      'D:/261213家事报告主日.pdf','D:/261212安息日敬拜.ppt','D:/证道.pptx','D:/证道新版.pptx'
+      'D:/261213家事报告主日.pdf','D:/261212安息日敬拜.ppt','D:/证道.pptx','D:/证道新版.pptx','D:/使徒信经和欢迎新人.pptx'
     ]}})""")
     page.wait_for_selector('#svc-batch')
-    assert page.locator('#svc-batch select').evaluate_all('els=>els.map(e=>e.value)')==['worship','','','notice','','','']
+    assert page.locator('#svc-batch select').evaluate_all('els=>els.map(e=>e.value)')==['worship','','','notice','','','','creed']
     capture(page,'#svc-batch','weekly-batch')
     page.click('#svc-batch [data-close]')
     page.evaluate("window.picked=['songs.pptx','D:/show.pptx']")
@@ -623,13 +676,14 @@ def check_service(page):
     page.click('#svc-restore')
     assert page.locator('#svc-list [data-clear]:enabled').count()==2
     assert page.is_visible('#svc-proof-open')
-    assert page.input_value('#service-modal input')=='2026-12-13'
-    for key in ['worship','creed','welcome','sermon','offering','notice','prayer']:
+    assert page.input_value('#svc-date')=='2026-12-13'
+    assert page.locator('[data-import=welcome]').count()==0
+    for key in ['worship','creed','sermon','offering','notice','prayer']:
         page.evaluate("p=>window.picked=[p]",'songs.pptx' if key=='worship' else 'D:/show.pptx')
         page.click('[data-import='+key+']')
         page.wait_for_selector('[data-key='+key+'] [data-clear]:enabled')
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件检查通过')")
-    assert '6 / 6' in page.inner_text('#svc-progress')
+    assert '5 / 5' in page.inner_text('#svc-progress')
     assert page.is_disabled('#svc-filter')
     page.click('#service-modal [data-role=cancel]')
     page.click('#service-new')
@@ -637,19 +691,19 @@ def check_service(page):
     capture(page,'.svc-card','service-resume')
     assert page.locator('#svc-list [data-clear]:enabled').count()==0
     page.click('#svc-restore')
-    assert page.input_value('#service-modal input')=='2026-12-13'
-    assert page.locator('#svc-list [data-clear]:enabled').count()==7
-    page.select_option('#service-modal select','sabbath')
+    assert page.input_value('#svc-date')=='2026-12-13'
+    assert page.locator('#svc-list [data-clear]:enabled').count()==6
+    page.select_option('#svc-kind','sabbath')
     assert page.locator('#svc-list [data-clear]:enabled').count()==0,'主日文件串到安息日'
-    page.fill('#service-modal input','2026-12-13')
-    page.locator('#service-modal input').blur()
+    page.fill('#svc-date','2026-12-13')
+    page.locator('#svc-date').blur()
     assert '星期六' in page.inner_text('#svc-date-warning')
     page.evaluate("window.picked=['D:/show.pptx']")
     page.click('[data-import=sermon]')
     page.wait_for_selector('[data-clear=sermon]:enabled')
-    page.select_option('#service-modal select','sunday')
-    assert page.input_value('#service-modal input')=='2026-12-13'
-    assert page.locator('#svc-list [data-clear]:enabled').count()==7
+    page.select_option('#svc-kind','sunday')
+    assert page.input_value('#svc-date')=='2026-12-13'
+    assert page.locator('#svc-list [data-clear]:enabled').count()==6
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件检查通过')")
     capture(page,'.svc-card','service')
     size=page.viewport_size
@@ -743,6 +797,14 @@ def check_service(page):
     page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
     page.click('#room-bg')
     page.wait_for_function("lanFrame.payload.kind==='blank'")
+    frame=page.evaluate('lanFrame.seq')
+    page.click('#room-bg-cfg')
+    page.fill('#room-bg-title','欢迎新人')
+    page.click('#room-bg-dialog [data-act=save]')
+    assert page.evaluate("JSON.parse(localStorage['sp.stage.emergencyBg']).title")== '欢迎新人'
+    assert page.evaluate('lanFrame.seq')==frame
+    page.click('#room-bg')
+    page.wait_for_function("lanFrame.payload.title==='欢迎新人'")
     page.click('#room-return')
     page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
     page.click('[data-part=sermon]')
@@ -876,39 +938,39 @@ def check_service(page):
     page.click('#service-continue')
     page.wait_for_selector('[data-part=offering].current')
     page.click('#service-new')
-    page.select_option('#service-modal select','sabbath')
+    page.select_option('#svc-kind','sabbath')
     assert page.is_visible('#svc-restore')
     page.click('#svc-restore')
     assert page.locator('#svc-list [data-clear]:enabled').count()==1
     page.click('[data-clear=sermon]')
-    page.fill('#service-modal input','2026-12-19')
-    page.locator('#service-modal input').blur()
+    page.fill('#svc-date','2026-12-19')
+    page.locator('#svc-date').blur()
     assert page.locator('#svc-list [data-clear]:enabled').count()==0
-    page.select_option('#service-modal select','sunday')
+    page.select_option('#svc-kind','sunday')
     page.evaluate("window.available=[]")
-    page.fill('#service-modal input','2026-12-20')
-    page.locator('#service-modal input').blur()
+    page.fill('#svc-date','2026-12-20')
+    page.locator('#svc-date').blur()
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('文件缺失')")
     assert '文件缺失' in page.inner_text('[data-key=creed]')
     assert '文件缺失' not in page.inner_text('[data-key=sermon]')
-    assert page.locator('.svc-row.todo').count()==7
+    assert page.locator('.svc-row.todo').count()==6
     assert '2026-12-13' in page.inner_text('#svc-notice')
     page.evaluate("window.available=['D:/show.pptx']")
     page.click('#svc-save')
     page.wait_for_selector('#service-modal',state='detached')
     second=get_events()[-1]
     assert second['service']['noticeReviewed'] is False
-    assert [i['servicePart'] for i in second['items']]==[key for key in ['creed','welcome','offering','notice','prayer'] for _ in range(2)]
+    assert [i['servicePart'] for i in second['items']]==[key for key in ['creed','offering','notice','prayer'] for _ in range(2)]
     page.click('#service-check')
     page.locator('#preshow article').filter(has_text='聚会流程待补充').locator('button').click()
     assert page.get_attribute('#svc-filter','aria-pressed')=='true'
-    assert '4 / 6' in page.inner_text('#svc-progress')
+    assert '3 / 5' in page.inner_text('#svc-progress')
     assert page.locator('.svc-row:visible').evaluate_all('els=>els.map(e=>e.dataset.key)')==['worship','sermon','notice']
     capture(page,'.svc-card','service-pending')
     page.click('#svc-review')
     assert page.locator('.svc-row:visible').count()==2
     page.click('#svc-filter')
-    assert page.locator('.svc-row:visible').count()==7
+    assert page.locator('.svc-row:visible').count()==6
     assert page.inner_text('#svc-review')=='撤销确认'
     page.click('#svc-review')
     page.click('#service-modal [data-role=cancel]')
@@ -925,8 +987,8 @@ def check_service(page):
     page.locator('#preshow article').filter(has_text='已确认沿用通知').wait_for()
     page.click('#preshow [data-close]')
     page.click('#service-new')
-    page.fill('#service-modal input','2026-12-27')
-    page.locator('#service-modal input').blur()
+    page.fill('#svc-date','2026-12-27')
+    page.locator('#svc-date').blur()
     assert page.locator('#svc-history option').count()>=3
     page.select_option('#svc-history',original['id'])
     assert original['name'] in page.inner_text('#svc-source')
@@ -938,7 +1000,7 @@ def check_service(page):
     page.click('[data-clear=notice]')
     page.keyboard.press('Escape')
     page.wait_for_selector('#service-modal',state='detached')
-    assert len(get_events()[-1]['items'])==10
+    assert len(get_events()[-1]['items'])==8
     page.click('#service-edit')
     page.click('#svc-restore')
     assert '本次跳过' in page.inner_text('[data-key=notice]')
@@ -947,7 +1009,7 @@ def check_service(page):
     page.wait_for_selector('#service-modal',state='detached')
     old = get_events()[-2]
     assert 'noticeFrom' not in get_events()[-1]['service']
-    assert len(get_events()[-1]['items'])==8
+    assert len(get_events()[-1]['items'])==6
     for event in [old, original]:
         for item in event['items']:
             item.pop('_walkSec',None)
@@ -969,8 +1031,20 @@ def check_service(page):
     updated=get_events()[-1]['items']
     assert [i['path'] for i in updated if i['servicePart']=='notice']==['songs.pptx']*2
     assert all(i['path']=='D:/show.pptx' for i in updated if i['servicePart']!='notice')
+    page.click('#service-edit')
+    page.click('#svc-prayer-reset')
+    assert page.is_visible('#svc-prayer-view')
+    page.click('#svc-save')
+    page.wait_for_selector('#service-modal',state='detached')
+    page.reload()
+    page.wait_for_selector('#service-edit')
+    prayer=[i for i in get_events()[-1]['items'] if i['servicePart']=='prayer']
+    assert len(prayer)==1 and prayer[0]['blankKind']=='prayer'
+    page.evaluate("window.pageCount=2;window.available=['D:/show.pptx','songs.pptx']")
     page.click('#service-new')
-    page.fill('#service-modal input','2026-12-20')
+    page.fill('#svc-date','2026-12-20')
+    page.locator('#svc-date').blur()
+    page.fill('#svc-session','')
     page.click('#svc-save')
     page.wait_for_function("document.querySelector('#svc-info').textContent.includes('已有')")
     assert len(get_events())==3
@@ -1010,6 +1084,202 @@ def check_service(page):
     assert '回应诗歌' in page.inner_text('#service-progress')
     print('Separate drafts, notice review, sermon response order and standby transfer PASS',flush=True)
     print('service flow PASS')
+
+def check_import_feedback(page):
+    page.evaluate("localStorage.clear()")
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    find=page.locator
+    page.evaluate("""() => {
+      const core=window.__TAURI__.core, invoke=core.invoke;
+      window.copies=0;
+      window.picked=['D:/show.pptx'];
+      core.invoke=async (cmd,args)=>{
+        if(cmd==='import_media'){
+          window.copies++;
+          if(args.path==='bad.mp3') throw Error('模拟复制失败');
+          if(['first.mp3','E:/show.pptx'].includes(args.path)) return args.path;
+          return new Promise(resolve=>window.finishCopy=()=>resolve(args.path));
+        }
+        if(cmd==='parse_pptx' && args.path==='E:/show.pptx')
+          return new Promise(resolve=>window.finishReplacement=()=>resolve({slides:[{text_boxes:[]}]}));
+        if(cmd==='parse_pptx' && args.path==='D:/show.pptx')
+          return new Promise(resolve=>window.finishParse=()=>resolve({slides:[{text_boxes:[]}]}));
+        if(cmd==='songdb_search' && !args.query)
+          return new Promise(resolve=>window.finishInitial=()=>resolve([{id:1,name:'旧结果'}]));
+        if(cmd==='songdb_search' && args.query==='慢查询')
+          return new Promise(resolve=>window.finishSlow=()=>resolve([{id:3,name:'慢结果'}]));
+        if(cmd==='search_song_scores' && args.keyword==='慢查询') return [{title:'先返回的歌谱'}];
+        return invoke(cmd,args);
+      };
+    }""")
+    find('.tab[data-module=ppt]').click()
+    find('#btn-import').click()
+    page.wait_for_function("typeof finishCopy==='function'")
+    wait=find('#import-wait[open]')
+    assert wait.is_visible() and 'show.pptx' in wait.inner_text()
+    assert wait.evaluate("d=>d.getAnimations({subtree:true}).some(a=>a.playState==='running')")
+    page.keyboard.press('Escape')
+    page.evaluate("handlers['tauri://drag-drop']({payload:{paths:['repeat.pptx']}})")
+    assert wait.is_visible() and page.evaluate('copies')==1
+    page.evaluate("finishCopy()")
+    page.wait_for_function("typeof finishParse==='function'")
+    assert '解析' in wait.inner_text()
+    capture(page,'#import-wait','import-progress')
+    page.evaluate('finishParse()')
+    wait.wait_for(state='detached')
+    find('#ppt-docs .file-item.active').wait_for()
+    find('.tab[data-module=audio]').click()
+    page.evaluate("handlers['tauri://drag-drop']({payload:{paths:['bad.mp3']}})")
+    page.wait_for_function('copies===2 && !document.querySelector("#import-wait")')
+    page.evaluate("handlers['tauri://drag-drop']({payload:{paths:['first.mp3','second.mp3']}})")
+    page.wait_for_function('copies===4')
+    assert '2 / 2' in wait.inner_text() and 'second.mp3' in wait.inner_text()
+    page.evaluate('finishCopy()')
+    wait.wait_for(state='detached')
+    find('.tab[data-module=ppt]').click()
+    page.evaluate("window.picked=['E:/show.pptx']")
+    find('#btn-import').click()
+    confirm=page.get_by_role('button',name='覆盖替换',exact=True)
+    confirm.wait_for()
+    assert not wait.is_visible()
+    page.evaluate("handlers['tauri://drag-drop']({payload:{paths:['repeat.pptx']}})")
+    confirm.click()
+    page.wait_for_function("typeof finishReplacement==='function'")
+    assert wait.is_visible() and page.evaluate('copies')==5
+    page.evaluate('finishReplacement()')
+    wait.wait_for(state='detached')
+    find('#ppt-docs [title="E:/show.pptx"]').wait_for()
+    find('.tab[data-module=lyrics]').click()
+    find('#lyrics-score').click()
+    page.wait_for_function("typeof finishInitial==='function'")
+    q=find('#score-q')
+    assert q.is_enabled()
+    q.fill('慢查询')
+    q.press('Enter')
+    find('#score-results').get_by_text('先返回的歌谱').wait_for()
+    q.fill('测试')
+    q.press('Enter')
+    find('.score-hit.is-songdb').wait_for()
+    page.evaluate("finishInitial();finishSlow()")
+    assert '测试离线歌' in find('#score-results').inner_text()
+    assert '旧结果' not in find('#score-results').inner_text() and '慢结果' not in find('#score-results').inner_text()
+    q.press('Escape')
+    q.wait_for(state='detached')
+    print("Import progress, duplicate drop, copy retry, replacement and concurrent search PASS")
+    check_lyrics_search_recovery(page)
+    check_moved_folder(page)
+
+
+def check_moved_folder(page):
+    page.evaluate("localStorage.clear()")
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    find = page.locator
+    find('.tab[data-module="program"]').click()
+    page.evaluate("""() => {
+      const items = [
+        {id:'p',type:'ppt',name:'证道',path:'X:/old/show.pptx',page:0,pages:2},
+        {id:'a',type:'audio',name:'奉献',path:'X:/old/music.mp3'},
+        {id:'b',type:'image',name:'欢迎',path:'X:/old/0123456789abcdef_欢迎.png'},
+        {id:'c',type:'image',name:'其他',path:'X:/other/结束.png'}
+      ];
+      localStorage.setItem('sp.program.events',JSON.stringify([{id:'m',name:'聚会',items}]));
+      localStorage.setItem('sp.program.current',JSON.stringify('m'));
+      window.available=['D:/show.pptx','D:/music.mp3','D:/欢迎.png','D:/结束.png'];
+      window.pageCount=1;
+      window.picked=['D:/music.mp3'];
+      document.dispatchEvent(new CustomEvent('sp:program-changed',{detail:{source:'storage'}}));
+    }""")
+    paths = lambda: page.evaluate("JSON.parse(localStorage.getItem('sp.program.events'))[0].items.map(it=>it.path)")
+    old = paths()
+    find('#pg-preshow-check-quick').click()
+    find('#preshow [data-find]').click()
+    boxes = find('#preshow [data-match]')
+    assert boxes.nth(0).is_disabled() and boxes.nth(1).is_checked()
+    assert not boxes.nth(2).is_checked() and boxes.nth(3).is_disabled()
+    page.evaluate("window.pageCount=2")
+    find('#preshow [data-find]').click()
+    find('#preshow').get_by_text('2 个候选待核对',exact=False).wait_for()
+    assert not boxes.nth(0).is_checked()
+    capture(page,'#preshow','relink-folder')
+    boxes.nth(0).check()
+    boxes.nth(2).check()
+    find('#preshow [data-apply]').click()
+    find('#preshow').get_by_text('已更新 3 处',exact=False).wait_for()
+    assert paths()==['D:/show.pptx','D:/music.mp3','D:/欢迎.png',old[3]]
+    find('#preshow [data-close]').click()
+    find('#sp-undo-bar .undo-btn').click()
+    assert paths()==old
+    print('Moved folder suggestions, manual confirmation and undo PASS',flush=True)
+
+
+def check_lyrics_search_recovery(page):
+    find=page.locator
+    field=find('#lyrics-search')
+    first=find('#lyrics-songs .file-item').first
+    find('#lyrics-collapse-all').click()
+    assert not find('#lyrics-songs .file-item').count()
+    field.fill('保留这首')
+    assert first.get_attribute('data-id')=='b'
+    assert first.locator('.fi-ord').inner_text()=='2'
+    field.evaluate("""el=>{
+      el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}));
+    }""")
+    assert field.evaluate("el=>document.activeElement===el")
+    field.fill('与新歌无关的筛选条件')
+    page.evaluate("""() => {
+      const core=window.__TAURI__.core, invoke=core.invoke;
+      window.matches=0;
+      core.invoke=async(cmd,args)=>{
+        if(cmd==='songdb_search') return [{id:1,name:'旧歌'},{id:2,name:'测试离线歌'}];
+        if(cmd==='songdb_get' && args.songId===1)
+          return new Promise(resolve=>window.finishOldSong=()=>resolve({name:'旧歌',content:'旧歌词'}));
+        if(cmd==='ai_recall_lyrics')
+          return new Promise(resolve=>window.finishAI=()=>resolve({title:'迟到的结果',text:'错误歌词'}));
+        if(cmd==='search_song_scores' && args.keyword==='测试离线歌'){
+          window.matches++;
+          return new Promise((_,reject)=>window.failSheets=()=>reject(Error('断网')));
+        }
+        return invoke(cmd,args);
+      };
+    }""")
+    find('#lyrics-score').click()
+    q=find('#score-q')
+    q.fill('测试离线歌')
+    q.press('Enter')
+    page.wait_for_function("typeof failSheets==='function'")
+    find('.score-hit').filter(has_text='旧歌').first.click()
+    page.wait_for_function("typeof finishOldSong==='function'")
+    find('[data-role=ai-find]').click()
+    page.wait_for_function("typeof finishAI==='function'")
+    find('.score-hit').filter(has_text='测试离线歌').first.click()
+    page.wait_for_function("document.querySelector('#score-preview-text').value.includes('甲乙丙')")
+    page.evaluate("finishOldSong();finishAI();failSheets()")
+    page.wait_for_function("document.querySelector('#score-status').textContent.includes('简谱暂不可用')")
+    assert q.is_enabled() and page.evaluate('matches')==1
+    assert find('#score-meta-title').input_value()=='测试离线歌'
+    assert '甲乙丙' in find('#score-preview-text').input_value()
+    find('.score-search-card [data-role=ok]').click()
+    assert field.input_value()==''
+    assert find('#lyrics-songs .file-item.active').inner_text().endswith('测试离线歌')
+    assert '甲乙丙' in page.evaluate("JSON.parse(localStorage['sp.lyrics.songs'])[0].text")
+    print("IME, filtered ordinals, delayed lyrics and AI, offline score fallback and add PASS")
+    page.evaluate("""()=>{
+      const core=window.__TAURI__.core, invoke=core.invoke;
+      core.invoke=(cmd,args)=>cmd==='songdb_status'?Promise.resolve({available:false}):invoke(cmd,args);
+      localStorage.setItem('sp.program.events',JSON.stringify([{id:'check',name:'主日',items:[
+        {id:'l1',type:'lyrics',songId:'a',name:'测试',sectionIndex:0,text:'第一句'}
+      ]}]));
+      localStorage.setItem('sp.program.current',JSON.stringify('check'));
+      document.dispatchEvent(new CustomEvent('sp:program-changed',{detail:{source:'storage'}}));
+    }""")
+    find('.tab[data-module=program]').click()
+    find('#pg-preshow-check-quick').click()
+    find('#preshow').get_by_text('检查诗歌库',exact=True).click()
+    find('.songdb-modal').get_by_text('未加载诗歌库').wait_for()
+    print("Missing offline database and setup shortcut PASS")
+
 
 def check_reimport(page):
     page.evaluate("""() => {

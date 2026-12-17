@@ -1,14 +1,16 @@
 import {
-  kinds, getServiceKinds, kindLabel, partsForKind, isWorshipPart, isSermonPart,
+  kinds, getServiceKinds, kindLabel, partsForKind, isWorshipPart, isSermonPart, mergeCreedDraft,
   nextDate, availableDate, previous, inherited, replacePart, serviceProgress, serviceDateWarning, servicePreparation,
   normalizeSession, formatServiceName, sameDayServices, hasDuplicateService, suggestNextSession,
 } from './service-plan.js';
 import { invoke, esc, toast, fileName, pickFiles, detectMediaType } from './util.js';
 import { ensureLocalMedia } from './media-vault.js';
+import { runImport, documentPhase } from './import-progress.js';
 import { captionReadiness } from './lan-caption.js';
 import { on } from './sp-bus.js';
 import { batchRows, reviewBatch, inspectLyrics, openProof } from './service-batch.js';
 import { draftShelf } from './service-drafts.js';
+import { defaultPrayer, previewPrayer } from './service-prayer.js';
 import { openSongListBuilder } from './service-songlist.js';
 import { openServiceTemplateManager } from './service-templates-ui.js';
 
@@ -151,9 +153,10 @@ export function paintService() {
       const pending = staged === key;
       const action = h.standby() ? '单击预选开头' : '单击播放开头，Alt+单击仅预选';
       const hint = count ? title+' · '+count+' 项 · '+(pending ? '已预选 · ' : '')+action : '筹备'+title;
-      return `<button data-part="${esc(key)}" class="${active === key ? 'current' : count ? '' : 'missing'}${pending ? ' is-standby' : ''}"
+      const combined = key==='creed' && Object.hasOwn(kinds,ev.service.kind);
+      return `<button data-part="${esc(key)}" class="${active === key ? 'current' : count ? '' : 'missing'}${pending ? ' is-standby' : ''}${combined ? ' svc-combined' : ''}"
         aria-current="${active === key ? 'step' : 'false'}" title="${esc(hint)}" aria-label="${esc(hint)}">
-        <span>${esc(title)}</span><span class="svc-short">${esc(shortNames[key] || title)}</span>
+        <span>${esc(title)}</span><span class="svc-short">${esc(combined ? '信经·欢迎' : shortNames[key] || title)}</span>
         <small>${pending ? '预选' : count || (key==='notice' ? '跳过':'＋')}</small></button>`;
     }).join('')}</div>`;
   paintProgress();
@@ -161,18 +164,23 @@ export function paintService() {
   strip.querySelector('.current')?.scrollIntoView({block:'nearest',inline:'nearest'});
 }
 
-async function choose(key, assigned) {
+async function choose(key, assigned, progress, offset = 0) {
   const worship = isWorshipPart(key);
   const files = assigned || await pickFiles(worship ? ['ppt','pptx'] : ['ppt','pptx','pdf','jpg','jpeg','png'],
     worship ? '选择敬拜 PPT，可多选并按顺序提取歌词' : '选择环节文件');
   if (!files.length) return;
+  if (!progress) {
+    return runImport(worship ? '正在导入敬拜歌词' : '正在导入聚会素材',files,p => choose(key,files,p));
+  }
   const out = [];
   const seen = new Set();
   const warnings = [];
   const proof = [];
-  for (const file of files) {
+  for (const [index,file] of files.entries()) {
+    progress.file(offset+index,'正在复制到素材库…');
     const type = detectMediaType(file);
     const path = await ensureLocalMedia(file, type);
+    progress.stage(worship ? '正在识别诗歌与经文…' : documentPhase(type));
     if (worship) {
       const {readPptLyrics} = await import('./ppt-lyrics-import.js');
       const deck = await readPptLyrics(path, {seen, originalPath:file, proof:true});
@@ -263,6 +271,7 @@ function prepare(edit, focusKey) {
   // 在同一筹备窗口内往返切换时，文件、日期、通知确认分别跟随各自的聚会类型。
   const drafts = new Map();
   const shelf = draftShelf(edit);
+  const prayer = defaultPrayer(h.genId());
   const history = $('svc-history');
   let proofByPart = new Map(), warningsByPart = new Map(), baseId = '', touched = false;
   const allProofs = () => [...proofByPart.entries()].filter(([k]) => changes.get(k)?.length).flatMap(([, arr]) => arr);
@@ -296,6 +305,7 @@ function prepare(edit, focusKey) {
   function snapshot() {
     return {
       date: date.value,
+      combinedCreed: true,
       session: normalizeSession(session.value),
       changes,
       worshipWarnings: [...warningsByPart],
@@ -337,6 +347,9 @@ function prepare(edit, focusKey) {
     baseId = state?.baseId || '';
     touched = !!state?.touched;
     changes = state?.changes || new Map();
+    if (!state?.combinedCreed && Object.hasOwn(kinds,currentKind) && (changes.has('welcome') || changes.has('creed'))) {
+      changes = mergeCreedDraft(changes, edit?.items ?? inherited(baseEvent(),h.genId,activeParts()));
+    }
     reviewedDate = state && state.source === noticeSource() ? state.reviewedDate : '';
     draw();
     mask.querySelector('.svc-body').scrollTop = 0;
@@ -366,6 +379,9 @@ function prepare(edit, focusKey) {
       ? `沿用 ${base.name} 的固定环节${hasDynamic ? '，敬拜和证道需重新添加。' : '。'}`
       : '首次筹备可分次保存。下次会沿用固定环节和通知。';
     let items = edit ? edit.items : inherited(base,h.genId,list);
+    if (!edit && Object.hasOwn(kinds,kind.value) && !items.some(i=>i.servicePart==='prayer')) {
+      items = replacePart(items,'prayer',[prayer],list);
+    }
     for (const [key,rowList] of changes) {
       if (validKeys.has(key)) items = replacePart(items,key,rowList,list);
     }
@@ -516,13 +532,20 @@ function prepare(edit, focusKey) {
         label = [...new Set(group.map(i=>fileName(i.path || i.name || '未命名')))].join('、');
         countText = `${count} 页`;
       }
-      const state = !count ? '已跳过' : changes.has(key) ? '已选' :
+      const prayerRow = key==='prayer' && Object.hasOwn(kinds,kind.value);
+      const builtin = prayerRow && count===1 && group[0].blankKind==='prayer';
+      const state = builtin ? '内置' : !count ? '已跳过' : changes.has(key) ? '已选' :
         key === 'notice' && source && reviewed ? '已确认' : edit ? '已添加' : '沿用';
-      return `<div class="svc-row ${focusKey===key?'focus':''}" data-key="${esc(key)}" data-state="${state}">
+      const combined = key==='creed' && Object.hasOwn(kinds,kind.value);
+      return `<div class="svc-row ${focusKey===key?'focus':''}${combined?' svc-combined':''}" data-key="${esc(key)}" data-state="${state}">
         <b>${String(n+1).padStart(2,'0')}</b><div><strong>${esc(title)}</strong><small>${esc(hint)}</small></div>
-        <span class="svc-status"></span><span class="svc-name" title="${esc(label)}">${esc(label)}</span><small>${countText}</small>
+        <span class="svc-status"></span>${builtin
+          ? '<button id="svc-prayer-view" title="仅预览，不切换大屏">太6:9-13 · 查看主祷文</button>'
+          : `<span class="svc-name" title="${esc(label)}">${esc(label)}</span>`}<small>${countText}</small>
         <button data-import="${esc(key)}" aria-label="${count?'替换':'添加'}${esc(title)}">${count?'替换':worship?'导入 PPT':'添加'}</button>
-        <button data-clear="${esc(key)}" title="${changes.has(key)?'撤销本次对'+esc(title)+'的改动':key==='notice'?'本周跳过通知':'移除'+esc(title)}" ${count||changes.has(key)?'':'disabled data-empty'}>${changes.has(key)?'撤销':key==='notice'?'跳过':'移除'}</button></div>`;
+        ${prayerRow && !changes.has(key)
+          ? (builtin ? '<span></span>' : '<button id="svc-prayer-reset" title="恢复内置主祷文">默认</button>')
+          : `<button data-clear="${esc(key)}" title="${changes.has(key)?'撤销本次对'+esc(title)+'的改动':key==='notice'?'本周跳过通知':'移除'+esc(title)}" ${count||changes.has(key)?'':'disabled data-empty'}>${changes.has(key)?'撤销':key==='notice'?'跳过':'移除'}</button>`}</div>`;
     }).join('');
     const noticeRow = $('svc-list').querySelector('[data-key="notice"]');
     if (noticeRow) noticeRow.after(notice);
@@ -571,14 +594,20 @@ function prepare(edit, focusKey) {
       if (!files.length) return draw();
       info.textContent = '正在核对日期和重复文件…';
       const list = activeParts();
-      const rows = await batchRows(files,kind.value,date.value,list);
+      const rows = await runImport('正在核对本周文件',files,p => batchRows(files,kind.value,date.value,list,p));
+      if (!rows) return draw();
       const groups = await reviewBatch(rows,kind.value,date.value,new Set(draft().map(i=>i.servicePart)),list);
       if (!groups) return draw();
-      const selected = new Map();
-      for (const [key,list] of groups) {
-        info.textContent = '正在读取 '+fileName(list[0]);
-        selected.set(key,await choose(key,list));
-      }
+      const selected = await runImport('正在导入聚会素材',[...groups.values()].flat(),async progress => {
+        const selections = new Map();
+        let offset = 0;
+        for (const [key,paths] of groups) {
+          selections.set(key,await choose(key,paths,progress,offset));
+          offset += paths.length;
+        }
+        return selections;
+      });
+      if (!selected) return draw();
       for (const [key,selection] of selected) assign(key,selection);
       onlyPending=false;
       draw();
@@ -615,6 +644,13 @@ function prepare(edit, focusKey) {
       return;
     }
     if (btn.id==='svc-smart') return mask.batch();
+    if (btn.id==='svc-prayer-view') return previewPrayer();
+    if (btn.id==='svc-prayer-reset') {
+      changes.set('prayer',[prayer]);
+      draw();
+      $('svc-prayer-view')?.focus();
+      return;
+    }
     if (btn.id==='svc-songlist') {
       const wKey = worshipPartKey();
       if (!wKey) return toast('当前流程模板没有敬拜环节');
@@ -683,7 +719,7 @@ function prepare(edit, focusKey) {
       else changes.set(key, []);
       draw();
       const undo = mask.querySelector(`[data-clear="${key}"]`);
-      if (!undo.disabled && undo.getClientRects().length) undo.focus({preventScroll:true});
+      if (undo && !undo.disabled && undo.getClientRects().length) undo.focus({preventScroll:true});
       else keepFocus();
       return;
     }
@@ -722,6 +758,7 @@ function prepare(edit, focusKey) {
       } else {
         delete service.kindName;
         delete service.parts;
+        service.prayerInitialized = true;
       }
       const source = noticeSource();
       if (source && items.some(i=>i.servicePart==='notice')) {

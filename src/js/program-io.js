@@ -1,6 +1,7 @@
 // 节目单导出 / 导入（单场演出 → .json 文件，换电脑或备份用）
 
 import { invoke, pickFiles, toast, lsGet, lsSet } from './util.js';
+import { runImport } from './import-progress.js';
 import { normalizeItem } from './program-store.js';
 import { flushStore } from './store-sync.js';
 import { readPect } from './pect-import.js';
@@ -118,7 +119,6 @@ export async function importShowPackFromPath(path, genId) {
 }
 
 async function importShowPackEvent(path, genId) {
-  toast('正在解压整场演出包（含媒体素材）…', 6000);
   let res;
   try {
     res = await invoke('show_pack_import', { path });
@@ -152,11 +152,20 @@ export async function importEvent(genId) {
     '导入演出',
   );
   if (!files.length) return null;
-  if (/\.spshow$/i.test(files[0])) return importShowPackEvent(files[0], genId);
-  if (/\.pect$/i.test(files[0])) return importPectEvent(files[0], genId);
+  return runImport('正在导入演出',[files[0]],progress=>{
+    if (/\.spshow$/i.test(files[0])) {
+      progress.stage('正在解压演出包和媒体素材…');
+      return importShowPackEvent(files[0], genId);
+    }
+    if (/\.pect$/i.test(files[0])) return importPectEvent(files[0], genId);
+    return readShowJson(files[0],genId);
+  });
+}
+
+async function readShowJson(path,genId) {
   let doc;
   try {
-    doc = JSON.parse(await invoke('read_show_file', { path: files[0] }));
+    doc = JSON.parse(await invoke('read_show_file', { path }));
   } catch (err) {
     toast('读取节目单失败：' + err, 6000);
     return null;

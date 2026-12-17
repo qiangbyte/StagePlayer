@@ -234,6 +234,7 @@ export function applyTransitionMode(stage, mode) {
 
 /** 空白页：同类型就地改文案/背景，避免整树闪烁 */
 function updateBlankInPlace(stage, payload) {
+  if (payload.blankKind === 'prayer') return false;
   const wrap = stage.querySelector('.out-blank');
   if (!wrap) return false;
   const wantLyric = payload.blankKind === 'lyric';

@@ -959,7 +959,7 @@ function isLiveUiBlocking() {
   }
   // 动态确认框等：只认「未 hidden」的 mask。页面里常驻的 notice/countdown 等
   // 也带 .sp-modal-mask，若用 querySelector('.sp-modal-mask') 会永远命中，空格/翻页全废。
-  if (document.querySelector('.sp-modal-mask:not(.hidden), #preshow[open], .director-sheet[open]')) return true;
+  if (document.querySelector('.sp-modal-mask:not(.hidden), #preshow[open], .director-sheet[open], #import-wait[open]')) return true;
   const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-songset-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
   for (const id of inlineIds) {
     const el = $(id);
@@ -1345,7 +1345,7 @@ function initKeyboard() {
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
     if (document.querySelector('.director-sheet[open]')) return;
-    if ($('pg-inspect-dialog')?.open || $('preshow')?.open) {
+    if ($('pg-inspect-dialog')?.open || $('preshow')?.open || $('import-wait')?.open) {
       if (e.key === 'b' || e.key === 'B' || e.key === '.' || e.key === '。') {
         e.preventDefault();
         if (!e.repeat) $('btn-black')?.click();

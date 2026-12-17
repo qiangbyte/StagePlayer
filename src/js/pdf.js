@@ -13,6 +13,7 @@ import { pushUndo } from './undo.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
+import { runImport, documentPhase } from './import-progress.js';
 import { overlayFromOverride, getOverride, mediaPageKey, applyOverlayToContainer } from './page-overrides.js';
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
@@ -205,7 +206,7 @@ async function selectDoc(i) {
     if (token !== selectDocToken || docs[currentDoc]?.path !== targetPath) return;
     toast(`打开失败：${fileName(targetPath)} — ${err}`, 6000);
     $('pdf-grid').innerHTML = '<div class="empty-tip big">无法打开该 PDF</div>';
-    return;
+    return false;
   }
   if (token !== selectDocToken) return;
   const idx = docs.findIndex((x) => x.path === targetPath);
@@ -596,7 +597,11 @@ export function initPdf() {
       toast(skipped ? '当前是 PDF 页，请拖入 PDF 文件' : '没有可导入的 PDF');
       return 0;
     }
-    const files = await ensureLocalMediaMany(raw, 'pdf');
+    return runImport('正在导入 PDF',raw,p => importDocuments(raw,skipped,p));
+  }
+
+  async function importDocuments(raw,skipped,progress) {
+    const files = await ensureLocalMediaMany(raw, 'pdf', {progress});
     if (!files.length) return 0;
     let added = 0;
     for (const f of new Set(files)) {
@@ -610,11 +615,15 @@ export function initPdf() {
     if (!added) {
       const index = docs.findIndex(d => d.path === files[0]);
       if (index >= 0) {
-        if (currentDoc !== index || !docs[index].pdfDoc) selectDoc(index);
+        if (currentDoc !== index || !docs[index].pdfDoc) {
+          progress.stage(documentPhase('pdf'),docs[index].path);
+          if (await selectDoc(index) === false) return 0;
+        }
         $('pdf-docs')?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
       }
     } else if (currentDoc < 0 || added === 1) {
-      selectDoc(docs.length - 1);
+      progress.stage(documentPhase('pdf'),docs.at(-1).path);
+      if (await selectDoc(docs.length - 1) === false) return 0;
     } else if (currentDoc < 0 && docs.length) {
       const grid = $('pdf-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文档列表打开预览</div>';

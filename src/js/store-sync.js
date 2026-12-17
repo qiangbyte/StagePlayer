@@ -36,6 +36,8 @@ let saving = null;
 /** 保存排队执行：同时只有一次写盘，避免两次写同一个临时文件、旧快照后写完盖掉新快照 */
 let saveChain = Promise.resolve();
 let failWarned = false;
+let revision = 0;
+let requireBackup = false;
 
 function saveNow(opts = {}) {
   clearTimeout(timer);
@@ -49,19 +51,23 @@ function saveNow(opts = {}) {
 
 /** 轮到这次时才取快照，保证写下去的总是最新数据 */
 async function saveOnce({ backup = false } = {}) {
+  const startRevision = revision;
+  requireBackup ||= backup;
   const data = snapshotData();
   const body = JSON.stringify(data);
-  if (body === lastSaved && !backup) {
+  if (body === lastSaved && !requireBackup) {
     localStorage.removeItem(DIRTY);
     return true;
   }
   const savedAt = Date.now();
   const json = `{"version":${VERSION},"savedAt":${savedAt},"data":${body}}`;
   try {
-    await invoke('store_save', { json, backup });
+    await invoke('store_save', { json, backup:requireBackup });
+    requireBackup = false;
     lastSaved = body;
     localStorage.setItem(SAVED_AT, String(savedAt));
-    localStorage.removeItem(DIRTY);
+    // 写盘期间可能又改了歌词，不能替下一次写入清掉未保存标记。
+    if (revision === startRevision) localStorage.removeItem(DIRTY);
     failWarned = false;
     return true;
   } catch (err) {
@@ -76,6 +82,7 @@ async function saveOnce({ backup = false } = {}) {
 }
 
 function markDirty() {
+  revision++;
   try {
     if (!localStorage.getItem(DIRTY)) localStorage.setItem(DIRTY, '1');
   } catch { /* ignore */ }
@@ -90,6 +97,38 @@ export function flushStore() {
     : saving || Promise.resolve(true);
 }
 
+// 超时仅中止等待 IO。迟到的存档不能再写入已启动的主控。
+async function readBeforeStartup(command, args, timeout) {
+  let timer;
+  try {
+    return await Promise.race([
+      invoke(command, args),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('数据恢复超时')), timeout);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function restoreCache(file, local) {
+  const changed = [];
+  try {
+    for (const [k,v] of Object.entries(file.data)) {
+      if (!isDataKey(k) || typeof v !== 'string' || local[k] === v) continue;
+      localStorage.setItem(k,v);
+      changed.push(k);
+    }
+    localStorage.setItem(SAVED_AT, String(file.savedAt));
+  } catch (err) {
+    // localStorage 没有事务。先释放已写入的空间，再还原原值。
+    for (const k of changed) localStorage.removeItem(k);
+    for (const k of changed) if (k in local) localStorage.setItem(k,local[k]);
+    throw err;
+  }
+}
+
 /**
  * 启动时调用一次：
  * - 有未落盘的本地改动（上次异常退出）→ 本地为准，立即落盘（旧存档先备份）
@@ -97,20 +136,26 @@ export function flushStore() {
  *   备份失败则中止覆盖、保留本机数据
  * - 本地有旧版数据、从未同步过 → 迁移到存档（存档原有内容先备份），不删除任何旧数据
  */
-export async function hydrateFromFile() {
+export async function hydrateFromFile(timeout = 12000) {
+  const deadline = Date.now() + timeout;
   let file = null;
+  let readFailed = false;
   try {
-    const raw = await invoke('store_load');
+    const raw = await readBeforeStartup('store_load', {}, timeout);
     if (raw) file = JSON.parse(raw);
   } catch (err) {
     console.warn('[store] 读取失败', err);
+    readFailed = true;
+    toast('存档读取失败，当前使用本机缓存，请检查数据目录。', 8000);
   }
   const localAt = +localStorage.getItem(SAVED_AT) || 0;
   const dirty = !!localStorage.getItem(DIRTY);
   const fileAt = +file?.savedAt || 0;
   let action = 'none';
 
-  if (!file?.data) {
+  if (readFailed) {
+    action = 'failed';
+  } else if (!file?.data) {
     action = hasLocalData() ? 'migrate' : 'none';
   } else if (dirty) {
     action = 'local';
@@ -123,37 +168,29 @@ export async function hydrateFromFile() {
 
   if (action === 'restore') {
     const local = snapshotData();
-    let backupOk = true;
-    if (Object.keys(local).length) {
-      const json = `{"version":${VERSION},"savedAt":${localAt || Date.now()},"data":${JSON.stringify(local)}}`;
-      try {
-        await invoke('store_backup', { json, tag: 'local' });
-      } catch (err) {
-        // 备份失败就别覆盖：静默顶掉本机数据可能让较新的改动无提示丢失
-        backupOk = false;
-        console.warn('[store] 恢复前备份本机数据失败，中止覆盖', err);
-        toast('恢复存档前备份本机数据失败，已保留本机数据继续使用：' + err, 8000);
+    try {
+      if (Object.keys(local).length) {
+        const json = JSON.stringify({version:VERSION, savedAt:localAt || Date.now(), data:local});
+        await readBeforeStartup('store_backup', {json, tag:'local'}, Math.max(0, deadline-Date.now()));
       }
-    }
-    if (backupOk) {
-      for (const [k, v] of Object.entries(file.data)) {
-        if (isDataKey(k) && typeof v === 'string') {
-          try { localStorage.setItem(k, v); } catch (err) { console.warn('[store] 恢复失败', k, err); }
-        }
-      }
-      localStorage.setItem(SAVED_AT, String(fileAt));
+      restoreCache(file,local);
       lastSaved = JSON.stringify(snapshotData());
-    } else {
-      // 保留本机数据继续生效；落盘前强制把将被覆盖的存档再备份一份
-      action = 'local';
+    } catch (err) {
+      console.warn('[store] 恢复失败', err);
+      action = 'failed';
+      toast('未完成存档恢复，已保留本机数据。请检查存储空间和数据目录权限。', 9000);
     }
   } else if (action === 'none' && file?.data) {
     lastSaved = JSON.stringify(snapshotData());
   }
 
+  if (action === 'failed') requireBackup = true;
   setLsWriteHook(markDirty);
   // migrate / local 都会覆盖旧存档：一律先把旧存档备份（快速重启场景也不例外）
-  if (action === 'migrate' || action === 'local') await saveNow({ backup: true });
+  if (action === 'migrate' || action === 'local') {
+    try { localStorage.setItem(DIRTY, '1'); } catch { /* 缓存已满仍要尝试落盘 */ }
+    saveNow({ backup: true });
+  }
 
   // 关窗 / 切到后台时尽量落盘（主要依赖 800ms 防抖，这里兜底）
   const flush = () => { if (timer || localStorage.getItem(DIRTY)) saveNow(); };

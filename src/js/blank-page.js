@@ -1,6 +1,7 @@
 // 空白歌曲页：歌名片 / 歌词段，画幅 2048×896
 
 import { convertFileSrc, esc } from './util.js';
+import { prayerImage } from './service-prayer.js';
 
 export const BLANK_W = 2048;
 export const BLANK_H = 896;
@@ -121,6 +122,7 @@ export function buildSongBlankSet({
 }
 
 export function blankToOutputPayload(item) {
+  if (item.blankKind === 'prayer') return {kind:'blank',blankKind:'prayer',title:item.title};
   const bg = resolveBlankBackground(item);
   let bgImageUrl = '';
   if (bg.bgImage) {
@@ -147,6 +149,11 @@ export function blankToOutputPayload(item) {
 export function renderBlankInto(container, payload, opts = {}) {
   if (!container) return null;
   const p = payload || {};
+  if (p.blankKind === 'prayer') {
+    const img = prayerImage();
+    if (opts.replace !== false) container.replaceChildren(img);
+    return img;
+  }
   const wrap = document.createElement('div');
   wrap.className = 'out-blank' + (p.light ? ' is-light' : '') + (p.bgImage ? ' has-bgimg' : '');
   wrap.style.setProperty('--blank-accent', p.accent || '#e8c56a');

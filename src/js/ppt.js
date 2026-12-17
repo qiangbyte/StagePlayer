@@ -14,6 +14,7 @@ import { showCtxMenu } from './ctx-menu.js';
 import { uiConfirm } from './ui-dialog.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMedia, ensureLocalMediaMany } from './media-vault.js';
+import { runImport, documentPhase } from './import-progress.js';
 import { applyOverlayToContainer, applySlideOverride, slideToPageText, mediaPageKey } from './page-overrides.js';
 import { observeDocumentThumbs } from './document-thumbs.js';
 import { openPageEditor } from './page-edit.js';
@@ -268,7 +269,7 @@ async function selectDoc(i) {
     if (token !== selectDocToken || docs[currentDoc]?.path !== targetPath) return;
     toast(`解析失败：${fileName(targetPath)} — ${err}`, 6000);
     renderGrid(true);
-    return;
+    return false;
   }
   if (token !== selectDocToken) return;
   const idx = docs.findIndex((d) => d.path === targetPath);
@@ -375,7 +376,7 @@ function cleanDocBaseName(pathOrName) {
 }
 
 /** 覆盖替换已有 PPT/PDF 文稿，并同步更新所有引用该文件的节目单 */
-async function replaceDocByPath(oldPath, pickedSource = null, { alreadyLocal = false } = {}) {
+async function replaceDocByPath(oldPath, pickedSource = null, { alreadyLocal = false, progress } = {}) {
   if (!oldPath) return false;
   let source = pickedSource;
   if (!source) {
@@ -392,7 +393,11 @@ async function replaceDocByPath(oldPath, pickedSource = null, { alreadyLocal = f
     return false;
   }
   const newType = ext === 'pdf' ? 'pdf' : 'ppt';
-  toast('正在导入新文件并同步更新节目单…');
+  const replace = p => replaceLocalDoc(oldPath,source,newType,alreadyLocal,p);
+  return progress ? replace(progress) : runImport('正在替换文稿',[source],replace);
+}
+
+async function replaceLocalDoc(oldPath,source,newType,alreadyLocal,progress) {
   let newPath = source;
   if (!alreadyLocal) {
     try {
@@ -409,6 +414,7 @@ async function replaceDocByPath(oldPath, pickedSource = null, { alreadyLocal = f
   }
 
   // 解析新文件页数（强制刷新解析缓存）
+  progress.stage(documentPhase(newType), source);
   let parsedDoc = null;
   let newPages = 0;
   try {
@@ -642,8 +648,17 @@ export function initPpt() {
       toast(skipped ? '当前是 PPT 页，支持拖入 .pptx 或 .pdf（旧版 .ppt 请先另存为 pptx）' : '没有可导入的 PPT / PDF');
       return 0;
     }
-    const files = await ensureLocalMediaMany(raw, 'ppt');
+    return runImport('正在导入文稿',raw,p => importDocuments(raw,skipped,p));
+  }
+
+  async function importDocuments(raw,skipped,progress) {
+    const files = await ensureLocalMediaMany(raw, 'ppt', {progress});
     if (!files.length) return 0;
+    const openImported = index => {
+      const path = docs[index].path;
+      progress.stage(documentPhase(fileExt(path) === 'pdf' ? 'pdf' : 'ppt'),path);
+      return selectDoc(index);
+    };
     let added = 0;
     let replaced = 0;
     let moved = 0;
@@ -658,12 +673,12 @@ export function initPpt() {
             (cleanDocBaseName(d.path) === base || cleanDocBaseName(d.name) === base))
         : null;
       if (sameNameDoc) {
-        const ok = await uiConfirm(
+        const ok = await progress.ask(() => uiConfirm(
           `文稿库中已有同名文件「${sameNameDoc.name || fileName(sameNameDoc.path)}」。\n是否直接覆盖替换旧文件，并同步更新所有已加入的节目单？\n（选「保留两份」会单独导入，原节目单不变）`,
           { title: '检测到同名文稿', okText: '覆盖替换', cancelText: '保留两份' },
-        );
+        ));
         if (ok) {
-          const done = await replaceDocByPath(sameNameDoc.path, f, { alreadyLocal: true });
+          const done = await replaceDocByPath(sameNameDoc.path, f, { alreadyLocal: true, progress });
           if (done) { replaced++; continue; }
         }
       }
@@ -677,11 +692,13 @@ export function initPpt() {
     if (!added && !replaced) {
       const index = docs.findIndex(d => d.path === files[0]);
       if (index >= 0) {
-        if (currentDoc !== index || !docPageCount(docs[index])) selectDoc(index);
+        if (currentDoc !== index || !docPageCount(docs[index])) {
+          if (await openImported(index) === false) return 0;
+        }
         $('ppt-docs')?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
       }
     } else if (added > 0 && (currentDoc < 0 || added === 1)) {
-      selectDoc(docs.length - 1);
+      if (await openImported(docs.length - 1) === false) return 0;
     } else if (currentDoc < 0 && docs.length) {
       const grid = $('ppt-grid');
       if (grid) grid.innerHTML = '<div class="empty-tip big">点击左侧文稿列表打开预览</div>';

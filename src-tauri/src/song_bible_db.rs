@@ -78,7 +78,7 @@ pub fn resolve_songs_db(app: &tauri::AppHandle) -> Option<PathBuf> {
         }
     }
     if let Ok(root) = app_data_root(app) {
-        for rel in ["songs.db", "db/songs.db", "assets/songs.db"] {
+        for rel in ["songs.db", "db/songs.db", "assets/songs.db", "score-library/songs.db"] {
             let p = root.join(rel);
             if p.is_file() {
                 return Some(p);
@@ -100,6 +100,12 @@ pub fn resolve_songs_db(app: &tauri::AppHandle) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    #[cfg(bundled_songs)]
+    if let Ok(dir) = app.path().app_cache_dir() {
+        if let Ok(path) = bundled_song_file(&dir) {
+            return Some(path);
+        }
+    }
     for pc in candidate_perfectcast_roots() {
         let p = pc.join("resources").join("app").join("assets").join("songs.db");
         if p.is_file() {
@@ -107,6 +113,26 @@ pub fn resolve_songs_db(app: &tauri::AppHandle) -> Option<PathBuf> {
         }
     }
     None
+}
+
+// 单文件发行版按内容指纹解出只读快照，不改动用户导入的库。
+#[cfg(bundled_songs)]
+fn bundled_song_file(dir: &Path) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    static SONGS: &[u8] = include_bytes!(env!("STAGEPLAYER_SONGS_PATH"));
+    static NAME: OnceLock<String> = OnceLock::new();
+    static WRITE: Mutex<()> = Mutex::new(());
+    let name = NAME.get_or_init(|| format!("songs-{:x}.db", Sha256::digest(SONGS)));
+    let path = dir.join(name);
+    let _guard = WRITE.lock();
+    if path.metadata().is_ok_and(|meta| meta.len() == SONGS.len() as u64) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, SONGS)?;
+    std::fs::rename(tmp, &path)?;
+    Ok(path)
 }
 
 fn discover_bible_dirs(app: &tauri::AppHandle) -> Vec<PathBuf> {
@@ -475,12 +501,13 @@ fn songs_stamp(path: &Path) -> String {
 /// 仅缓存轻量歌名+作者索引（不常驻全库歌词全文，内存占用降 ~85%、首搜秒开）
 fn load_song_name_cache(path: &Path) -> Result<SongNameCache, String> {
     let con = open_ro(path)?;
+    // 旧库的 song_content.songId 没有索引。先一次读取 ID 集，避免每首歌都全表扫描。
     let mut stmt = con
         .prepare(
             "SELECT s.id, COALESCE(s.name,''), COALESCE(s.authorId,0), COALESCE(a.name,''), COALESCE(s.lang,2) \
              FROM song_info s \
              LEFT JOIN song_author_info a ON a.id = s.authorId \
-             WHERE EXISTS (SELECT 1 FROM song_content c WHERE c.songId = s.id)",
+             WHERE s.id IN (SELECT songId FROM song_content)",
         )
         .map_err(|e| format!("加载诗歌索引失败: {e}"))?;
     let rows_iter = stmt
@@ -511,16 +538,15 @@ fn cached_song_names(path: &Path) -> Result<Arc<SongNameCache>, String> {
     static CACHE: OnceLock<Mutex<Option<Arc<SongNameCache>>>> = OnceLock::new();
     let slot = CACHE.get_or_init(|| Mutex::new(None));
     let stamp = songs_stamp(path);
-    {
-        let guard = slot.lock();
-        if let Some(cached) = guard.as_ref() {
-            if cached.path == path && cached.stamp == stamp {
-                return Ok(cached.clone());
-            }
+    // 首次并发查询共享一次初始化。调用方均在 spawn_blocking 中。
+    let mut guard = slot.lock();
+    if let Some(cached) = guard.as_ref() {
+        if cached.path == path && cached.stamp == stamp {
+            return Ok(cached.clone());
         }
     }
     let loaded = Arc::new(load_song_name_cache(path)?);
-    *slot.lock() = Some(loaded.clone());
+    *guard = Some(loaded.clone());
     Ok(loaded)
 }
 
@@ -614,10 +640,6 @@ fn search_cached_titles(
         .take(lim)
         .map(|(_, _, _, idx)| song_item_from_row(&cache.rows[idx]))
         .collect()
-}
-
-fn warmup_song_search(path: &Path) {
-    let _ = cached_song_names(path);
 }
 
 fn escape_like_term(s: &str) -> String {
@@ -728,7 +750,6 @@ pub async fn songdb_status(app: tauri::AppHandle) -> Result<SongDbStatus, String
                 author_count: 0,
             });
         };
-        warmup_song_search(&path);
         let con = open_ro(&path)?;
         let song_count: i64 = con
             .query_row(
@@ -839,8 +860,6 @@ pub async fn songdb_search(
         let lim = limit.unwrap_or(80).clamp(1, 300) as i64;
         let include_lyrics = search_lyrics.unwrap_or(false);
         let only_title = title_only.unwrap_or(false);
-        warmup_song_search(&path);
-
         let mut results: Vec<SongSearchItem> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
 
@@ -1376,11 +1395,12 @@ mod song_search_tests {
         con.execute_batch(
             "CREATE TABLE song_author_info (id INTEGER PRIMARY KEY, name TEXT, orderBy TEXT);
              CREATE TABLE song_info (id INTEGER PRIMARY KEY, name TEXT, authorId INTEGER, lang INTEGER);
-             CREATE TABLE song_content (songId INTEGER PRIMARY KEY, content TEXT);
+             CREATE TABLE song_content (songId INTEGER, content TEXT);
              INSERT INTO song_author_info VALUES (1, '赞美之泉', '1');
              INSERT INTO song_info VALUES (1, '奇异恩典', 1, 2);
              INSERT INTO song_info VALUES (2, '恩典之路', 1, 2);
              INSERT INTO song_info VALUES (3, '奇異恩典', 1, 1);
+             INSERT INTO song_info VALUES (4, '没有歌词', 1, 2);
              INSERT INTO song_content VALUES (1, '奇异恩典 何等甘甜');
              INSERT INTO song_content VALUES (2, '我要走在恩典的路上');
              INSERT INTO song_content VALUES (3, '奇異恩典 何等甘甜');",
@@ -1393,6 +1413,7 @@ mod song_search_tests {
     fn cached_title_search_ranks_exact_then_prefix() {
         let db = temp_songs_db("title");
         let cache = load_song_name_cache(&db).unwrap();
+        assert_eq!(cache.rows.len(), 3);
         let con = open_ro(&db).unwrap();
         let mut hits = search_cached_titles(&cache, "奇异恩典", None, 2, 10);
         assert_eq!(hits[0].name, "奇异恩典");
@@ -1405,6 +1426,29 @@ mod song_search_tests {
         let trad = search_cached_titles(&cache, "奇異恩典", None, 2, 10);
         assert_eq!(trad[0].name, "奇异恩典");
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[cfg(bundled_songs)]
+    #[test]
+    fn bundled_lyrics_work_without_external_database() {
+        let dir = std::env::temp_dir().join(format!("stageplayer-snapshot-{}", std::process::id()));
+        let db = bundled_song_file(&dir).unwrap();
+        assert_eq!(db, bundled_song_file(&dir).unwrap());
+        let start = std::time::Instant::now();
+        let cache = cached_song_names(&db).unwrap();
+        let count: i64 = open_ro(&db).unwrap().query_row(
+            "SELECT COUNT(DISTINCT songId) FROM song_content", [], |r| r.get(0)
+        ).unwrap();
+        assert!(count > 0);
+        assert_eq!(cache.rows.len(), count as usize);
+        let name = &cache.rows.iter().find(|r| !r.name_norm.is_empty()).unwrap().name;
+        let mut hits = search_cached_titles(&cache, name, None, 0, 10);
+        assert!(!hits.is_empty());
+        fill_previews(&open_ro(&db).unwrap(), &mut hits);
+        assert!(Arc::ptr_eq(&cache, &cached_song_names(&db).unwrap()));
+        eprintln!("{} songs, cold search and count: {:?}", count, start.elapsed());
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]

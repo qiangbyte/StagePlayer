@@ -2,29 +2,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {verifiedBuild} from './release-files.mjs';
 
 const root = process.cwd();
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const ver = pkg.version || '0.0.0';
 const wantZip = process.argv.includes('--zip');
 
-const exeSrc = path.join(root, 'src-tauri', 'target', 'release', 'stage-player.exe');
-if (!fs.existsSync(exeSrc)) {
-  console.error('找不到编译产物：', exeSrc);
-  console.error('请先运行 npm run build 打包。');
-  process.exit(1);
-}
-
-const nsisDir = path.join(root, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
-const setupSrcCandidates = [
-  path.join(nsisDir, `演出播放器_${ver}_x64-setup.exe`),
-  ...fs.existsSync(nsisDir)
-    ? fs.readdirSync(nsisDir)
-        .filter((n) => /setup\.exe$/i.test(n))
-        .map((n) => path.join(nsisDir, n))
-    : [],
-];
-const setupSrc = setupSrcCandidates.find((p) => fs.existsSync(p)) || null;
+const build = verifiedBuild(root, {requireSongs:process.argv.includes('--require-songs')});
+if (build.songs) console.log('已验证内置离线诗歌库',build.songs.count ?? '未统计','首');
+else console.warn('注意，本次没有验证内置诗歌库。需要离线歌词请运行 npm run build:songs 后再运行 npm run release:songs。');
 
 const outDir = path.join(root, 'release-upload', `v${ver}`);
 fs.mkdirSync(outDir, { recursive: true });
@@ -40,27 +27,11 @@ function copyHashed(src, destName) {
   return { destName, shaHex, size: fs.statSync(dst).size };
 }
 
-const files = [];
-if (setupSrc) {
-  // 稳定英文名，方便在线更新匹配；安装替换模式主推这个
-  files.push(copyHashed(setupSrc, 'stage-player-setup.exe'));
-} else {
-  console.warn('⚠ 未找到 NSIS 安装包，将只上传便携 exe（在线更新会缺少安装替换包）');
-}
-
-files.push(copyHashed(exeSrc, 'stage-player.exe'));
-
-const sidecarCandidates = [
-  path.join(root, 'src-tauri', 'target', 'release', 'lyric-asr-sidecar.exe'),
-  path.join(root, 'src-tauri', 'binaries', 'lyric-asr-sidecar.exe'),
-  path.join(root, 'src-tauri', 'binaries', 'lyric-asr-sidecar-x86_64-pc-windows-msvc.exe'),
+const files = [
+  copyHashed(build.exe, 'stage-player.exe'),
+  copyHashed(build.setup, 'stage-player-setup.exe'),
+  copyHashed(build.sidecar, 'lyric-asr-sidecar.exe'),
 ];
-for (const p of sidecarCandidates) {
-  if (fs.existsSync(p)) {
-    files.push(copyHashed(p, 'lyric-asr-sidecar.exe'));
-    break;
-  }
-}
 
 const ffmpegCandidates = [
   path.join(root, 'src-tauri', 'binaries', 'ffmpeg.exe'),
@@ -85,15 +56,16 @@ if (wantZip) {
   const zipPath = path.join(root, 'release-upload', `stage-player-v${ver}.zip`);
   try {
     const { execFileSync } = await import('node:child_process');
-    if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+    const paths = files.flatMap(({destName})=>[destName,destName+'.sha256']).map(f=>path.join(outDir,f));
     execFileSync(
       'powershell.exe',
-      ['-NoProfile', '-Command', `Compress-Archive -Path '${outDir}\\*' -DestinationPath '${zipPath}' -Force`],
-      { stdio: 'inherit' }
+      ['-NoProfile','-Command', '$ErrorActionPreference="Stop"; Compress-Archive -LiteralPath (ConvertFrom-Json $env:SP_ZIP_FILES) -DestinationPath $env:SP_ZIP_PATH -Force'],
+      { stdio:'inherit', env:{...process.env, SP_ZIP_FILES:JSON.stringify(paths), SP_ZIP_PATH:zipPath} }
     );
     console.log('  zip:', zipPath);
   } catch (e) {
-    console.warn('打包 zip 失败（可忽略）:', e.message || e);
+    console.error('打包 zip 失败', e.message || e);
+    process.exitCode = 1;
   }
 }
 

@@ -1,6 +1,7 @@
 // 歌词库导出 / 导入：全部、按分类、勾选
 
 import { esc, invoke, toast, pickFiles } from './util.js';
+import { runImport } from './import-progress.js';
 
 const FORMAT = 'stageplayer-lyrics';
 const VERSION = 1;
@@ -190,9 +191,13 @@ export async function importLyricsPackFile() {
     '导入歌词库',
   );
   if (!files?.[0]) return null;
+  return runImport('正在导入歌词库',[files[0]],() => readLyricsPack(files[0]));
+}
+
+async function readLyricsPack(path) {
   let raw;
   try {
-    raw = await invoke('read_show_file', { path: files[0] });
+    raw = await invoke('read_show_file', { path });
   } catch (err) {
     // read_show_file 只允许 json；失败时提示
     toast('读取失败：' + (err?.message || err), 6000);

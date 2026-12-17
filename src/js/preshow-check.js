@@ -2,7 +2,7 @@
 
 import { pickFiles, fileName, fileExt, esc, invoke, lsApproxBytes, lsGet, toast } from './util.js';
 import { inspectPdfPages } from './pdf.js';
-import { matchShowFiles, showFileRefs, checkPageCount } from './program-relink.js';
+import { findShowFiles, showFileRefs, checkPageCount } from './program-relink.js';
 import { getCurrentProgramEvent, relinkShowFiles, revealProgramItem } from './program.js';
 import { upsertMediaMeta } from './media-index.js';
 import { auditProgram, missingFiles } from './program-audit.js';
@@ -32,13 +32,15 @@ async function checkShow(ev) {
   const paths = [...files.keys()];
   const hasVideo = items.some(it => it.type === 'video');
   const checkAsr = lyricCount || lsGet('sp.lyrics.autoPlay', false);
-  const [existRes, monitorsRes, audioRes, ffmpegRes, asrRes, outWinRes] = await Promise.allSettled([
+  const checkSongs = !!(ev?.service || lyricCount);
+  const [existRes, monitorsRes, audioRes, ffmpegRes, asrRes, outWinRes, songsRes] = await Promise.allSettled([
     paths.length ? probe('existing_files', { paths }) : [],
     probe('list_monitors'),
     probe('list_audio_output_devices'),
     hasVideo && probe('ffmpeg_available'),
     checkAsr && probe('lyric_asr_status'),
     probe('output_window_is_open'),
+    checkSongs && probe('songdb_status'),
   ]);
   const rows = [...issues];
   if (ev?.service) rows.push(...serviceChecks(ev), checkCaptionLink());
@@ -56,6 +58,20 @@ async function checkShow(ev) {
   }
   if (lyricCount && !issues.some(r => r.type === 'lyrics')) {
     rows.push({ level: 'ok', title: '歌词内容与分页', detail: `已检查 ${lyricCount} 条歌词节目。` });
+  }
+  if (checkSongs) {
+    const db = songsRes.status === 'fulfilled' && songsRes.value;
+    const ready = db?.available && db.songCount > 0;
+    rows.push({
+      level: ready ? 'ok' : 'warn',
+      title: ready ? '离线诗歌库可用' : '离线诗歌库未就绪',
+      detail: ready ? '可搜索简体诗歌 ' + db.songCount.toLocaleString() + ' 首'
+        : '已保存的歌词仍可投屏。临时搜歌前，请在离线诗歌库检查或选择 songs.db。',
+      ...(ready ? {} : { action:'songdb', actionLabel:'检查诗歌库' }),
+    });
+  }
+  if (['skip','failed'].includes(window.__spStoreAction)) {
+    rows.push({ level:'warn', title:'本次未能恢复磁盘存档', detail:'当前使用本机缓存，请核对节目单和歌词，检查存储空间及数据目录权限。' });
   }
 
   if (monitorsRes.status === 'fulfilled') {
@@ -268,10 +284,13 @@ export async function runPreShowCheck(preload = false) {
     const count = selected.reduce((n, m) => n + m.links.length, 0);
     apply.disabled = !count;
     status.textContent = count ? '已选 ' + selected.length + ' 个文件 · ' + count + ' 处引用'
-      : matches.some(m => !m.reason) ? '请勾选可用的同名文件' : '没有可更新的文件，请重新选择';
+      : matches.some(m => !m.reason) ? '请勾选要找回的文件' : '没有可更新的文件，请重新选择';
+    const pending = matches.filter(m => !m.reason && m.suggested && !selected.includes(m)).length;
+    if (pending) status.textContent += ' · 另有 ' + pending + ' 个候选待核对';
   }
   function busy(on) {
     for (const el of [locate, retry, back, apply]) el.disabled = on;
+    warm.disabled = on || !getCurrentProgramEvent()?.items?.length;
     tabs.inert = on;
     list.inert = on;
   }
@@ -284,16 +303,20 @@ export async function runPreShowCheck(preload = false) {
     const extensions = [...new Set([...missing.keys()].map(fileExt).filter(Boolean))];
     busy(true);
     copy.disabled = true;
+    let failure = '';
     try {
-      const paths = await pickFiles(extensions, '选择移动后的同名素材（可多选）');
+      const paths = await pickFiles(extensions, '选择移动后的素材（可多选，将一并核对同目录文件）');
       if (!paths.length || !dialog.open) return;
-      status.textContent = '正在核对文稿页数…';
-      const next = matchShowFiles(missing, paths);
-      for (const m of next) {
+      status.textContent = '正在查找同目录素材…';
+      const next = await findShowFiles(missing, paths, async paths => {
+        try { return await probe('existing_files', { paths }); }
+        catch { failure = '同目录查找未完成，仍可核对手选文件'; return []; }
+      });
+      const docs = next.filter(m => !m.reason && m.links.some(link => ['ppt','pdf'].includes(link.type)));
+      for (const [i, m] of docs.entries()) {
         if (!dialog.open) return;
-        if (m.reason) continue;
+        status.textContent = '核对文稿 ' + (i + 1) + ' / ' + docs.length + ' · ' + fileName(m.to);
         const doc = m.links.find(link => ['ppt','pdf'].includes(link.type));
-        if (!doc) continue;
         try {
           const count = doc.type === 'pdf' ? await inspectPdfPages(m.to)
             : (await probe('parse_pptx', { path: m.to }))?.slides?.length;
@@ -306,18 +329,21 @@ export async function runPreShowCheck(preload = false) {
       reviewMode(true);
       list.innerHTML = '<p class="check-detail">只更新本场路径，保留页序、备注和定时。请核对文件内容，更新后可撤销。</p>' +
         matches.map((m,i) => `<article class="check-match" data-level="${m.reason ? 'warn' : 'ok'}">
-          <input type="checkbox" id="match-${i}" data-match="${i}" ${m.reason ? 'disabled' : 'checked'}>
+          <input type="checkbox" id="match-${i}" data-match="${i}" ${m.reason ? 'disabled' : m.suggested ? '' : 'checked'}>
           <div><label for="match-${i}"><strong>${esc(fileName(m.from))}</strong></label>
           <div class="check-detail">原 · ${esc(m.from)}</div>
           ${m.to && !m.reason ? `<div class="check-new">新 · ${esc(m.to)}</div>` : ''}
           <div class="check-detail">${m.links.slice(0,6).map(l=>l.label).join('、')}${m.links.length>6 ? '…' : ''} · 共 ${m.links.length} 处引用</div></div>
-          <span class="check-mark">${esc(m.reason || (m.pages ? m.pages + ' 页' : '同名匹配'))}</span>
+          <span class="check-mark">${esc(m.reason || [m.suggested, m.pages && m.pages + ' 页'].filter(Boolean).join(' · ') || '同名匹配')}</span>
         </article>`).join('');
       list.scrollTop = 0;
+    } catch (err) {
+      failure = '素材查找未完成，请重新选择 · ' + (err?.message || err);
     } finally {
       busy(false);
       copy.disabled = false;
       if (!apply.classList.contains('hidden')) updateCount();
+      if (failure) status.textContent = failure;
     }
   };
   list.onchange = e => { if (e.target.matches('[data-match]')) updateCount(); };
@@ -360,6 +386,10 @@ export async function runPreShowCheck(preload = false) {
     } else if (row.action === 'review-notice' || row.action === 'prepare-missing') {
       dialog.close();
       reviewServicePart(eventId, row.action === 'review-notice' ? 'notice' : 'pending');
+    } else if (row.action === 'songdb') {
+      dialog.close();
+      document.dispatchEvent(new CustomEvent('sp:switch-module', { detail:'lyrics' }));
+      document.getElementById('lyrics-songdb')?.click();
     } else if (row.action === 'fullscreen') {
       dialog.close();
       document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));

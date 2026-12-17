@@ -1,4 +1,10 @@
 /* 聚会筹备，只在主控生效 */
+#service-strip .svc-steps button.svc-combined {flex:1.55}
+.svc-row.svc-combined strong {font-size:12px}
+#svc-prayer-view {color:var(--link);text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#svc-prayer-preview[open] {width:min(1120px,94vw,135vh)}
+#svc-prayer-preview section {aspect-ratio:16/9;background:white}
+@media(max-width:710px) {#svc-prayer-view {grid-row:2;grid-column:1/-1}}
 #svc-history:not([hidden]) {float:right;font-size:12px;max-width:43%;margin:4px 0 6px 8px}
 #svc-list {clear:both}
 .svc-tools {flex-wrap:wrap;gap:7px}

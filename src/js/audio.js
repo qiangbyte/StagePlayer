@@ -6,6 +6,7 @@ import { paintAudioSongActive, bindAudioListInteractions } from './audio-list-ac
 import { emitBus, on as onBus } from './sp-bus.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
+import { runImport } from './import-progress.js';
 import {
   bindMetersHost, analyze, drawSpectrum, drawVU, resetMeters, resetClip, meterReadings,
 } from './audio-meters.js';
@@ -500,7 +501,10 @@ async function importAudioPack() {
     { title: '选择导入方式', okText: '清空并替换', cancelText: '合并导入', danger: true },
   );
 
-  toast('正在导入…');
+  return runImport('正在导入音频包',[src],() => restoreAudioPack(src,replace));
+}
+
+async function restoreAudioPack(src,replace) {
   try {
     const res = await invoke('audio_pack_import', { path: src });
     const incoming = Array.isArray(res?.library) ? res.library : [];

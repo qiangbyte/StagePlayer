@@ -1,7 +1,6 @@
 export const parts = [
   ['worship', '敬拜诗歌', '每周 · PPT 转歌词'],
-  ['creed', '使徒信经', '固定 · 宣告'],
-  ['welcome', '欢迎新人', '固定'],
+  ['creed', '使徒信经 · 欢迎新人', '固定 · 合用一份文稿'],
   ['sermon', '证道', '每周 · 翻页笔'],
   ['offering', '乐意奉献', '固定'],
   ['notice', '通知', '可沿用或跳过'],
@@ -103,6 +102,7 @@ export function suggestNextSession(events, kind, date, excludeId = '') {
 }
 
 export function partsForKind(kind, evParts) {
+  if (Object.hasOwn(kinds, kind)) return parts;
   const snap = sanitizeParts(evParts);
   if (snap.length) return snap;
   const tpl = customTemplates.find((t) => t.id === kind);
@@ -195,6 +195,17 @@ export function inherited(ev, genId, partList) {
       return {...copy, id: genId()};
     });
   });
+}
+
+// 旧版草稿可以只修改信经或欢迎。合并时保留另一半的原页和顺序。
+export function mergeCreedDraft(changes, baseItems) {
+  const combined = new Map(changes);
+  const pages = baseItems.filter(i => i.servicePart === 'creed');
+  const creed = combined.get('creed') ?? pages.filter(i => !i.legacyWelcome);
+  const welcome = combined.get('welcome') ?? pages.filter(i => i.legacyWelcome);
+  combined.delete('welcome');
+  combined.set('creed', [...creed, ...welcome]);
+  return combined;
 }
 
 // 只动指定环节，保留手工插入的其他节目和顺序。

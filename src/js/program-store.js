@@ -1,6 +1,8 @@
 // 节目单数据：条目规范化、长正文外置存储
 
 import { fileName, lsGet } from './util.js';
+import { kinds } from './service-plan.js';
+import { defaultPrayer } from './service-prayer.js';
 
 /** 空白页大段歌词外置，避免撑爆 localStorage */
 export const LS_BODIES = 'sp.program.bodies';
@@ -22,7 +24,7 @@ function hydrateBlankBody(it) {
 export function normalizeItem(it) {
   if (!it || typeof it !== 'object') return null;
   if (it.type === 'blank') {
-    const blankKind = it.blankKind === 'lyric' ? 'lyric' : 'title';
+    const blankKind = ['lyric','prayer'].includes(it.blankKind) ? it.blankKind : 'title';
     const title = (it.title || '').trim() || (blankKind === 'title' ? '歌曲名称' : '歌词');
     const name = (it.name != null && String(it.name))
       || (blankKind === 'lyric'
@@ -84,7 +86,22 @@ export function normalizeEvents(list) {
     const items = Array.isArray(ev.items)
       ? ev.items.map(normalizeItem).filter(Boolean)
       : [];
-    return { ...ev, name: ev.name || '未命名演出', items };
+    // 内置流程沿用 creed 键，只更改归属，不重建页或调整历史顺序。
+    let service = ev.service;
+    if (Object.hasOwn(kinds, service?.kind)) {
+      for (const item of items) {
+        if (item.servicePart === 'welcome') {
+          item.servicePart = 'creed';
+          item.legacyWelcome = true;
+        }
+      }
+      // 只补一次旧场次的空环节。自备文稿和后续手动删除均保留。
+      if (!service.prayerInitialized) {
+        if (!items.some(i => i.servicePart === 'prayer')) items.push(defaultPrayer('prayer-'+ev.id));
+        service = {...service,prayerInitialized:true};
+      }
+    }
+    return { ...ev, ...(service && {service}), name: ev.name || '未命名演出', items };
   }).filter(Boolean);
 }
 

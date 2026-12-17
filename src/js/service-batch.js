@@ -1,4 +1,4 @@
-import { partsForKind, kindLabel, isWorshipPart } from './service-plan.js';
+import { partsForKind, kindLabel, isWorshipPart, kinds } from './service-plan.js';
 import { fileName, esc, invoke } from './util.js';
 
 export function classifyFile(path, kind, date, partList) {
@@ -11,7 +11,7 @@ export function classifyFile(path, kind, date, partList) {
   const builtinPatterns = {
     notice: /通知|报告|家事|周报|公告/,
     sermon: /证道|讲道|讲章|信息分享|讲题/,
-    creed: /使徒信经/,
+    creed: Object.hasOwn(kinds,kind) ? /使徒信经|欢迎新人/ : /使徒信经/,
     offering: /奉献/,
     prayer: /主祷文/,
     welcome: /欢迎/,
@@ -31,10 +31,11 @@ export function classifyFile(path, kind, date, partList) {
   return {path, day, type, ppt, reason, key:reason ? '' : key};
 }
 
-export async function batchRows(paths,kind,date,partList) {
+export async function batchRows(paths,kind,date,partList,progress) {
   const list = partList || partsForKind(kind);
   const seen = new Map(), rows = [];
-  for (const path of new Set(paths)) {
+  for (const [index,path] of [...new Set(paths)].entries()) {
+    progress?.file(index,'正在核对日期和重复文件…');
     if (!/\.(pptx?|pdf|jpg|jpeg|png)$/i.test(path)) continue;
     const row = classifyFile(path,kind,date,list);
     const hash = await invoke('service_file_digest',{path}).catch(()=>null);

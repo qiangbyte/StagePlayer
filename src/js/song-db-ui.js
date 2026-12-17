@@ -2,6 +2,7 @@
 
 import { invoke, esc, toast, pickFiles, lsGet, lsSet } from './util.js';
 import { buildCoverPage } from './lyrics-show-render.js';
+import { runImport } from './import-progress.js';
 import { songSheet } from './lyrics-layout.js';
 
 const LS_PPTX_THEME = 'sp.pptx.theme';
@@ -427,7 +428,9 @@ export function openSongDbModal({ onImportSongs, defaultCategory = '' } = {}) {
   };
 
   const runSearch = async () => {
+    clearTimeout(searchTimer);
     const seq = ++searchSeq;
+    $m('#songdb-res-count').textContent = '搜索中…';
     const query = ($m('#songdb-q')?.value || '').trim();
     const searchLyrics = !!$m('#songdb-in-lyrics')?.checked;
     try {
@@ -454,6 +457,7 @@ export function openSongDbModal({ onImportSongs, defaultCategory = '' } = {}) {
       }
     } catch (err) {
       if (seq !== searchSeq) return;
+      $m('#songdb-res-count').textContent = '搜索失败';
       toast('搜索诗歌库失败：' + (err?.message || err), 5000);
     }
   };
@@ -532,7 +536,9 @@ export function openSongDbModal({ onImportSongs, defaultCategory = '' } = {}) {
     const files = await pickFiles([{ name: '诗歌数据库 (songs.db)', extensions: ['db'] }], '选择 songs.db 文件');
     if (!files?.length) return;
     try {
-      const st = await invoke('songdb_set_file', { srcPath: files[0], copyLocal: true });
+      const st = await runImport('正在导入离线诗歌库',[files[0]],() =>
+        invoke('songdb_set_file', { srcPath: files[0], copyLocal: true }));
+      if (!st) return;
       toast(`已导入诗歌库（${st.songCount} 首），已复制到本软件数据目录`, 3600);
       loadAll();
     } catch (err) {
@@ -550,12 +556,17 @@ export function openSongDbModal({ onImportSongs, defaultCategory = '' } = {}) {
     runSearch();
   });
 
-  $m('#songdb-q')?.addEventListener('input', () => {
+  $m('#songdb-q')?.addEventListener('input', e => {
+    ++searchSeq;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(runSearch, 180);
+    if (!e.isComposing) searchTimer = setTimeout(runSearch, 240);
+  });
+  $m('#songdb-q')?.addEventListener('compositionend', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 240);
   });
   $m('#songdb-q')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing && !e.repeat) {
       e.preventDefault();
       clearTimeout(searchTimer);
       runSearch();

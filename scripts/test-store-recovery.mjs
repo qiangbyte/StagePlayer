@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import {lsSet} from '../src/js/util.js';
+
+const disk = JSON.stringify({savedAt:3,data:{'sp.program':'new','sp.songs':'newer'}});
+const state = new Map();
+let blockSongs = false;
+let invoke;
+globalThis.window = {addEventListener(){},__TAURI__:{core:{invoke:(...args)=>invoke(...args)}}};
+globalThis.document = {
+  addEventListener(){},
+  getElementById:()=>({querySelectorAll:()=>[],appendChild(){}}),
+  createElement:()=>({remove(){}}),
+};
+globalThis.localStorage = {
+  get length(){return state.size;},
+  key:i=>[...state.keys()][i],
+  getItem:key=>state.get(key) ?? null,
+  setItem(key,value){
+    if(blockSongs && key==='sp.songs') throw Error('quota');
+    state.set(key,String(value));
+  },
+  removeItem:key=>state.delete(key),
+};
+
+const realTimer = globalThis.setTimeout;
+globalThis.setTimeout = (fn,ms) => {
+  const timer=realTimer(fn,ms);
+  if(ms>=8000) timer.unref();
+  return timer;
+};
+const saves=[];
+for (const scenario of ['ok','quota','backup','timeout','mid-save']) {
+  const store=await import('../src/js/store-sync.js?'+scenario);
+  state.clear();
+  state.set('sp.__savedAt','1');
+  state.set('sp.program','old');
+  state.set('sp.songs','old');
+  blockSongs=scenario==='quota';
+  let resume;
+  saves.length=0;
+  invoke=async(cmd,args)=>{
+    if (cmd==='store_load') {
+      if (scenario==='timeout') return new Promise(resolve=>{resume=resolve;});
+      return disk;
+    }
+    if (cmd==='store_backup') {
+      if (scenario==='backup') throw Error('backup');
+      return;
+    }
+    assert.equal(cmd,'store_save');
+    saves.push(args);
+    if (scenario==='mid-save' && saves.length===1) return new Promise(resolve=>{resume=resolve;});
+  };
+  const action=await store.hydrateFromFile(25);
+  if (scenario==='timeout') {
+    resume(disk);
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(saves.length,0);
+  if (scenario==='ok'||scenario==='mid-save') {
+    assert.equal(action,'restore');
+    assert.equal(state.get('sp.__savedAt'),'3');
+    assert.equal(state.get('sp.songs'),'newer');
+  } else {
+    assert.equal(action,'failed');
+    assert.equal(state.get('sp.__savedAt'),'1');
+    assert.equal(state.get('sp.program'),'old');
+    assert.equal(state.get('sp.songs'),'old');
+  }
+  lsSet('sp.program','first');
+  const first=store.flushStore();
+  if (scenario==='mid-save') {
+    await new Promise(resolve=>setImmediate(resolve));
+    lsSet('sp.program','second');
+    resume();
+    await first;
+    assert.equal(state.get('sp.__dirty'),'1');
+    await store.flushStore();
+    assert.equal(JSON.parse(saves[1].json).data['sp.program'],'"second"');
+  }
+  assert.ok(await first);
+  assert.equal(saves[0].backup,action==='failed');
+  assert.ok(!state.has('sp.__dirty'));
+  console.log('Store recovery',scenario,'PASS');
+}

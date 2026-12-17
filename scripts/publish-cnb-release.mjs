@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sha256 } from "./release-files.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
@@ -67,11 +68,16 @@ function listAssets() {
   if (!fs.existsSync(uploadDir)) {
     die(`找不到目录 ${uploadDir}，请先执行 npm run release:prep`);
   }
-  const files = fs
-    .readdirSync(uploadDir)
-    .filter((n) => fs.statSync(path.join(uploadDir, n)).isFile())
-    .sort();
-  if (!files.length) die(`目录为空：${uploadDir}`);
+  const names = ['stage-player.exe', 'stage-player-setup.exe', 'lyric-asr-sidecar.exe'];
+  if (fs.existsSync(path.join(uploadDir,'ffmpeg.exe'))) names.push('ffmpeg.exe');
+  for (const name of names) {
+    const file = path.join(uploadDir,name);
+    if (!fs.existsSync(file) || !fs.existsSync(file+'.sha256') ||
+        fs.readFileSync(file+'.sha256','utf8').trim() !== sha256(file)+'  '+name) {
+      die('文件缺失或校验失败，请重新准备发布文件 ' + name);
+    }
+  }
+  const files = names.flatMap(name=>[name,name+'.sha256']);
   // 主程序优先，校验文件随后
   const rank = (n) => {
     if (n === "stage-player.exe") return 0;
@@ -197,6 +203,7 @@ async function main() {
   console.log(`[publish-cnb] 待上传 ${assets.length} 个文件：`);
   for (const a of assets) console.log(`  - ${a.name}`);
 
+  if (dryRun) return console.log('[publish-cnb] 本地校验通过，未连接发布服务');
   let release = await findReleaseByTag();
   if (!release) {
     release = await createRelease();

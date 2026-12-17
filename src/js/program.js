@@ -59,6 +59,7 @@ import { lyricPreviewSnippet, parseLyricSheet } from './lyrics-show-render.js';
 import { getLyricsLiveProgress, expandLyricSongToProgramItems } from './lyrics-show.js';
 import { pushUndo } from './undo.js';
 import { ensureLocalMedia } from './media-vault.js';
+import { runImport, importInProgress, documentPhase } from './import-progress.js';
 import {
   bindTickHost, syncItemRemain, syncWalkTimes, clearWalkTimes,
 } from './program-tick.js';
@@ -1513,9 +1514,8 @@ async function addMixed() {
 }
 
 async function appendFiles(ev, files, type) {
-  toast(type === 'ppt' || type === 'pdf' ? '正在按页展开…' : '正在添加…');
-  const built = [];
-  for (const f of files) built.push(...await buildMediaItems(f, type));
+  const built = await prepareProgramFiles(files, type, false);
+  if (!built) return;
   if (!built.length) {
     toast('没有可添加的节目');
     return;
@@ -1603,6 +1603,7 @@ async function editItemNote(item) {
 /** 编辑本页/本条投屏内容（PPT/PDF 叠字；圣经/空白/歌词改正文） */
 async function editItemContent(item) {
   if (!item) return;
+  if (item.blankKind === 'prayer') return toast('请在「调整流程」中替换主祷文');
   const editable = ['ppt', 'pdf', 'bible', 'blank', 'lyrics'];
   if (!editable.includes(item.type)) {
     toast('该类型暂不支持改内容（可用备注）');
@@ -1909,8 +1910,14 @@ async function replaceDocAtItem(item) {
     : [{ name: 'PDF', extensions: PDF_EXT }];
   const files = await pickFiles(filters, `替换「${fileName(item.path)}」`);
   if (!files.length) return;
-  let path = files[0];
+  return runImport('正在替换文稿', [files[0]], progress => replaceProgramPages(ev,item,files[0],progress));
+}
+
+async function replaceProgramPages(ev,item,source,progress) {
+  const type = item.type;
+  let path = source;
   if (item.servicePart) {
+    progress.stage('正在复制到素材库…');
     try { path = await ensureLocalMedia(path, type); }
     catch (err) { toast('替换失败，原文件已保留：' + err); return; }
   }
@@ -1919,7 +1926,7 @@ async function replaceDocAtItem(item) {
   const firstIdx = ev.items.findIndex(matches);
   if (firstIdx < 0) return;
   const removed = ev.items.filter(matches);
-  toast('正在按页展开替换…');
+  progress.stage(documentPhase(type));
   const added = await buildMediaItems(path, type);
   if (!added.length) return;
   if (ev !== curEvent() || ev.items[firstIdx] !== removed[0]) return toast('节目已变动，请重新替换');
@@ -2057,7 +2064,7 @@ function initProgramDragDrop() {
   const routeDrop = (paths) => {
     const list = (paths || []).filter(Boolean);
     clearDropStyle();
-    if (!list.length) return;
+    if (!list.length || importInProgress()) return;
     if (dropServiceFiles(list)) return;
     if (document.body.classList.contains('live-locked')) return toast('现场锁已开启，不能拖入节目');
     const tab = document.querySelector('.tab.active')?.dataset.module || 'program';
@@ -2122,6 +2129,31 @@ function initProgramDragDrop() {
  */
 let onAirImportAck = false;
 
+async function prepareProgramFiles(files, forcedType, copy) {
+  return runImport('正在导入节目单',files,async progress=>{
+    const built = [];
+    for (const [index,path] of files.entries()) {
+      const type = forcedType || detectMediaType(path);
+      if (!type) {
+        toast('跳过不支持的格式：'+fileName(path));
+        continue;
+      }
+      progress.file(index,copy ? '正在复制到素材库…' : documentPhase(type));
+      let local = path;
+      if (copy) {
+        try { local = await ensureLocalMedia(path,type); }
+        catch (err) {
+          toast(`复制失败：${fileName(path)}（${err?.message || err}）`,6000);
+          continue;
+        }
+      }
+      progress.stage(documentPhase(type));
+      built.push(...await buildMediaItems(local,type));
+    }
+    return built;
+  });
+}
+
 export async function addFilesToProgram(paths, forcedType = null, targetEvent = null) {
   const ev = targetEvent || ensureCurrentEvent();
   const list = (paths || []).filter(Boolean);
@@ -2138,26 +2170,8 @@ export async function addFilesToProgram(paths, forcedType = null, targetEvent = 
     if (!ok) return 0;
     onAirImportAck = true;
   }
-  toast(list.some((p) => (forcedType || detectMediaType(p)) === 'ppt' || (forcedType || detectMediaType(p)) === 'pdf')
-    ? `正在复制并按页展开加入「${ev.name || '节目单'}」…`
-    : `正在复制到应用库并加入「${ev.name || '节目单'}」…`);
-  const built = [];
-  for (const p of list) {
-    const type = forcedType || detectMediaType(p);
-    if (!type) {
-      toast(`跳过不支持的格式：${fileName(p)}`);
-      continue;
-    }
-    let local = p;
-    try {
-      local = await ensureLocalMedia(p, type === 'image' ? 'image' : type);
-    } catch (err) {
-      toast(`复制失败：${fileName(p)}（${err?.message || err}）`, 6000);
-      continue;
-    }
-    built.push(...await buildMediaItems(local, type));
-  }
-  if (!built.length) return 0;
+  const built = await prepareProgramFiles(list,forcedType,true);
+  if (!built?.length) return 0;
   const at = await resolveInsertIndex(ev, built.length);
   if (at == null) return 0;
   insertItemsAt(ev, built, at);
@@ -2375,7 +2389,7 @@ function updateNowBar() {
   const pageHint = (it.type === 'ppt' || it.type === 'pdf') && it.pages
     ? ` · ${ (it.page ?? 0) + 1}/${it.pages}`
     : it.type === 'blank'
-      ? (it.blankKind === 'lyric' ? ` · 歌词段${it.lyricIndex != null ? it.lyricIndex : ''}` : ' · 歌名片')
+      ? (it.blankKind === 'prayer' ? ' · 内置主祷文' : it.blankKind === 'lyric' ? ` · 歌词段${it.lyricIndex != null ? it.lyricIndex : ''}` : ' · 歌名片')
       : '';
   const noteText = (it.note || '').trim();
   const pushOff = it.type === 'audio' && !$('audio-auto-push')?.checked;
@@ -2675,7 +2689,7 @@ function itemPageBadge(it) {
     return `${(it.page ?? 0) + 1}/${it.pages}`;
   }
   if (it.type === 'blank') {
-    return it.blankKind === 'lyric' ? `歌词${it.lyricIndex != null ? it.lyricIndex : ''}` : '歌名';
+    return it.blankKind === 'prayer' ? '主祷文' : it.blankKind === 'lyric' ? `歌词${it.lyricIndex != null ? it.lyricIndex : ''}` : '歌名';
   }
   if (it.type === 'lyrics') {
     if (Number.isInteger(it.sectionIndex) && Number(it.totalSections) > 1) {
@@ -2760,7 +2774,7 @@ function itemRowHtml(it, i, state, isGrid) {
   const replaceBtn = canRelink
     ? `<button type="button" data-op="replace" title="${it.type === 'ppt' || it.type === 'pdf' ? '用新文件替换该文档全部页（位置不变）' : '重新选择本地文件（修复缺失路径）'}">${it.type === 'ppt' || it.type === 'pdf' ? '替换' : '重选'}</button>`
     : '';
-  const editBtn = ['ppt', 'pdf', 'bible', 'blank', 'lyrics'].includes(it.type)
+  const editBtn = it.blankKind !== 'prayer' && ['ppt', 'pdf', 'bible', 'blank', 'lyrics'].includes(it.type)
     ? `<button type="button" data-op="edit" title="编辑本页内容">编辑</button>`
     : '';
 

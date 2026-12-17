@@ -1,6 +1,7 @@
 // 把外部拖入 / 导入的文件复制进应用数据目录，避免源文件被误删后播不了
 
 import { invoke, toast, fileName } from './util.js';
+import { runImport } from './import-progress.js';
 
 /**
  * 确保文件在应用素材库里；已在库中则原样返回。
@@ -13,12 +14,16 @@ export async function ensureLocalMedia(path, kind = 'other') {
 }
 
 /** 批量复制；失败的跳过并提示，返回成功后的本地路径列表 */
-export async function ensureLocalMediaMany(paths, kind = 'other', { quiet } = {}) {
+export async function ensureLocalMediaMany(paths, kind = 'other', { quiet, progress } = {}) {
   const list = (paths || []).filter(Boolean);
   if (!list.length) return [];
-  if (!quiet) toast(list.length > 1 ? `正在复制 ${list.length} 个文件到应用库…` : '正在复制到应用库…');
+  if (!quiet && !progress) {
+    const name = { audio:'音频', video:'视频', ppt:'文稿', pdf:'PDF' }[kind] || '素材';
+    return await runImport('正在导入'+name, list, p => ensureLocalMediaMany(list, kind, {progress:p})) || [];
+  }
   const out = [];
-  for (const p of list) {
+  for (const [index,p] of list.entries()) {
+    progress?.file(index,'正在复制到素材库…');
     try {
       out.push(await ensureLocalMedia(p, kind));
     } catch (err) {

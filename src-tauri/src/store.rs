@@ -163,8 +163,8 @@ fn list_backups(dir: &Path) -> Vec<(SystemTime, PathBuf)> {
 fn write_backup(dir: &Path, tag: &str, contents: &[u8]) -> Result<(), String> {
     let bdir = dir.join(BACKUP_DIR);
     std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
-    let name = format!("store-{}-{tag}.json", unix_now());
-    std::fs::write(bdir.join(name), contents).map_err(|e| e.to_string())?;
+    let name = format!("store-{}-{}-{}-{tag}.json", unix_now(), std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+    atomic_write(&unique_tmp_path(&bdir, &name), &bdir.join(name), contents)?;
     for (_, old) in list_backups(&bdir).into_iter().skip(BACKUP_KEEP) {
         let _ = std::fs::remove_file(old);
     }
@@ -201,9 +201,9 @@ fn latest_backup_mtime(dir: &Path) -> Option<SystemTime> {
 /// 几十 MB 存档每次保存都全量建树要数百 ms，流式校验快 5–10 倍
 fn is_valid(s: &str) -> bool {
     #[derive(serde::Deserialize)]
-    struct Check<'a> {
-        #[serde(rename = "data", borrow)]
-        _data: std::collections::HashMap<&'a str, serde::de::IgnoredAny>,
+    struct Check {
+        #[serde(rename = "data")]
+        _data: std::collections::HashMap<String, serde::de::IgnoredAny>,
     }
     serde_json::from_str::<Check>(s).is_ok()
 }
@@ -262,13 +262,20 @@ pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool
         let _guard = STORE_LOCK.lock();
         let dir = data_dir(&app)?;
         let path = dir.join(STORE_FILE);
-        if let Ok(old) = std::fs::read(&path) {
+        let must_backup = backup.unwrap_or(false);
+        let old = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("无法读取原存档，已暂停覆盖：{e}")),
+        };
+        if let Some(old) = old {
             let due = latest_backup_mtime(&dir.join(BACKUP_DIR))
                 .and_then(|t| t.elapsed().ok())
                 .is_none_or(|age| age >= BACKUP_EVERY);
-            if backup.unwrap_or(false) || due {
-                // 备份失败仅记日志，绝不阻断主 store.json 写入
-                if let Err(e) = write_backup(&dir, if backup.unwrap_or(false) { "pre" } else { "auto" }, &old) {
+            if must_backup {
+                write_backup(&dir, "pre", &old).map_err(|e| format!("原存档备份失败，已保留原文件：{e}"))?;
+            } else if due {
+                if let Err(e) = write_backup(&dir, "auto", &old) {
                     eprintln!("[store] backup warning: {e}");
                 }
             }
@@ -286,6 +293,7 @@ pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool
 pub async fn store_backup(app: tauri::AppHandle, json: String, tag: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+        let _guard = STORE_LOCK.lock();
         write_backup(&data_dir(&app)?, if tag.is_empty() { "manual" } else { &tag }, json.as_bytes())
     })
     .await

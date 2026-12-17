@@ -40,6 +40,13 @@ const ver = nextVersion(arg);
 
 pkg.version = ver;
 fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+const lockPath = path.join(root, 'package-lock.json');
+if (fs.existsSync(lockPath)) {
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  lock.version = ver;
+  if (lock.packages?.['']) lock.packages[''].version = ver;
+  fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n', 'utf8');
+}
 
 let cargo = fs.readFileSync(cargoPath, 'utf8');
 cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);

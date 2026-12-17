@@ -1,16 +1,39 @@
 import assert from 'node:assert/strict';
+import {normalizeEvents} from '../src/js/program-store.js';
+import {classifyFile} from '../src/js/service-batch.js';
 import {
   serviceChecks, serviceProgress, serviceDateWarning, servicePreparation,
   parts, previous, inherited, replacePart, availableDate, sermonBoundary, afterSermonIndex,
   saveCustomTemplate, deleteCustomTemplate, getServiceKinds, partsForKind, partLabel,
-  formatServiceName, hasDuplicateService, suggestNextSession,
+  formatServiceName, hasDuplicateService, suggestNextSession, mergeCreedDraft,
 } from '../src/js/service-plan.js';
 
 const sunday = (date, items=[]) => ({service:{date,kind:'sunday'},items});
-const items = parts.map(([key], id) => ({
+const legacy = ['worship','creed','welcome','sermon','offering','notice','prayer'].map((key, id) => ({
   id, servicePart:key, cueTime:'09:30', cueDate:'2026-12-13', _walkSec:42, _startedAt:33, meta:{note:'A'}
 }));
-const first = sunday('2026-12-13',items);
+const [first] = normalizeEvents([sunday('2026-12-13',legacy)]);
+const items = first.items;
+assert.equal(parts.length,6);
+assert.equal(servicePreparation(items,false).required,5);
+assert.equal(servicePreparation(items.filter(i=>!i.legacyWelcome),false).ready,5);
+assert.equal(legacy[2].servicePart,'welcome');
+assert.deepEqual(items.map(i=>i.id),legacy.map(i=>i.id));
+assert.match(serviceProgress(items,2),/使徒信经 · 欢迎新人 2\/2.*证道/);
+assert.equal(normalizeEvents([{service:{kind:'tpl_1'},items:legacy}])[0].items[2].servicePart,'welcome');
+const [migrated]=normalizeEvents([{id:'old',service:{kind:'sunday'},items:[]}]);
+assert.equal(migrated.items[0].blankKind,'prayer');
+assert.equal(normalizeEvents([migrated])[0].items.length,1);
+assert.equal(normalizeEvents([{...migrated,items:[]}])[0].items.length,0);
+assert.equal(normalizeEvents([{service:{kind:'tpl_1'},items:[]}])[0].items.length,0);
+assert.equal(normalizeEvents([sunday('',[{type:'ppt',path:'custom.pptx',servicePart:'prayer'}])])[0].items.length,1);
+assert.deepEqual(mergeCreedDraft(new Map([['welcome',[{id:'new'}]]]),items).get('creed').map(i=>i.id),[1,'new']);
+assert.deepEqual(mergeCreedDraft(new Map([['creed',[]]]),items).get('creed').map(i=>i.id),[2]);
+for (const kind of ['sunday','sabbath']) {
+  for (const name of ['使徒信经2(1).pptx','使徒信经和欢迎新人.ppt','欢迎新人.pdf']) {
+    assert.equal(classifyFile(name,kind,'').key,'creed');
+  }
+}
 const saturday = {service:{date:'2026-12-19',kind:'sabbath'},items:[]};
 const activity = {items};
 const all = [sunday('2026-12-06'),saturday,first,activity,sunday('2026-12-27')];
@@ -21,7 +44,8 @@ assert.equal(availableDate(all,'sabbath',new Date(2026,11,14)),'2026-12-26');
 assert.equal(availableDate(all,'sunday',new Date(2026,11,31)),'2027-01-03');
 let seq = 20;
 const copy = inherited(first,()=>++seq);
-assert.deepEqual(copy.map(i=>i.servicePart),['creed','welcome','offering','notice','prayer']);
+assert.deepEqual(copy.map(i=>i.servicePart),['creed','creed','offering','notice','prayer']);
+assert.equal(replacePart(copy,'creed',[{id:'combined'}]).filter(i=>i.servicePart==='creed').length,1);
 assert(copy.every(i=>i.id>20 && !i.cueTime && !i.cueDate && !i._startedAt && !i._walkSec));
 copy[0].meta.note = 'B';
 assert.equal(items[1].meta.note,'A');
@@ -43,11 +67,11 @@ assert.equal(sermonBoundary(sunday('', withResp), 3, 4), true);
 const pages = [0,1,2].map(page=>({id:'p'+page,type:'ppt',path:'a.pptx',page,pages:3,servicePart:'sermon'}));
 const order = replacePart(items.filter(i=>i.servicePart!=='notice'),'sermon',pages);
 assert.deepEqual([...servicePreparation(copy,true).pending.keys()],['worship','sermon','notice']);
-assert.equal(servicePreparation(copy,true).ready,4);
+assert.equal(servicePreparation(copy,true).ready,3);
 assert.equal(servicePreparation(copy,false).pending.size,2);
 assert.equal(servicePreparation(order,true).pending.size,0);
 const broken = servicePreparation(order,true,new Set(['a.pptx']));
-assert.equal(broken.ready,5);
+assert.equal(broken.ready,4);
 assert.deepEqual([...broken.pending],[['sermon','文件缺失']]);
 assert.equal(serviceChecks(sunday('',copy))[0].action,'prepare-missing');
 assert.ok(serviceChecks(sunday('', order)).every(r=>r.level==='ok'));

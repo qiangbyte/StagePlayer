@@ -87,7 +87,7 @@ function loadEmergencyBg() {
 }
 
 function saveEmergencyBg(cfg) {
-  lsSet(LS_EMERGENCY_BG, cfg);
+  return lsSet(LS_EMERGENCY_BG, cfg);
 }
 
 function emergencyBgPayload(cfg = loadEmergencyBg()) {
@@ -527,9 +527,12 @@ function openEmergencyBgEditor() {
     if (act === 'save' || act === 'save-push') {
       draft.title = titleInput.value.trim();
       draft.subtitle = subInput.value.trim();
-      saveEmergencyBg(draft);
+      if (!saveEmergencyBg(draft)) {
+        toast('应急背景保存失败，请检查本机存储空间',5000);
+        return;
+      }
       close();
-      if (act === 'save-push' || temporary === '背景') {
+      if (act === 'save-push') {
         pushEmergencyBg(draft);
         toast('应急背景已保存并更新到大屏');
       } else {

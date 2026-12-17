@@ -1,0 +1,27 @@
+#import-wait {
+  box-sizing:border-box; width:min(424px,92vw); margin:auto; padding:22px 24px;
+  color:var(--ink); background:var(--chrome); border:1px solid var(--line);
+  border-radius:14px; box-shadow:0 20px 76px #0005; cursor:progress;
+}
+#import-wait::backdrop { background:rgb(3 7 16 / 48%); cursor:progress }
+#import-wait header,#import-wait footer { display:flex; align-items:center; gap:12px }
+#import-wait strong { font-size:17px; font-weight:650 }
+#import-wait header i {
+  width:20px; height:20px; border-radius:50%; border:3px solid var(--line);
+  border-top-color:var(--link); border-right-color:var(--link);
+  animation:import-spin .85s linear infinite;
+}
+#import-wait header span,#import-wait time { margin-left:auto; white-space:nowrap; font-variant-numeric:tabular-nums }
+#import-wait header span { color:var(--link); font-size:14px }
+#import-file { margin:18px 0 14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px }
+#import-wait footer { margin-top:12px; color:var(--muted); font-size:13px }
+.import-track { height:4px; overflow:hidden; border-radius:4px; background:var(--line) }
+.import-track::after {
+  content:""; display:block; width:35%; height:100%; border-radius:inherit; background:var(--link);
+  animation:import-sweep 1.45s ease-in-out infinite;
+}
+@keyframes import-spin { to { transform:rotate(1turn) } }
+@keyframes import-sweep { from { transform:translateX(-100%) } to { transform:translateX(290%) } }
+@media (prefers-reduced-motion:reduce) {
+  #import-wait header i,.import-track::after { animation:none }
+}

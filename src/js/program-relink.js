@@ -1,5 +1,8 @@
 // 只修改当前演出的引用。歌词库由多场演出共享，不在这里替换其背景。
 const fileKey = path => path.split(/[\\/]/).pop().toLowerCase();
+const folder = path => path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
+const pathKey = path => path.replace(/\\/g, '/').toLowerCase();
+const originalName = path => path.slice(folder(path).length).replace(/^[\da-f]{16}_/i, '');
 
 export function showFileRefs(event) {
   const refs = new Map();
@@ -27,18 +30,59 @@ export function matchShowFiles(refs, paths) {
     selected.set(key, path);
   }
   const seen = new Set();
+  const originals = new Set();
+  const conflicts = new Set();
   for (const path of refs.keys()) {
     const key = fileKey(path);
     if (seen.has(key)) ambiguous.add(key);
     seen.add(key);
+    const original = originalName(path).toLowerCase();
+    if (originals.has(original)) conflicts.add(original);
+    originals.add(original);
   }
   return Array.from(refs, ([from, links]) => {
     const key = fileKey(from);
-    const to = selected.get(key);
-    const reason = !to ? '未选到同名文件' : ambiguous.has(key) ? '存在多个同名文件，请逐条重选' :
-      from === to ? '原路径未改变，请重新自检' : '';
-    return { from, to, links, reason };
+    const original = originalName(from).toLowerCase();
+    const legacy = !selected.has(key) && key !== original;
+    const to = selected.get(legacy ? original : key);
+    const conflict = ambiguous.has(key) || (legacy && (conflicts.has(original) || ambiguous.has(original)));
+    const reason = conflict ? '存在多个同名文件，请逐条重选' : !to ? '未选到同名文件' :
+      pathKey(from) === pathKey(to) ? '原路径未改变，请重新自检' : '';
+    return { from, to, links, reason, conflict, suggested: legacy ? '旧版文件名' : '' };
   });
+}
+
+// 只从手选同名文件推导目录对应关系，不遍历磁盘，也不把推测结果继续用作依据。
+export async function findShowFiles(refs, paths, existing) {
+  const matches = matchShowFiles(refs, paths);
+  const folders = new Map();
+  for (const m of matches) {
+    if (m.reason || m.suggested) continue;
+    const old = pathKey(folder(m.from));
+    const dest = folder(m.to);
+    if (!old || !dest) continue;
+    const prev = folders.get(old);
+    folders.set(old, prev === undefined || pathKey(prev) === pathKey(dest) ? dest : '');
+  }
+  const candidates = new Map();
+  for (const m of matches) {
+    const dest = folders.get(pathKey(folder(m.from)));
+    if (!dest || m.to || m.conflict) continue;
+    const name = originalName(m.from);
+    if (!name || /[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(name) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)) continue;
+    if (pathKey(dest + name) !== pathKey(m.from)) candidates.set(dest + name, m);
+  }
+  if (candidates.size) {
+    const available = new Set(await existing([...candidates.keys()]));
+    for (const [to, m] of candidates) {
+      if (available.has(to)) {
+        m.to = to;
+        m.reason = '';
+        m.suggested = m.suggested ? '同目录 · 旧版文件名' : '同目录发现';
+      }
+    }
+  }
+  return matches;
 }
 
 export function checkPageCount(links, count) {
