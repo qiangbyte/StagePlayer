@@ -1,3 +1,4 @@
+import { initScreens } from './screens.js';
 // 主控窗口入口：模块切换、侧栏、输出控制、快捷键
 
 import { initTimers } from './timers.js';
@@ -80,6 +81,7 @@ function initTabs() {
 function initSettings() {
   const pop = $('settings-pop');
   const selMonitor = $('sel-monitor');
+  const updateScreens = initScreens();
   const selFit = $('sel-fit');
   const selDevice = $('sel-audio-device');
   let cachedMonitors = [];
@@ -224,6 +226,7 @@ function initSettings() {
       if (forceDom || sig !== lastMonitorSig || !selMonitor.options.length) {
         const hadPrev = lastMonitorSig !== '';
         lastMonitorSig = sig;
+        updateScreens(monitors);
         selMonitor.innerHTML = monitors.map((m) => {
           const sizeTxt = `${m.width}×${m.height}`;
           const tag = m.is_primary ? '主屏' : '扩展屏';

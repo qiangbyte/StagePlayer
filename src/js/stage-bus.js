@@ -108,6 +108,7 @@ function accept({state, output, delivery_error}) {
   }
   paint();
   if (previous.audio_preview && !state.audio_preview) emitBus('sp:audio-preview-closed', state.audio_live);
+  emitBus('sp:screen-change');
   onState?.(previous);
 }
 

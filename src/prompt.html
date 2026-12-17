@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>提词屏</title>
+  <link rel="stylesheet" href="css/screen.css">
+  <style>
+    #scene { color:white; font: bold 5cqh/1.3 sans-serif; }
+    main { position:absolute; inset:5%; display:grid; grid-template-rows:12% 58% 30%;
+      text-align:center; overflow-wrap:anywhere; white-space:pre-wrap; will-change:opacity; }
+    main[hidden] { display:none; }
+    main > div { overflow:hidden; align-content:center; }
+    #label { color:#68e3c4; }
+    #next { color:#aebcd2; }
+  </style>
+</head>
+<body class="output-body">
+  <div id="scene"><main hidden><div id="label"></div><div id="current"></div><div id="next"></div></main></div>
+  <script type="module" src="js/prompt.js"></script>
+</body>
+</html>

@@ -170,6 +170,8 @@ flowchart LR
 | `output-main.js` | 推屏、预览、冻结/黑屏、`sp:output-pushed` |
 | `output-core.js` | 载荷渲染核心 |
 | `output.js` | 输出窗口入口 |
+| `video-mix.js`、`screen-runtime.js` | WebGL2 视频字幕混合、每窗尺寸与性能降级，见 [STAGE6](STAGE6.md) |
+| `screens.js`、`prompt.js`、`../prompt.html` | 主控多屏设置、定向文字提词与独立提词窗 |
 | `captions.js` | 听写实时字幕覆盖 |
 | `countdown-render.js` | 倒计时画面 |
 | `remote-main.js` | Pad 遥控主控侧 |
@@ -220,7 +222,7 @@ flowchart LR
 
 | 文件 | 职责 |
 |------|------|
-| `output.rs` | 输出窗创建/全屏/显示器 |
+| `output.rs` | 主输出与提词窗创建/独立定位/全屏/显示器 |
 | `fileio.rs` | 导入、缩略图、路径、读写演出文件 |
 | `media_server.rs` | 本机 HTTP Range 流媒体 |
 | `media_compare.rs` | 媒体指纹比对（找回/去重辅助） |

@@ -698,7 +698,7 @@ export function renderOutput(stage, payload, opts = {}) {
   }
 
   if (nativeVideo) {
-    mountNativeVideo(stage, payload, opts.nativeReport);
+    mountNativeVideo(stage, payload, opts.nativeReport, opts.present);
     setKind(stage, 'video');
     return;
   }

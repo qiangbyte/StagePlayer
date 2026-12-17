@@ -266,11 +266,29 @@
                     <option value="top">靠上显示（防讲台/人像遮挡）</option>
                   </select>
                 </div>
+                <div class="pop-row"><label for="resolution-live">主输出分辨率</label><select id="resolution-live"></select></div>
+                <div class="pop-tip" id="stats-live">未连接</div>
                 <button id="btn-apply-monitor" class="btn primary full">投屏到所选显示器并全屏（与顶栏「全屏输出」相同 · 快捷键 F）</button>
                 <div class="pop-tip">有扩展屏时，顶栏「全屏输出」/ 快捷键 F 默认按显示器特征自动匹配原大屏；换堂可存「场地方案」一键套用</div>
                 <label class="check pop-check"><input type="checkbox" id="chk-topmost" /> 输出窗口置顶（防止被其他窗口遮挡）</label>
                 <label class="check pop-check" title="适合配置较低的电脑：歌词静态渐变背景、禁预览双路视频解码、直切无转场、自动收起音频监视器"><input type="checkbox" id="chk-low-spec" /> 低配电脑流畅模式（省 CPU / 显卡）</label>
                 <label class="check pop-check" title="打开后，导入/打开 PPT 时会提示「正在按原稿导出…」「已加载全部 N 页」。默认关闭；导出失败仍会提示"><input type="checkbox" id="chk-ppt-raster-tips" /> 文稿加载过程提示（默认关，缩略图即可看到进度）</label>
+                <div class="pop-divider"></div>
+                <div class="pop-title">独立提词屏</div>
+                <div class="pop-row">
+                  <select id="prompt-monitor" aria-label="提词显示器" style="min-width:0;flex:1"></select>
+                  <button class="mini-btn" id="prompt-open">打开 / 移动</button>
+                  <button class="mini-btn" id="prompt-close">关闭</button>
+                </div>
+                <div class="pop-row">
+                  <select id="prompt-source" aria-label="提词内容">
+                    <option value="live">直播提词</option><option value="preview">预监提词</option><option value="note">独立提示语</option>
+                  </select>
+                  <select id="resolution-prompt" aria-label="提词分辨率"></select>
+                </div>
+                <textarea id="prompt-note" hidden maxlength="500" placeholder="输入即显示在提词屏" style="width:100%"></textarea>
+                <div class="pop-tip" id="stats-prompt">未连接</div>
+                <div class="pop-tip">提词屏静音，黑屏同步。预监提词会显示尚未切出的内容。分辨率控制画布，等比适配显示器。</div>
                 <div class="pop-divider"></div>
                 <div class="pop-title">场地方案</div>
                 <div class="pop-row">

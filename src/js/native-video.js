@@ -1,7 +1,7 @@
 import { invoke } from './util.js';
 
 // 每个窗口最多一条在途请求，落后的窗口直接跳到最新帧。
-export function mountNativeVideo(stage, source, report) {
+export function mountNativeVideo(stage, source, report, present) {
   const frame = source.nativeFrame;
   const preview = !!source.nativePreview;
   const img = document.createElement('img');
@@ -28,6 +28,7 @@ export function mountNativeVideo(stage, source, report) {
       if (url) URL.revokeObjectURL(url);
       return;
     }
+    const started = performance.now();
     let delay = 25;
     try {
       const bytes = new Uint8Array(await invoke('video_frame', {frame, preview, after}));
@@ -36,11 +37,18 @@ export function mountNativeVideo(stage, source, report) {
       if (split < 0) throw Error('无效视频帧');
       const state = JSON.parse(decoder.decode(bytes.subarray(0, split)));
       if (state.serial && state.serial !== after) {
-        after = state.serial;
+        const serial = state.serial;
         const next = URL.createObjectURL(new Blob([bytes.subarray(split + 1)], {type:'image/jpeg'}));
         img.src = next;
         if (url) URL.revokeObjectURL(url);
         url = next;
+        if (present) {
+          await img.decode();
+          if (!img.isConnected) return;
+          present(img, serial, state.publishedMs);
+          delay = Math.max(0, 25 - (performance.now() - started));
+        }
+        after = serial;
       }
       const key = [state.revision,state.paused,state.ended,state.error].join('/');
       if (key !== previous || (!state.paused && performance.now() - lastReport > 150)) {

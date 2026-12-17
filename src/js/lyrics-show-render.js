@@ -465,7 +465,7 @@ function paintScroll(wrap, p, instant = false) {
 const SCROLL_MS = 500;
 const easeOut = (k) => 1 - Math.pow(1 - k, 3);
 function snapPx(v) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Number(document.getElementById('scene')?.dataset.pixelRatio) || window.devicePixelRatio || 1;
   return Math.round(v * dpr) / dpr;
 }
 function setTrackY(track, y) {
@@ -477,7 +477,7 @@ function scrollTrackTo(track, target, instant = false) {
   const st = track._scroll || (track._scroll = { raf: 0 });
   if (st.target === target && (st.raf || track._y === target)) return;
   st.target = target;
-  if (instant || track._y == null || track.dataset.instant === '1') {
+  if (instant || track._y == null || track.dataset.instant === '1' || track.closest('#scene.reduced')) {
     cancelAnimationFrame(st.raf); st.raf = 0;
     setTrackY(track, target);
     return;
@@ -716,6 +716,7 @@ function bgLoop(now) {
   bgLast = now;
   for (const cv of bgSet) {
     if (!cv.isConnected) { bgSet.delete(cv); continue; }
+    if (cv.closest('#scene.reduced')) continue;
     cv._t = (cv._t || 0) + dt / 1000;
     if (cv.classList.contains('is-lite')) {
       if (now - (cv._drawn || 0) < LITE_MS) continue;

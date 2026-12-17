@@ -51,12 +51,22 @@ try {
       return {win,read:()=>w.document.querySelector('#output-stage').textContent.trim(),
         deliver:()=>{for(const [name,payload] of window.sent.splice(0)) for (const fn of w.hooks[name]||[]) fn({payload})}}
     }
+    const routed = []
+    window.__TAURI__.event.emitTo = async (target,name,payload) => routed.push([target,name,payload.current])
+    for (const fn of window.hooks['prompt:ready']) fn({})
     const one=await show()
     push('A-public');one.deliver()
     const first=one.read()
     out.setOutputFrozen(true);one.deliver()
     push('B-preview');one.deliver()
     const frozen=one.read()
+    if (routed.at(-1).join('/') !== 'prompt/prompt:set/A-public') throw Error('提词窗未跟随冻结的直播画面')
+    const source=document.getElementById('prompt-source')
+    source.value='preview'
+    source.onchange()
+    if (routed.at(-1).join('/') !== 'prompt/prompt:set/B-preview' || one.read() !== first) throw Error('预监提词隔离失败')
+    source.value='live'
+    source.onchange()
     one.win.remove()
     const two=await show()
     window.sent=[]

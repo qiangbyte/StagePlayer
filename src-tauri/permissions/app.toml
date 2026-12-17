@@ -28,6 +28,7 @@ commands.allow = [
   "ensure_pptx",
   "import_pect",
   "open_output_window",
+  "set_prompt_window",
   "output_window_is_open",
   "set_output_fullscreen",
   "close_output_window",
@@ -129,3 +130,8 @@ commands.allow = [
   "app_log_dir",
   "app_open_log_dir"
 ]
+
+[[permission]]
+identifier = "allow-prompt-window"
+description = "允许提词窗自行关闭，调用方限制由命令二次校验"
+commands.allow = ["set_prompt_window"]

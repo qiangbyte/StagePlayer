@@ -30,6 +30,7 @@ struct Transport {
     ended: bool,
     error: Option<String>,
     serial: u64,
+    published_ms: u64,
     jpeg: Vec<u8>,
 }
 
@@ -77,6 +78,7 @@ impl Player {
             duration: source["duration"].as_f64().unwrap_or_default(),
             error: None,
             serial: 0,
+            published_ms: 0,
             jpeg: vec![],
         };
         state.control(source, "load", revision);
@@ -265,6 +267,10 @@ fn decode(
             if count == 0 || (!s.paused && Instant::now() >= next) {
                 if let Some(data) = jpeg {
                     s.jpeg = data;
+                    s.published_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
                     s.serial += 1;
                 } else {
                     drop(s);
@@ -342,7 +348,7 @@ pub fn video_frame(
         .ok_or("视频已切换")?;
     let s = p.inner.lock();
     let mut bytes = json!({
-        "revision":s.revision,"serial":s.serial,"t":s.t,"d":s.duration,
+        "revision":s.revision,"serial":s.serial,"publishedMs":s.published_ms,"t":s.t,"d":s.duration,
         "ended":s.ended,"paused":s.paused,"error":s.error
     })
     .to_string()
@@ -439,6 +445,7 @@ mod tests {
         pv.control(&source, "seek", 3);
         wait_for(&pv, |s| s.serial > 1);
         wait_for(&live, |s| s.serial > 24);
+        assert!(live.inner.lock().published_ms > 0);
         assert_eq!(live.inner.lock().volume, 0.7);
         assert_eq!(pv.inner.lock().t, 0.3);
         assert!(pv.inner.lock().jpeg.starts_with(&[0xff, 0xd8]));

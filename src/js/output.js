@@ -1,3 +1,5 @@
+import { startScreen } from './screen-runtime.js';
+import { createVideoMix } from './video-mix.js';
 // 输出窗口入口
 
 import {
@@ -40,6 +42,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   const reg = async (event, handler) => {
     try { await listen(event, handler); } catch (err) { reportError(`注册事件 ${event}`, err); }
   };
+  const screen = startScreen('live', data => emit('screen:stats', data).catch(() => {}));
+  const mix = createVideoMix(document.getElementById('scene'), stage());
+  screen.configure(lsGet('sp.screen.live', 'auto'));
   let revision = -1;
   let frame = -1;
   let videoRevision = -1;
@@ -51,6 +56,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!Number.isSafeInteger(meta.revision) || !Number.isSafeInteger(meta.frame)
         || meta.revision <= revision || meta.frame < frame) return;
     revision = meta.revision;
+    if (!e.payload.kind) screen.mark(meta.issuedAt);
     frozen = meta.frozen;
     document.getElementById('output-black-curtain')?.classList.toggle('show', meta.black);
     document.getElementById('output-freeze-badge')?.classList.toggle('show', frozen);
@@ -73,10 +79,24 @@ window.addEventListener('DOMContentLoaded', async () => {
       // 换片缓冲期有新旧两个 video，这里统一交给渲染层处理
       nativeVideo = Number.isSafeInteger(e.payload.nativeFrame);
       videoRevision = revision;
+      mix.reset();
+      screen.frame(0);
+      let first = true;
+      // 等待首帧再淡入，避免解码耗时把原生视频转场吃掉。
       renderOutput(stage(), e.payload, {
+        present(img, serial, publishedMs) {
+          mix.upload(img);
+          screen.frame(serial, publishedMs);
+          if (first) {
+            triggerStageFade(stage());
+            screen.mark(meta.issuedAt);
+          }
+          first = false;
+        },
         take: !!meta.transition,
         send: (rep) => emit(VIDEO_TIME_EVENT, {...rep, frame:meta.frame, revision:videoRevision}).catch(() => {}),
       });
+      if (nativeVideo) stage().classList.remove('is-fading');
     } catch (err) {
       // 渲染失败：大屏保持已显示的内容，不再做 fit / 视频回报，通知主控排查
       reportError(`渲染 ${e.payload?.kind || '?'} 内容`, err);
@@ -84,13 +104,18 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
     // 同类型差分渲染不经过全量换页的淡入路径。
-    if (meta.transition === 'smooth' && !stage().classList.contains('is-fading') &&
+    if (!nativeVideo && meta.transition === 'smooth' && !stage().classList.contains('is-fading') &&
         e.payload.bg?.mode !== 'chroma') triggerStageFade(stage());
+    if (!nativeVideo) screen.mark(meta.issuedAt);
     frame = meta.frame;
     acknowledge();
   });
   await reg('output:config', (e) => {
-    if (e.payload?.fitMode) applyFitMode(stage(), e.payload.fitMode);
+    if (e.payload?.resolution) screen.configure(e.payload.resolution);
+    if (e.payload?.fitMode) {
+      applyFitMode(stage(), e.payload.fitMode);
+      mix.refresh();
+    }
     if (e.payload?.transition) applyTransitionMode(stage(), e.payload.transition);
     if (typeof e.payload?.lowSpec === 'boolean') {
       document.documentElement.toggleAttribute('data-low-spec', e.payload.lowSpec);
@@ -128,20 +153,22 @@ window.addEventListener('DOMContentLoaded', async () => {
     const box = document.getElementById('output-captions');
     if (!box) return;
     box.classList.toggle('hidden', !p.on);
-    if (!p.on) return;
+    if (!p.on) return mix.refresh();
     const wrap = box.querySelector('.out-caption-lines');
     const parts = (p.lines || []).map((t) => `<div class="out-caption-line">${esc(String(t))}</div>`);
     if (p.partial) parts.push(`<div class="out-caption-line is-partial">${esc(String(p.partial))}</div>`);
     wrap.innerHTML = parts.join('');
     wrap.scrollTop = wrap.scrollHeight;
+    mix.refresh();
   });
 
   // 回报输出窗口真实视口尺寸（切到任意比例扩展屏/LED 墙都立刻精准同步到主控监看）
   const reportSize = () => {
-    const w = window.innerWidth || window.screen.width;
-    const h = window.innerHeight || window.screen.height;
+    const w = stage().clientWidth || window.innerWidth;
+    const h = stage().clientHeight || window.innerHeight;
     if (w > 0 && h > 0) emit('output:size', { w, h }).catch(() => {});
   };
+  document.getElementById('scene').addEventListener('layout', reportSize);
   let sizeTimer = 0;
   window.addEventListener('resize', () => { clearTimeout(sizeTimer); sizeTimer = setTimeout(reportSize, 180); });
   reportSize();

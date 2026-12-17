@@ -90,7 +90,8 @@ pub fn run() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if output::should_intercept_close() {
                         api.prevent_close();
-                        let has_output = win.app_handle().get_webview_window("output").is_some();
+                        let has_output = win.app_handle().get_webview_window("output").is_some()
+                            || win.app_handle().get_webview_window("prompt").is_some();
                         let _ = win.emit("main:close-requested", has_output);
                     } else {
                         // 双击关闭作为前端卡死时的紧急退出方式。
@@ -150,6 +151,7 @@ pub fn run() {
             song_bible_db::bible_import_db_files,
             pect::import_pect,
             output::open_output_window,
+            output::set_prompt_window,
             output::output_window_is_open,
             output::set_output_fullscreen,
             output::close_output_window,

@@ -396,6 +396,7 @@ pub async fn stage_apply(
 
 fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Receipt, String> {
     let state = window.state::<Stage>();
+    let issued_at = request.issued_at;
     let mut mixer = state.0.lock();
     let engine = window.state::<crate::audio::AudioHandle>();
     let action = request.change.audio.as_ref().map(|a| a.action.clone());
@@ -528,7 +529,8 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
         }
         receipt.state = mixer.clone();
     }
-    if let (Some(message), Some(output)) = (message, window.get_webview_window("output")) {
+    if let (Some(mut message), Some(output)) = (message, window.get_webview_window("output")) {
+        message["__stage"]["issuedAt"] = json!(issued_at);
         match output.emit_to("output", "output:set", message) {
             Ok(()) => receipt.output = true,
             Err(e) => receipt.delivery_error = Some(e.to_string()),
