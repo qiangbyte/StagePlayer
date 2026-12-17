@@ -1,3 +1,4 @@
+import { mountNativeVideo } from './native-video.js';
 // 输出内容核心：渲染任意输出载荷（主控预览 & 输出窗口共用）
 
 import { lsGet } from './util.js';
@@ -393,7 +394,8 @@ function applyLyricsActive(wrap, payload) {
 export function renderOutput(stage, payload, opts = {}) {
   if (!stage) return;
   const kind = payload?.kind || 'clear';
-  const prev = stage.dataset.outKind || '';
+  const nativeVideo = kind === 'video' && Number.isSafeInteger(payload.nativeFrame) && window.__TAURI_INTERNALS__;
+  const prev = nativeVideo ? '' : stage.dataset.outKind || '';
 
   // 同类型差分：减少闪烁与主线程压力（礼拜连翻关键）
   if (kind === 'blank' && prev === 'blank' && updateBlankInPlace(stage, payload)) {
@@ -692,6 +694,12 @@ export function renderOutput(stage, payload, opts = {}) {
     stage.appendChild(wrap);
     syncPageOverlay(wrap, payload);
     setKind(stage, kind);
+    return;
+  }
+
+  if (nativeVideo) {
+    mountNativeVideo(stage, payload, opts.nativeReport);
+    setKind(stage, 'video');
     return;
   }
 

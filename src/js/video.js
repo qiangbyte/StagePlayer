@@ -1102,6 +1102,7 @@ function pushCurrent(outputSeq, src = null, opts = {}) {
   const loop = isVideoLoop(path);
   const ok = pushToOutput({
     kind: 'video',
+    duration: durationOf(path) || (samePreview && Number.isFinite(preview.duration) ? preview.duration : 0),
     path,
     src: src || undefined, // 缺省回退 asset: 协议
     autoplay: true,

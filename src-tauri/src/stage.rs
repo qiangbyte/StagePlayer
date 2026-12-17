@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
 
 #[derive(Default)]
-pub struct Stage(pub Mutex<Mixer>);
+pub struct Stage(pub Mutex<Mixer>, pub Mutex<crate::native_video::Players>);
 
 #[derive(Serialize, Clone)]
 pub struct Mixer {
@@ -19,6 +19,10 @@ pub struct Mixer {
     frozen: bool,
     black: bool,
     pending: bool,
+    pub audio_preview: Option<crate::audio::AudioState>,
+    audio_live: Option<crate::audio::AudioState>,
+    video_revision: u64,
+    preview_video_revision: u64,
 }
 
 impl Default for Mixer {
@@ -35,6 +39,10 @@ impl Default for Mixer {
             frozen: false,
             black: false,
             pending: false,
+            audio_preview: None,
+            audio_live: None,
+            video_revision: 0,
+            preview_video_revision: 0,
         }
     }
 }
@@ -51,6 +59,7 @@ pub struct Change {
     preview_revision: Option<u64>,
     toggle: Option<String>,
     video: Option<Video>,
+    audio: Option<crate::audio::Edit>,
     sync: bool,
     discard: bool,
     // 只能校准当前直播视频的时间和播放状态，不能替换片源。
@@ -88,7 +97,11 @@ impl Video {
         }
         match self.action.as_str() {
             "play" => target["autoplay"] = json!(true),
-            "pause" | "stop" => target["autoplay"] = json!(false),
+            "pause" => target["autoplay"] = json!(false),
+            "stop" => {
+                target["autoplay"] = json!(false);
+                target["startAt"] = json!(0);
+            }
             "restart" => {
                 target["startAt"] = json!(0);
                 target["autoplay"] = json!(true);
@@ -96,7 +109,15 @@ impl Video {
             "seek" if self.value.as_f64().is_some_and(|t| t >= 0.) => {
                 target["startAt"] = self.value.clone()
             }
-            "volume" if self.value.is_number() => target["volume"] = self.value.clone(),
+            "volume"
+                if self
+                    .value
+                    .as_f64()
+                    .is_some_and(|v| (0.0..=1.0).contains(&v)) =>
+            {
+                target["volume"] = self.value.clone()
+            }
+            "device" if self.value.is_string() => target["deviceName"] = self.value.clone(),
             "loop" if self.value.is_boolean() => target["loop"] = self.value.clone(),
             _ => return Err("无效的视频操作".into()),
         }
@@ -114,7 +135,31 @@ impl Mixer {
             None => (),
             _ => return Err("未知的切换操作".into()),
         }
+        if let Some(edit) = change.audio {
+            let preview =
+                self.manual || self.pending || self.frozen || self.audio_preview.is_some();
+            if edit.bus != if preview { "pvw" } else { "pgm" } {
+                return Err("音频控制目标已变化".into());
+            }
+            let mut audio = self
+                .audio_preview
+                .clone()
+                .or_else(|| self.audio_live.clone())
+                .ok_or("音频引擎未就绪")?;
+            audio.edit(&edit, self.revision + 1)?;
+            self.revision += 1;
+            if preview {
+                self.preview_revision = self.revision;
+                self.audio_preview = Some(audio);
+            } else {
+                self.audio_live = Some(audio);
+            }
+            return Ok(None);
+        }
         if let Some(video) = change.video {
+            if video.action == "device" && self.program["nativeFrame"].is_null() {
+                return Err("视频设备已变化".into());
+            }
             let preview_only = self.manual || self.pending;
             if video.bus != if preview_only { "pvw" } else { "pgm" } {
                 return Err("视频控制目标已变化".into());
@@ -126,8 +171,9 @@ impl Mixer {
             self.revision += 1;
             if preview_only {
                 self.preview_revision = self.revision;
+                self.preview_video_revision = self.revision;
                 // 同片源第一次暂停或调整音量时，沿用现有播放位置。
-                if !self.pending && !matches!(video.action.as_str(), "seek" | "restart") {
+                if !self.pending && !matches!(video.action.as_str(), "seek" | "restart" | "stop") {
                     if let Some(t) = video.position {
                         self.preview["startAt"] = json!(t.max(0.0));
                     }
@@ -136,11 +182,13 @@ impl Mixer {
                 return Ok(None);
             }
             video.update(&mut self.program)?;
+            self.video_revision = self.revision;
             return Ok(Some(
                 json!({"__stage":{"revision":self.revision,"frame":self.frame,
                 "black":self.black,"frozen":self.frozen,"video":video}}),
             ));
         }
+        let staged = self.pending || self.audio_preview.is_some();
         // 自动模式由主控把切出意图与换页或解冻原子提交。单独的 PVW 永不发布。
         let auto = change.take.as_deref() == Some("auto");
         if auto {
@@ -151,15 +199,14 @@ impl Mixer {
             .as_ref()
             .is_some_and(|p| !p["kind"].is_string())
             || !matches!(change.take.as_deref(), None | Some("smooth" | "none"))
-            || (change.discard
-                && (!self.pending || change.take.is_some() || change.preview.is_some()))
+            || (change.discard && (!staged || change.take.is_some() || change.preview.is_some()))
         {
             return Err("无效的画面操作".into());
         }
-        if change.take.is_some() && (self.frozen || !self.pending) {
+        if change.take.is_some() && (self.frozen || !staged) {
             return Err("请先解除冻结并准备预监画面".into());
         }
-        if change.manual == Some(false) && self.pending && self.manual {
+        if change.manual == Some(false) && staged && self.manual {
             return Err("预监内容尚未切出".into());
         }
         // 校时只作用于重连信封或撤回后的预监副本，不能改写已切出的快照。
@@ -187,6 +234,21 @@ impl Mixer {
         if let Some(on) = change.black {
             self.black = on;
         }
+        let audio_take = change.take.is_some()
+            || (auto && !self.manual && !self.frozen && (resume || change.preview.is_some()));
+        if change.discard || audio_take {
+            if let Some(mut audio) = self.audio_preview.take() {
+                self.preview_revision = self.revision + 1;
+                if audio_take {
+                    audio.session = self.revision + 1;
+                    self.audio_live = Some(audio);
+                }
+            }
+        }
+        if !self.pending && (change.discard || change.take.is_some()) {
+            self.revision += 1;
+            return Ok(None);
+        }
         if change.discard || change.preview.is_some() {
             self.preview_revision = self.revision + 1;
             self.selection_revision = self.preview_revision;
@@ -206,6 +268,7 @@ impl Mixer {
             self.program = self.preview.clone();
             self.pending = false;
             self.frame += 1;
+            self.video_revision = self.revision + 1;
         }
         self.revision += 1;
         if !publish && !change.sync && change.black.is_none() && change.frozen.is_none() {
@@ -269,6 +332,7 @@ impl Mixer {
             c.sync,
             c.discard,
             c.video.is_some(),
+            c.audio.is_some(),
         ]
         .into_iter()
         .filter(|v| *v)
@@ -280,9 +344,14 @@ impl Mixer {
         {
             Err("画面指令已过期".into())
         } else if ((c.take.is_some() && !auto)
-            || (auto && release && self.frozen && self.pending && !self.manual)
+            || (auto
+                && release
+                && self.frozen
+                && (self.pending || self.audio_preview.is_some())
+                && !self.manual)
             || c.discard
-            || c.video.is_some())
+            || c.video.is_some()
+            || c.audio.is_some())
             && c.preview_revision != Some(self.preview_revision)
         {
             Err("预监画面已变化".into())
@@ -313,20 +382,152 @@ impl Mixer {
 }
 
 #[tauri::command]
-pub fn stage_apply(
+pub async fn stage_apply(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, Stage>,
     request: Request,
 ) -> Result<Receipt, String> {
     if window.label() != "main" {
         return Err("仅主控可调度画面".into());
     }
+    tauri::async_runtime::spawn_blocking(move || apply_command(window, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Receipt, String> {
+    let state = window.state::<Stage>();
     let mut mixer = state.0.lock();
+    let engine = window.state::<crate::audio::AudioHandle>();
+    let action = request.change.audio.as_ref().map(|a| a.action.clone());
+    let discard = request.change.discard;
+    if (action.is_some() && mixer.audio_preview.is_none())
+        || (discard && mixer.audio_preview.is_some())
+    {
+        mixer.audio_live = Some(engine.snapshot()?);
+    }
+    let before = mixer.clone();
+    if let Some(p) = mixer.audio_preview.as_mut() {
+        p.tick();
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
-    let (mut receipt, message) = mixer.dispatch(request, now);
+    let video = request.change.video.as_ref().map(|v| v.action.clone());
+    let taking = request.change.take.is_some() && request.change.preview.is_none();
+    if taking && mixer.pending {
+        if let Some(player) = &state.1.lock().preview {
+            player.stamp(&mut mixer.preview);
+        }
+    }
+    let (mut receipt, mut message) = mixer.dispatch(request, now);
+    if receipt.error.is_some() {
+        *mixer = before;
+        receipt.state = mixer.clone();
+        return Ok(receipt);
+    }
+
+    {
+        if let Some(p) = mixer.audio_preview.as_mut() {
+            if before.audio_preview.is_none() || action.as_deref() == Some("play") {
+                if let Err(error) = p.prepare_preview() {
+                    *mixer = before;
+                    receipt.error = Some(error);
+                    receipt.state = mixer.clone();
+                    return Ok(receipt);
+                }
+            }
+        }
+        let promoted = before.audio_preview.is_some() && mixer.audio_preview.is_none() && !discard;
+        if mixer.audio_preview.is_none() && (promoted || action.is_some()) {
+            let target = mixer.audio_live.as_ref().unwrap();
+            let operation = if promoted {
+                if target.exists {
+                    "play"
+                } else {
+                    "stop"
+                }
+            } else {
+                action.as_deref().unwrap()
+            };
+            match engine.execute(target, operation) {
+                Ok(st) => mixer.audio_live = Some(st),
+                Err(err) => {
+                    *mixer = before;
+                    receipt.error = Some(err);
+                    receipt.state = mixer.clone();
+                    return Ok(receipt);
+                }
+            }
+        }
+        let mut players = state.1.lock();
+        use crate::native_video::Player;
+        let rev = mixer.revision;
+        if mixer.frame != before.frame {
+            players.live = if mixer.program["kind"] == "video" {
+                Player::start(&mixer.program, mixer.frame, rev, true)
+            } else {
+                None
+            };
+        } else if let (Some(action), Some(p)) = (&video, &players.live) {
+            if !mixer.pending {
+                if action == "device" {
+                    p.stamp(&mut mixer.program);
+                    players.live = Player::start(&mixer.program, mixer.frame, rev, true);
+                } else {
+                    p.control(&mixer.program, action, rev);
+                }
+            }
+        }
+        if mixer.pending {
+            if mixer.selection_revision != before.selection_revision || !before.pending {
+                players.preview = if mixer.preview["kind"] == "video" {
+                    Player::start(&mixer.preview, mixer.selection_revision, rev, false)
+                } else {
+                    None
+                };
+            } else if let (Some(action), Some(p)) = (&video, &players.preview) {
+                p.control(&mixer.preview, action, rev);
+            }
+        } else {
+            players.preview = None;
+        }
+        if mixer.program["kind"] == "video" {
+            mixer.program["nativePreview"] = json!(false);
+            mixer.program["nativeFrame"] = if players.live.is_some() {
+                json!(mixer.frame)
+            } else {
+                Value::Null
+            };
+        }
+        if mixer.preview["kind"] == "video" {
+            mixer.preview["nativeFrame"] = if mixer.pending {
+                if players.preview.is_some() {
+                    json!(mixer.selection_revision)
+                } else {
+                    Value::Null
+                }
+            } else {
+                mixer.program["nativeFrame"].clone()
+            };
+            mixer.preview["nativePreview"] = json!(mixer.pending);
+            if discard {
+                if let Some(p) = &players.live {
+                    p.stamp(&mut mixer.preview);
+                }
+            }
+        }
+        if let Some(msg) = message.as_mut() {
+            if msg["kind"] == "video" {
+                msg["nativeFrame"] = mixer.program["nativeFrame"].clone();
+                msg["nativePreview"] = json!(false);
+                if let Some(p) = &players.live {
+                    p.stamp(msg);
+                }
+            }
+        }
+        receipt.state = mixer.clone();
+    }
     if let (Some(message), Some(output)) = (message, window.get_webview_window("output")) {
         match output.emit_to("output", "output:set", message) {
             Ok(()) => receipt.output = true,
@@ -616,5 +817,54 @@ mod tests {
             apply(&mut m, json!({"frozen":false,"take":"auto"})).unwrap()["volume"],
             0.4
         );
+    }
+
+    #[test]
+    fn audio_preview_take_discard_and_stale_session() {
+        let mut m = Mixer {
+            audio_live: Some(crate::audio::simulated()),
+            ..Default::default()
+        };
+        apply(&mut m, json!({"manual":true}));
+        let edit = |m: &mut Mixer, a: Value| {
+            m.dispatch(
+                request(
+                    m.revision,
+                    json!({"previewRevision":m.preview_revision,"audio":a}),
+                ),
+                10000,
+            )
+            .0
+        };
+        for audio in [
+            json!({"bus":"pvw","session":1,"action":"seek","t":35}),
+            json!({"bus":"pvw","session":1,"action":"set_volume","v":0.2}),
+            json!({"bus":"pvw","session":1,"action":"pause"}),
+        ] {
+            assert!(edit(&mut m, audio).error.is_none());
+        }
+        let live = m.audio_live.as_ref().unwrap();
+        assert!(live.playing && live.position == 3. && live.volume == 0.8);
+        let pv = m.audio_preview.as_ref().unwrap();
+        assert!(pv.paused && pv.position == 35. && pv.volume == 0.2);
+        assert!(apply(&mut m, json!({"sync":true}))
+            .unwrap()
+            .get("audio_preview")
+            .is_none());
+        apply(&mut m, json!({"discard":true}));
+        assert!(m.audio_preview.is_none());
+        let play = json!({"bus":"pvw","session":1,"action":"play","path":"mock.wav"});
+        assert!(edit(&mut m, play).error.is_none());
+        let rev = m.revision;
+        assert!(
+            edit(&mut m, json!({"bus":"pvw","session":1,"action":"stop"}))
+                .error
+                .is_some()
+        );
+        assert_eq!(m.revision, rev);
+        apply(&mut m, json!({"take":"none"}));
+        assert_eq!(m.frame, 0);
+        assert_eq!(m.audio_live.as_ref().unwrap().session, m.revision);
+        assert!(m.audio_preview.is_none());
     }
 }

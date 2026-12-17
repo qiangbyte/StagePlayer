@@ -36,7 +36,7 @@ flowchart LR
 - `stage_apply` 检查指令编号、期望版本和发起时间（最多 3 秒，允许时钟超前 500 毫秒）。切出、撤回和视频操作还需匹配预监版本。冲突返回快照，取消依赖该指令的队列，不自动重放。
 - 单独的 `preview` 只更新 PVW。默认模式换页或解冻附带 `take: "auto"`，手动模式只接受 `none`（直切）和 `smooth`（转场）。视频控制指定 `pvw` 或 `pgm`。换源和撤回更新 `selection_revision`，预监视频编辑也会推进 `preview_revision`，旧切出不可重用。
 - `sp:output-changed` 供主控预监使用，局域网只监听直播帧 `sp:output-pushed` 和黑屏变化。重连与补发从 PGM 取内容。
-- `output:set` 只向输出窗发送 PGM、遮罩和视频控制。输出窗用 `stage:applied` 回报版本和帧号，视频进度走 `output:video-time`。
+- `output:set` 只向输出窗发送 PGM、遮罩和视频控制。输出窗用 `stage:applied` 回报版本和帧号，原生视频用 `video_frame` 按总线拉取最新帧和时钟，WebView 兼容路径用 `output:video-time`。
 - 前端总线：`sp-bus.js`（事件表见 MODULE_SPLIT）  
 - 新 command：改 `lib.rs` `generate_handler!` + `permissions/app.toml`（见 AI_CHANGELOG_HINTS）
 
@@ -111,6 +111,8 @@ flowchart LR
 | 文件 | 职责 |
 |------|------|
 | `audio.js` | 音频模块宿主 |
+| `audio-dispatch.js` | 独立音频经 stage_apply 串行调度，按会话过滤结束事件 |
+| `native-video.js` | 主控与输出窗按需读取原生帧，输出窗仅可读取 PGM |
 | `audio-transport.js` | 音量、渐起渐弱 |
 | `audio-list-ui.js` | 卡片列表渲染 |
 | `audio-list-actions.js` | 高亮、右键、拖拽、单击 |
@@ -222,6 +224,7 @@ flowchart LR
 | `fileio.rs` | 导入、缩略图、路径、读写演出文件 |
 | `media_server.rs` | 本机 HTTP Range 流媒体 |
 | `media_compare.rs` | 媒体指纹比对（找回/去重辅助） |
+| `native_video.rs` | 独立 PVW、PGM 解码线程，FFmpeg 图像和 PCM 管道，rodio 输出视频声音 |
 | `video_compat.rs` | ffmpeg 转可播缓存 |
 | `show_pack.rs` | 整场 `.spshow` 打包 |
 
@@ -229,7 +232,7 @@ flowchart LR
 
 | 文件 | 职责 |
 |------|------|
-| `audio.rs` | rodio 播放控制 |
+| `audio.rs` | rodio 直播音频、静音预监时钟、音频编辑和单曲循环 |
 | `audio_decode.rs` | Symphonia 解码 |
 | `audio_pack.rs` | `.spaudio` 曲库包 |
 | `wave.rs` | 波形/频谱 |

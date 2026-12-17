@@ -1,3 +1,4 @@
+import { audioCommand, acceptAudioEnd, audioSource } from './audio-dispatch.js';
 // 音频模块：波形 / 频谱 / LED 计时 + 活动目录绑定
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
@@ -724,8 +725,9 @@ async function switchPlaybackFile(filePath, at, wasPlaying) {
   seekGuardUntil = Date.now() + 800;
   setEngineVolState(volume());
   // 暂停中切换：直接以暂停状态打开，不漏出一小段声音
-  await invoke('audio_play', {
+  await audioCommand('audio_play', { playSource,
     path: filePath,
+    repeatAt: nativeRepeatAt(currentPath),
     ...deviceArgs(),
     startAt: at > 0.05 ? at : null,
     vocalCancel: false,
@@ -830,6 +832,19 @@ async function toggleItemVocalCancel(path) {
   }
 }
 
+// 渐起渐弱曲目依赖原有包络，保留结束回调重新起播。
+function nativeRepeatAt(path) {
+  if (!path || !shouldRepeatCurrent(path)) return null;
+  const cue = getItemCue(path);
+  return cue.fadeIn > 0 || cue.fadeOut > 0 ? null : cue.startAt || 0;
+}
+
+function syncRepeat(path) {
+  if (path && path === currentPath && playPath && window.__TAURI_INTERNALS__) {
+    audioCommand('audio_repeat', {repeatAt:nativeRepeatAt(path)}).catch(() => {});
+  }
+}
+
 function toggleItemLoopMode(path) {
   if (!path) return;
   const cur = getItemLoopMode(path);
@@ -839,6 +854,7 @@ function toggleItemLoopMode(path) {
     item.loop = next;
   });
   if (!ok) return toast('无法保存本曲循环');
+  syncRepeat(path);
   // 只改这一首，不动底部「列表循环 / 单曲循环 / 顺序播放」
   paintSongActive();
   const list = $('audio-song-list');
@@ -1156,8 +1172,9 @@ async function startPlayback(startAt = 0, opts = {}) {
   applySongVolumeToFader(targetPath, { writeEngine: false });
   const target = cue.volume != null ? cue.volume : globalDefaultVolume();
   const withFade = cue.fadeIn > 0 && !opts.noFade;
-  await invoke('audio_play', {
+  await audioCommand('audio_play', { playSource,
     path: playPath,
+    repeatAt: nativeRepeatAt(targetPath),
     ...deviceArgs(),
     startAt: at > 0 ? at : null,
     vocalCancel: false,
@@ -1193,7 +1210,7 @@ async function play() {
     if (myCtl !== ctlGen) return;
     // 仅当后端当前曲目就是本曲且已加载时才 resume，否则重新播放
     if (st.exists && isEnginePath(st.path) && st.paused) {
-      await invoke('audio_resume');
+      await audioCommand('audio_resume');
       if (myCtl !== ctlGen) return;
       playing = true;
       // 续播不重做渐起，但保证音量回到目标
@@ -1222,7 +1239,7 @@ export async function toggleAudio() {
   try {
     if (playing) {
       cancelFade();
-      await invoke('audio_pause');
+      await audioCommand('audio_pause');
       if (myCtl !== ctlGen) return;
       playing = false;
       playFalseStreak = 0;
@@ -1251,7 +1268,7 @@ export async function restartAudio() {
   const at = cue.startAt || 0;
   try {
     cancelFade();
-    await invoke('audio_stop').catch(() => {});
+    await audioCommand('audio_stop').catch(() => {});
     if (myCtl !== ctlGen || gen !== loadGen) return;
     await startPlayback(at, { skipList: true, forceAt: true, noFade: true, gen });
     toast(at > 0 ? `已从 ${Math.floor(at / 60)}:${String(Math.floor(at % 60)).padStart(2, '0')} 重新播放` : '已从头重新播放');
@@ -1341,7 +1358,7 @@ function loadFile(path, autoplay = true, opts = {}) {
       });
   }
   cancelFade();
-  invoke('audio_stop').catch(() => {});
+  audioCommand('audio_stop').catch(() => {});
   playing = false;
   applyWaveCache(path);
   updatePlayBtn();
@@ -1789,10 +1806,43 @@ export function initAudio() {
     paintDeviceFallbackPill(name || '原声卡');
   });
 
+  onBus('sp:audio-preview-closed', st => {
+    cancelFade();
+    ++loadGen;
+    ++ctlGen;
+    playing = !!st?.playing;
+    pos = st?.position || 0;
+    playPath = st?.path || null;
+    playSource = audioSource(st?.session, playSource);
+    currentPath = Object.keys(instrumentalBySource).find(path => instrumentalBySource[path] === playPath) || playPath;
+    selectedSongPath = currentPath;
+    currentName = currentPath ? resolveItemName(currentPath) : '';
+    if ($('audio-title')) $('audio-title').textContent = currentName;
+    if (currentPath) {
+      fillCueBar(currentPath);
+      applyWaveCache(currentPath);
+      bindAudioMeta(currentPath);
+      scheduleBuildWave(currentPath);
+    }
+    if (st) {
+      if ($('audio-volume')) $('audio-volume').value = st.volume;
+      setEngineVolState(st.volume);
+      syncVolReadout();
+    }
+    seekGuardUntil = 0;
+    updatePlayBtn();
+    paintSongActive();
+  });
+  listen('sp-audio-error', e => {
+    playing = false;
+    updatePlayBtn();
+    toast(e.payload);
+  });
   listen('sp-audio-ended', (e) => {
     // 迟到的结束事件：手动换了歌之后旧歌才报结束 → 不能再把新歌跳走
     const endedPath = e?.payload?.path;
     if (endedPath && endedPath !== playPath) return;
+    if (!acceptAudioEnd(e.payload)) return;
     playing = false;
     playFalseStreak = 0;
     updatePlayBtn();
@@ -1922,8 +1972,9 @@ export function initAudio() {
       const file = effectivePlayPath(currentPath) || currentPath;
       playPath = file;
       setEngineVolState(volume());
-      await invoke('audio_play', {
+      await audioCommand('audio_play', { playSource,
         path: file,
+        repeatAt: nativeRepeatAt(currentPath),
         ...deviceArgs(),
         startAt: at > 0.05 ? at : null,
         vocalCancel: false,
@@ -2086,7 +2137,7 @@ export function initAudio() {
       if (path === currentPath) {
         if (playing) {
           cancelFade();
-          invoke('audio_pause').then(() => {
+          audioCommand('audio_pause').then(() => {
             playing = false;
             updatePlayBtn();
             paintSongActive();
@@ -2243,7 +2294,7 @@ export function initAudio() {
     draw();
     try {
       // 直接 seek，少一次 audio_state 往返
-      await invoke('audio_seek', { t });
+      await audioCommand('audio_seek', { t });
       pos = t;
       seekGuardUntil = Date.now() + 350;
       draw();
@@ -2557,7 +2608,7 @@ export function initAudio() {
     if (!snap.length) return;
     updateLibrary((items) => { items.length = 0; });
     pushUndo(`清空音乐库（${snap.length} 首）`, () => restoreLibrary(snap));
-    invoke('audio_stop');
+    audioCommand('audio_stop').catch(() => {});
     currentPath = null;
     playPath = null;
     playing = false;
@@ -2723,7 +2774,7 @@ export async function stopAudio() {
   cancelFade();
   fadeOutStarted = false;
   try {
-    await invoke('audio_stop');
+    await audioCommand('audio_stop');
   } catch { /* ignore */ }
   playing = false;
   pos = 0;
@@ -2823,7 +2874,7 @@ export async function seekAudio(t) {
   try {
     const st = await invoke('audio_state');
     if (st.exists && isEnginePath(st.path)) {
-      await invoke('audio_seek', { t: target });
+      await audioCommand('audio_seek', { t: target });
       setEngineVol(volume());
     } else {
       await startPlayback(target, { noFade: true, skipList: true });
@@ -2843,6 +2894,7 @@ export async function seekAudio(t) {
 export function cycleLoopMode() {
   loopMode = loopMode === 'all' ? 'one' : loopMode === 'one' ? 'none' : 'all';
   lsSet(LS_LOOP, loopMode);
+  syncRepeat(currentPath);
   paintLoopMode();
   return loopMode;
 }
@@ -2993,7 +3045,7 @@ export async function fadeOutPauseAudio(durationSec = 2.5) {
   try {
     await fadeTo(0, durationSec);
     if (getFadeGen() !== genBefore || !playing) return false;
-    await invoke('audio_pause');
+    await audioCommand('audio_pause');
     playing = false;
     setEngineVol(savedVol);
     updatePlayBtn();

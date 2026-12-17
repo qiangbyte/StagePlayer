@@ -41,9 +41,10 @@ export function rehearse(state, change) {
         (state.frozen && !state.manual && !state.pending)) return reject();
     const patch = {restart:false};
     if (action === 'restart') Object.assign(patch, {startAt:0, autoplay:true});
-    else if (['play','pause','stop'].includes(action)) patch.autoplay = action === 'play';
+    else if (action === 'stop') Object.assign(patch, {startAt:0, autoplay:false});
+    else if (['play','pause'].includes(action)) patch.autoplay = action === 'play';
     else if (action === 'seek' && Number.isFinite(value) && value >= 0) patch.startAt = value;
-    else if (action === 'volume' && Number.isFinite(value)) patch.volume = value;
+    else if (action === 'volume' && Number.isFinite(value) && value >= 0 && value <= 1) patch.volume = value;
     else if (action === 'loop' && typeof value === 'boolean') patch.loop = value;
     else return reject();
     if (state.manual && !state.pending && patch.startAt == null && Number.isFinite(video.position)) {

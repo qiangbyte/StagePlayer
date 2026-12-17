@@ -25,6 +25,7 @@ mod spl;
 mod stem;
 mod store;
 mod stage;
+mod native_video;
 mod sysvol;
 mod transcribe;
 mod updater;
@@ -118,6 +119,7 @@ pub fn run() {
             fileio::write_text_file,
             fileio::read_show_file,
             stage::stage_read,
+            native_video::video_frame,
             stage::stage_apply,
             store::store_load,
             store::store_save,
@@ -161,16 +163,9 @@ pub fn run() {
             show_pack::show_pack_export,
             show_pack::show_pack_import,
             audio::list_audio_output_devices,
-            audio::audio_play,
-            audio::audio_pause,
-            audio::audio_resume,
-            audio::audio_stop,
-            audio::audio_set_volume,
-            audio::audio_seek,
             audio::audio_state,
             sysvol::system_volume_get,
             sysvol::system_volume_set,
-            audio::audio_set_vocal_cancel,
             wave::audio_wave,
             stem::stem_get_instrumental,
             stem::stem_ensure_instrumental,

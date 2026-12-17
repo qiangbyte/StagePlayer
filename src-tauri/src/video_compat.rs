@@ -20,7 +20,7 @@ fn file_ext(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn ffmpeg_bin() -> Option<PathBuf> {
+pub(crate) fn ffmpeg_bin() -> Option<PathBuf> {
     static BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     if let Ok(g) = BIN.lock() {
         if let Some(p) = g.as_ref() {

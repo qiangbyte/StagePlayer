@@ -1,6 +1,5 @@
+import { audioCommand } from './audio-dispatch.js';
 // 音频 · 音量渐变 / 引擎推子（从 audio.js 拆出）
-
-import { invoke } from './util.js';
 
 let engineVol = 0.9;
 let fadeGen = 0;
@@ -29,12 +28,8 @@ export function cancelFade() {
 
 export function setEngineVol(v) {
   engineVol = Math.max(0, Math.min(1, v));
-  // 演出稳定性：音量 IPC 失败不打断播放，仅静默重试一次
-  invoke('audio_set_volume', { v: engineVol }).catch(() => {
-    setTimeout(() => {
-      invoke('audio_set_volume', { v: engineVol }).catch(() => {});
-    }, 80);
-  });
+  // 冲突或过期后不能把旧音量重放到新会话。
+  audioCommand('audio_set_volume', { v: engineVol }).catch(() => {});
   syncVolReadout();
 }
 

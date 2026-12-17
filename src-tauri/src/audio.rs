@@ -1,5 +1,5 @@
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -113,11 +113,7 @@ where
     }
 
     #[inline]
-    fn bandpass(
-        hp: &mut [OnePoleLp],
-        lp: &mut [OnePoleLp],
-        x: f32,
-    ) -> f32 {
+    fn bandpass(hp: &mut [OnePoleLp], lp: &mut [OnePoleLp], x: f32) -> f32 {
         Self::steep_lp(lp, Self::steep_hp(hp, x))
     }
 }
@@ -159,8 +155,7 @@ where
             // 侧链再拆：人声频段跟包络强压；其它频段只轻压，保住吉他/键盘声像
             let side_v = Self::bandpass(&mut self.side_hp, &mut self.side_lp, side);
             let side_else = side - side_v;
-            let side_out =
-                side_else * (0.55 + 0.80 * duck) + side_v * (0.05 + 0.40 * duck);
+            let side_out = side_else * (0.55 + 0.80 * duck) + side_v * (0.05 + 0.40 * duck);
 
             // 中置人声不进总线；再减一刀收残留
             let out_l = (bass * 1.7 + side_out * 1.25 - vocal * 1.0).clamp(-1.0, 1.0);
@@ -244,6 +239,13 @@ pub struct AudioDeviceInfo {
 
 #[derive(Serialize, Clone)]
 pub struct AudioState {
+    #[serde(skip)]
+    preview_clock: Option<(std::time::Instant, Option<f64>)>,
+    pub repeat_at: Option<f64>,
+    pub session: u64,
+    pub volume: f32,
+    #[serde(skip)]
+    device: DeviceReq,
     pub exists: bool,
     pub playing: bool,
     pub paused: bool,
@@ -256,6 +258,7 @@ pub struct AudioState {
 /// 播放结束事件：带上结束的是哪首，前端据此忽略「刚手动换歌、旧歌才报结束」的迟到事件
 #[derive(Serialize, Clone)]
 struct EndedPayload {
+    session: u64,
     path: Option<String>,
 }
 
@@ -267,7 +270,10 @@ struct DeviceReq {
 }
 
 enum AudioCmd {
+    Repeat(Option<f64>),
     Play {
+        repeat_at: Option<f64>,
+        session: u64,
         path: String,
         device: DeviceReq,
         start_at: Option<f64>,
@@ -280,7 +286,7 @@ enum AudioCmd {
     },
     Pause,
     Resume,
-    Stop,
+    Stop(u64),
     Volume(f32),
     Seek {
         t: f64,
@@ -319,7 +325,7 @@ impl AudioHandle {
                     Err(_) => {
                         panics += 1;
                         if panics == 1 {
-                            let _ = app.emit("sp-audio-ended", EndedPayload { path: None });
+                            let _ = app.emit("sp-audio-error", "音频引擎异常，已重启");
                         }
                         std::thread::sleep(Duration::from_millis(200 * u64::from(panics.min(10))));
                     }
@@ -347,7 +353,10 @@ fn resolve_target_device_name(dev: &DeviceReq) -> Option<String> {
     let host = cpal::default_host();
     if let Some(name) = &dev.name {
         if let Ok(list) = output_devices(&host) {
-            if list.into_iter().any(|d| d.name().map(|n| n == *name).unwrap_or(false)) {
+            if list
+                .into_iter()
+                .any(|d| d.name().map(|n| n == *name).unwrap_or(false))
+            {
                 return Some(name.clone());
             }
         }
@@ -365,7 +374,9 @@ fn resolve_target_device_name(dev: &DeviceReq) -> Option<String> {
 
 /// 打开输出设备。返回 (stream, handle, 是否回落到了系统默认, 实际打开的设备名)。
 /// 指定的声卡找不到 / 打不开时回落默认设备，而不是整场放不出声。
-fn open_stream(dev: &DeviceReq) -> Result<(OutputStream, OutputStreamHandle, bool, Option<String>), String> {
+fn open_stream(
+    dev: &DeviceReq,
+) -> Result<(OutputStream, OutputStreamHandle, bool, Option<String>), String> {
     let host = cpal::default_host();
     let wanted = dev.name.is_some() || dev.index.is_some();
     if wanted {
@@ -383,8 +394,7 @@ fn open_stream(dev: &DeviceReq) -> Result<(OutputStream, OutputStreamHandle, boo
         }
     }
     let def_name = host.default_output_device().and_then(|d| d.name().ok());
-    let (s, h) =
-        OutputStream::try_default().map_err(|e| format!("无法打开默认音频设备: {e}"))?;
+    let (s, h) = OutputStream::try_default().map_err(|e| format!("无法打开默认音频设备: {e}"))?;
     Ok((s, h, wanted, def_name))
 }
 
@@ -466,6 +476,8 @@ fn fade_out(sk: &Sink) {
 
 /// 音频专用线程：持有 OutputStream（非 Send/Sync，必须驻留单线程）
 fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store: &AtomicU32) {
+    let mut session = 0;
+    let mut repeat_at: Option<f64> = None;
     let mut stream: Option<OutputStream> = None;
     let mut handle: Option<OutputStreamHandle> = None;
     let mut bound_device: Option<DeviceReq> = None;
@@ -490,22 +502,55 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
             .map(|s| !s.is_paused() && s.empty())
             .unwrap_or(false);
         if ended {
-            sink = None;
-            let path = current_path.take();
-            vocal_flag = None;
-            position_offset = 0.0;
-            // 保留输出流，下一首起播更快
-            let _ = app.emit("sp-audio-ended", EndedPayload { path });
+            // 原生单曲循环沿用同一会话。播完即停和列表续播仍由前端按节目单决定。
+            if let (Some(at), Some(path), Some(h)) =
+                (repeat_at, current_path.as_deref(), handle.as_ref())
+            {
+                let cancel = vocal_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed));
+                let replay = open_source(path, at).and_then(|(src, offset)| {
+                    let (sk, flag) = make_sink(h, src, cancel)?;
+                    position_offset = offset;
+                    vocal_flag = Some(flag);
+                    sk.set_volume(last_volume);
+                    sk.play();
+                    sink = Some(sk);
+                    Ok(())
+                });
+                if replay.is_err() {
+                    let _ = app.emit("sp-audio-error", "单曲循环无法重新打开音频");
+                    repeat_at = None;
+                    sink = None;
+                    current_path = None;
+                    vocal_flag = None;
+                }
+            } else {
+                repeat_at = None;
+                sink = None;
+                let path = current_path.take();
+                vocal_flag = None;
+                position_offset = 0.0;
+                // 保留输出流，下一首起播更快
+                let _ = app.emit("sp-audio-ended", EndedPayload { path, session });
+            }
         }
 
-        let cmd = match rx.recv_timeout(Duration::from_millis(200)) {
+        let cmd = match rx.recv_timeout(Duration::from_millis(if repeat_at.is_some() {
+            25
+        } else {
+            200
+        })) {
             Ok(c) => c,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
         match cmd {
+            AudioCmd::Repeat(at) => repeat_at = at,
             AudioCmd::Play {
+                repeat_at: next_repeat,
+                session: next_session,
                 path,
                 device,
                 start_at,
@@ -586,6 +631,8 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                         ramp(&sk, 0.0, last_volume, FADE_MS);
                     }
                     sink = Some(sk);
+                    session = next_session;
+                    repeat_at = next_repeat;
                     current_path = Some(path);
                     vocal_flag = Some(flag);
                     position_offset = offset;
@@ -618,7 +665,9 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                     }
                 }
             }
-            AudioCmd::Stop => {
+            AudioCmd::Stop(id) => {
+                session = id;
+                repeat_at = None;
                 if let Some(old) = sink.take() {
                     fade_out(&old);
                 }
@@ -701,21 +750,25 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                                     .and_then(|h| make_sink(h, src, cancel));
                                 if built.is_err() {
                                     // 设备句柄失效：重开设备后再试一次
-                                    built = open_stream(&dev_req).and_then(|(s, h, fell_back, actual_name)| {
-                                        stream = Some(s);
-                                        handle = Some(h);
-                                        bound_actual_name = actual_name;
-                                        if fell_back {
-                                            let label = dev_req
-                                                .name
-                                                .clone()
-                                                .or(dev_req.index.map(|i| format!("第 {} 个声卡", i + 1)))
-                                                .unwrap_or_default();
-                                            let _ = app.emit("sp-audio-device-fallback", label);
-                                        }
-                                        let (src2, _) = open_source(&path, target)?;
-                                        make_sink(handle.as_ref().unwrap(), src2, cancel)
-                                    });
+                                    built = open_stream(&dev_req).and_then(
+                                        |(s, h, fell_back, actual_name)| {
+                                            stream = Some(s);
+                                            handle = Some(h);
+                                            bound_actual_name = actual_name;
+                                            if fell_back {
+                                                let label = dev_req
+                                                    .name
+                                                    .clone()
+                                                    .or(dev_req
+                                                        .index
+                                                        .map(|i| format!("第 {} 个声卡", i + 1)))
+                                                    .unwrap_or_default();
+                                                let _ = app.emit("sp-audio-device-fallback", label);
+                                            }
+                                            let (src2, _) = open_source(&path, target)?;
+                                            make_sink(handle.as_ref().unwrap(), src2, cancel)
+                                        },
+                                    );
                                 }
                                 match built {
                                     Ok((sk, flag)) => {
@@ -756,6 +809,11 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                     .unwrap_or(false);
                 let st = match sink.as_ref() {
                     Some(sk) => AudioState {
+                        preview_clock: None,
+                        repeat_at,
+                        session,
+                        volume: last_volume,
+                        device: bound_device.clone().unwrap_or_default(),
                         exists: true,
                         playing: !sk.empty() && !sk.is_paused(),
                         paused: sk.is_paused(),
@@ -764,6 +822,11 @@ fn run_loop(rx: &std::sync::mpsc::Receiver<AudioCmd>, app: &AppHandle, vol_store
                         vocal_cancel,
                     },
                     None => AudioState {
+                        preview_clock: None,
+                        repeat_at,
+                        session,
+                        volume: last_volume,
+                        device: bound_device.clone().unwrap_or_default(),
                         exists: false,
                         playing: false,
                         paused: false,
@@ -800,109 +863,252 @@ pub async fn list_audio_output_devices() -> Result<Vec<AudioDeviceInfo>, String>
     .map_err(|e| e.to_string())?
 }
 
-/// 播放音频。
-/// device_name 优先（按名称找声卡，找不到回落系统默认并发 sp-audio-device-fallback）；
-/// device_index 仅兼容旧设置。start_at 为起始秒数；vocal_cancel 为消人声；
-/// volume 为起播音量；paused=true 时打开后停在暂停。
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn audio_play(
-    path: String,
+/// 静音预监保存待切出的起点和参数，绝不向直播 Sink 发送试听操作。
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Edit {
+    pub bus: String,
+    pub action: String,
+    pub session: u64,
+    path: Option<String>,
     device_name: Option<String>,
     device_index: Option<usize>,
     start_at: Option<f64>,
     vocal_cancel: Option<bool>,
     volume: Option<f32>,
     paused: Option<bool>,
-    h: State<'_, AudioHandle>,
-) -> Result<(), String> {
-    let (reply_tx, reply_rx) = channel();
-    let device = DeviceReq {
-        name: device_name.filter(|n| !n.is_empty()),
-        index: device_index,
-    };
-    h.send(AudioCmd::Play {
-        path,
-        device,
-        start_at,
-        vocal_cancel: vocal_cancel.unwrap_or(false),
-        volume,
-        start_paused: paused.unwrap_or(false),
-        reply: reply_tx,
-    })?;
-    // recv 放到 blocking 线程：音频线程处理跳转（长曲逐采样定位可能到分钟级）时
-    // 只占用一个 blocking 线程，不把 tokio worker 一起堵住
-    map_audio_reply(
-        tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
-            .await
-            .map_err(|e| e.to_string())?,
-    )?
+    v: Option<f32>,
+    t: Option<f64>,
+    on: Option<bool>,
+    repeat_at: Option<f64>,
 }
 
-fn map_audio_reply<T>(r: Result<T, std::sync::mpsc::RecvError>) -> Result<T, String> {
-    r.map_err(|e| {
-        let s = e.to_string();
-        if s.contains("closed channel") {
-            "音频引擎异常，已自动恢复，请再点一次播放".into()
-        } else {
-            s
-        }
-    })
-}
-
-/// 运行时无缝切换消人声（不重开文件）
-#[tauri::command]
-pub fn audio_set_vocal_cancel(on: bool, h: State<'_, AudioHandle>) -> Result<(), String> {
-    h.send(AudioCmd::SetVocalCancel(on))
-}
-
-#[tauri::command]
-pub fn audio_pause(h: State<'_, AudioHandle>) -> Result<(), String> {
-    h.send(AudioCmd::Pause)
-}
-
-#[tauri::command]
-pub fn audio_resume(h: State<'_, AudioHandle>) -> Result<(), String> {
-    h.send(AudioCmd::Resume)
-}
-
-#[tauri::command]
-pub fn audio_stop(h: State<'_, AudioHandle>) -> Result<(), String> {
-    h.send(AudioCmd::Stop)
-}
-
-#[tauri::command]
-pub fn audio_set_volume(h: State<'_, AudioHandle>, v: f32) -> Result<(), String> {
-    h.send(AudioCmd::Volume(v))
-}
-
-#[tauri::command]
-pub async fn audio_seek(h: State<'_, AudioHandle>, t: f64) -> Result<(), String> {
-    if !t.is_finite() {
-        return Err("跳转位置无效".to_string());
+impl AudioState {
+    // 预监只读音轨元数据，用单调时钟走时，不打开第二个扬声器或驱动节目单续播。
+    pub fn prepare_preview(&mut self) -> Result<(), String> {
+        let duration = match self.path.as_deref() {
+            Some(path) => SymFileSource::open(path)?
+                .total_duration()
+                .map(|d| d.as_secs_f64()),
+            None => None,
+        };
+        self.preview_clock = Some((std::time::Instant::now(), duration));
+        Ok(())
     }
-    let t = t.max(0.0).min(86_400.0); // 防 Duration::from_secs_f64 panic
-    let (reply_tx, reply_rx) = channel();
-    h.send(AudioCmd::Seek {
-        t,
-        reply: reply_tx,
-    })?;
-    map_audio_reply(
-        tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
-            .await
-            .map_err(|e| e.to_string())?,
-    )?
+
+    pub fn tick(&mut self) {
+        let Some((at, duration)) = &mut self.preview_clock else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self.playing {
+            self.position += now.duration_since(*at).as_secs_f64();
+            if let Some(end) = *duration {
+                if self.position >= end {
+                    if let Some(start) = self.repeat_at.filter(|t| *t < end) {
+                        self.position = start + (self.position - end) % (end - start);
+                    } else {
+                        self.position = end;
+                        self.paused = true;
+                        self.playing = false;
+                    }
+                }
+            }
+        }
+        *at = now;
+    }
+
+    pub fn edit(&mut self, e: &Edit, revision: u64) -> Result<(), String> {
+        if e.session != self.session {
+            return Err("音频已切换".into());
+        }
+        let position = |t: Option<f64>| {
+            t.filter(|v| (0.0..=86400.0).contains(v))
+                .ok_or("音频位置无效")
+        };
+        let volume = |v: Option<f32>| v.filter(|v| (0.0..=1.0).contains(v)).ok_or("音量无效");
+        match e.action.as_str() {
+            "play" => {
+                let path = e
+                    .path
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少音频路径")?;
+                self.repeat_at = e.repeat_at.map(|t| position(Some(t))).transpose()?;
+                self.position = position(e.start_at.or(Some(0.)))?;
+                self.volume = volume(e.volume.or(Some(self.volume)))?;
+                self.device = DeviceReq {
+                    name: e.device_name.clone().filter(|n| !n.is_empty()),
+                    index: e.device_index,
+                };
+                self.path = Some(path.clone());
+                self.exists = true;
+                self.paused = e.paused.unwrap_or(false);
+                self.vocal_cancel = e.vocal_cancel.unwrap_or(false);
+                self.session = revision;
+            }
+            "stop" => {
+                self.repeat_at = None;
+                self.path = None;
+                self.position = 0.;
+                self.exists = false;
+                self.paused = false;
+                self.session = revision;
+            }
+            "repeat" if self.exists => {
+                self.repeat_at = e.repeat_at.map(|t| position(Some(t))).transpose()?
+            }
+            "set_volume" => self.volume = volume(e.v)?,
+            "seek" if self.exists => self.position = position(e.t)?,
+            "pause" | "resume" if self.exists => self.paused = e.action == "pause",
+            "set_vocal_cancel" if self.exists => self.vocal_cancel = e.on.ok_or("缺少伴奏开关")?,
+            _ => return Err("音频未加载或操作无效".into()),
+        }
+        self.playing = self.exists && !self.paused;
+        Ok(())
+    }
 }
 
-/// async：音频线程在做几十毫秒渐变 / 跳转时，查询不卡主线程；
-/// recv 在 blocking 线程等待，不占 tokio worker
+impl AudioHandle {
+    pub fn snapshot(&self) -> Result<AudioState, String> {
+        let (reply, rx) = channel();
+        self.send(AudioCmd::State { reply })?;
+        rx.recv().map_err(|_| "音频引擎异常".into())
+    }
+
+    // 由 stage 在 blocking 线程串行调用。查询作为队列屏障，收到后才确认执行。
+    pub fn execute(&self, state: &AudioState, action: &str) -> Result<AudioState, String> {
+        let (reply, rx) = channel();
+        match action {
+            "play" => {
+                self.send(AudioCmd::Play {
+                    repeat_at: state.repeat_at,
+                    session: state.session,
+                    path: state.path.clone().ok_or("音频路径为空")?,
+                    device: state.device.clone(),
+                    start_at: Some(state.position),
+                    vocal_cancel: state.vocal_cancel,
+                    volume: Some(state.volume),
+                    start_paused: state.paused,
+                    reply,
+                })?;
+                rx.recv().map_err(|_| "音频引擎异常")??;
+            }
+            "seek" => {
+                self.send(AudioCmd::Seek {
+                    t: state.position,
+                    reply,
+                })?;
+                rx.recv().map_err(|_| "音频引擎异常")??;
+            }
+            "pause" => self.send(AudioCmd::Pause)?,
+            "resume" => self.send(AudioCmd::Resume)?,
+            "stop" => self.send(AudioCmd::Stop(state.session))?,
+            "repeat" => self.send(AudioCmd::Repeat(state.repeat_at))?,
+            "set_volume" => self.send(AudioCmd::Volume(state.volume))?,
+            "set_vocal_cancel" => self.send(AudioCmd::SetVocalCancel(state.vocal_cancel))?,
+            _ => return Err("无效音频操作".into()),
+        }
+        self.snapshot()
+    }
+}
+
 #[tauri::command]
-pub async fn audio_state(h: State<'_, AudioHandle>) -> Result<AudioState, String> {
-    let (reply_tx, reply_rx) = channel();
-    h.send(AudioCmd::State { reply: reply_tx })?;
-    map_audio_reply(
-        tauri::async_runtime::spawn_blocking(move || reply_rx.recv())
-            .await
-            .map_err(|e| e.to_string())?,
-    )
+pub async fn audio_state(
+    window: tauri::WebviewWindow,
+    h: State<'_, AudioHandle>,
+    stage: State<'_, crate::stage::Stage>,
+) -> Result<AudioState, String> {
+    if window.label() != "main" {
+        return Err("仅主控可读音频".into());
+    }
+    if let Some(mut preview) = stage.0.lock().audio_preview.clone() {
+        preview.tick();
+        return Ok(preview);
+    }
+    let (reply, rx) = channel();
+    h.send(AudioCmd::State { reply })?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+pub fn video_sink(name: Option<String>) -> Result<(OutputStream, Sink), String> {
+    let (stream, handle, _, _) = open_stream(&DeviceReq { name, index: None })?;
+    let sink = Sink::try_new(&handle).map_err(|e| e.to_string())?;
+    Ok((stream, sink))
+}
+
+#[cfg(test)]
+pub(crate) fn simulated() -> AudioState {
+    AudioState {
+        preview_clock: None,
+        repeat_at: None,
+        session: 1,
+        volume: 0.8,
+        device: DeviceReq::default(),
+        exists: true,
+        playing: true,
+        paused: false,
+        position: 3.0,
+        path: Some("mock.wav".into()),
+        vocal_cancel: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn silent_preview_loops_pauses_and_ends() {
+        let mut st = simulated();
+        st.preview_clock = Some((std::time::Instant::now() - Duration::from_secs(3), Some(5.)));
+        st.repeat_at = Some(1.);
+        st.tick();
+        assert!((2.0..2.5).contains(&st.position));
+        st.repeat_at = None;
+        st.preview_clock = Some((std::time::Instant::now() - Duration::from_secs(4), Some(5.)));
+        st.tick();
+        assert!(st.paused && !st.playing && st.position == 5.);
+    }
+    #[test]
+    fn synthetic_wav_seek_and_repeat_without_output_device() {
+        let samples = 16000u32;
+        let path = std::env::temp_dir().join(format!(
+            "stage-audio-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend((samples * 2).to_le_bytes());
+        for i in 0..samples {
+            wav.extend((if i < 8000 { 1000i16 } else { -1000i16 }).to_le_bytes());
+        }
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, &wav).unwrap();
+        drop(file);
+        let read = |t| {
+            open_source(path.to_str().unwrap(), t)
+                .unwrap()
+                .0
+                .next()
+                .unwrap()
+        };
+        assert!(read(0.) > 0.);
+        assert!(read(1.4) < 0.);
+        assert!(read(0.) > 0.);
+        std::fs::remove_file(path).unwrap();
+    }
 }

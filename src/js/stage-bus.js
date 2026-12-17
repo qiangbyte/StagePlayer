@@ -1,3 +1,4 @@
+import { emitBus } from './sp-bus.js';
 // 主控同步投影状态，原生端按顺序提交给 Rust。浏览器演练使用同一输出信封。
 import { invoke, emit, listen, toast } from './util.js';
 
@@ -40,13 +41,14 @@ function label(p) {
 function paint() {
   const root = document.getElementById('stage-buses');
   if (!root) return;
-  const {manual, pending, frozen, program, preview} = mixer;
+  const {manual, frozen, program, preview} = mixer;
+  const pending = mixer.pending || !!mixer.audio_preview;
   root.classList.toggle('manual', manual);
   root.classList.toggle('pending', pending);
   root.querySelector('#stage-manual').setAttribute('aria-pressed', String(manual));
   root.querySelector('#stage-receipt').textContent = failed ? '同步异常' : receipt;
   root.querySelector('#stage-program').textContent = label(program);
-  root.querySelector('#stage-preview').textContent = label(preview);
+  root.querySelector('#stage-preview').textContent = label(preview) + (mixer.audio_preview ? ' · 音频静音预监' : '');
   for (const el of root.querySelectorAll('[data-take]')) el.disabled = failed || frozen || !pending;
   root.querySelector('#stage-discard').disabled = failed || !pending;
 }
@@ -105,6 +107,7 @@ function accept({state, output, delivery_error}) {
     confirmOutput();
   }
   paint();
+  if (previous.audio_preview && !state.audio_preview) emitBus('sp:audio-preview-closed', state.audio_live);
   onState?.(previous);
 }
 
@@ -128,7 +131,7 @@ export function applyStage(change) {
     return Promise.resolve(mixer);
   }
   const selection = mixer.selection_revision;
-  const editing = command.video && command.previewRevision === mixer.preview_revision;
+  const editing = (command.video || command.audio) && command.previewRevision === mixer.preview_revision;
   const issuedAt = Date.now();
   const id = String(++serial);
   const batch = generation;
@@ -148,7 +151,7 @@ export function applyStage(change) {
     confirmed = result.state.revision;
     if (result.error) {
       generation++;
-      toast('画面操作未执行，请核对后重试。' + result.error);
+      toast((command.audio ? '音频' : '画面') + '操作未执行，请核对后重试。' + result.error);
     }
     accept(result);
     return result.error ? null : result.state;

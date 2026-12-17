@@ -13,12 +13,17 @@ let current = mixer.preview;
 let programReport = null;
 export const isPreviewPending = () => mixer.pending;
 export const isManualPreview = () => mixer.manual;
-export const getProgramOutput = () => mixer.program;
+export function getProgramOutput() {
+  if (mixer.program.kind !== 'video') return mixer.program;
+  // 解码器编号和声卡名称仅在本机有效。
+  const {nativeFrame, nativePreview, deviceName, ...payload} = mixer.program;
+  return payload;
+}
 
 function reflectStage(previous) {
   const {frozen, black, frame, selection_revision} = mixer;
   const changed = previous.selection_revision !== selection_revision;
-  if (frame !== previous.frame) programReport = null;
+  if (frame !== previous.frame || mixer.video_revision !== previous.video_revision) programReport = null;
   if (mixer.pending && !previous.pending) lastVideoReport = null;
   if (previous.manual !== mixer.manual) claimOutputSeq();
   paintPreviewMask();
@@ -26,14 +31,15 @@ function reflectStage(previous) {
     const video = previewEl?.querySelector('video.out-preview-video');
     if (video) video.muted = outputWindowOpen || mixer.pending;
   }
-  if (changed) showPreview(mixer.preview);
+  if (changed || current.nativeFrame !== mixer.preview.nativeFrame ||
+      current.nativePreview !== mixer.preview.nativePreview) showPreview(mixer.preview);
   else {
     current = mixer.preview;
     if (previous.pending !== mixer.pending && mixer.pending) emitBus('sp:output-changed', current);
   }
   if (frame !== previous.frame) {
     if (!changed && !outputWindowOpen && current.kind === 'video') renderCurrent();
-    emitBus('sp:output-pushed', mixer.program);
+    emitBus('sp:output-pushed', getProgramOutput());
   }
   if (previous.frozen !== frozen) {
     frozenSince = mixer.frozen ? performance.now() : 0;
@@ -236,14 +242,25 @@ function paintPreviewBadgesFromClock() {
 
 listen(VIDEO_TIME_EVENT, (e) => {
   const rep = e.payload;
-  if (rep?.frame !== mixer.frame || !outputWindowOpen) return;
+  if (rep?.frame !== mixer.frame || !outputWindowOpen || mixer.program.nativeFrame != null ||
+      (rep.revision != null && rep.revision < mixer.video_revision)) return;
   if (rep && mixer.program.kind === 'video' && rep.path === mixer.program.path) {
     programReport = {path:rep.path, t:Number(rep.t) || 0, playing:!rep.paused && !rep.ended};
   }
   if (mixer.pending || !outputWindowOpen || !rep || current.kind !== 'video' || rep.path !== current.path) return;
+  receiveVideoTime(rep);
+}).catch(() => {});
+
+function nativeReport(rep) {
+  if (rep.frame !== current.nativeFrame || rep.preview !== !!current.nativePreview ||
+      rep.path !== current.path || rep.revision < (rep.preview ? mixer.preview_video_revision : mixer.video_revision)) return;
+  receiveVideoTime(rep);
+}
+
+function receiveVideoTime(rep) {
   const repD = Number(rep.d) || 0;
   const repT = Number(rep.t) || 0;
-  const guarding = performance.now() < seekGuardUntil && !rep.ended;
+  const guarding = current.nativeFrame == null && performance.now() < seekGuardUntil && !rep.ended;
   // 拖进度后大屏旧回报会把时钟拽回去：守卫期内只采纳时长/播放态，不改 t
   // 播完必须立刻落账，否则重放仍停在片尾
   setVideoClock({
@@ -267,7 +284,7 @@ listen(VIDEO_TIME_EVENT, (e) => {
   paintVideoTime(previewEl, merged, { badgesOnly: guarding });
   if (rep.error) toast(`大屏视频无法播放：${rep.error}`, 7000);
   document.dispatchEvent(new CustomEvent('sp:output-video-time', { detail: lastVideoReport }));
-}).catch(() => {});
+}
 
 // 输出预览剩余倒计时：任何模块下都持续刷新（含节目单页）
 setInterval(() => {
@@ -432,7 +449,7 @@ export function clearOutput() {
 export function renderCurrent(payload = liveVideoPayload()) {
   if (previewEl) {
     const localVideo = current.kind === 'video' && !outputWindowOpen && !mixer.pending;
-    renderOutput(previewEl, payload, { muted: !localVideo, videoPoster: true });
+    renderOutput(previewEl, payload, { muted: !localVideo, videoPoster: true, nativeReport });
     if (localVideo) setOutputAudioDevice(lsGet('sp.audio.deviceName', ''));
     applyFitMode(previewEl, fitMode());
     if (current.kind === 'video') {
@@ -450,8 +467,10 @@ export function renderCurrent(payload = liveVideoPayload()) {
  */
 export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
+  const original = payload;
+  if (payload.kind === 'video') payload = {...payload, deviceName:lsGet('sp.audio.deviceName','')};
   applyStage(mixer.manual ? {preview:payload} : {preview:payload, take:'auto'}).then(state => {
-    if (state) previewVersions.set(payload, state.selection_revision);
+    if (state) previewVersions.set(original, state.selection_revision);
   });
   return true;
 }
@@ -501,6 +520,9 @@ function programClock() {
 
 /** 实时推送所选声卡到输出窗口（视频音频热切无需重启） */
 export function pushAudioOutputDevice(name) {
+  if (current.nativeFrame != null && current.deviceName !== name && !mixer.manual && !mixer.pending) {
+    sendVideoControl('device', String(name || ''));
+  }
   setOutputAudioDevice(name);
   emit('output:config', { audioDeviceName: String(name || '') });
 }

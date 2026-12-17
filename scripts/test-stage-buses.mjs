@@ -35,6 +35,7 @@ try {
   const ready = () => page.waitForFunction(() => window.__spMainReady)
   await page.goto('http://stage.test/')
   await ready()
+  assert.ok(await page.evaluate(() => !!window.hooks['sp-audio-ended']?.length), '音频模块须成功初始化')
 
   const result = await page.evaluate(async()=>{
     const out=await import('/js/output-main.js')

@@ -42,6 +42,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   };
   let revision = -1;
   let frame = -1;
+  let videoRevision = -1;
+  let nativeVideo = false;
   await reg(OUTPUT_EVENT, (e) => {
     const meta = e.payload?.__stage;
     const acknowledge = () => emit('stage:applied', {revision, frame}).catch(() => {});
@@ -59,7 +61,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
     if (meta.video) {
       if (frame !== meta.frame || frozen) return;
-      controlVideo(meta.video.action, meta.video.value);
+      videoRevision = revision;
+      if (!nativeVideo) controlVideo(meta.video.action, meta.video.value);
       return acknowledge();
     }
     if (!e.payload.kind || frame === meta.frame) return acknowledge();
@@ -68,9 +71,11 @@ window.addEventListener('DOMContentLoaded', async () => {
     try {
       // 视频的进度回报监听在 renderOutput 内部按元素绑定（opts.send），
       // 换片缓冲期有新旧两个 video，这里统一交给渲染层处理
+      nativeVideo = Number.isSafeInteger(e.payload.nativeFrame);
+      videoRevision = revision;
       renderOutput(stage(), e.payload, {
         take: !!meta.transition,
-        send: (rep) => emit(VIDEO_TIME_EVENT, {...rep, frame:meta.frame}).catch(() => {}),
+        send: (rep) => emit(VIDEO_TIME_EVENT, {...rep, frame:meta.frame, revision:videoRevision}).catch(() => {}),
       });
     } catch (err) {
       // 渲染失败：大屏保持已显示的内容，不再做 fit / 视频回报，通知主控排查

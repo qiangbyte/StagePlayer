@@ -1,3 +1,4 @@
+import { audioCommand } from './audio-dispatch.js';
 // 声压：A/C/Z 并行、RTA 频谱、曲线快照
 
 import { invoke, listen, lsGet, lsSet, toast } from './util.js';
@@ -335,7 +336,7 @@ async function startMeasure() {
   const channel = parseInt($('spl-channel').value, 10) || 0;
   saveCfg({ deviceIndex, deviceName, channel });
   try {
-    await invoke('audio_pause');
+    await audioCommand('audio_pause');
   } catch {
     /* ignore */
   }
