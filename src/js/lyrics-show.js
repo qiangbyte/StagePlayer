@@ -18,6 +18,7 @@ import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { runScoreSearchToSong } from './score-search-ui.js';
 import { editSongOrder } from './song-order.js';
 import { songSheet, validOrder, mapSongLine, songPresentation, removeSongPage, insertAfterPage } from './lyrics-layout.js';
+import { programLyricBg } from './program-relink.js';
 import { upsertScoreCache } from './score-cache.js';
 import { bindCardDrag } from './list-drag.js';
 import { openMediaBgPicker } from './media-bg-picker.js';
@@ -133,7 +134,16 @@ function lastBg() {
 
 // ---------- 载入 / 导航 ----------
 
-function loadSong(s, at = -1) {
+// 保留原歌曲对象供编辑，只有从节目单播放时才使用本场找回的背景。
+let playingLyricItem = null;
+function playbackBg() {
+  const bg = programLyricBg(playingLyricItem, song);
+  if (!bg?.relinkedFrom) return bg;
+  const { relinkedFrom, ...display } = bg;
+  return display;
+}
+
+function loadSong(s, at = -1, item = null) {
   const prevSongId = song?.id || null;
   const switchingSong = prevSongId !== (s?.id || null);
   if (switchingSong) {
@@ -144,6 +154,7 @@ function loadSong(s, at = -1) {
     if (t && document.activeElement === t) t.blur();
     if (ta && document.activeElement === ta) ta.blur();
   }
+  playingLyricItem = item;
   song = s;
   sheet = songSheet(s);
   if (!sheet.lines.length) {
@@ -257,7 +268,7 @@ function toggleClearLyricsText({ fromShortcut = false } = {}) {
     }
     const bg = (curOut?.kind === 'lyricshow' && curOut?.bg)
       ? curOut.bg
-      : (song?.bg || lastBg());
+      : (playbackBg() || lastBg());
     clearedRestorePayload = curOut?.kind === 'lyricshow' ? { ...curOut } : null;
     textCleared = true;
     pushToOutput(emptyLyricsPayload(bg), claimOutputSeq());
@@ -300,7 +311,7 @@ export function readingStyle(percent = 100) {
 
 function payload(at = active, previewOnly = false) {
   if (textCleared && !previewOnly) {
-    return emptyLyricsPayload(song?.bg || lastBg());
+    return emptyLyricsPayload(playbackBg() || lastBg());
   }
   const preview = previewIndex(at);
   const safeActive = Math.max(0, at);
@@ -318,7 +329,7 @@ function payload(at = active, previewOnly = false) {
     autoPlay: autoPlay && autoArmed,
     step: style.step === 2 ? 2 : 1,
     view: isPage(at) ? 'page' : VIEWS.includes(style.view) ? style.view : 'scroll',
-    bg: { ...defaultLshowBg(), ...(song.bg || {}) },
+    bg: { ...defaultLshowBg(), ...(playbackBg() || {}) },
     style: {
       scale: readingStyle(sheet.sections[sheet.secOf[safeActive]]?.fontPercent).scale,
       coverScale: Number.isFinite(coverScale) && coverScale > 0 ? coverScale : null,
@@ -929,8 +940,9 @@ export function lyricsProgramKey(e) {
 export function captureLyricPosition(out) {
   if (out?.kind !== 'lyricshow' || !song || out.songId !== song.id || !out.lines?.length) return null;
   const original = song;
+  const item = playingLyricItem;
   return () => {
-    loadSong(original, out.active);
+    loadSong(original, out.active, item);
     setCue(-1);
     resetAutoClock();
   };
@@ -961,7 +973,7 @@ export function playLyricsItem(item, seq) {
     startLine = sec.start | 0;
   }
   if (!songSheet(s).lines.length) throw new Error('歌词为空，请补充正文');
-  loadSong(s, startLine);
+  loadSong(s, startLine, item);
   return push(seq);
 }
 
@@ -1236,7 +1248,7 @@ function renderEditor() {
   if (t && document.activeElement !== t) t.value = song?.title || '';
   const ta = $('lshow-text');
   if (ta && document.activeElement !== ta) ta.value = song?.text || '';
-  const bg = { ...defaultLshowBg(), ...(song?.bg || {}) };
+  const bg = { ...defaultLshowBg(), ...(playbackBg() || {}) };
   $('lshow-bg-mode').value = bg.mode;
   $('lshow-bg-color').value = bg.color;
   const chromaBtn = $('lshow-chroma-toggle');
@@ -1922,7 +1934,8 @@ function applyPresentation(list, mode, pageLines, copy, pushNow) {
     if ($('lshow-mode')) $('lshow-mode').value = 'page';
   }
   const nextSheet = songSheet(result);
-  loadSong(result, mapSongLine(before, at, nextSheet));
+  const item = first === song ? playingLyricItem : null;
+  loadSong(result, mapSongLine(before, at, nextSheet), result === song ? item : null);
   if (!pushNow && oldCue >= 0) {
     setCue(mapSongLine(before, oldCue, nextSheet));
     renderMini();
@@ -1942,7 +1955,7 @@ function applyPresentation(list, mode, pageLines, copy, pushNow) {
       setStyle(MODES[oldMode], false);
       if ($('lshow-mode')) $('lshow-mode').value = oldMode;
     }
-    loadSong(back, mapSongLine(oldSheet, oldAt, songSheet(back)));
+    loadSong(back, mapSongLine(oldSheet, oldAt, songSheet(back)), back === first ? item : null);
     if (live && back) push();
   });
   const label = pageLines ? pageLines + ' 句/页' : '原分段';
@@ -2243,7 +2256,7 @@ export function deleteCurrentLyricSection() {
  * 返回对应的歌曲对象（顺序与传入一致）
  */
 // 聚会筹备不切换歌词编辑器。先写入新增歌曲，节目单写入失败时撤回。
-export function saveServiceSongs(list, commit) {
+export function saveServiceSongs(list, commit, storageError = '歌词库空间不足，聚会未保存') {
   const {out, fresh, patches} = prepareLyricSongs(list, true);
   const prevPatches = patches.map((p) => ({ song: p.song, fontScale: p.song.fontScale, coverScale: p.song.coverScale }));
   for (const p of patches) {
@@ -2255,7 +2268,7 @@ export function saveServiceSongs(list, commit) {
       prev.song.fontScale = prev.fontScale;
       prev.song.coverScale = prev.coverScale;
     }
-    throw new Error('歌词库空间不足，聚会未保存');
+    throw new Error(storageError);
   }
   try { commit(out); }
   catch (err) {
@@ -3171,11 +3184,11 @@ export function initLyricsShow() {
         toast('编排保存失败，请检查可用空间');
         return false;
       }
-      if (song === target) loadSong(target, mapSongLine(sheet, active, songSheet(target)));
+      if (song === target) loadSong(target, mapSongLine(sheet, active, songSheet(target)), playingLyricItem);
       pushUndo('演唱编排', () => {
         target.order = prev;
         saveSongs();
-        if (song === target) loadSong(target, mapSongLine(sheet, active, songSheet(target)));
+        if (song === target) loadSong(target, mapSongLine(sheet, active, songSheet(target)), playingLyricItem);
       });
       toast('已保存演唱顺序，未推送到大屏');
       return true;

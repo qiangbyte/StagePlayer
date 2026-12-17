@@ -1,5 +1,6 @@
 import { enableRemotePreview, refreshRemotePreview, previewRevision } from './remote-preview.js';
 import { sharedStandby, applyRemoteStandby } from './program-standby.js';
+import { interruptionInfo } from './stage-room.js';
 import { showTiming } from './show-plan.js';
 // 手机 & Pad 远程控制主控侧：
 // 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
@@ -203,6 +204,7 @@ function buildState() {
   let next = null;
   let nowName = now?.name || title || '';
   let step = now ? `${now.index}/${now.total}` : '';
+  const interruption = mod === 'program' && interruptionInfo();
   if (mod === 'audio') {
     const nb = getAudioNeighbors();
     prev = nb.prev;
@@ -215,6 +217,9 @@ function buildState() {
     next = nb.next;
     if (nb.now?.name) nowName = nb.now.name;
     if (nb.now?.index) step = `${nb.now.index}`;
+  } else if (interruption) {
+    nowName = interruption.title;
+    step = interruption.step;
   } else {
     const nb = programNeighbors();
     prev = nb.prev;

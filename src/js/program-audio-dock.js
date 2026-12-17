@@ -428,8 +428,19 @@ export function paintBgAudioCards() {
   document.querySelectorAll('#pg-items .pg-item').forEach((el) => {
     const id = el.dataset.id;
     const isBg = !!(bgAudioItemId && id === bgAudioItemId && snap.path);
+    if (!isBg && !el.classList.contains('is-bg-audio')) return;
     el.classList.toggle('is-bg-audio', isBg);
     el.classList.toggle('is-bg-playing', isBg && !!snap.playing);
+    const play = el.querySelector('[data-op="play"]');
+    if (play) {
+      const pause = isBg && !!snap.playing;
+      const label = pause ? '暂停音乐' : '播放';
+      if (play.title !== label) {
+        play.title = label;
+        play.setAttribute('aria-label', label);
+        play.textContent = pause ? 'Ⅱ' : '▶';
+      }
+    }
   });
   if (splitAvMode) renderBgAudioDock();
 }

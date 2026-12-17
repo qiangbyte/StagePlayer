@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="css/themes.css?v=th1" />
   <link rel="stylesheet" href="css/console.css" />
   <link rel="stylesheet" href="css/service-console.css" />
+  <link rel="stylesheet" href="css/program-card-actions.css" />
   <link rel="stylesheet" href="css/import-progress.css" />
   <script>
     // 首屏前先套上上次选的主题，避免从深色闪到浅色（正式逻辑在 js/theme.js）
@@ -461,7 +462,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.1.97</b>
+                    <b id="upd-cur-ver" class="mono">v0.1.101</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -545,9 +546,9 @@
           <div id="program-events" class="file-list pg-events-box"></div>
           <div class="pg-outline-head">
             <span>节目目录</span>
-            <span class="pg-outline-count" id="pg-outline-count" title="拖动下方条目可调整整组节目顺序">0 项</span>
+            <span class="pg-outline-count" id="pg-outline-count" title="点名称定位，点更多操作管理整组">0 组</span>
           </div>
-          <div id="pg-outline" class="file-list pg-outline-list" aria-label="节目单目录（可拖拽调整整组顺序）"></div>
+          <div id="pg-outline" class="file-list pg-outline-list" aria-label="节目目录"></div>
         </div>
         <div id="lyrics-list-wrap" class="file-list-wrap lyrics-list-wrap" style="display:none">
           <div class="lyrics-list-head">
@@ -1337,7 +1338,7 @@
             </button>
             <div class="standby-info" aria-live="polite" aria-atomic="true">
               <span id="pg-standby-meta"></span>
-              <strong id="pg-standby-title"></strong>
+              <button type="button" id="pg-standby-locate"><strong id="pg-standby-title"></strong><span>定位</span></button>
               <span id="pg-standby-note"></span>
             </div>
             <div class="standby-actions">

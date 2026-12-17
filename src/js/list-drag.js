@@ -4,15 +4,16 @@
 
 /**
  * @param {HTMLElement} list
- * @param {{ cardSelector: string, onReorder: (src: string, target: string, where: 'before'|'after') => void, dataKey?: 'path'|'id', disabled?: () => boolean, dropSelector?: string, onDrop?: (src: string, dropEl: Element) => void }} opts
+ * @param {{ cardSelector: string, handleSelector?: string, onReorder: (src: string, target: string, where: 'before'|'after') => void, dataKey?: 'path'|'id', disabled?: () => boolean, dropSelector?: string, onDrop?: (src: string, dropEl: Element) => void }} opts
  */
-export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', disabled, dropSelector, onDrop } = {}) {
+export function bindCardDrag(list, { cardSelector, handleSelector, onReorder, dataKey = 'path', disabled, dropSelector, onDrop } = {}) {
   if (!list) return { consumeClickIfDragged: () => false };
 
   const readKey = (el) => (dataKey === 'id' ? el?.dataset?.id : el?.dataset?.path) || null;
   const isGridMode = () => {
     try {
       const st = getComputedStyle(list);
+      if (st.display === 'flex' && st.flexDirection === 'row') return true;
       if (st.display !== 'grid') return false;
       const cols = st.gridTemplateColumns.trim().split(/\s+/).filter(Boolean);
       return cols.length > 1;
@@ -34,7 +35,9 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
   };
 
   list.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || dragKey) return;
+    justDragged = false;
+    if (handleSelector && !e.target.closest(handleSelector)) return;
     if (disabled?.()) return;
     const card = e.target.closest(cardSelector);
     const key = readKey(card);
@@ -46,7 +49,7 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
     startY = e.clientY;
 
     const move = (ev) => {
-      if (!dragKey) return;
+      if (!dragKey || ev.pointerId !== e.pointerId) return;
       if (!started && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 8) return;
       if (!started) {
         started = true;
@@ -68,11 +71,14 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
       }
     };
     const finish = (ev) => {
+      if (ev.type !== 'blur' && ev.pointerId !== e.pointerId) return;
+      window.removeEventListener('blur', finish);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       card.classList.remove('dragging');
-      const hitEl = started ? document.elementFromPoint(ev.clientX, ev.clientY) : null;
+      const hitEl = started && ev.type === 'pointerup' && !disabled?.() && list.contains(card)
+        ? document.elementFromPoint(ev.clientX, ev.clientY) : null;
       const over = hitEl?.closest(cardSelector);
       const mark = over?.classList.contains('drag-before') ? 'before' : 'after';
       const target = readKey(over);
@@ -82,9 +88,10 @@ export function bindCardDrag(list, { cardSelector, onReorder, dataKey = 'path', 
       dragKey = null;
       if (!started) return; // 没动 = 普通点击
       justDragged = true;   // 随后的 click 让调用方忽略（松手不触发播放）
-      if (target && target !== src) onReorder(src, target, mark);
+      if (target && target !== src && list.contains(over)) onReorder(src, target, mark);
       else if (dropEl && list.contains(dropEl)) onDrop(src, dropEl);
     };
+    window.addEventListener('blur', finish);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', finish);

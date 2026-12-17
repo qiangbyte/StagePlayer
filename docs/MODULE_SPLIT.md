@@ -50,6 +50,8 @@
 |------|--------|------|
 | `sp:module-change` | `main.js` | 切模块 |
 | `sp:program-activate` | `program.js` | 激活节目条目 |
+| `sp:program-transport` | `program.js` | 现场插播优先处理翻页和播放。同步设置 `handled` 后不再执行节目单默认动作 |
+| `sp:program-locate` | `program.js` | 现场模式按节目 ID 定位当前或预选卡片，不触发播放 |
 | `sp:media-index-saved` | `media-index.js` | 媒体索引落盘 |
 | `sp:media-note-changed` | `audio.js` | 音频备注变更（节目单同步） |
 | `sp:audio-list-invalidate` | `audio.js`（soft） | 列表 soft 高亮 / 全量重渲 |

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '../src/js/program-relink.js';
+import { programLyricBg, showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '../src/js/program-relink.js';
 
 const show = { id:'one', lobby:{bgImage:'P:/old/sky.png'}, items:[
   {id:'a',type:'pdf',page:2,pages:4,path:'P:/old/book.pdf',note:'保留',planSec:22},
@@ -26,7 +26,7 @@ assert.equal(show.lobby.bgImage,'D:/sky.png');
 assert.equal(show.items[1].bgImage,'D:/sky.png');
 assert.equal(show.items[0].path,'D:/BOOK.PDF');
 assert.equal(show.items[2].page,0);
-assert.equal(show.items[5].bg.image,'P:/old/sky.png');
+assert.equal(show.items[5].bg.image,'D:/sky.png');
 change(true);
 assert.deepEqual(show,original);
 show.items[2].path='E:/manual.pdf';
@@ -55,3 +55,24 @@ const collision = files(old+'讲章.pdf','X:/另一个/讲章.pdf');
 assert.deepEqual(matchShowFiles(collision,['D:/讲章.pdf']).map(m=>!!m.reason),[true,false]);
 assert.ok(matchShowFiles(files('X:/讲章_1.pdf'),['D:/讲章.pdf'])[0].reason);
 console.log('Sibling discovery, legacy filenames and ambiguous moves PASS');
+
+const song = {id:'s',bg:{mode:'video',video:'F:/old/waves.mp4',dim:0.6}};
+const shared = {items:[0,1].map(id=>({id:'song'+id,type:'lyrics',songId:'s',bg:song.bg}))};
+const movedSong = matchShowFiles(showFileRefs(shared,[song]),['G:/waves.mp4']);
+const replace = (matches,undo=false) => resolveShowChanges(shared,matches,undo,[song])
+  .forEach(({obj,field,value})=>{obj[field]=value;});
+replace(movedSong);
+assert.equal(song.bg.video,'F:/old/waves.mp4');
+assert.equal(programLyricBg(shared.items[0],song).video,'G:/waves.mp4');
+assert.equal(programLyricBg(shared.items[1],{...song,bg:{...song.bg,dim:.1}}).dim,.1);
+assert.equal(programLyricBg(shared.items[1],{...song,bg:{mode:'chroma'}}).mode,'chroma');
+const movedAgain=matchShowFiles(showFileRefs(shared,[song]),['A:/new/waves.mp4']);
+replace(movedAgain);
+assert.equal(programLyricBg(shared.items[1],song).video,'A:/new/waves.mp4');
+replace(movedAgain,true);
+assert.equal(programLyricBg(shared.items[1],song).video,'G:/waves.mp4');
+song.bg.video='X:/new/waves.mp4';
+assert.equal(programLyricBg(shared.items[1],song).video,'X:/new/waves.mp4');
+assert.throws(()=>replace(movedSong,true),/歌词背景/);
+assert.throws(()=>replace(movedSong),/节目顺序或引用/);
+console.log('Shared lyrics, video backgrounds, repeated moves and library edits PASS');

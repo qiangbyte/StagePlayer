@@ -5,7 +5,8 @@ import { runImport } from './import-progress.js';
 import { normalizeItem } from './program-store.js';
 import { flushStore } from './store-sync.js';
 import { readPect } from './pect-import.js';
-import { addLyricSongs } from './lyrics-show.js';
+import { addLyricSongs, getLibrarySongsSnapshot } from './lyrics-show.js';
+import { showFileRefs } from './program-relink.js';
 import { getAllOverrides } from './page-overrides.js';
 
 const FORMAT = 'stageplayer-show';
@@ -17,6 +18,17 @@ function cleanItem(it) {
   for (const [k, v] of Object.entries(it)) {
     if (k.startsWith('_') || k === 'cueFired') continue;
     out[k] = v;
+  }
+  return out;
+}
+
+// 整场包只携带找回后的文件，原电脑的歌词库路径不写入包内。
+function packItem(it) {
+  const out = cleanItem(it);
+  if (out.type === 'lyrics' && out.bg?.relinkedFrom) {
+    const { relinkedFrom, ...bg } = out.bg;
+    out.bg = bg;
+    out.packedLyricBg = true;
   }
   return out;
 }
@@ -76,7 +88,7 @@ export async function exportShowPackToPath(ev, destPath) {
   const { id: _id, ...rest } = ev;
   const cleaned = {
     ...rest,
-    items: (ev.items || []).map(cleanItem),
+    items: (ev.items || []).map(packItem),
     pageOverrides: getAllOverrides(),
   };
   return invoke('show_pack_export', { dest: destPath, event: cleaned });
@@ -132,13 +144,24 @@ async function importShowPackEvent(path, genId) {
     return null;
   }
   const { pageOverrides, ...rest } = src;
+  const library = new Map(getLibrarySongsSnapshot().map(s => [s.id, s]));
   const items = (rest.items || src.items)
-    .map((it) => normalizeItem({ ...cleanItem(it), id: genId() }))
+    .map((it) => {
+      const { packedLyricBg, ...item } = cleanItem(it);
+      if (packedLyricBg && item.type === 'lyrics' && item.bg) {
+        const song = library.get(item.songId);
+        const source = song?.bg?.mode === 'chroma' ? song.origBg : song?.bg;
+        const mode = source?.mode;
+        if ((mode === 'image' || mode === 'video') && source[mode] && item.bg[mode]) {
+          item.bg = { ...item.bg, relinkedFrom: source[mode] };
+        }
+      }
+      return normalizeItem({ ...item, id: genId() });
+    })
     .filter(Boolean);
   const ev = { ...rest, id: genId(), name: rest.name || src.name || '导入的演出', items };
   mergeImportedPageOverrides(pageOverrides);
-  const missTip = res.missingFiles ? `（${res.missingFiles} 个素材缺失）` : '';
-  toast(`已导入整场「${ev.name}」（${items.length} 条，还原 ${res.importedFiles || 0} 个素材）${missTip}`, 6000);
+  await reportImportedFiles(ev, `已导入整场「${ev.name}」（${items.length} 条，还原 ${res.importedFiles || 0} 个素材）`, res.missingFiles);
   return ev;
 }
 
@@ -183,15 +206,27 @@ async function readShowJson(path,genId) {
   // 合并单页文字覆盖（不覆盖本机已有同键修改）
   mergeImportedPageOverrides(doc.pageOverrides || src.pageOverrides);
 
-  // 提示本机缺失的媒体（换电脑时路径常常不同）
-  const paths = [...new Set(items.flatMap((it) => [it.path, it.bgImage]).filter(Boolean))];
-  if (paths.length) {
-    const have = new Set(await invoke('existing_files', { paths }).catch(() => paths));
-    const missing = paths.filter((p) => !have.has(p)).length;
-    if (missing) toast(`已导入「${ev.name}」，其中 ${missing} 个媒体文件在本机找不到，请检查路径`, 7000);
-    else toast(`已导入「${ev.name}」（${items.length} 条）`);
-  } else {
-    toast(`已导入「${ev.name}」（${items.length} 条）`);
-  }
+  await reportImportedFiles(ev, `已导入「${ev.name}」（${items.length} 条）`);
   return ev;
+}
+
+async function reportImportedFiles(ev, message, unpackMissing = 0) {
+  const paths = [...showFileRefs(ev, getLibrarySongsSnapshot()).keys()];
+  let timer;
+  try {
+    const result = paths.length ? await Promise.race([
+      invoke('existing_files', { paths }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('检测超时')), 8000); }),
+    ]) : [];
+    if (!Array.isArray(result)) throw new Error('文件检测未返回清单');
+    const have = new Set(result);
+    const missing = paths.filter(p => !have.has(p)).length;
+    if (missing) toast(message + '，缺少 ' + missing + ' 个文件，请到「演前自检 → 找回素材」核对', 7000);
+    else if (unpackMissing) toast(message + '，解包时有素材缺失，请进行演前自检', 7000);
+    else toast(message);
+  } catch {
+    toast(message + '，素材检查未完成，请在「演前自检」中重试', 7000);
+  } finally {
+    clearTimeout(timer);
+  }
 }

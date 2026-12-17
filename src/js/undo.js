@@ -22,6 +22,10 @@ export function pushUndo(label, restore) {
 
 /** 撤销最近一步；没有可撤销的返回 false */
 export function undoLast() {
+  if (document.body.classList.contains('live-locked')) {
+    toast('现场已锁定，请先解锁再撤销');
+    return false;
+  }
   const op = stack.pop();
   hideBar();
   if (!op) {

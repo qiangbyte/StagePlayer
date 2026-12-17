@@ -286,6 +286,7 @@ export function programStepIndex(items, index, delta, split = h.getSplitAvMode()
 
 /** 上一条 / 下一条并立即播放（演出走台核心；音画分离开启时自动跳过音频条） */
 export function programStep(delta) {
+  if (sermonLoading()) return true;
   const ev = h.curEvent();
   if (!ev?.items.length) {
     toast('请先添加节目内容');

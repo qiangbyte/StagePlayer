@@ -360,9 +360,22 @@ html:is([data-theme="light"],[data-theme="sepia"]) #panel-program {
   display: flex; flex: none; align-items: center; gap: 12px; padding: 9px var(--pad);
   border-top: 1px solid var(--standby); background: var(--standby-bg);
 }
-.standby-info { display: grid; flex: 1; min-width: 0; gap: 3px; font-size: 12px; color: var(--muted); }
+.standby-info { display: grid; grid-template-columns: minmax(0,1fr); flex: 1; min-width: 0; gap: 3px; font-size: 12px; color: var(--muted); }
 .standby-info > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.standby-info strong { color: var(--ink); font-size: 15px; }
+.standby-info strong { color: var(--ink); font-size: 15px; overflow: hidden; text-overflow: ellipsis; }
+#pg-standby-locate {
+  display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0;
+  background: none; border: 0; font: inherit; color: var(--standby); cursor: pointer;
+}
+#pg-standby-locate span { flex: none; }
+#pg-standby-locate:hover strong { text-decoration: underline; }
+/* 预选确认前，提示和撤销条都避开节目名与操作区。 */
+body:has(#panel-program.active #pg-standby:not(.hidden)) :is(#sp-toast-box,#sp-undo-bar.show) {
+  bottom: var(--standby-clearance, 144px);
+}
+body:has(#panel-program.active #pg-standby:not(.hidden)):has(#sp-undo-bar.show) #sp-toast-box {
+  bottom: calc(var(--standby-clearance, 144px) + 66px);
+}
 #pg-standby-meta, #pg-inspect-dialog header span { color: var(--standby); font-weight: 600; font-size: 12px; }
 .standby-frame {
   position: relative; flex: none; width: 100%; aspect-ratio: 16/9; padding: 0;

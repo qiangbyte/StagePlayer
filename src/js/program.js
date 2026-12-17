@@ -24,14 +24,15 @@ import {
   getPgAudioMode, pgAudioModeLabel,
   cancelPendingNextAll, getPendingNextAll,
 } from './program-audio-dock.js';
-import { showCtxMenu } from './ctx-menu.js';
+import { initProgramOutline, renderProgramOutline, syncOutline } from './program-outline.js';
 import { getStageNotesCount } from './stage-notes.js';
 import {
   getAudioSnapshot,
   toggleAudio,
 } from './audio.js';
 import { bindCardDrag } from './list-drag.js';
-import { getDisplayName, getMediaNote } from './media-library.js';
+import { cardTools, openCardActions, showCardFeedback } from './program-card-actions.js';
+import { getMediaNote } from './media-library.js';
 import { isVideoLoop, toggleVideoLoopByPath } from './video.js';
 import { getPageCount as pptPages } from './ppt.js';
 import { getPageCount as pdfPages } from './pdf.js';
@@ -41,7 +42,7 @@ import {
 import { bindBlankHost, hideBlankPanels, initBlankPanels } from './program-blank.js';
 import { bindBibleHost, initBiblePanel } from './program-bible.js';
 import { bindThumbsHost, cancelThumbs, fillItemThumbs } from './program-thumbs.js';
-import { resolveShowChanges } from './program-relink.js';
+import { programLyricBg, resolveShowChanges } from './program-relink.js';
 import { initStandby, sharedStandby, standbyOnClick, previewProgram, cancelStandby, syncStandby } from './program-standby.js';
 import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { openPageEditor } from './page-edit.js';
@@ -56,7 +57,7 @@ import {
 } from './program-lobby.js';
 import { exportEvent, exportShowPack, importEvent } from './program-io.js';
 import { lyricPreviewSnippet, parseLyricSheet } from './lyrics-show-render.js';
-import { getLyricsLiveProgress, expandLyricSongToProgramItems } from './lyrics-show.js';
+import { getLyricsLiveProgress, expandLyricSongToProgramItems, getLibrarySongsSnapshot } from './lyrics-show.js';
 import { pushUndo } from './undo.js';
 import { ensureLocalMedia } from './media-vault.js';
 import { runImport, importInProgress, documentPhase } from './import-progress.js';
@@ -408,7 +409,7 @@ export function relinkShowFiles(eventId, matches) {
     if (document.body.classList.contains('live-locked')) throw new Error('现场已锁定，无法修改素材');
     const ev = events.find(x => x.id === eventId);
     if (!ev) throw new Error('原场次不存在');
-    const changes = resolveShowChanges(ev, matches, undo);
+    const changes = resolveShowChanges(ev, matches, undo, getLibrarySongsSnapshot());
     const before = changes.map(c => c.obj[c.field]);
     changes.forEach(c => { c.obj[c.field] = c.value; });
     if (!persistEventsToStorage()) {
@@ -444,10 +445,14 @@ export function appendImportedProgramEvent(ev) {
 
 function bindTransitionNotice() {
   const bar = $('pg-transition');
+  const rowFor = id => $('pg-items').querySelector(`.pg-item[data-id="${CSS.escape(id)}"]`);
+  document.addEventListener('sp:program-activated', e => showCardFeedback(rowFor(e.detail.id), 'pg-taken'));
   const retry = bar.querySelector('[data-retry]');
   const dismiss = bar.querySelector('[data-dismiss]');
   const paint = () => {
     const state = programTransition();
+    $('pg-items').querySelector('[aria-busy="true"].pg-item')?.removeAttribute('aria-busy');
+    if (state?.phase === 'loading') rowFor(state.id)?.setAttribute('aria-busy','true');
     bar.classList.toggle('hidden', !state);
     if (!state) return;
     const loading = state.phase === 'loading';
@@ -535,7 +540,12 @@ export function initProgram() {
   bindBlankHost({ curEvent, renderItems, save, updateNowBar, revealProgramItem });
   bindBibleHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindThumbsHost({ TYPE_META, curEvent, syncCueCountdowns, syncItemRemain, viewMode: () => viewMode });
-  initStandby({ curEvent, activate, types: TYPE_META });
+  initStandby({ curEvent, activate, types: TYPE_META, reveal: revealProgramItem });
+  initProgramOutline({
+    curEvent, active: () => activeItemId, staged: sharedStandby, selecting: () => selectMode,
+    reveal: revealProgramItem, activate, rememberBatch, save,
+    remove: removeOutlineGroup, transfer: transferOutlineGroup,
+  });
   initShowPlan({ curEvent, activeIndex, save });
   bindCueHost({ activate, curEvent, renderItems, save, updateNowBar });
   bindLobbyHost({ activate, curEvent, save });
@@ -654,7 +664,7 @@ export function initProgram() {
         if (it.type !== 'lyrics' || !it.songId) continue;
         const s = byId.get(it.songId);
         if (!s) continue;
-        if (s.bg) it.bg = { ...s.bg };
+        if (s.bg) it.bg = { ...programLyricBg(it, s) };
         if (Number(s.fontScale) > 0) it.fontScale = Number(s.fontScale);
         else delete it.fontScale;
         if (Number(s.coverScale) > 0) it.coverScale = Number(s.coverScale);
@@ -1197,22 +1207,15 @@ export function initProgram() {
   const pgDrag = bindCardDrag($('pg-items'), {
     cardSelector: '.pg-item',
     dataKey: 'id',
+    handleSelector: '.pg-corner-num, .pg-num',
     disabled: () => selectMode || document.body.classList.contains('live-locked'),
     onReorder(srcId, targetId, where) {
       const ev = curEvent();
       if (!ev) return;
-      const from = ev.items.findIndex((i) => i.id === srcId);
-      const to = ev.items.findIndex((i) => i.id === targetId);
-      if (from < 0 || to < 0 || from === to) return;
-      const [moved] = ev.items.splice(from, 1);
-      const nextTo = ev.items.findIndex((i) => i.id === targetId);
-      if (nextTo < 0) return;
-      ev.items.splice(where === 'before' ? nextTo : nextTo + 1, 0, moved);
-      save();
-      renderItems({ soft: false });
-      if (getSplitAvMode()) renderBgAudioDock();
-      updateNowBar();
-      toast('已调整节目顺序', 1400);
+      const from = ev.items.findIndex(i => i.id === srcId);
+      const target = ev.items.findIndex(i => i.id === targetId);
+      if (from < 0 || target < 0 || from === target) return;
+      moveItemToIndex(from, target + (where === 'after' ? 1 : 0) - (from < target ? 1 : 0));
     },
   });
 
@@ -1259,73 +1262,57 @@ export function initProgram() {
       e.stopPropagation();
       return;
     }
-    // 备注文字仅展示，避免误触；只能点「备」按钮编辑
+    // 备注文字仅展示，编辑入口放在更多菜单。
     if (noteEl) {
       e.stopPropagation();
       return;
     }
-    if (btn?.dataset.op === 'note') {
+    if (btn?.dataset.op === 'more') {
       e.stopPropagation();
-      editItemNote(item);
+      const index = ev.items.indexOf(item);
+      openCardActions(btn, item, index, ev.items.length, op => {
+        if (curEvent() !== ev || ev.items[index] !== item || selectMode) return toast('节目单已变动，请重新选择');
+        if (['up','down','position','del','replace'].includes(op) && document.body.classList.contains('live-locked')) {
+          return toast('请先解除现场锁');
+        }
+        if (op === 'note') editItemNote(item);
+        if (op === 'cue') editItemCue(item);
+        if (op === 'edit') editItemContent(item);
+        if (op === 'position') editItemOrder(item);
+        if (op === 'up' || op === 'down') moveItemToIndex(index, index + (op === 'up' ? -1 : 1));
+        if (op === 'replace') {
+          if (item.type === 'ppt' || item.type === 'pdf') replaceDocAtItem(item);
+          else relinkMediaAtItem(item);
+        }
+        if (op === 'del') {
+          rememberBatch(`从节目单移除「${item.name || TYPE_META[item.type]?.label || '节目'}」`, ev, [item]);
+          ev.items.splice(index, 1);
+          if (activeItemId === item.id) activeItemId = null;
+          selectedIds.delete(item.id);
+          save();
+          syncSelectionUi();
+        }
+      });
       return;
     }
-    if (btn?.dataset.op === 'edit') {
-      e.stopPropagation();
-      editItemContent(item);
-      return;
-    }
-    if (btn?.dataset.op === 'cue' || e.target.closest('.pg-cue')) {
+    if (e.target.closest('.pg-cue')) {
       e.stopPropagation();
       editItemCue(item);
       return;
     }
-
-    if (btn) {
-      const op = btn.dataset.op;
-      const idx = ev.items.indexOf(item);
-      if (op === 'play') {
-        // 正在播同一首歌时点 ▶ 改为暂停
-        if (item.type === 'audio') {
-          const snap = getAudioSnapshot();
-          if (snap.path === item.path && snap.playing) {
-            toggleAudio();
-            syncPlayGoBtn();
-            return;
-          }
-        }
-        activate(item);
-      } else if (op === 'up' && idx > 0) {
-        if (document.body.classList.contains('live-locked')) {
-          toast('已开启现场防误触锁：请先解锁再调序');
+    if (btn?.dataset.op === 'play') {
+      if (item.type === 'audio') {
+        const snap = getAudioSnapshot();
+        if (snap.path === item.path && snap.playing) {
+          toggleAudio();
+          syncPlayGoBtn();
           return;
         }
-        [ev.items[idx - 1], ev.items[idx]] = [ev.items[idx], ev.items[idx - 1]];
-        save(); renderItems({ soft: false }); updateNowBar();
-      } else if (op === 'down' && idx < ev.items.length - 1) {
-        if (document.body.classList.contains('live-locked')) {
-          toast('已开启现场防误触锁：请先解锁再调序');
-          return;
-        }
-        [ev.items[idx + 1], ev.items[idx]] = [ev.items[idx], ev.items[idx + 1]];
-        save(); renderItems({ soft: false }); updateNowBar();
-      } else if (op === 'replace') {
-        if (item.type === 'ppt' || item.type === 'pdf') replaceDocAtItem(item);
-        else relinkMediaAtItem(item);
-      } else if (op === 'del') {
-        const [removed] = ev.items.splice(idx, 1);
-        if (activeItemId === item.id) activeItemId = null;
-        selectedIds.delete(item.id);
-        save(); renderItems({ soft: false }); updateNowBar(); syncAudioBar(); syncSelectionUi();
-        const evId = ev.id;
-        pushUndo(`从节目单移除「${removed.name || TYPE_META[removed.type]?.label || '节目'}」`, () => {
-          const target = events.find((x) => x.id === evId);
-          if (!target || target.items.some((x) => x.id === removed.id)) return;
-          target.items.splice(Math.min(idx, target.items.length), 0, removed);
-          save(); renderItems({ soft: false }); updateNowBar(); syncAudioBar();
-        });
       }
+      activate(item);
       return;
     }
+    if (e.target.closest('.pg-card-tools')) return;
     // 预选模式仅改变卡片单击；明确的播放控件和走台键保留原语义。
     if (standbyOnClick()) previewProgram(item.id);
     else activate(item);
@@ -1671,8 +1658,9 @@ async function editItemOrder(item) {
     { title: '调整播放顺序' },
   );
   if (v === null) return;
-  const n = parseInt(String(v).trim(), 10);
-  if (!Number.isFinite(n) || n < 1 || n > total) {
+  if (curEvent() !== ev || ev.items[from] !== item || ev.items.length !== total) return toast('节目单已变动，请重新选择');
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > total) {
     toast(`请输入 1–${total} 之间的整数`);
     return;
   }
@@ -1681,17 +1669,19 @@ async function editItemOrder(item) {
 
 function moveItemToIndex(from, to) {
   const ev = curEvent();
-  if (!ev?.items?.length) return;
+  if (!ev?.items?.length || selectMode || document.body.classList.contains('live-locked')) return;
   const len = ev.items.length;
   if (from < 0 || from >= len) return;
   to = Math.max(0, Math.min(len - 1, to));
   if (to === from) return;
+  rememberBatch(`调整顺序 · 第 ${from + 1} 条 → 第 ${to + 1} 条`, ev, [ev.items[from]], true);
   const [it] = ev.items.splice(from, 1);
   ev.items.splice(to, 0, it);
   save();
-  renderItems();
-  updateNowBar();
-  toast(`已移到第 ${to + 1} 位`);
+  if (getSplitAvMode()) renderBgAudioDock();
+  const row = $('pg-items').querySelector(`.pg-item[data-id="${CSS.escape(it.id)}"]`);
+  row?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  showCardFeedback(row,'pg-moved');
 }
 
 function setSelectMode(on) {
@@ -1790,7 +1780,7 @@ function rememberBatch(label, ev, picked, moved = false) {
   });
   pushUndo(label, () => {
     const target = events.find(event => event.id === eventId);
-    if (!target) return;
+    if (!target) throw new Error('原场次不存在');
     const current = new Map(target.items.map(item => [item.id, item]));
     const rest = target.items.filter(item => !ids.has(item.id));
     const restored = [];
@@ -1802,6 +1792,12 @@ function rememberBatch(label, ev, picked, moved = false) {
     }
     target.items = restored.concat(rest.slice(i));
     save();
+    if (target === curEvent() && getSplitAvMode()) renderBgAudioDock();
+    if (target === curEvent() && slots.length === 1) {
+      const row = $('pg-items').querySelector(`.pg-item[data-id="${CSS.escape(slots[0].item.id)}"]`);
+      row?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      showCardFeedback(row,'pg-moved');
+    }
   });
 }
 
@@ -2188,6 +2184,7 @@ export async function addFilesToProgram(paths, forcedType = null, targetEvent = 
 
 /** 只更新高亮，避免整表重绘 + 重刷缩略图（切换卡顿主因） */
 function paintActiveState() {
+  syncOutline(true);
   const box = $('pg-items');
   if (!box) return;
   const rows = box.querySelectorAll('.pg-item');
@@ -2205,11 +2202,20 @@ function paintActiveState() {
 
 /** 播放当前条；若还没选则播第一条。音乐正在播时改为暂停/继续 */
 export function programGo() {
+  if (routeInterruption(0)) return true;
   return activateProgramGo();
+}
+
+// 顶栏、现场操作区、Pad 共用同一入口，临时内容优先消费翻页。
+function routeInterruption(delta) {
+  const request = {delta, handled:false};
+  emitBus('sp:program-transport', request);
+  return request.handled;
 }
 
 /** 上一条 / 下一条并立即播放（演出走台核心；音画分离开启时自动跳过音频条） */
 export function programStep(delta) {
+  if (routeInterruption(delta)) return true;
   return activateProgramStep(delta);
 }
 
@@ -2770,33 +2776,14 @@ function itemRowHtml(it, i, state, isGrid) {
       <span class="pg-cue-cd"></span>
     </span>`;
 
-  const canRelink = ['ppt', 'pdf', 'audio', 'video', 'image'].includes(it.type) && !!it.path;
-  const replaceBtn = canRelink
-    ? `<button type="button" data-op="replace" title="${it.type === 'ppt' || it.type === 'pdf' ? '用新文件替换该文档全部页（位置不变）' : '重新选择本地文件（修复缺失路径）'}">${it.type === 'ppt' || it.type === 'pdf' ? '替换' : '重选'}</button>`
-    : '';
-  const editBtn = it.blankKind !== 'prayer' && ['ppt', 'pdf', 'bible', 'blank', 'lyrics'].includes(it.type)
-    ? `<button type="button" data-op="edit" title="编辑本页内容">编辑</button>`
-    : '';
-
   if (isGrid) {
     const shortName = displayName.length > 28 ? `${displayName.slice(0, 26)}…` : displayName;
-    // 倒计时/定时放在标题区，避免被缩略图悬停条挡住
     return `
     <div class="pg-item card ${state}" data-id="${it.id}" title="${esc(displayName)}${noteText ? ' · ' + esc(noteText) : ''}${subHint ? ' · ' + esc(subHint) : ''}">
       <div class="pg-thumb" data-thumb-for="${it.id}">
         <span class="pg-thumb-ph">${meta.icon || '▪'}</span>
-        <span class="pg-corner-num" title="双击改顺序">${i + 1}</span>
+        <span class="pg-corner-num" title="拖动序号排序 · 双击指定位置">${i + 1}</span>
         <span class="pg-corner-tag" style="color:${meta.color}">${meta.label}${pageBadge ? ' · ' + esc(pageBadge) : ''}</span>
-        <div class="pg-hover-bar">
-          <button type="button" data-op="play" class="primary" title="播放">▶ 播放</button>
-          ${editBtn}
-          <button type="button" data-op="cue" title="定时开播">定时</button>
-          <button type="button" data-op="note" title="备注">备注</button>
-          ${replaceBtn}
-          <button type="button" data-op="up" title="上移">↑</button>
-          <button type="button" data-op="down" title="下移">↓</button>
-          <button type="button" data-op="del" class="danger" title="删除">删除</button>
-        </div>
       </div>
       <div class="pg-caption">
         <div class="pg-caption-row">
@@ -2807,7 +2794,10 @@ function itemRowHtml(it, i, state, isGrid) {
           <span class="pg-walk hidden" title="走台用时"></span>
         </div>
         ${seekSlot}
-        <span class="${noteCls}" title="${esc(noteShow)}">${esc(noteShow)}</span>
+        <div class="pg-card-foot">
+          <span class="${noteCls}" title="${esc(noteShow)}">${esc(noteShow)}</span>
+          ${cardTools}
+        </div>
       </div>
     </div>`;
   }
@@ -2815,7 +2805,7 @@ function itemRowHtml(it, i, state, isGrid) {
   return `
   <div class="pg-item ${state}" data-id="${it.id}">
     <span class="pg-check" aria-hidden="true"></span>
-    <span class="pg-num" title="双击改顺序">${i + 1}</span>
+    <span class="pg-num" title="拖动序号排序 · 双击指定位置">${i + 1}</span>
     <span class="pg-type-badge" style="background:${meta.color}22;color:${meta.color};border-color:${meta.color}55">${meta.label}</span>
     <div class="pg-main">
       <span class="pg-name" title="${esc(it.path || displayName)}">${esc(displayName)}</span>
@@ -2826,16 +2816,7 @@ function itemRowHtml(it, i, state, isGrid) {
     ${remainSlot}
     <span class="pg-walk hidden" title="走台用时"></span>
     <span class="pg-page mono">${esc(pageBadge)}</span>
-    <div class="pg-toolbar inline">
-      <button type="button" data-op="play" title="播放">▶</button>
-      ${editBtn ? `<button type="button" data-op="edit" title="编辑本页内容">改</button>` : ''}
-      <button type="button" data-op="cue" title="设定开播时间">⏱</button>
-      <button type="button" data-op="note" title="编辑备注">备</button>
-      ${replaceBtn}
-      <button type="button" data-op="up" title="上移">↑</button>
-      <button type="button" data-op="down" title="下移">↓</button>
-      <button type="button" data-op="del" class="danger" title="移除">✕</button>
-    </div>
+    ${cardTools}
   </div>`;
 }
 
@@ -2848,175 +2829,27 @@ function patchRowPosition(row, it, i, aidx) {
   if (numEl && numEl.textContent !== String(i + 1)) numEl.textContent = String(i + 1);
 }
 
-/** 清理本地缓存路径里的 16 位哈希前缀，让目录名更干净直观 */
-function cleanOutlineTitle(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '未命名';
-  return s.replace(/^[0-9a-f]{12,24}_/i, '').trim() || s;
-}
-
-/**
- * 把节目单扁平条目按「连续同来源」聚合成左侧节目目录：
- * - 连续同 path 的 PPT/PDF 页 → 合并为 1 条（显示文稿名 + N页）
- * - 连续同 songId 的歌词段 → 合并为 1 条（显示歌名 + N段）
- * - 音频 / 视频 / 图片 / 圣经 / 空白页 → 独立 1 条
- */
-function buildProgramOutline(items) {
-  const groups = [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    if (!it) continue;
-    let groupKey = null;
-    if ((it.type === 'ppt' || it.type === 'pdf') && it.path) {
-      groupKey = `${it.type}:${it.path}`;
-    } else if (it.type === 'lyrics' && it.songId) {
-      groupKey = `lyrics:${it.songId}`;
-    }
-
-    const prev = groups[groups.length - 1];
-    if (groupKey && prev && prev.groupKey === groupKey) {
-      prev.end = i + 1;
-      prev.count += 1;
-      prev.ids.push(it.id);
-      if (it.id === activeItemId) prev.active = true;
-      continue;
-    }
-
-    let icon = '•';
-    let typeCls = '';
-    let title = '';
-    if (it.type === 'ppt') {
-      icon = 'P';
-      typeCls = 't-ppt';
-      const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PPT');
-      title = cleanOutlineTitle(base);
-    } else if (it.type === 'pdf') {
-      icon = 'PDF';
-      typeCls = 't-pdf';
-      const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PDF');
-      title = cleanOutlineTitle(base);
-    } else if (it.type === 'lyrics') {
-      const isBibleSec = /^经文/.test(String(it.sectionLabel || '')) || /^\s*\[经文/m.test(String(it.text || ''));
-      icon = isBibleSec ? '经' : '词';
-      typeCls = isBibleSec ? 't-bible' : 't-lyrics';
-      const rawName = String(it.name || '歌词').replace(/\s*·\s*(歌名|歌名页|T\s*封面|T\s*歌名页|第\d+段|V\d*\s*主歌|C\d*\s*副歌|经文\s*\d*).*$/i, '');
-      title = cleanOutlineTitle(rawName || it.name || '歌词');
-    } else if (it.type === 'video') {
-      icon = '▶';
-      typeCls = 't-video';
-      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '视频'));
-    } else if (it.type === 'audio') {
-      icon = '♪';
-      typeCls = 't-audio';
-      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '音乐'));
-    } else if (it.type === 'image') {
-      icon = '图';
-      typeCls = 't-image';
-      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '图片'));
-    } else if (it.type === 'bible') {
-      icon = '经';
-      typeCls = 't-bible';
-      title = String(it.name || it.ref || '经文').trim();
-    } else {
-      icon = '页';
-      typeCls = 't-blank';
-      title = String(it.name || '空白页').trim();
-    }
-
-    groups.push({
-      groupKey,
-      type: it.type,
-      start: i,
-      end: i + 1,
-      count: 1,
-      ids: [it.id],
-      active: it.id === activeItemId,
-      icon,
-      typeCls,
-      title,
-    });
-  }
-  return groups;
-}
-
-function moveOutlineGroup(fromIdx, toIdx, placeAfter = false) {
+async function removeOutlineGroup(g, valid) {
+  if (!(await uiConfirm(`从节目单移除「${g.title}」共 ${g.count} 项？\n原文件会保留，可按 Ctrl+Z 撤销。`, {
+    title: '移除整组节目', okText: '移除整组', danger: true,
+  })) || !valid()) return;
   const ev = curEvent();
-  if (!ev || !Array.isArray(ev.items)) return;
-  const groups = buildProgramOutline(ev.items);
-  if (fromIdx < 0 || fromIdx >= groups.length || toIdx < 0 || toIdx >= groups.length || fromIdx === toIdx) return;
-
-  const snap = ev.items.slice();
-  const moved = groups[fromIdx];
-  const nextGroups = groups.slice();
-  const [g] = nextGroups.splice(fromIdx, 1);
-  let targetPos = nextGroups.findIndex((x) => x.start === groups[toIdx].start && x.end === groups[toIdx].end);
-  if (targetPos < 0) return;
-  if (placeAfter) targetPos += 1;
-  nextGroups.splice(targetPos, 0, g);
-
-  const reordered = [];
-  for (const grp of nextGroups) {
-    reordered.push(...ev.items.slice(grp.start, grp.end));
-  }
-  if (reordered.length === snap.length && reordered.every((it, idx) => it.id === snap[idx].id)) return;
-  ev.items = reordered;
+  rememberBatch(`移除「${g.title}」（${g.count} 项）`, ev, ev.items.slice(g.start, g.end));
+  ev.items.splice(g.start, g.count);
+  if (g.ids.includes(activeItemId)) activeItemId = null;
   save();
-  renderItems();
-  updateNowBar();
-  const targetEvId = ev.id;
-  pushUndo(`调整「${moved.title}」顺序`, () => {
-    const cur = events.find((x) => x.id === targetEvId);
-    if (!cur) return;
-    cur.items = snap;
-    save();
-    renderItems();
-    updateNowBar();
-  });
 }
 
-function removeOutlineGroup(groupIdx) {
-  const ev = curEvent();
-  if (!ev || !Array.isArray(ev.items)) return;
-  const groups = buildProgramOutline(ev.items);
-  const g = groups[groupIdx];
-  if (!g) return;
-  const snap = ev.items.slice();
-  const idSet = new Set(g.ids);
-  ev.items = ev.items.filter((it) => !idSet.has(it.id));
-  if (idSet.has(activeItemId)) activeItemId = null;
-  save();
-  renderEvents();
-  renderItems();
-  updateNowBar();
-  const targetEvId = ev.id;
-  pushUndo(`移除「${g.title}」（${g.count} 项）`, () => {
-    const cur = events.find((x) => x.id === targetEvId);
-    if (!cur) return;
-    cur.items = snap;
-    save();
-    renderEvents();
-    renderItems();
-    updateNowBar();
-  });
-  toast(`已移除「${g.title}」（共 ${g.count} 项）`);
-}
-
-async function transferOutlineGroup(groupIdx, { copy = false } = {}) {
+async function transferOutlineGroup(g, copy, valid) {
   const srcEv = curEvent();
-  if (!srcEv || !Array.isArray(srcEv.items)) return;
-  const groups = buildProgramOutline(srcEv.items);
-  const g = groups[groupIdx];
-  if (!g) return;
   const verb = copy ? '复制' : '移动';
   const dstEv = await pickTargetProgramEvent({
     title: `${verb}「${g.title}」到哪个节目单？`,
     excludeId: srcEv.id,
     alwaysPrompt: true,
   });
-  if (!dstEv || dstEv.id === srcEv.id) return;
+  if (!dstEv || dstEv.id === srcEv.id || !valid() || srcEv !== curEvent() || !events.includes(dstEv)) return;
 
-  const srcSnap = srcEv.items.slice();
-  const dstSnap = Array.isArray(dstEv.items) ? dstEv.items.slice() : [];
   const idSet = new Set(g.ids);
   const moving = srcEv.items.filter((it) => idSet.has(it.id));
   if (!moving.length) return;
@@ -3029,38 +2862,32 @@ async function transferOutlineGroup(groupIdx, { copy = false } = {}) {
     if (idSet.has(activeItemId)) activeItemId = null;
   }
   save();
-  renderEvents();
-  renderItems();
-  updateNowBar();
 
   const srcId = srcEv.id;
   const dstId = dstEv.id;
+  const start = g.start;
   pushUndo(`${verb}「${g.title}」到「${dstEv.name || '节目单'}」`, () => {
     const s = events.find((x) => x.id === srcId);
     const d = events.find((x) => x.id === dstId);
-    if (s) s.items = srcSnap;
-    if (d) d.items = dstSnap;
+    if (!d || (!copy && !s)) throw new Error('原场次不存在');
+    const ids = new Set(payload.map(item => item.id));
+    const returned = d.items.filter(item => ids.has(item.id));
+    d.items = d.items.filter(item => !ids.has(item.id));
+    if (!copy) {
+      const existing = new Set(s.items.map(item => item.id));
+      s.items.splice(start, 0, ...returned.filter(item => !existing.has(item.id)));
+    }
     save();
-    renderEvents();
-    renderItems();
-    updateNowBar();
   });
   toast(`已将「${g.title}」（共 ${payload.length} 项）${verb}到「${dstEv.name || '节目单'}」`);
 }
 
-function jumpToOutlineGroup(g, playFirst = false) {
-  if (!g?.ids?.length) return;
-  const firstId = g.ids[0];
-  if (playFirst) {
-    const ev = curEvent();
-    const it = ev?.items?.find((x) => x.id === firstId);
-    if (it) activate(it);
-  }
-  revealProgramItem(firstId);
-}
-
 export function revealProgramItem(id) {
   clearProgramFilter();
+  if (document.body.classList.contains('room-live')) {
+    emitBus('sp:program-locate', {id});
+    return;
+  }
   revealProgramRow($('pg-items')?.querySelector(`.pg-item[data-id="${CSS.escape(id)}"]`));
 }
 
@@ -3072,158 +2899,6 @@ function revealProgramRow(card) {
     card.classList.add('pg-item-jump-flash');
     setTimeout(() => card.classList.remove('pg-item-jump-flash'), 900);
   }
-}
-
-let outlineSuppressClick = false;
-
-function renderProgramOutline(ev) {
-  const box = $('pg-outline');
-  const countEl = $('pg-outline-count');
-  if (!box) return;
-  const items = Array.isArray(ev?.items) ? ev.items : [];
-  const groups = buildProgramOutline(items);
-  if (countEl) countEl.textContent = `${groups.length} 组`;
-  if (!groups.length) {
-    box.innerHTML = '<div class="empty-tip"><svg class="ui-icon" aria-hidden="true"><use href="#ic-list"/></svg>添加节目后，可在这里<br>拖动调整顺序</div>';
-    return;
-  }
-
-  box.innerHTML = groups.map((g, gi) => {
-    const badge = g.type === 'ppt' || g.type === 'pdf'
-      ? `${g.count}页`
-      : g.type === 'lyrics'
-        ? (g.count > 1 ? `${g.count}页` : (g.icon === '经' ? '经' : '词'))
-        : '';
-    return `
-      <div class="pg-outline-row ${g.active ? 'is-active' : ''}" data-gi="${gi}" title="${esc(g.title)}${badge ? `（${badge}）` : ''}&#10;单击定位 · 双击播第一页 · 按住上下拖动调序 · 右键删除或移到别的节目单">
-        <span class="pg-outline-grip" aria-hidden="true">⋮⋮</span>
-        <span class="pg-outline-ic ${g.typeCls}">${esc(g.icon)}</span>
-        <span class="pg-outline-name">${esc(g.title)}</span>
-        ${badge ? `<span class="pg-outline-badge">${esc(badge)}</span>` : ''}
-      </div>`;
-  }).join('');
-
-  const rows = [...box.querySelectorAll('.pg-outline-row')];
-  rows.forEach((row) => {
-    const gi = +row.dataset.gi;
-    row.addEventListener('click', () => {
-      if (outlineSuppressClick) { outlineSuppressClick = false; return; }
-      jumpToOutlineGroup(groups[gi], false);
-    });
-    row.addEventListener('dblclick', () => {
-      jumpToOutlineGroup(groups[gi], true);
-    });
-    row.addEventListener('contextmenu', (e) => {
-      const g = groups[gi];
-      if (!g) return;
-      const firstItem = ev?.items?.[g.start];
-      const canReplaceDoc = (g.type === 'ppt' || g.type === 'pdf') && firstItem?.path;
-      const menu = [
-        { label: '定位到第一页', action: () => jumpToOutlineGroup(g, false) },
-        { label: '立即播放第一页', action: () => jumpToOutlineGroup(g, true) },
-        { sep: true },
-        { label: '上移整组', disabled: gi === 0, action: () => moveOutlineGroup(gi, gi - 1, false) },
-        { label: '下移整组', disabled: gi >= groups.length - 1, action: () => moveOutlineGroup(gi, gi + 1, true) },
-        { label: '移到最前面', disabled: gi === 0, action: () => moveOutlineGroup(gi, 0, false) },
-        { label: '移到最后面', disabled: gi >= groups.length - 1, action: () => moveOutlineGroup(gi, groups.length - 1, true) },
-        { sep: true },
-        { label: '移动到其他节目单…', action: () => transferOutlineGroup(gi, { copy: false }) },
-        { label: '复制到其他节目单…', action: () => transferOutlineGroup(gi, { copy: true }) },
-      ];
-      if (canReplaceDoc) {
-        menu.push({ sep: true });
-        menu.push({
-          label: '替换 PPT/PDF 文件（同步更新节目单）…',
-          action: () => document.dispatchEvent(new CustomEvent('sp:request-replace-doc', { detail: { oldPath: firstItem.path } })),
-        });
-      }
-      menu.push({ sep: true });
-      menu.push({ label: `删除整组（共 ${g.count} 项）`, danger: true, action: () => removeOutlineGroup(gi) });
-      showCtxMenu(e, menu);
-    });
-
-    // 使用 Pointer Events 实现零冲突拖拽排序（绕开 WebView2 原生文件拖拽拦截）
-    row.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || groups.length < 2) return;
-      const startY = e.clientY;
-      const startX = e.clientX;
-      let dragging = false;
-      let ghost = null;
-      let targetIdx = -1;
-      let placeAfter = false;
-
-      const clearIndicators = () => {
-        rows.forEach((n) => n.classList.remove('drop-before', 'drop-after'));
-      };
-
-      const onMove = (evMove) => {
-        const dy = evMove.clientY - startY;
-        const dx = evMove.clientX - startX;
-        if (!dragging) {
-          if (Math.hypot(dx, dy) < 5) return;
-          dragging = true;
-          row.classList.add('is-dragging');
-          document.body.classList.add('pg-outline-dragging');
-          ghost = document.createElement('div');
-          ghost.className = 'pg-outline-ghost';
-          ghost.textContent = `${groups[gi].icon} ${groups[gi].title}`;
-          document.body.appendChild(ghost);
-        }
-        if (ghost) {
-          ghost.style.left = `${evMove.clientX + 12}px`;
-          ghost.style.top = `${evMove.clientY - 14}px`;
-        }
-        clearIndicators();
-        targetIdx = -1;
-        for (let idx = 0; idx < rows.length; idx += 1) {
-          const r = rows[idx].getBoundingClientRect();
-          if (evMove.clientY >= r.top && evMove.clientY <= r.bottom) {
-            targetIdx = idx;
-            placeAfter = (evMove.clientY - r.top) > r.height / 2;
-            break;
-          }
-        }
-        if (targetIdx < 0 && rows.length) {
-          const firstR = rows[0].getBoundingClientRect();
-          const lastR = rows[rows.length - 1].getBoundingClientRect();
-          if (evMove.clientY < firstR.top) { targetIdx = 0; placeAfter = false; }
-          else if (evMove.clientY > lastR.bottom) { targetIdx = rows.length - 1; placeAfter = true; }
-        }
-        if (targetIdx >= 0 && targetIdx !== gi) {
-          rows[targetIdx].classList.toggle('drop-before', !placeAfter);
-          rows[targetIdx].classList.toggle('drop-after', placeAfter);
-        }
-      };
-
-      const cleanup = () => {
-        window.removeEventListener('pointermove', onMove, true);
-        window.removeEventListener('pointerup', onUp, true);
-        window.removeEventListener('pointercancel', onCancel, true);
-        row.classList.remove('is-dragging');
-        document.body.classList.remove('pg-outline-dragging');
-        clearIndicators();
-        if (ghost) { ghost.remove(); ghost = null; }
-      };
-
-      const onUp = () => {
-        const didDrag = dragging;
-        const tIdx = targetIdx;
-        const pAfter = placeAfter;
-        cleanup();
-        if (didDrag) {
-          outlineSuppressClick = true;
-          setTimeout(() => { outlineSuppressClick = false; }, 120);
-          if (tIdx >= 0 && tIdx !== gi) moveOutlineGroup(gi, tIdx, pAfter);
-        }
-      };
-
-      const onCancel = () => cleanup();
-
-      window.addEventListener('pointermove', onMove, true);
-      window.addEventListener('pointerup', onUp, true);
-      window.addEventListener('pointercancel', onCancel, true);
-    });
-  });
 }
 
 function renderItems(opts = {}) {

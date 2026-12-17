@@ -234,14 +234,15 @@ def run(page):
     assert find('#preshow article').count() == 2
     page.evaluate("window.available=window.picked=['D:/show.pptx'];window.pageCount=1")
     find('#preshow [data-find]').click()
-    assert find('#preshow [data-match]').is_disabled()
+    show_ppt = find('#preshow .check-match').filter(has_text='show.pptx').locator('[data-match]')
+    assert show_ppt.is_disabled()
     assert find('#preshow [data-apply]').is_disabled()
     page.evaluate("window.pageCount=2")
     find('#preshow [data-find]').click()
     capture(page,'#preshow','relink')
-    find('#preshow [data-match]').uncheck()
+    show_ppt.uncheck()
     assert find('#preshow [data-apply]').is_disabled()
-    find('#preshow [data-match]').check()
+    show_ppt.check()
     page.evaluate('window.available=[]')
     find('#preshow [data-apply]').click()
     find('#preshow').get_by_text('文件状态已变动，请返回自检').wait_for()
@@ -587,6 +588,97 @@ def check_caption_round_trip(master):
     finally:
         slave.close()
 
+def check_temporary_song(page):
+    find = page.locator
+    page.evaluate("""() => {
+      const core=window.__TAURI__.core;
+      window.preSongInvoke=core.invoke;
+      window.dbQueries=[];
+      core.invoke=async(cmd,args)=>{
+        if (cmd==='songdb_search') {
+          dbQueries.push(args);
+          if(args.query==='超时') throw Error('读库失败');
+          if(args.query==='慢查询') return new Promise(resolve=>window.oldHits=()=>resolve([{id:9,name:'过时结果'}]));
+          if(args.query==='同名') return [{id:21,name:'同名',authorName:'甲'},{id:22,name:'同名',authorName:'乙'}];
+          return [];
+        }
+        if (cmd==='songdb_get' && args.songId===21) return new Promise(resolve=>window.oldDetail=()=>resolve({id:21,name:'同名',content:'过时歌词'}));
+        if (cmd==='songdb_get' && args.songId===22) return {id:22,name:'同名',content:'第二个版本的正文'};
+        return preSongInvoke(cmd,args);
+      };
+    }""")
+    original = page.evaluate("localStorage['sp.lyrics.songs']")
+    find('#room-song-open').click()
+    query = find('#room-song input[type=search]')
+    take = find('#room-song-play')
+    query.fill('保留这首')
+    find('#room-song [data-local] button').first.wait_for()
+    query.press('Enter')
+    assert '保留这首' in find('.room-song-lyrics').inner_text()
+    assert page.evaluate("JSON.stringify(lanFrame.payload)===originalLyric")
+    query.fill('慢查询')
+    assert take.is_disabled()
+    page.wait_for_function('!!window.oldHits')
+    query.fill('同名')
+    hits = find('#room-song [data-db] button')
+    hits.nth(1).wait_for()
+    page.evaluate('oldHits()')
+    assert '过时结果' not in find('#room-song').inner_text()
+    assert page.evaluate('dbQueries.at(-1).searchLyrics')
+    hits.first.click()
+    page.wait_for_function('!!window.oldDetail')
+    assert take.is_disabled()
+    hits.nth(1).click()
+    page.wait_for_function("!document.querySelector('#room-song-play').disabled")
+    page.evaluate('oldDetail()')
+    assert '第二个版本的正文' in find('.room-song-lyrics').inner_text()
+    assert '过时歌词' not in find('#room-song').inner_text()
+    assert page.evaluate("JSON.stringify(lanFrame.payload)===originalLyric")
+    find('#room-song-keep').uncheck()
+    page.keyboard.press('Control+Enter')
+    page.wait_for_function("lanFrame.payload.songId==='tmp-22'")
+    assert page.evaluate("localStorage['sp.lyrics.songs']")==original
+    find('#room-return').click()
+    page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    find('#room-song-open').click()
+    query.fill('超时')
+    retry = find('#room-song [data-db] button').filter(has_text='重新搜索')
+    retry.wait_for()
+    assert take.is_disabled()
+    retry.click()
+    retry.wait_for()
+    assert page.evaluate("dbQueries.filter(q=>q.query==='超时').length===2")
+    query.fill('同名')
+    hits.nth(1).wait_for()
+    page.evaluate('window.oldDetail=null')
+    hits.first.click()
+    page.wait_for_function('!!window.oldDetail')
+    page.keyboard.press('Escape')
+    find('#room-song').wait_for(state='detached')
+    page.evaluate('oldDetail()')
+    assert page.evaluate("JSON.stringify(lanFrame.payload)===originalLyric")
+    assert page.evaluate("localStorage['sp.lyrics.songs']")==original
+    for attempt in range(2):
+        find('#room-song-open').click()
+        query.fill('同名')
+        hits.nth(1).click()
+        assert find('#room-song-keep').is_checked()
+        if not attempt:
+            page.evaluate("window.failKey='sp.lyrics.songs'")
+            take.click()
+            assert '空间不足' in find('#room-song [role=status]').inner_text()
+            assert page.evaluate("localStorage['sp.lyrics.songs']")==original
+            assert page.evaluate("JSON.stringify(lanFrame.payload)===originalLyric")
+            page.evaluate("window.failKey=null")
+        take.click()
+        page.wait_for_function("lanFrame.payload.title==='同名'")
+        assert page.evaluate("JSON.parse(localStorage['sp.lyrics.songs']).filter(s=>s.title==='同名').length===1")
+        find('#room-return').click()
+        page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    page.evaluate('window.__TAURI__.core.invoke=preSongInvoke')
+    print('Song preview, body search, stale results, cancelled load, retry, no-save, reuse and restore PASS',flush=True)
+
+
 def check_service(page):
     # 旧版主日把欢迎放在同一文稿，旧版安息日分开登记。检查读取和下一周复用。
     for kind,split in [('sunday',False),('sabbath',True)]:
@@ -782,21 +874,61 @@ def check_service(page):
     page.wait_for_function("lanFrame.payload.active>0")
     capture(page,'#panel-program','weekly-live')
     page.evaluate('window.originalLyric=JSON.stringify(lanFrame.payload)')
+    page.click('[data-part=sermon]',modifiers=['Alt'])
+    page.click('#pg-standby-locate')
+    assert page.is_visible('#room-review')
+    assert page.is_hidden('#pg-standby-mode')
+    assert page.locator('#room-board[data-part=sermon] button').count()==2
+    page.locator('#room-board button').nth(1).click()
+    page.wait_for_selector('#room-board button:nth-child(2).queued')
+    assert page.evaluate("JSON.stringify(lanFrame.payload)===originalLyric")
+    capture(page,'#panel-program','room-review')
+    page.click('#room-review button')
+    assert page.is_visible('#pg-standby-mode')
+    assert page.is_visible('#room-board[data-part=worship]')
+    assert page.is_visible('#pg-standby')
+    page.click('#pg-standby-cancel')
     page.click('#room-reading')
     page.fill('#bible-quick-input','创世记 4:8-26')
     page.wait_for_function("document.querySelector('#bible-quick-preview .out-bible-heading')?.textContent==='创世记 4:8-26'")
     page.click('#bible-quick-project')
     page.wait_for_function("lanFrame.payload.kind==='bible'")
+    assert page.is_hidden('#preview-next')
+    assert '临时经文' in page.inner_text('#room-interrupt')
+    page.click('#pg-next')
+    page.wait_for_function("lanFrame.payload.pageIndex===2")
+    assert '2/' in page.inner_text('#room-interrupt')
+    page.evaluate("handlers['remote:cmd']({payload:{name:'prev'}})")
+    page.wait_for_function("lanFrame.payload.pageIndex===1")
     page.click('#room-next')
-    page.click('#room-return')
+    page.wait_for_function("lanFrame.payload.pageIndex===2")
+    capture(page,'#panel-program','room-reading')
+    page.keyboard.press('PageUp')
+    page.wait_for_function("lanFrame.payload.pageIndex===1")
+    page.keyboard.down('PageDown')
+    page.keyboard.down('PageDown')
+    page.keyboard.up('PageDown')
+    assert page.evaluate("lanFrame.payload.pageIndex===2")
+    page.locator('#room-return').dblclick()
     page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
+    check_temporary_song(page)
     page.click('#room-song-open')
+    page.locator('#room-song section button').filter(has_text='奇异恩典').first.click()
+    capture(page,'#room-song','stage-song')
     page.locator('#room-song section button').filter(has_text='测试').first.click()
+    assert page.evaluate("JSON.stringify(lanFrame.payload)===originalLyric")
+    assert page.is_enabled('#room-song-play')
+    page.locator('#room-song-play').dblclick()
     page.wait_for_function("lanFrame.payload.songId==='a'")
+    assert '临时诗歌' in page.inner_text('#room-interrupt')
     page.click('#room-return')
     page.wait_for_function("JSON.stringify(lanFrame.payload)===originalLyric")
     page.click('#room-bg')
     page.wait_for_function("lanFrame.payload.kind==='blank'")
+    assert page.is_disabled('#pg-next') and page.is_disabled('#room-next')
+    page.evaluate("handlers['remote:cmd']({payload:{name:'next'}})")
+    page.keyboard.press('g')
+    assert page.evaluate("lanFrame.payload.kind==='blank'")
     frame=page.evaluate('lanFrame.seq')
     page.click('#room-bg-cfg')
     page.fill('#room-bg-title','欢迎新人')
@@ -1169,6 +1301,136 @@ def check_import_feedback(page):
     print("Import progress, duplicate drop, copy retry, replacement and concurrent search PASS")
     check_lyrics_search_recovery(page)
     check_moved_folder(page)
+    check_lyric_background(page)
+
+
+def check_lyric_background(page):
+    page.evaluate("localStorage.clear(); sessionStorage.clear()")
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    find=page.locator
+    find('.tab[data-module="program"]').click()
+    page.evaluate("""() => {
+      const items = [0,1].map(i=>({id:'l'+i,type:'lyrics',name:'诗歌',songId:'a',sectionIndex:i}));
+      const events = ['first','other'].map(id=>({id,name:id,items}));
+      localStorage.setItem('sp.program.events',JSON.stringify(events));
+      localStorage.setItem('sp.program.current',JSON.stringify('first'));
+      window.available=window.picked=['D:/test.jpg'];
+      document.dispatchEvent(new CustomEvent('sp:program-changed',{detail:{source:'storage'}}));
+    }""")
+    # 正常选场后再比较保存结果，避免把条目补齐默认字段当作串场。
+    page.evaluate("async()=> (await import('/js/program.js')).programSelectEvent('first')")
+    state=lambda: page.evaluate("JSON.parse(localStorage.getItem('sp.program.events'))")
+    output=lambda: page.evaluate("async()=> (await import('/js/output-main.js')).getCurrentOutput()")
+    songs=page.evaluate("localStorage.getItem('sp.lyrics.songs')")
+    before=state()
+    def repair():
+        find('#pg-preshow-check-quick').click()
+        find('#preshow [data-find]').click()
+        find('#preshow').get_by_text('含本场歌词背景',exact=False).wait_for()
+        find('#preshow [data-apply]').click()
+        find('#preshow').get_by_text('已更新 2 处',exact=False).wait_for()
+        assert not find('#preshow [data-find]').is_visible()
+        find('#preshow [data-close]').click()
+    repair()
+    assert state()[1]==before[1]
+    assert all(it['bg']['image']=='D:/test.jpg' for it in state()[0]['items'])
+    find('#sp-undo-bar .undo-btn').click()
+    assert state()==before
+    repair()
+    page.reload()
+    page.wait_for_function("window.__spMainReady")
+    find('.tab[data-module="program"]').click()
+    find('#pg-go').click()
+    page.wait_for_function("async()=> (await import('/js/output-main.js')).getCurrentOutput()?.kind==='lyricshow'")
+    assert output()['bg']['image']=='D:/test.jpg'
+    page.evaluate("async()=> (await import('/js/lyrics-show.js')).lyricsJumpSection(1)")
+    assert output()['bg']['image']=='D:/test.jpg'
+    assert page.evaluate("localStorage.getItem('sp.lyrics.songs')")==songs
+    assert 'relinkedFrom' not in output()['bg']
+    result=page.evaluate("""async()=> {
+      const {exportShowPackToPath,importShowPackFromPath}=await import('/js/program-io.js');
+      const {getCurrentProgramEvent}=await import('/js/program.js');
+      const {playLyricsItem}=await import('/js/lyrics-show.js');
+      const {claimOutputSeq,getCurrentOutput}=await import('/js/output-main.js');
+      const api=window.__TAURI__.core, invoke=api.invoke;
+      let packed,checked;
+      api.invoke=async(cmd,args)=>{
+        if(cmd==='show_pack_export') {packed=structuredClone(args.event);return 'ok';}
+        if(cmd==='show_pack_import') {
+          const event=structuredClone(packed);
+          for(const it of event.items) it.bg.image='E:/media/0001_test.jpg';
+          return {event,importedFiles:1};
+        }
+        if(cmd==='existing_files'){checked=args.paths;return checked;}
+        return invoke(cmd,args);
+      };
+      try {
+        await exportShowPackToPath(getCurrentProgramEvent(),'demo.spshow');
+        let id=0;
+        const imported=await importShowPackFromPath('demo.spshow',()=>String(++id));
+        playLyricsItem(imported.items[0],claimOutputSeq());
+        return {packed:packed.items[0].bg,checked,image:getCurrentOutput().bg.image};
+      } finally { api.invoke=invoke; }
+    }""")
+    assert result['packed']['image']=='D:/test.jpg' and 'relinkedFrom' not in result['packed']
+    assert result['checked']==['E:/media/0001_test.jpg'] and result['image']==result['checked'][0]
+    page.evaluate("""async()=> {
+      const {playLyricsItem}=await import('/js/lyrics-show.js');
+      const {claimOutputSeq}=await import('/js/output-main.js');
+      playLyricsItem(JSON.parse(localStorage.getItem('sp.program.events'))[1].items[0],claimOutputSeq());
+    }""")
+    assert output()['bg']['image']=='test.jpg'
+    page.evaluate("""async()=> {
+      const {getCurrentProgramEvent}=await import('/js/program.js');
+      const {playLyricsItem}=await import('/js/lyrics-show.js');
+      const {claimOutputSeq}=await import('/js/output-main.js');
+      playLyricsItem(getCurrentProgramEvent().items[0],claimOutputSeq());
+    }""")
+    find('.tab[data-module="lyrics"]').click()
+    find('#lshow-chroma-toggle').click()
+    page.wait_for_function("JSON.parse(localStorage.getItem('sp.program.events'))[0].items[0].bg.mode==='chroma'")
+    assert output()['bg']['mode']=='chroma'
+    find('#lshow-chroma-toggle').click()
+    page.wait_for_function("JSON.parse(localStorage.getItem('sp.program.events'))[0].items[0].bg.mode==='image'")
+    assert output()['bg']['image']=='D:/test.jpg'
+    assert state()[1]['items'][0]['bg']['image']=='test.jpg'
+    print('Per-show lyric background, undo, reload, navigation and isolation PASS',flush=True)
+    await_imports = page.evaluate("""async()=> {
+      const {importEvent}=await import('/js/program-io.js');
+      const api=window.__TAURI__.core, invoke=api.invoke;
+      const event={name:'换机',lobby:{bgImage:'X:/大厅.jpg'},items:[
+        {type:'lyrics',songId:'a',text:'测试',bg:{mode:'image',image:'unused.jpg'}},
+        {type:'lyrics',songId:'a',text:'另一段'},
+        {type:'lyrics',text:'远程图',bg:{mode:'image',image:'https://example.invalid/art.png'}},
+        {type:'audio',path:'D:/music.mp3'}
+      ]};
+      let checked,failed=false,id=0;
+      api.invoke=async(cmd,args)=>{
+        if(cmd==='pick_files') return ['demo.json'];
+        if(cmd==='read_show_file') return JSON.stringify({format:'stageplayer-show',event});
+        if(cmd==='existing_files'){
+          checked=args.paths;
+          if(failed) throw Error('模拟移动硬盘断开');
+          return ['D:/music.mp3'];
+        }
+        return invoke(cmd,args);
+      };
+      try {
+        const check=async()=>{
+          const ev=await importEvent(()=>String(++id));
+          return [ev.items.length, document.querySelector('#sp-toast-box .sp-notice:last-child').textContent];
+        };
+        const missing=await check();
+        failed=true;
+        const interrupted=await check();
+        return {checked,missing,interrupted};
+      } finally { api.invoke=invoke; }
+    }""")
+    assert sorted(await_imports['checked'])==sorted(['X:/大厅.jpg','test.jpg','D:/music.mp3'])
+    assert await_imports['missing'][0]==4 and '缺少 2 个文件' in await_imports['missing'][1]
+    assert await_imports['interrupted'][0]==4 and '素材检查未完成' in await_imports['interrupted'][1]
+    print('JSON import, deduplicated media and interrupted checks PASS',flush=True)
 
 
 def check_moved_folder(page):
@@ -1654,7 +1916,9 @@ def check_pads(page, errors):
         pg.programActivateById('p1');
     }""")
     page.wait_for_function("window.finishSlides && document.querySelector('#pg-transition.loading')")
+    assert page.locator('.pg-item[data-id=p1][aria-busy=true]').count()==1
     page.locator('#pg-transition [data-dismiss]').click()
+    assert not page.locator('.pg-item[aria-busy=true]').count()
     page.evaluate("finishSlides();window.holdSlides=false")
     page.wait_for_timeout(150)
     assert page.evaluate("broadcast.pad.program.activeIndex===0 && broadcast.outKind==='blank' && show.items[0]._startedAt===started")

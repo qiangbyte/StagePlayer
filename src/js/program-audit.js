@@ -1,4 +1,5 @@
 import { songSheet } from './lyrics-layout.js';
+import { programLyricBg } from './program-relink.js';
 
 // 节目单中的歌词卡按段保存快照，播放时优先从歌词库读取。按实际播放规则逐项核对。
 export function auditProgram(event, songs) {
@@ -36,7 +37,7 @@ export function auditProgram(event, songs) {
       lyricCount++;
       const lib = library.get(it.songId);
       const source = lib || it;
-      const bg = source.bg;
+      const bg = programLyricBg(it, lib);
       if (bg?.mode === 'image' || bg?.mode === 'video') file(bg[bg.mode], '歌词背景', ref);
       if (!sheets.has(source)) sheets.set(source, songSheet(source));
       const sheet = sheets.get(source);

@@ -904,6 +904,7 @@ function ensureCloseOutputButton() {
 let liveLocked = false;
 
 function setLiveLock(next, silent = false) {
+  $('pg-card-actions')?.querySelector('[data-op="close"]')?.click();
   liveLocked = !!next;
   document.body.classList.toggle('live-locked', liveLocked);
   if (!liveLocked) document.dispatchEvent(new CustomEvent('sp:room-unlock'));
@@ -959,7 +960,7 @@ function isLiveUiBlocking() {
   }
   // 动态确认框等：只认「未 hidden」的 mask。页面里常驻的 notice/countdown 等
   // 也带 .sp-modal-mask，若用 querySelector('.sp-modal-mask') 会永远命中，空格/翻页全废。
-  if (document.querySelector('.sp-modal-mask:not(.hidden), #preshow[open], .director-sheet[open], #import-wait[open]')) return true;
+  if (document.querySelector('.sp-modal-mask:not(.hidden), #preshow[open], .director-sheet[open], #import-wait[open], #pg-card-actions[open]')) return true;
   const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-songset-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
   for (const id of inlineIds) {
     const el = $(id);
@@ -1307,6 +1308,7 @@ function initKeyboard() {
   // 翻页笔按键依然优先直达证道翻页（并受 sermonBoundary 锁在证道内，绝不误跳其它环节）。
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    if ($('pg-card-actions')?.open) return;
     const pageKey = e.key === 'PageDown' || e.key === 'PageUp';
     // 方向键、空格和 Enter 只在节目单走台时抑制长按，不干扰其他模块及文本输入。
     if (!pageKey) {
@@ -1345,7 +1347,7 @@ function initKeyboard() {
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
     if (document.querySelector('.director-sheet[open]')) return;
-    if ($('pg-inspect-dialog')?.open || $('preshow')?.open || $('import-wait')?.open) {
+    if ($('pg-inspect-dialog')?.open || $('preshow')?.open || $('import-wait')?.open || $('pg-card-actions')?.open) {
       if (e.key === 'b' || e.key === 'B' || e.key === '.' || e.key === '。') {
         e.preventDefault();
         if (!e.repeat) $('btn-black')?.click();
@@ -1493,7 +1495,7 @@ function initKeyboard() {
     // Ctrl+Z：撤销最近一次移除 / 清空（文字输入框里仍是普通的撤销输入）
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
       e.preventDefault();
-      undoLast();
+      if (!e.repeat) undoLast();
       return;
     }
 
@@ -1527,9 +1529,10 @@ function initKeyboard() {
       if (k === 'v') { e.preventDefault(); toggleSplitAvMode(); return; }
     }
 
-    if (module==='program' && !e.ctrlKey && !e.metaKey && !e.altKey &&
-        ['ArrowLeft','ArrowUp','PageUp','ArrowRight','ArrowDown','PageDown',' ','Enter'].includes(e.key) &&
-        stageInterruptionStep(['ArrowLeft','ArrowUp','PageUp'].includes(e.key) || (e.key==='Enter' && e.shiftKey) ? -1 : 1)) {
+    if (module==='program' && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.shiftKey && e.key===' ') &&
+        ['ArrowLeft','ArrowUp','PageUp','ArrowRight','ArrowDown','PageDown',' ','Enter','g','G'].includes(e.key) &&
+        stageInterruptionStep(e.key.toLowerCase()==='g' ? 0 :
+          ['ArrowLeft','ArrowUp','PageUp'].includes(e.key) || (e.key==='Enter' && e.shiftKey) ? -1 : 1, e.repeat)) {
       e.preventDefault();
       return;
     }

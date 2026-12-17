@@ -1,0 +1,128 @@
+/* 画面是播放/预选区，序号是拖动区，操作按钮始终留在画面外。 */
+#pg-items .pg-card-foot, #pg-items .pg-card-tools {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+#pg-items .pg-card-foot .pg-note { min-width: 0; flex: 1; }
+#pg-items .pg-card-tools { flex: none; margin-left: auto; gap: 4px; }
+#pg-items.select-mode .pg-card-tools { display: none; }
+#pg-items .pg-card-tools button, #pg-card-actions button {
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 7px; background: transparent; border: 1px solid transparent;
+  transition: background-color .12s, border-color .12s, transform .1s;
+  cursor: pointer; color: var(--ink); font: inherit; white-space: nowrap;
+}
+#pg-items .pg-card-tools button {
+  width: 32px; height: 27px; padding: 0; color: var(--muted); font-size: 12px;
+  background: var(--chrome); border-color: var(--line);
+}
+#pg-items .pg-card-tools [data-op="play"] { color: var(--link); }
+#pg-items .pg-card-tools button:is(:hover,[aria-expanded="true"]), #pg-card-actions button:enabled:hover {
+  background: var(--tint); color: var(--link); border-color: var(--link);
+}
+#pg-items .pg-card-tools button:active, #pg-card-actions button:enabled:active {
+  transform: scale(.94); background: var(--primary); color: #fff;
+}
+#pg-items .pg-card-tools button:focus-visible, #pg-card-actions button:focus-visible {
+  outline: 2px solid var(--link); outline-offset: -2px;
+}
+#pg-items .pg-item { cursor: pointer; }
+#pg-items.view-grid .pg-item.drag-before { box-shadow: inset 4px 0 var(--link); }
+#pg-items.view-grid .pg-item.drag-after { box-shadow: inset -4px 0 var(--link); }
+#pg-items.view-list .pg-item.drag-before { box-shadow: inset 0 4px var(--link); }
+#pg-items.view-list .pg-item.drag-after { box-shadow: inset 0 -4px var(--link); }
+#pg-items .pg-item:active:not(:has(button:active,input:active,.pg-note:active)) {
+  border-color: var(--link); background: var(--tint);
+}
+#pg-items :is(.pg-num,.pg-corner-num) {
+  cursor: grab; touch-action: none; gap: 5px; border-radius: 7px;
+  width: auto; min-width: 36px; height: 27px; padding: 0 7px;
+}
+#pg-items :is(.pg-num,.pg-corner-num)::before {
+  content: ''; width: 7px; height: 12px; opacity: .65;
+  background: radial-gradient(circle,currentColor 1px,transparent 1.3px) 0 0 / 4px 4px;
+}
+#pg-items :is(.pg-num,.pg-corner-num):active { cursor: grabbing; }
+body.live-locked #pg-items :is(.pg-num,.pg-corner-num),
+#pg-items.select-mode :is(.pg-num,.pg-corner-num) { cursor: default; touch-action: auto; }
+body.live-locked #pg-items :is(.pg-num,.pg-corner-num)::before,
+#pg-items.select-mode :is(.pg-num,.pg-corner-num)::before { display: none; }
+#pg-items .pg-item[aria-busy="true"] :is(.pg-num,.pg-corner-num)::before {
+  display: block; width: 11px; height: 11px; border: 2px solid currentColor;
+  border-right-color: transparent; background: none; border-radius: 50%;
+  animation: pg-busy-spin .75s linear infinite;
+}
+#pg-items .pg-item.pg-taken { animation: pg-confirm .65s ease-out; --pg-ring: var(--link); }
+#pg-items .pg-item.pg-moved, #pg-outline .pg-moved { animation: pg-confirm .75s ease-out; --pg-ring: #eab658; }
+@keyframes pg-confirm {
+  0%, 45% { outline: 3px solid var(--pg-ring); outline-offset: -3px; }
+  100% { outline: 1px solid transparent; outline-offset: -1px; }
+}
+@keyframes pg-busy-spin { to { transform: rotate(1turn); } }
+
+#pg-card-actions {
+  position: fixed; inset: auto; margin: 0; padding: 10px; box-sizing: border-box;
+  width: min(292px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto;
+  background: var(--sheet); color: var(--ink); font-size: 14px;
+  border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 10px 38px #0005;
+}
+#pg-card-actions::backdrop { background: rgb(5 11 20 / .18); }
+#pg-card-actions header { display: flex; align-items: center; padding: 0 0 8px 6px; gap: 8px; }
+#pg-card-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
+#pg-card-actions button { padding: 0 7px; height: 36px; font-size: 14px; }
+#pg-card-actions [data-op="close"] { flex: none; width: 30px; height: 30px; font-size: 20px; color: var(--muted); }
+#pg-card-actions .pg-card-options {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+#pg-card-actions .pg-card-options button { background: var(--chrome); }
+#pg-card-actions .pg-card-options button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+#pg-card-actions button:disabled { opacity: .38; cursor: default; }
+#pg-card-actions [data-op="del"] { width: 100%; color: #ef7979; }
+#pg-card-actions [data-op="del"]:enabled:hover { color: #fff; background: #a6373c; border-color: transparent; }
+#pg-card-actions p { color: var(--muted); font-size: 13px; text-align: center; margin: 7px; }
+/* 目录左侧专用于排序。标题和组菜单各自有固定点击区。 */
+#sidebar #pg-outline .pg-outline-row {
+  flex: none; gap: 3px; padding: 3px; cursor: default; color: var(--ink);
+}
+#pg-outline button {
+  padding: 0; background: none; border: 0; color: inherit; font: inherit;
+  cursor: pointer; border-radius: 5px;
+}
+#pg-outline button:focus-visible { outline: 2px solid var(--link); }
+#pg-outline .pg-outline-jump {
+  flex: 1; min-width: 0; text-align: left; padding: 2px; display: grid; gap: 4px;
+}
+#pg-outline .pg-outline-jump:active { color: var(--link); }
+#pg-outline .pg-outline-meta { display: flex; align-items: center; min-width: 0; gap: 5px; }
+#pg-outline .pg-outline-badge {
+  color: var(--muted); font-size: 11px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#pg-outline .pg-outline-ic { min-width: 19px; height: 16px; padding: 0 3px; }
+#pg-outline .pg-outline-ic.t-blank { background-color: var(--tint); }
+#pg-outline .is-active .pg-outline-badge { color: var(--link); font-weight: 600; }
+#pg-outline .is-staged { box-shadow: inset 3px 0 #26b598; }
+#pg-outline [data-op="more"] {
+  flex: none; width: 26px; height: 32px; color: var(--muted); font-size: 11px;
+}
+#pg-outline [data-op="more"]:is(:hover,[aria-expanded="true"]) { color: var(--link); background: var(--tint); }
+#pg-outline .pg-outline-grip {
+  display: grid; place-items: center; width: 18px; height: 36px; touch-action: none;
+  cursor: grab; font-size: 16px; opacity: .55; color: var(--muted);
+}
+#pg-outline .pg-outline-grip:hover { opacity: 1; color: var(--link); }
+body.live-locked #pg-outline .pg-outline-grip,
+#app:has(#pg-toolbar.is-selecting) #pg-outline .pg-outline-grip,
+#pg-outline .pg-outline-row:only-child .pg-outline-grip { display: none; }
+#pg-outline .dragging { opacity: .46; }
+#pg-outline .drag-before { box-shadow: inset 0 3px var(--link); }
+#pg-outline .drag-after { box-shadow: inset 0 -3px var(--link); }
+@media (pointer: coarse) {
+  #pg-outline [data-op="more"] { width: 34px; height: 42px; }
+  #pg-outline .pg-outline-grip { width: 24px; height: 42px; }
+  #pg-items .pg-card-tools button, #pg-card-actions button { min-width: 38px; min-height: 38px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #pg-items .pg-card-tools button, #pg-card-actions button { transition: none; }
+  #pg-items .pg-item:is(.pg-taken,.pg-moved), #pg-outline .pg-moved { animation: none; outline: 2px solid var(--pg-ring); }
+  #pg-items .pg-item[aria-busy="true"] :is(.pg-num,.pg-corner-num)::before { animation: none; }
+}

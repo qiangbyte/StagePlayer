@@ -70,6 +70,8 @@ flowchart LR
 |------|------|
 | `program.js` | 宿主：列表、导入加入、筛选、多选 |
 | `program-activate.js` | activate / go / step / 播放按钮 |
+| `program-card-actions.js`, `../css/program-card-actions.css` | 节目卡片操作菜单、防连点、移动和播放反馈 |
+| `program-outline.js` | 左侧整组目录、播放页码跟随、预选、整组操作与调序 |
 | `program-store.js` | 条目规范化、长正文外置 |
 | `program-io.js` | 单场导出/导入 `.json`；整场包桥接 |
 | `program-thumbs.js` | 网格缩略图 LRU |
@@ -89,7 +91,8 @@ flowchart LR
 | `service-plan.js` | 每周聚会环节定义与复用算法 |
 | `service-flow.js` | 聚会筹备 UI / 流程 |
 | `service-batch.js`, `service-drafts.js` | 批量识别、敬拜校对、筹备草稿 |
-| `stage-room.js`, `../css/service-console.css` | 节目单操作模式、现场卡片、应急回退 |
+| `stage-room.js`, `../css/service-console.css` | 节目单操作模式、现场预选定位、插播翻页与应急回退 |
+| `stage-song.js` | 临时诗歌搜索、异步读取与分段预览，确认后交给现场模式插播 |
 | `show-warmup.js` | 全场离屏素材检查与预加载 |
 | `show-plan.js` | 演出时间轴相关 |
 | `preshow-check.js` | 演前自检 |

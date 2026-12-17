@@ -67,14 +67,44 @@
   display:flex;align-items:center;gap:12px;justify-content:space-between;text-align:left;
   width:100%;padding:10px;border-bottom:1px solid var(--line);color:inherit;background:none;font-size:14px;
 }
-#room-song .room-song-bar {display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)}
-#room-song .room-song-bar input[type="text"],#room-song .room-song-bar input:not([type]) {flex:1;min-width:0}
+#room-song[open] {display:flex;flex-direction:column;width:min(910px,95vw);height:min(690px,90vh);padding:0;gap:0;overflow:hidden}
+#room-song header {padding:16px 16px 0;font-size:17px}
+#room-song header span {color:var(--muted);font-size:13px}
+#room-song .room-song-bar,#room-song footer {display:flex;align-items:center;gap:12px;padding:12px 16px;color:var(--muted);font-size:13px}
+#room-song .room-song-bar {border-bottom:1px solid var(--line)}
+#room-song .room-song-bar input {flex:1;min-width:0;font-size:15px;color:var(--ink);padding:9px 12px}
+#room-song .room-song-bar input:focus {outline:2px solid var(--link);outline-offset:1px}
+#room-song .room-song-body {display:grid;grid-template-columns:minmax(0,43%) minmax(0,1fr);flex:1;min-height:0}
+#room-song section {background:var(--canvas);border-right:1px solid var(--line);scroll-padding-block:36px;font-size:13px;color:var(--muted)}
+#room-song section > div:not(:empty):not(:has(button)) {padding:18px}
+#room-song section button {color:var(--ink);padding:12px 14px;cursor:pointer;border:0;border-bottom:1px solid var(--line)}
+#room-song section button:focus-visible {outline:2px solid var(--link);outline-offset:-3px}
+#room-song section button > div {min-width:0}
+#room-song section button strong {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#room-song section button[aria-pressed=true] {background:var(--tint);box-shadow:inset 3px 0 var(--link);color:var(--link)}
+#room-song section button[aria-pressed=true] .room-song-tag {color:white;background:var(--primary)}
+#room-song article {display:flex;flex-direction:column;min-height:0}
+#room-song .room-song-summary {display:grid;gap:4px;padding:14px 20px;border-bottom:1px solid var(--line)}
+#room-song .room-song-summary > * {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#room-song article strong {font-size:18px}
+#room-song article small {font-size:12px;color:var(--muted)}
+#room-song .room-song-lyrics {padding:16px 20px;overflow:auto;white-space:pre-line;overflow-wrap:anywhere;color:var(--muted);font-size:14px}
+#room-song .room-song-lyrics p {margin:6px 0 18px;color:var(--ink);font-size:18px;line-height:1.6}
+#room-song .room-song-lyrics small {color:var(--link);font-weight:600}
+#room-song footer {border-top:1px solid var(--line)}
+#room-song footer span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+#room-song-play {margin-left:auto;flex:none;padding:10px 16px;font-size:15px;height:auto}
+#room-song-play:disabled {opacity:.5;cursor:default}
+#room-song .room-song-save[hidden] {display:none}
+@media (max-width:720px) {
+  #room-song .room-song-bar span,#room-song footer span,#room-song .room-song-tag {display:none}
+  #room-song .room-song-lyrics {padding:10px}
+  #room-song .room-song-lyrics p {font-size:16px}
+}
 #room-song .room-song-save {display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap;cursor:pointer}
 #room-song .room-song-sec {padding:6px 12px;font-size:11.5px;color:var(--muted);background:var(--canvas);border-bottom:1px solid var(--line);position:sticky;top:0}
 #room-song section button small {display:block;font-size:12px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:480px}
 #room-song .room-song-tag {font-size:11.5px;padding:3px 8px;border-radius:99px;background:var(--tint);color:var(--link);white-space:nowrap}
-#room-song .room-song-tag.is-lib {background:color-mix(in srgb,var(--standby) 16%,transparent);color:var(--standby)}
-#room-song .room-song-empty {padding:24px 14px;text-align:center;color:var(--muted);font-size:13px}
 #svc-batch label:hover,#room-song section button:hover {background:var(--hover)}
 #svc-batch small {display:block;margin-top:5px}
 #svc-batch label div {overflow-wrap:anywhere}
@@ -133,7 +163,26 @@
 #room-prep strong {font-size:13px;margin-right:auto}
 #room-prep button:hover {border-color:var(--link)}
 #room-prep #room-go {background:var(--primary);color:white}
-#room-interrupt {color:var(--standby);font-size:13px;padding:5px var(--pad);background:var(--standby-bg)}
+#room-interrupt:not([hidden]),#room-review:not([hidden]) {
+  display:flex;align-items:center;gap:12px;flex:none;font-size:13px;padding:7px var(--pad);
+  color:var(--standby);background:var(--standby-bg);border-bottom:1px solid var(--line)
+}
+#room-interrupt strong,#room-interrupt span,#room-review span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#room-interrupt b {flex:none;font-variant-numeric:tabular-nums}
+#room-interrupt span {margin-left:auto;color:var(--ink);max-width:52%}
+#room-review strong,#room-review button {flex:none}
+#room-review button {margin-left:auto}
+.room-live #panel-program:has(#room-board.reviewing) #pg-standby-mode,
+.room-interrupted #panel-program .program-keys > span:nth-of-type(-n+2) {display:none}
+.room-interrupted #room-board button.on:not(.queued) small::before {content:'原节目 · '}
+.room-interrupted #room-board button.on.queued small::before {content:'原节目 / 预选 · '}
+.room-interrupted :is(#pg-now-next,#pg-now-end,#pg-now-lastpage,#pg-now-lyrics-end,#service-continue),
+.room-interrupted:has(#panel-program.active) #preview-next {display:none!important}
+.room-interrupted :is(#pg-go,#pg-next,#pg-prev,#room-next,#room-prev):disabled {opacity:.42;cursor:default}
+#room-board button.pg-taken {animation:pg-confirm .65s ease-out;--pg-ring:var(--link)}
+@media (prefers-reduced-motion:reduce) {
+  #room-board button.pg-taken {animation:none;outline:2px solid var(--link)}
+}
 .room-prepare #room-prep,.room-expanded #room-controls,.room-live #room-controls {
   display:flex;flex:none;padding:8px var(--pad);background:var(--chrome);border-bottom:1px solid var(--line);
 }
@@ -165,6 +214,8 @@
 #room-board button.on small::before {content:'当前 · '}
 #room-board button.queued {box-shadow:inset 0 -4px var(--standby)}
 #room-board button.queued small::before {content:'预选 · ';color:var(--standby)}
+#room-board button.on.queued small::before {content:'当前 / 预选 · '}
+#room-board.reviewing button.queued {border-color:var(--standby);background:var(--standby-bg)}
 #room-board .room-words {white-space:pre-line;font-size:clamp(17px,2cqw,24px);line-height:1.6;overflow-wrap:anywhere;width:100%}
 #room-board .pg-thumb {position:relative;display:block;aspect-ratio:16/9;width:100%;background:black;overflow:hidden;border-radius:6px}
 #room-board .pg-thumb img {width:100%;height:100%;object-fit:contain}

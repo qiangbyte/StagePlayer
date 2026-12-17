@@ -6,6 +6,7 @@ import { findShowFiles, showFileRefs, checkPageCount } from './program-relink.js
 import { getCurrentProgramEvent, relinkShowFiles, revealProgramItem } from './program.js';
 import { upsertMediaMeta } from './media-index.js';
 import { auditProgram, missingFiles } from './program-audit.js';
+import { getLibrarySongsSnapshot } from './lyrics-show.js';
 import { resolveTargetMonitor } from './venue.js';
 import { serviceChecks } from './service-plan.js';
 import { reviewServicePart } from './service-flow.js';
@@ -26,9 +27,9 @@ async function probe(command, args) {
   }
 }
 
-async function checkShow(ev) {
+async function checkShow(ev, songs) {
   const items = ev?.items || [];
-  const { files, issues, lyricCount } = auditProgram(ev, lsGet('sp.lyrics.songs', []) || []);
+  const { files, issues, lyricCount } = auditProgram(ev, songs);
   const paths = [...files.keys()];
   const hasVideo = items.some(it => it.type === 'video');
   const checkAsr = lyricCount || lsGet('sp.lyrics.autoPlay', false);
@@ -237,7 +238,9 @@ export async function runPreShowCheck(preload = false) {
     status.textContent = '';
     copy.disabled = retry.disabled = true;
     try {
-      rows = await checkShow(ev);
+      const songs = getLibrarySongsSnapshot();
+      const refs = showFileRefs(ev, songs);
+      rows = await checkShow(ev, songs);
       if (!dialog.open) return;
       if (preload) {
         const snapshot = [...(ev?.items||[])];
@@ -255,7 +258,7 @@ export async function runPreShowCheck(preload = false) {
       }).join('');
       status.textContent = counts.err ? '请优先处理异常项' : counts.warn ? '请核对提醒项' : '检查通过，建议现场试播';
       const absent = new Set(rows.map(r => r.missingPath).filter(Boolean));
-      missing = new Map([...showFileRefs(ev)].filter(([path]) => absent.has(path)));
+      missing = new Map([...refs].filter(([path]) => absent.has(path)));
       locate.classList.toggle('hidden', !missing.size);
       locate.textContent = '找回素材 · ' + missing.size;
       copy.disabled = false;
@@ -327,13 +330,13 @@ export async function runPreShowCheck(preload = false) {
       if (!dialog.open) return;
       matches = next;
       reviewMode(true);
-      list.innerHTML = '<p class="check-detail">只更新本场路径，保留页序、备注和定时。请核对文件内容，更新后可撤销。</p>' +
+      list.innerHTML = '<p class="check-detail">只更新本场路径，保留页序、备注和定时。歌词库和其他场次不受影响，更新后可撤销。</p>' +
         matches.map((m,i) => `<article class="check-match" data-level="${m.reason ? 'warn' : 'ok'}">
           <input type="checkbox" id="match-${i}" data-match="${i}" ${m.reason ? 'disabled' : m.suggested ? '' : 'checked'}>
           <div><label for="match-${i}"><strong>${esc(fileName(m.from))}</strong></label>
           <div class="check-detail">原 · ${esc(m.from)}</div>
           ${m.to && !m.reason ? `<div class="check-new">新 · ${esc(m.to)}</div>` : ''}
-          <div class="check-detail">${m.links.slice(0,6).map(l=>l.label).join('、')}${m.links.length>6 ? '…' : ''} · 共 ${m.links.length} 处引用</div></div>
+          <div class="check-detail">${m.links.some(l=>l.type==='lyrics') ? '含本场歌词背景 · ' : ''}${m.links.slice(0,6).map(l=>l.label).join('、')}${m.links.length>6 ? '…' : ''} · 共 ${m.links.length} 处引用</div></div>
           <span class="check-mark">${esc(m.reason || [m.suggested, m.pages && m.pages + ' 页'].filter(Boolean).join(' · ') || '同名匹配')}</span>
         </article>`).join('');
       list.scrollTop = 0;

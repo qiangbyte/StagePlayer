@@ -74,8 +74,23 @@ export function initStandby(options) {
   });
   $('pg-standby-prev').addEventListener('click', () => browseStandby(-1));
   $('pg-standby-next').addEventListener('click', () => browseStandby(1));
-  $('pg-standby-take').addEventListener('click', takeStandby);
-  $('pg-standby-cancel').addEventListener('click', cancelStandby);
+  // 按下和松开之间 Pad 可能已换了预选，不能把原来的确认用于新节目。
+  for (const [id, action] of [['pg-standby-take', takeStandby], ['pg-standby-cancel', cancelStandby]]) {
+    const button = $(id);
+    let pressed = null;
+    button.addEventListener('pointerdown', () => { pressed = version; });
+    button.addEventListener('pointercancel', () => { pressed = null; });
+    button.addEventListener('click', e => {
+      const changed = e.detail && pressed !== null && pressed !== version;
+      pressed = null;
+      if (changed) return toast('预选已变化，请核对后再操作');
+      action();
+    });
+  }
+  $('pg-standby-locate').addEventListener('click', e => {
+    e.currentTarget.blur();
+    if (selectedItem()) host.reveal(pending.id);
+  });
   document.addEventListener('sp:program-activated', () => { if (!cancelStandby()) notifyStandby(); });
   document.addEventListener('sp:module-change', e => {
     if (e.detail !== 'program') cancelStandby();
@@ -93,7 +108,10 @@ export function initStandby(options) {
   size.observe(small);
   size.observe(frame);
   new ResizeObserver(() => {
-    if (pending) $('pg-items').querySelector('.is-standby')?.scrollIntoView({ block: 'nearest' });
+    if (!pending) return;
+    const rect = $('pg-standby').getBoundingClientRect();
+    if (rect.height) document.body.style.setProperty('--standby-clearance', (innerHeight - rect.top + 12) + 'px');
+    $('pg-items').querySelector('.is-standby')?.scrollIntoView({ block: 'nearest' });
   }).observe($('pg-items'));
   small.addEventListener('click', () => {
     if (!thumb) return;
@@ -158,10 +176,14 @@ function selectedItem() {
 export function syncStandby(scroll = false) {
   if (!pending) return;
   const item = selectedItem();
-  const rows = [...$('pg-items').querySelectorAll('.pg-item:not(.pg-filtered-out)')];
-  const i = rows.findIndex(row => row.dataset.id === pending.id);
-  if (!item || i < 0) return cancelStandby();
-  const row = rows[i];
+  const box = $('pg-items');
+  const row = item && box.querySelector(`.pg-item[data-id="${CSS.escape(pending.id)}"]`);
+  if (!row) return cancelStandby();
+  // 主控的本地筛选不能撤销 Pad 已发出的预选，也不能改变其确认版本号。
+  const outside = row.classList.contains('pg-filtered-out');
+  if (outside && pending.owner === '主控') return cancelStandby();
+  const rows = [...box.querySelectorAll('.pg-item:not(.pg-filtered-out)')];
+  const i = rows.indexOf(row);
   $('pg-items').querySelector('.is-standby')?.classList.remove('is-standby');
   row.classList.add('is-standby');
   const index = host.curEvent().items.indexOf(item);
@@ -174,18 +196,21 @@ export function syncStandby(scroll = false) {
   $('pg-standby-meta').textContent = `${pending.owner === '主控' ? '' : pending.owner + ' · '}预选 · #${index + 1} · ${type}${page}`;
   $('pg-standby-title').textContent = title;
   $('pg-standby-title').title = title;
+  const locate = $('pg-standby-locate');
+  locate.querySelector('span').textContent = outside ? '筛选外 · 定位' : '定位';
+  locate.title = `定位预选节目 #${index + 1} · ${title}（不播放）`;
   $('pg-standby-note').textContent = note;
   $('pg-standby-note').title = note;
   $('pg-inspect-title').textContent = `#${index + 1}  ${title}${page}`;
   $('pg-inspect-note').textContent = missing ? note : item.note || '';
   $('pg-standby-take').disabled = !!missing;
   for (const prefix of ['pg-standby', 'pg-inspect']) {
-    $(prefix + '-prev').disabled = i === 0;
-    $(prefix + '-next').disabled = i === rows.length - 1;
+    $(prefix + '-prev').disabled = outside || i === 0;
+    $(prefix + '-next').disabled = outside || i === rows.length - 1;
   }
   $('pg-standby').classList.remove('hidden');
   renderThumb(item);
-  if (scroll) row.scrollIntoView({ block: 'nearest' });
+  if (scroll && !outside) row.scrollIntoView({ block: 'nearest' });
 }
 
 export function previewProgram(id, owner = '主控') {
@@ -199,6 +224,7 @@ export function previewProgram(id, owner = '主控') {
 export function browseStandby(delta) {
   const rows = [...$('pg-items').querySelectorAll('.pg-item:not(.pg-filtered-out)')];
   let i = rows.findIndex(row => row.classList.contains(pending ? 'is-standby' : 'active'));
+  if (pending && i < 0) return;
   if (i < 0 && delta < 0) i = rows.length;
   const row = rows[i + delta];
   if (row) previewProgram(row.dataset.id);
