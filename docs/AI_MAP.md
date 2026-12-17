@@ -34,6 +34,8 @@ flowchart LR
 - 前端：`util.js` 的 `invoke` / `listen`  
 - 主控启动订阅 `stage:state` 再用 `stage_read` 恢复。桌面端由 Rust 独占 PVW、PGM、冻结、黑屏和切出状态。
 - `stage_apply` 检查指令编号、期望版本和发起时间（最多 3 秒，允许时钟超前 500 毫秒）。切出、撤回和视频操作还需匹配预监版本。冲突返回快照，取消依赖该指令的队列，不自动重放。
+- 单独的 `preview` 只更新 PVW。默认模式换页或解冻附带 `take: "auto"`，手动模式只接受 `none`（直切）和 `smooth`（转场）。视频控制指定 `pvw` 或 `pgm`。换源和撤回更新 `selection_revision`，预监视频编辑也会推进 `preview_revision`，旧切出不可重用。
+- `sp:output-changed` 供主控预监使用，局域网只监听直播帧 `sp:output-pushed` 和黑屏变化。重连与补发从 PGM 取内容。
 - `output:set` 只向输出窗发送 PGM、遮罩和视频控制。输出窗用 `stage:applied` 回报版本和帧号，视频进度走 `output:video-time`。
 - 前端总线：`sp-bus.js`（事件表见 MODULE_SPLIT）  
 - 新 command：改 `lib.rs` `generate_handler!` + `permissions/app.toml`（见 AI_CHANGELOG_HINTS）

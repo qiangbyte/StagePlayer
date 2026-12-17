@@ -7,7 +7,7 @@ import {
   pushToOutput,
   claimOutputSeq,
   setOutputBlack,
-  getCurrentOutput, isCurrentOutput, getProgramOutput, isManualPreview,
+  isCurrentOutput, getProgramOutput, isPreviewPending,
   isOutputBlack,
   isOutputFrozen,
   isOutputWindowOpen,
@@ -49,7 +49,7 @@ function queueCaption() {
     captionTimer = 0;
     if (!slaveConnected || slaveWs?.readyState !== WebSocket.OPEN) return;
     const state = slavePaused ? 'paused' : cfg.slaveMode !== 'chroma' ? 'mirror'
-      : isOutputFrozen() ? 'frozen' : isOutputBlack() || !isCurrentOutput(appliedCaption) ? 'local'
+      : isOutputFrozen() ? 'frozen' : isOutputBlack() || isPreviewPending() || !isCurrentOutput(appliedCaption) ? 'local'
       : pendingRemoteBlack ? 'black' : subCleared ? 'clear' : 'live';
     const packet = captionPacket(remoteSeq, state, isOutputWindowOpen(), state === 'live' ? appliedCaption : null);
     try { slaveWs.send(packet); } catch { /* 心跳负责重连 */ }
@@ -110,9 +110,6 @@ function ensureSlavePauseTick() {
     }
   }, 1000);
 }
-/** 从机预取的下一条绿幕帧（切歌时先铺安全绿，再换字） */
-let nextChromaReady = null;
-
 function loadCfg() {
   const saved = lsGet(LS_CFG, null);
   if (saved && typeof saved === 'object') {
@@ -373,61 +370,11 @@ async function rewritePayloadForLan(payload) {
   return copy;
 }
 
-/** 预取下一条绿幕字幕（节目单邻居），从机可先备好下一帧，切歌更稳 */
-function peekNextChromaSource() {
-  try {
-    const ev = getCurrentProgramEvent?.();
-    const items = Array.isArray(ev?.items) ? ev.items : [];
-    if (!items.length) return null;
-    const cur = getCurrentOutput?.();
-    // 粗略：找当前 active 之后第一条可出字幕的条目
-    let idx = items.findIndex((it) => it?.id && cur?.songId && it.songId === cur.songId);
-    if (idx < 0) idx = items.findIndex((it) => it?.id && String(it.name || '') === String(cur?.title || ''));
-    for (let i = Math.max(0, idx) + 1; i < items.length; i++) {
-      const it = items[i];
-      if (!it) continue;
-      if (it.type === 'lyrics' || it.type === 'bible' || it.type === 'ppt') return it;
-    }
-  } catch { /* ignore */ }
-  return null;
-}
-
-function itemToChromaSeed(it) {
-  if (!it) return null;
-  if (it.type === 'lyrics' && it.text) {
-    const lines = String(it.text).split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
-    if (!lines.length) return null;
-    return {
-      kind: 'lyricshow',
-      songId: it.songId || it.id || '',
-      title: it.name || '',
-      lines,
-      secOf: lines.map(() => 0),
-      sections: [{ name: '', type: 'verse', start: 0, end: lines.length }],
-      active: 0,
-      view: 'page',
-      step: 1,
-      bg: { mode: 'chroma', color: '#00b140', anim: false, speed: 24, dim: 0, image: '', video: '' },
-      style: { scale: 1, font: 'fzchs', anim: 'none', showLabel: false, showTitle: false, textColor: '#ffffff', chromaBox: false },
-    };
-  }
-  if (it.type === 'bible') {
-    return {
-      kind: 'bible',
-      ref: it.ref || it.name || '',
-      title: it.name || '',
-      refFull: it.refFull,
-      body: it.body,
-      verses: it.verses || [],
-    };
-  }
-  return null;
-}
-
 let masterBroadcastSeq = 0;
 
-async function broadcastOutputFromMaster(payload, { force = false, preserveClear = false } = {}) {
+async function broadcastOutputFromMaster({ preserveClear = false } = {}) {
   if (cfg.role !== 'master' || !masterStatus.running || applyingRemote) return;
+  const payload = getProgramOutput();
   const seq = ++masterBroadcastSeq;
   // 主控翻到新页/新行时自动解除「间隙清字」状态，让从机直播字幕自然恢复
   if (subCleared && !preserveClear) {
@@ -443,17 +390,15 @@ async function broadcastOutputFromMaster(payload, { force = false, preserveClear
     }
     // 异步媒体注册期间若主控已翻到更新的一页，丢弃旧页，绝不倒退覆盖
     if (seq !== masterBroadcastSeq) return;
-    const nextSeed = itemToChromaSeed(peekNextChromaSource());
-    const nextChroma = nextSeed ? toChromaSubtitlePayload(nextSeed, false) : null;
     const frozen = isOutputFrozen();
+    // 兼容旧版镜像从机，冻结时补发的也是已切出的 PGM。
+    const force = frozen;
     const msg = JSON.stringify({
       type: 'output',
       seq,
       payload: wire,
-      nextChroma,
       cleared: subCleared,
       chromaKey: '#00b140',
-      // 镜像从机跟随「现场大屏」：冻结时不换画面；绿幕从机仍用 payload 翻字
       frozen,
       force: !!force,
     });
@@ -562,7 +507,6 @@ function applyRemoteState(payload, black) {
       let chromaPayload = subCleared
         ? makeEmptyChromaPayload()
         : toChromaSubtitlePayload(payload, black);
-      // 若主控附带了下一条预取帧，缓存起来；当前帧若为空可短暂用安全绿
       if (!chromaPayload || chromaPayload.songId === '__lan_chroma_empty__') {
         // 保持纯绿，不要闪黑
         chromaPayload = makeEmptyChromaPayload();
@@ -747,7 +691,7 @@ async function startMaster() {
     masterStatus = await invoke('lan_sync_start_master', { pin, name: null });
     toast(`局域网主控已开启：${masterStatus.ip}:${masterStatus.port}`, 4500);
     // 立即写入当前画面，刚连上的从机能立刻同步
-    await broadcastOutputFromMaster(isManualPreview() ? getProgramOutput() : getCurrentOutput());
+    await broadcastOutputFromMaster();
     await broadcastBlackFromMaster(isOutputBlack());
   } catch (err) {
     toast('开启局域网主控失败：' + (err?.message || err), 6000);
@@ -863,19 +807,15 @@ function connectSlave() {
       const incoming = Number.isSafeInteger(msg.seq) && msg.seq >= 0 ? msg.seq : 0;
       if (incoming && incoming < remoteSeq) return;
       remoteSeq = incoming;
+      // 旧版主控冻结时可能发送尚未切出的预监，不能缓存给后续黑幕或重连使用。
+      if (msg.frozen && !msg.force) return;
       pendingRemoteOutput = msg.payload || null;
-      if (msg.nextChroma) nextChromaReady = msg.nextChroma;
       // 主控翻到新页时自动恢复显示字幕（间隙清字仅针对当前停顿期间）
       if (subCleared !== !!msg.cleared) {
         markSubCleared(!!msg.cleared);
         paintUi();
       }
-      // 镜像热备 = 跟现场大屏：主控冻结时保持最后一帧；绿幕直播字幕仍继续跟字
-      if (cfg.slaveMode === 'mirror' && msg.frozen && !msg.force) {
-        return;
-      }
       applyRemoteState(pendingRemoteOutput, pendingRemoteBlack);
-      // 预热：nextChromaReady 已缓存，等下一次空窗/切歌时由 apply 路径消费
       return;
     }
     if (msg.type === 'clear-sub') {
@@ -1008,14 +948,14 @@ async function pullShowPackFromMaster() {
 
 export async function resendStage() {
   if (cfg.role !== 'master' || !masterStatus.running || !masterStatus.clients) return toast('请先连接从机');
-  const sent = await broadcastOutputFromMaster(isManualPreview() ? getProgramOutput() : getCurrentOutput(), {preserveClear:true});
+  const sent = await broadcastOutputFromMaster({preserveClear:true});
   if (!sent) return toast('未能补发，请检查连接或当前画面是否已经切换');
   toast(subCleared ? '已补发，保留直播清字' : '已补发当前内容，请核对从机回传');
 }
 
 export function initLanSync() {
   listen('lan-sync:caption', e => receiveCaption(e.payload)).catch(() => {});
-  for (const event of ['sp:output-changed', 'sp:output-open-change', 'sp:output-freeze-change', 'sp:output-black-change']) {
+  for (const event of ['sp:output-changed', 'sp:output-pushed', 'sp:output-open-change', 'sp:output-freeze-change', 'sp:output-black-change']) {
     document.addEventListener(event, queueCaption);
   }
   loadCfg();
@@ -1199,24 +1139,11 @@ export function initLanSync() {
     document.querySelector('[data-pop-tab="audio"]')?.click();
   });
 
-  // 内容变化始终推给从机（含主控冻结时）：绿幕要跟字；镜像从机按 frozen 丢弃
-  document.addEventListener('sp:output-changed', (e) => {
-    if (!isManualPreview()) broadcastOutputFromMaster(e.detail);
-  });
-  document.addEventListener('sp:output-pushed', (e) => {
-    if (isManualPreview()) broadcastOutputFromMaster(e.detail);
-  });
+  // 镜像与绿幕都只跟随已切出的直播帧，冻结期间不外发预监。
+  document.addEventListener('sp:output-pushed', () => broadcastOutputFromMaster());
   document.addEventListener('sp:output-black-change', (e) => {
     broadcastBlackFromMaster(!!e.detail);
   });
-  document.addEventListener('sp:output-freeze-change', (e) => {
-    if (cfg.role !== 'master' || !masterStatus.running) return;
-    // 解冻时强制补发当前帧，让镜像从机与大屏对齐
-    if (!e?.detail?.frozen) {
-      broadcastOutputFromMaster(isManualPreview() ? getProgramOutput() : getCurrentOutput(), { force: true });
-    }
-  });
-
   // 监听后端上报的从机连接数变化
   let prevLanClients = masterStatus.clients || 0;
   listen('lan-sync:clients', (e) => {

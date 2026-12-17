@@ -203,5 +203,5 @@ body:has(#panel-program.active) #sp-toast-box .sp-notice {
 .stage-lines span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink); }
 .stage-lines b:first-child { color: var(--link); }
 .stage-lines b:nth-child(3) { color: color-mix(in srgb, #fd405d 75%, var(--ink)); }
-.preview-collapsed #stage-buses, #stage-buses:not(.manual) .stage-actions,
+.preview-collapsed #stage-buses, #stage-buses:not(.manual,.pending) .stage-actions,
 #stage-buses:not(.manual,.pending) .stage-lines { display: none; }

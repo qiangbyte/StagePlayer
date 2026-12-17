@@ -860,7 +860,7 @@ function initOutputControls() {
     if (next && !workspace.outputOpen) {
       toast('已标记冻结 · 当前未投屏，观众暂无画面可冻；开大屏后生效', 2800);
     } else {
-      toast(next ? '已冻结大屏 · 主控可继续换页，观众仍看旧画面' : '已解冻 · 观众画面跟随主控', 2200);
+      toast(next ? '已冻结大屏 · 主控可继续换页，观众仍看旧画面' : isPreviewPending() ? '已解冻 · 预监仍待切出' : '已解冻 · 直播画面已恢复', 2200);
     }
   });
 

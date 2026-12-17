@@ -38,6 +38,7 @@ assert.equal(calls.length,1);
 assert.equal(calls[0].request.expectedRevision,7);
 assert.equal(bus.mixer.black,false);
 const ack = {id:calls[0].request.id, state:{...bus.mixer,revision:8,black:true},output:true};
+send('stage:applied',{revision:99,frame:0});
 send('stage:applied',{revision:8,frame:0});
 send('stage:state',ack);
 assert.equal(receipt(),'输出已接收');
@@ -68,10 +69,59 @@ assert.equal(bus.mixer.manual,false);
 const retry = bus.applyStage({toggle:'frozen'});
 await tick();
 assert.equal(calls[3].request.expectedRevision,10);
-calls[3].resolve({id:'wrong',state:{...bus.mixer,revision:11,frozen:false}});
-assert.equal(await retry,null);
-assert.equal(bus.mixer.revision,10);
+calls[3].resolve({id:calls[3].request.id,state:{...bus.mixer,revision:11,frozen:false,manual:true,
+  preview:{kind:'video',path:'A'},pending:true,selection_revision:11,preview_revision:11}});
+await retry;
+const drag = value => bus.applyStage({previewRevision:11,video:{bus:'pvw',path:'A',action:'seek',value}});
+const drag1 = drag(1);
+const drag2 = drag(2);
+const staleTake = bus.applyStage({take:'none',previewRevision:11});
+await tick();
+for (const [index, operation] of [[4,drag1],[5,drag2]]) {
+  const call = calls[index];
+  assert.equal(call.request.change.previewRevision,bus.mixer.preview_revision);
+  const revision = bus.mixer.revision + 1;
+  call.resolve({id:call.request.id,state:{...bus.mixer,revision,preview_revision:revision}});
+  await operation;
+  await tick();
+}
+assert.equal(calls[6].request.change.previewRevision,11);
+calls[6].resolve({id:calls[6].request.id,state:bus.mixer,error:'预监画面已变化'});
+assert.equal(await staleTake,null);
+const invalid = bus.applyStage({toggle:'black'});
+await tick();
+calls[7].resolve({id:'wrong',state:{...bus.mixer,revision:14,black:true}});
+assert.equal(await invalid,null);
+assert.equal(bus.mixer.revision,13);
 assert.equal(receipt(),'同步异常');
 clearTimeout(element('div')._dismissTimer);
 bus.setConnected(false);
 console.log('Stage IPC ordering, receipts, conflicts and stale state PASS');
+
+const {rehearse} = await import('../src/js/stage-rehearsal.js');
+let simulated = {manual:false, frozen:false, black:false, pending:false, revision:0, frame:0,
+  preview_revision:0, program:{kind:'clear'}, preview:{kind:'clear'}};
+function step(command) {
+  const result = rehearse(simulated, command);
+  assert.equal(result.error, undefined);
+  simulated = result.state;
+  return result.message;
+}
+assert.equal(step({preview:{kind:'blank',title:'private'}}), null);
+assert.equal(step({sync:true}).kind,'clear');
+step({preview:{kind:'video',path:'A',startAt:3},take:'auto'});
+step({toggle:'manual'});
+const previewRevision = simulated.preview_revision;
+assert.ok(rehearse(simulated,{previewRevision,video:{bus:'pgm',action:'pause',path:'A'}}).error);
+assert.equal(step({previewRevision,video:{bus:'pvw',action:'pause',position:12,path:'A'}}),null);
+assert.equal(simulated.preview.startAt,12);
+assert.equal(step({previewRevision:simulated.preview_revision,video:{bus:'pvw',action:'seek',value:0,path:'A'}}),null);
+assert.equal(simulated.pending,true);
+assert.equal(simulated.preview.startAt,0);
+assert.equal(simulated.program.startAt,3);
+assert.equal(step({sync:true,clock:{frame:1,path:'A',t:13,playing:false}}).startAt,13);
+assert.equal(simulated.program.startAt,3);
+assert.ok(rehearse(simulated,{take:'none',previewRevision}).error);
+assert.equal(step({take:'none',previewRevision:simulated.preview_revision}).startAt,0);
+assert.equal(simulated.frame,2);
+console.log('Stage rehearsal preview isolation and video controls PASS');

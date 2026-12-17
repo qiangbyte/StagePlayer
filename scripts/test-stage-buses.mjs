@@ -71,6 +71,8 @@ try {
     const preview=two.read()
     click('[data-take=none]');two.deliver()
     const cut=two.read()
+    const screen=two.win.contentDocument.querySelector('#output-stage')
+    const direct=!screen.classList.contains('is-fading')
     push('D')
     out.setOutputFrozen(true)
     click('[data-take=smooth]')
@@ -80,16 +82,73 @@ try {
     for(const fn of two.win.contentWindow.hooks['output:set']) fn({payload:stale})
     const taken=two.read()
     const transition=two.win.contentDocument.querySelector('#output-stage').dataset.outTrans
+    const faded=screen.classList.contains('is-fading')
     push('E');click('#stage-discard');two.deliver()
     const discarded=out.getCurrentOutput().title
     click('#stage-manual')
     out.setOutputBlack(true);out.resyncOutput();two.deliver()
     const black=two.win.contentDocument.querySelector('#output-black-curtain').classList.contains('show')
+    click('#stage-manual')
+    push('private')
+    const visible=!document.querySelector('#preview-wrap').classList.contains('is-blackout')
+    out.resyncOutput();two.deliver()
+    const underneath=two.read()
+    click('#stage-discard')
+    click('#stage-manual')
+    out.setOutputBlack(false)
+    out.setOutputFrozen(true)
+    push('discard while frozen')
+    click('#stage-discard')
+    out.setOutputFrozen(false);two.deliver()
+    const afterDiscard=two.read()
+    const w=two.win.contentWindow
+    w.sent=[]
+    const {mixer}=await import('/js/stage-bus.js')
+    for (const fn of w.hooks['output:set']) fn({payload:{__stage:{
+      revision:mixer.revision+1,frame:mixer.frame+1,black:true,frozen:false
+    }}})
+    const gap=w.sent.map(([name])=>name).filter(n=>['stage:applied','output:ready'].includes(n))
     two.win.remove()
-    return {first,frozen,reopened,resumed,preview,cut,held,taken,transition,discarded,black}
+    return {direct,faded,visible,underneath,afterDiscard,gap,first,frozen,reopened,resumed,preview,cut,held,taken,transition,discarded,black}
   })
-  assert.deepEqual(result,{first:'A-public',frozen:'A-public',reopened:'A-public',resumed:'B-preview',
+  assert.deepEqual(result,{direct:true,faded:true,visible:true,underneath:'D',afterDiscard:'D',gap:['output:ready'],first:'A-public',frozen:'A-public',reopened:'A-public',resumed:'B-preview',
     preview:'B-preview',cut:'C',held:'C',taken:'D',transition:'smooth',discarded:'D',black:true})
+  const lan = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const {resendStage} = await import('/js/lan-sync.js')
+    const core = window.__TAURI__.core
+    const invoke = core.invoke
+    const frames = []
+    core.invoke = async (cmd,args) => {
+      if (cmd === 'lan_sync_start_master') return {running:true,clients:1,ip:'localhost',port:0}
+      if (cmd === 'lan_sync_stop_master') return {running:false,clients:0}
+      if (cmd === 'lan_sync_broadcast' && args.isOutput) frames.push(JSON.parse(args.msgJson))
+      return invoke(cmd,args)
+    }
+    const role = document.querySelector('#lan-role')
+    role.value = 'master'
+    role.dispatchEvent(new Event('change'))
+    const toggle = document.querySelector('#btn-lan-master-toggle')
+    await out.setOutputFrozen(true)
+    out.pushToOutput({kind:'blank',title:'frozen private'})
+    toggle.click()
+    await new Promise(requestAnimationFrame)
+    out.pushToOutput({kind:'blank',title:'edited private'})
+    await new Promise(requestAnimationFrame)
+    await resendStage()
+    document.querySelector('#stage-discard').click()
+    await out.setOutputFrozen(false)
+    document.querySelector('#stage-manual').click()
+    out.pushToOutput({kind:'blank',title:'approved'})
+    await new Promise(requestAnimationFrame)
+    document.querySelector('[data-take=none]').click()
+    await new Promise(requestAnimationFrame)
+    toggle.click()
+    await new Promise(requestAnimationFrame)
+    core.invoke = invoke
+    return frames.map(m => [m.payload.title, m.frozen, 'nextChroma' in m])
+  })
+  assert.deepEqual(lan,[['D',true,false],['D',true,false],['approved',false,false]])
   const cache = await page.evaluate(async()=>{
     const pg=await import('/js/program.js')
     const {flushStore}=await import('/js/store-sync.js')

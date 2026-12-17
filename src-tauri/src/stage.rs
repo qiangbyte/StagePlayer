@@ -11,6 +11,7 @@ pub struct Stage(pub Mutex<Mixer>);
 pub struct Mixer {
     revision: u64,
     frame: u64,
+    selection_revision: u64,
     preview_revision: u64,
     preview: Value,
     program: Value,
@@ -26,6 +27,7 @@ impl Default for Mixer {
         Self {
             revision: 0,
             frame: 0,
+            selection_revision: 0,
             preview_revision: 0,
             preview: clear.clone(),
             program: clear,
@@ -57,7 +59,7 @@ pub struct Change {
 
 #[derive(Deserialize)]
 struct Clock {
-    frame: Option<u64>,
+    frame: u64,
     path: String,
     t: f64,
     playing: bool,
@@ -69,6 +71,10 @@ struct Clock {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Video {
+    #[serde(skip_serializing)]
+    bus: String,
+    #[serde(skip_serializing)]
+    position: Option<f64>,
     path: String,
     action: String,
     #[serde(default)]
@@ -109,19 +115,36 @@ impl Mixer {
             _ => return Err("未知的切换操作".into()),
         }
         if let Some(video) = change.video {
-            if self.frozen && !self.pending {
+            let preview_only = self.manual || self.pending;
+            if video.bus != if preview_only { "pvw" } else { "pgm" } {
+                return Err("视频控制目标已变化".into());
+            }
+            if self.frozen && !preview_only {
                 return Err("冻结期间不能控制直播视频".into());
             }
             video.update(&mut self.preview)?;
             self.revision += 1;
-            if self.pending {
+            if preview_only {
+                self.preview_revision = self.revision;
+                // 同片源第一次暂停或调整音量时，沿用现有播放位置。
+                if !self.pending && !matches!(video.action.as_str(), "seek" | "restart") {
+                    if let Some(t) = video.position {
+                        self.preview["startAt"] = json!(t.max(0.0));
+                    }
+                }
+                self.pending = true;
                 return Ok(None);
             }
-            self.program = self.preview.clone();
+            video.update(&mut self.program)?;
             return Ok(Some(
                 json!({"__stage":{"revision":self.revision,"frame":self.frame,
                 "black":self.black,"frozen":self.frozen,"video":video}}),
             ));
+        }
+        // 自动模式由主控把切出意图与换页或解冻原子提交。单独的 PVW 永不发布。
+        let auto = change.take.as_deref() == Some("auto");
+        if auto {
+            change.take = None;
         }
         if change
             .preview
@@ -129,34 +152,30 @@ impl Mixer {
             .is_some_and(|p| !p["kind"].is_string())
             || !matches!(change.take.as_deref(), None | Some("smooth" | "none"))
             || (change.discard
-                && (!self.manual || change.take.is_some() || change.preview.is_some()))
+                && (!self.pending || change.take.is_some() || change.preview.is_some()))
         {
             return Err("无效的画面操作".into());
         }
-        if change.take.is_some() && (self.frozen || !self.manual || !self.pending) {
-            return Err("请先解除冻结并进入预监模式".into());
+        if change.take.is_some() && (self.frozen || !self.pending) {
+            return Err("请先解除冻结并准备预监画面".into());
         }
         if change.manual == Some(false) && self.pending && self.manual {
             return Err("预监内容尚未切出".into());
         }
-        if let Some(clock) = change.clock {
-            if clock.frame.is_none_or(|f| f == self.frame)
-                && self.program["kind"] == "video"
-                && self.program["path"] == clock.path
-            {
-                self.program["startAt"] = json!(clock.t.max(0.0));
-                self.program["autoplay"] = json!(clock.playing);
-                self.program["restart"] = json!(false);
+        // 校时只作用于重连信封或撤回后的预监副本，不能改写已切出的快照。
+        let mut restored = (change.sync || change.discard).then(|| self.program.clone());
+        if let (Some(clock), Some(pgm)) = (change.clock, restored.as_mut()) {
+            if clock.frame == self.frame && pgm["kind"] == "video" && pgm["path"] == clock.path {
+                pgm["startAt"] = json!(clock.t.max(0.0));
+                pgm["autoplay"] = json!(clock.playing);
+                pgm["restart"] = json!(false);
                 if let Some(volume) = clock.volume {
-                    self.program["volume"] = json!(volume);
+                    pgm["volume"] = json!(volume);
                 }
                 if let Some(looping) = clock.looping {
-                    self.program["loop"] = json!(looping);
+                    pgm["loop"] = json!(looping);
                 }
             }
-        }
-        if !self.pending && self.program["kind"] == "video" {
-            self.preview = self.program.clone();
         }
         let resume = self.frozen && change.frozen == Some(false);
         if let Some(on) = change.frozen {
@@ -170,9 +189,10 @@ impl Mixer {
         }
         if change.discard || change.preview.is_some() {
             self.preview_revision = self.revision + 1;
+            self.selection_revision = self.preview_revision;
         }
         if change.discard {
-            self.preview = self.program.clone();
+            self.preview = restored.take().unwrap();
             self.pending = false;
         }
         let pushed = change.preview.is_some();
@@ -181,7 +201,7 @@ impl Mixer {
             self.pending = true;
         }
         let publish = change.take.is_some()
-            || (!self.manual && !self.frozen && (pushed || (resume && self.pending)));
+            || (auto && !self.manual && !self.frozen && (pushed || (resume && self.pending)));
         if publish {
             self.program = self.preview.clone();
             self.pending = false;
@@ -191,7 +211,9 @@ impl Mixer {
         if !publish && !change.sync && change.black.is_none() && change.frozen.is_none() {
             return Ok(None);
         }
-        let mut message = if publish || change.sync {
+        let mut message = if change.sync {
+            restored.unwrap()
+        } else if publish {
             self.program.clone()
         } else {
             json!({})
@@ -235,12 +257,14 @@ impl Mixer {
     // 校验、提交和输出排序共用同一把锁。拒绝后返回权威快照，不自动重放。
     fn dispatch(&mut self, request: Request, now: u64) -> (Receipt, Option<Value>) {
         let c = &request.change;
+        let auto = c.take.as_deref() == Some("auto");
+        let release = c.frozen == Some(false) || c.toggle.as_deref() == Some("frozen");
         let count = [
             c.manual.is_some(),
             c.black.is_some(),
             c.frozen.is_some(),
             c.toggle.is_some(),
-            c.take.is_some(),
+            c.take.is_some() && !auto,
             c.preview.is_some(),
             c.sync,
             c.discard,
@@ -255,11 +279,15 @@ impl Mixer {
             || request.issued_at > now.saturating_add(500)
         {
             Err("画面指令已过期".into())
-        } else if (c.take.is_some() || c.discard || c.video.is_some())
+        } else if ((c.take.is_some() && !auto)
+            || (auto && release && self.frozen && self.pending && !self.manual)
+            || c.discard
+            || c.video.is_some())
             && c.preview_revision != Some(self.preview_revision)
         {
             Err("预监画面已变化".into())
         } else if count != 1
+            || (auto && c.preview.is_none() && !release)
             || request.id.is_empty()
             || (c.clock.is_some() && !c.sync && !c.discard)
         {
@@ -321,7 +349,10 @@ mod tests {
     #[test]
     fn frozen_reconnect_never_leaks_preview() {
         let mut m = Mixer::default();
-        apply(&mut m, json!({"preview":{"kind":"blank","title":"A"}}));
+        apply(
+            &mut m,
+            json!({"take":"auto","preview":{"kind":"blank","title":"A"}}),
+        );
         apply(&mut m, json!({"frozen":true}));
         assert!(apply(&mut m, json!({"preview":{"kind":"blank","title":"B"}})).is_none());
         apply(&mut m, json!({"black":true}));
@@ -330,33 +361,36 @@ mod tests {
         assert_eq!(msg["__stage"]["black"], true);
         assert_eq!(msg["__stage"]["frozen"], true);
         assert_eq!(
-            apply(&mut m, json!({"frozen":false})).unwrap()["title"],
+            apply(&mut m, json!({"frozen":false,"take":"auto"})).unwrap()["title"],
             "B"
         );
     }
     #[test]
     fn discard_and_clock_preserve_live_source() {
         let mut m = Mixer::default();
-        apply(&mut m, json!({"preview":{"kind":"video","path":"A"}}));
+        apply(
+            &mut m,
+            json!({"take":"auto","preview":{"kind":"video","path":"A"}}),
+        );
         apply(
             &mut m,
             json!({"manual":true,"preview":{"kind":"video","path":"B"}}),
         );
         let msg = apply(
             &mut m,
-            json!({"sync":true,"clock":{"path":"B","playing":true,"t":98}}),
+            json!({"sync":true,"clock":{"frame":1,"path":"B","playing":true,"t":98}}),
         )
         .unwrap();
         assert_eq!(msg["path"], "A");
         assert!(msg.get("startAt").is_none());
         apply(
             &mut m,
-            json!({"discard":true,"clock":{"path":"A","playing":false,"t":12.5,"loop":true}}),
+            json!({"discard":true,"clock":{"frame":1,"path":"A","playing":false,"t":12.5,"loop":true}}),
         );
-        assert_eq!(m.preview, m.program);
-        assert_eq!(m.program["startAt"], 12.5);
-        assert_eq!(m.program["autoplay"], false);
-        assert_eq!(m.program["loop"], true);
+        assert!(m.program.get("startAt").is_none());
+        assert_eq!(m.preview["startAt"], 12.5);
+        assert_eq!(m.preview["autoplay"], false);
+        assert_eq!(m.preview["loop"], true);
         assert!(!m.pending);
         assert!(m
             .apply(Change {
@@ -422,6 +456,109 @@ mod tests {
     }
 
     #[test]
+    fn preview_and_masks_never_publish_without_a_take() {
+        let mut m = Mixer::default();
+        for change in [
+            json!({"preview":{"kind":"blank","body":"private"}}),
+            json!({"frozen":true}),
+            json!({"black":true}),
+            json!({"frozen":false}),
+            json!({"sync":true}),
+        ] {
+            let (ack, msg) = m.dispatch(request(m.revision, change), 10000);
+            assert!(ack.error.is_none());
+            assert_eq!(m.frame, 0);
+            assert_eq!(m.program["kind"], "clear");
+            assert!(!msg.is_some_and(|v| v.to_string().contains("private")));
+        }
+        let (ack, msg) = m.dispatch(
+            request(m.revision, json!({"take":"none","previewRevision":1})),
+            10000,
+        );
+        assert!(ack.error.is_none());
+        assert_eq!(msg.unwrap()["__stage"]["black"], true);
+        assert_eq!(m.program["body"], "private");
+        assert_eq!(m.frame, 1);
+    }
+
+    #[test]
+    fn editing_same_video_in_manual_mode_never_controls_live() {
+        let mut m = Mixer::default();
+        let (_, msg) = m.dispatch(
+            request(
+                0,
+                json!({"preview":{"kind":"video","path":"A","startAt":6},"take":"auto"}),
+            ),
+            10000,
+        );
+        assert!(msg.is_some());
+        let live = m.program.clone();
+        apply(&mut m, json!({"manual":true}));
+        let wrong_bus =
+            json!({"previewRevision":1,"video":{"bus":"pgm","path":"A","action":"pause"}});
+        let (ack, msg) = m.dispatch(request(m.revision, wrong_bus), 10000);
+        assert!(ack.error.is_some() && msg.is_none() && !m.pending);
+        for (action, value) in [
+            ("seek", json!(90)),
+            ("pause", Value::Null),
+            ("volume", json!(0.1)),
+        ] {
+            let (ack, msg) = m.dispatch(
+                request(
+                    m.revision,
+                    json!({"previewRevision":m.preview_revision,
+                        "video":{"bus":"pvw","path":"A","action":action,"value":value}}),
+                ),
+                10000,
+            );
+            assert!(ack.error.is_none() && msg.is_none() && m.pending);
+            assert_eq!(m.program, live);
+        }
+        assert_eq!(m.preview["startAt"], 90);
+        assert_eq!(m.selection_revision, 1);
+        let (ack, msg) = m.dispatch(
+            request(m.revision, json!({"take":"none","previewRevision":1})),
+            10000,
+        );
+        assert!(ack.error.is_some() && msg.is_none() && m.pending);
+        let sync = apply(
+            &mut m,
+            json!({"sync":true,"clock":{"frame":0,"path":"A","t":90,"playing":false}}),
+        )
+        .unwrap();
+        assert_eq!(sync["startAt"], 6);
+        assert!(sync.get("volume").is_none());
+        let (_, msg) = m.dispatch(
+            request(
+                m.revision,
+                json!({"discard":true,"previewRevision":m.preview_revision}),
+            ),
+            10000,
+        );
+        assert!(msg.is_none() && !m.pending);
+        assert_eq!(m.preview, live);
+        assert_eq!(m.frame, 1);
+    }
+
+    #[test]
+    fn stale_auto_release_cannot_publish_newer_selection() {
+        let mut m = Mixer::default();
+        apply(&mut m, json!({"frozen":true}));
+        apply(&mut m, json!({"preview":{"kind":"blank"},"take":"auto"}));
+        let (ack, msg) = m.dispatch(
+            request(2, json!({"frozen":false,"take":"auto","previewRevision":0})),
+            10000,
+        );
+        assert!(ack.error.is_some() && msg.is_none() && m.frozen && m.pending);
+        let (ack, msg) = m.dispatch(
+            request(2, json!({"discard":true,"previewRevision":2})),
+            10000,
+        );
+        assert!(ack.error.is_none() && msg.is_none() && m.frozen && !m.pending);
+        assert_eq!(m.frame, 0);
+    }
+
+    #[test]
     fn queued_take_cannot_publish_replaced_preview() {
         let mut m = Mixer::default();
         for change in [
@@ -451,26 +588,32 @@ mod tests {
     #[test]
     fn video_controls_are_bound_to_selection_and_freeze() {
         let mut m = Mixer::default();
-        apply(&mut m, json!({"preview":{"kind":"video","path":"A"}}));
-        let seek = |revision| json!({"previewRevision":revision,"video":{"path":"A","action":"seek","value":12}});
+        apply(
+            &mut m,
+            json!({"take":"auto","preview":{"kind":"video","path":"A"}}),
+        );
+        let seek = |revision| json!({"previewRevision":revision,"video":{"bus":"pgm","path":"A","action":"seek","value":12}});
         let (_, msg) = m.dispatch(request(1, seek(1)), 10000);
         assert_eq!(msg.unwrap()["__stage"]["video"]["action"], "seek");
         assert_eq!(m.program["startAt"], 12);
         apply(&mut m, json!({"frozen":true}));
         assert!(m.dispatch(request(3, seek(1)), 10000).0.error.is_some());
-        apply(&mut m, json!({"preview":{"kind":"video","path":"A"}}));
+        apply(
+            &mut m,
+            json!({"take":"auto","preview":{"kind":"video","path":"A"}}),
+        );
         assert!(m.dispatch(request(4, seek(1)), 10000).0.error.is_some());
         let (ack, msg) = m.dispatch(
             request(
                 4,
-                json!({"previewRevision":4,"video":{"path":"A","action":"volume","value":0.4}}),
+                json!({"previewRevision":4,"video":{"bus":"pvw","path":"A","action":"volume","value":0.4}}),
             ),
             10000,
         );
         assert!(ack.error.is_none() && msg.is_none());
         assert!(m.program.get("volume").is_none());
         assert_eq!(
-            apply(&mut m, json!({"frozen":false})).unwrap()["volume"],
+            apply(&mut m, json!({"frozen":false,"take":"auto"})).unwrap()["volume"],
             0.4
         );
     }

@@ -16,11 +16,21 @@ export const isManualPreview = () => mixer.manual;
 export const getProgramOutput = () => mixer.program;
 
 function reflectStage(previous) {
-  const {frozen, black, frame, preview_revision} = mixer;
-  const changed = previous.preview_revision !== preview_revision;
+  const {frozen, black, frame, selection_revision} = mixer;
+  const changed = previous.selection_revision !== selection_revision;
   if (frame !== previous.frame) programReport = null;
+  if (mixer.pending && !previous.pending) lastVideoReport = null;
+  if (previous.manual !== mixer.manual) claimOutputSeq();
+  paintPreviewMask();
+  if (previous.pending !== mixer.pending && !changed) {
+    const video = previewEl?.querySelector('video.out-preview-video');
+    if (video) video.muted = outputWindowOpen || mixer.pending;
+  }
   if (changed) showPreview(mixer.preview);
-  else current = mixer.preview;
+  else {
+    current = mixer.preview;
+    if (previous.pending !== mixer.pending && mixer.pending) emitBus('sp:output-changed', current);
+  }
   if (frame !== previous.frame) {
     if (!changed && !outputWindowOpen && current.kind === 'video') renderCurrent();
     emitBus('sp:output-pushed', mixer.program);
@@ -32,13 +42,18 @@ function reflectStage(previous) {
   }
   if (previous.black !== black) {
     blackSince = black ? performance.now() : 0;
-    document.getElementById('preview-wrap')?.classList.toggle('is-blackout', black);
     document.dispatchEvent(new CustomEvent('sp:output-black-change', {detail:black}));
   }
 }
 
+function paintPreviewMask() {
+  // 黑幕属于直播，手动预监和冻结备选画面仍须可见。
+  document.getElementById('preview-wrap')?.classList.toggle('is-blackout',
+    mixer.black && !mixer.manual && !mixer.pending);
+}
+
 export function initStageBuses() {
-  document.getElementById('preview-wrap')?.classList.toggle('is-blackout', mixer.black);
+  paintPreviewMask();
   bindStage({
     changed: reflectStage,
     toggle() {
@@ -221,7 +236,7 @@ function paintPreviewBadgesFromClock() {
 
 listen(VIDEO_TIME_EVENT, (e) => {
   const rep = e.payload;
-  if (rep?.frame != null && rep.frame !== mixer.frame) return;
+  if (rep?.frame !== mixer.frame || !outputWindowOpen) return;
   if (rep && mixer.program.kind === 'video' && rep.path === mixer.program.path) {
     programReport = {path:rep.path, t:Number(rep.t) || 0, playing:!rep.paused && !rep.ended};
   }
@@ -294,7 +309,7 @@ export function setPreviewEl(el) {
 // IPC 会复制对象，用提交成功时的 PVW 版本识别快插和绿幕来源。
 const previewVersions = new WeakMap();
 export function isCurrentOutput(payload) {
-  return previewVersions.get(payload) === mixer.preview_revision;
+  return previewVersions.get(payload) === mixer.selection_revision;
 }
 
 export function getCurrentOutput() {
@@ -380,11 +395,15 @@ function liveVideoPayload() {
 }
 
 export function setOutputFrozen(v) {
-  return applyStage({frozen:!!v});
+  return applyStage(v ? {frozen:true} : releaseCommand({frozen:false}));
 }
 
 export function toggleFreeze() {
-  return applyStage({toggle:'frozen'});
+  return applyStage(releaseCommand({toggle:'frozen'}));
+}
+
+function releaseCommand(change) {
+  return mixer.manual ? change : {...change, take:'auto', previewRevision:mixer.preview_revision};
 }
 
 /** 声明新的输出世代；旧的异步 push 会被丢弃 */
@@ -431,8 +450,8 @@ export function renderCurrent(payload = liveVideoPayload()) {
  */
 export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
-  applyStage({preview:payload}).then(state => {
-    if (state) previewVersions.set(payload, state.preview_revision);
+  applyStage(mixer.manual ? {preview:payload} : {preview:payload, take:'auto'}).then(state => {
+    if (state) previewVersions.set(payload, state.selection_revision);
   });
   return true;
 }
@@ -454,7 +473,7 @@ function showPreview(payload) {
     lastVideoReport = null;
   }
   renderCurrent(payload);
-  // 内容意图始终广播：直播绿幕从机即使主控「冻结」大屏也要跟着翻字
+  // 仅供主控编辑和定位，直播订阅 sp:output-pushed。
   emitBus('sp:output-changed', payload);
 }
 
@@ -470,11 +489,12 @@ export function resyncOutput() {
 }
 
 function programClock() {
-  const pgm = mixer.pending ? mixer.program : liveVideoPayload();
+  const isolated = mixer.pending || mixer.manual;
+  const pgm = isolated ? mixer.program : liveVideoPayload();
   if (pgm.kind !== 'video' || !pgm.path) return undefined;
   return {
     frame:mixer.frame, path: pgm.path, t: Number(pgm.startAt) || 0, playing: pgm.autoplay !== false,
-    ...(mixer.pending && programReport?.path === pgm.path ? programReport : {}),
+    ...(isolated && programReport?.path === pgm.path ? programReport : {}),
     volume: Number.isFinite(pgm.volume) ? pgm.volume : undefined, loop: !!pgm.loop,
   };
 }
@@ -512,8 +532,12 @@ export function armVideoSeekGuard(ms = 500) {
  */
 export async function sendVideoControl(action, value, opts = {}) {
   if (!opts.localOnly) {
-    if (current.kind !== 'video' || (mixer.frozen && !mixer.pending)) return;
-    const state = await applyStage({video:{path:current.path, action, value}, previewRevision:mixer.preview_revision});
+    if (current.kind !== 'video' || (mixer.frozen && !mixer.pending && !mixer.manual)) return;
+    const bus = mixer.manual || mixer.pending ? 'pvw' : 'pgm';
+    const position = bus === 'pvw' && !mixer.pending ? getLiveVideoProgress()?.t : undefined;
+    const state = await applyStage({
+      video:{bus, path:current.path, action, value, position}, previewRevision:mixer.preview_revision,
+    });
     if (!state || state.preview_revision !== mixer.preview_revision) return;
   }
 

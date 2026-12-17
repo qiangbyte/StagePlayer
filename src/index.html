@@ -111,7 +111,7 @@
         <button id="btn-open-output" class="btn" title="仅打开输出窗口（不全屏）" style="display:none">打开输出</button>
         <div class="output-pill" role="group" aria-label="输出画面控制">
           <button id="btn-black" class="btn dark" title="黑屏 / 恢复（快捷键 B）">黑屏</button>
-          <button id="btn-freeze" class="btn" title="冻结输出（快捷键 Shift+F）：主控可切换内容，输出画面保持不动">冻结</button>
+          <button id="btn-freeze" class="btn" title="冻结切出（Shift+F），直播视频继续播放。自动模式解冻时切出，手动模式解冻后仍需直切或转场。">冻结</button>
           <button id="btn-close-output" class="btn danger" title="关闭扩展屏输出（Esc 末级确认；非节目单可用 X）">关闭</button>
         </div>
         <button id="btn-live-lock" class="btn btn-ghost-top" title="现场防误触锁（Ctrl+L）：锁定后禁用清空、删除、导入、切整场、调序；仍可走台 / 黑屏(B) / 冻结">
@@ -1757,7 +1757,7 @@
             <b>直播</b><span id="stage-program"></span>
           </div>
           <div class="stage-row stage-actions">
-            <button type="button" id="stage-discard">撤回</button>
+            <button type="button" id="stage-discard" title="丢弃待切出的预监，恢复为当前直播画面，不影响黑屏和冻结">撤回</button>
             <button type="button" data-take="none">直切</button>
             <button type="button" data-take="smooth">转场</button>
           </div>

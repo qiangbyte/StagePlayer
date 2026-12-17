@@ -2,7 +2,7 @@
 
 import {
   OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode, applyTransitionMode,
-  setOutputAudioDevice,
+  setOutputAudioDevice, triggerStageFade,
 } from './output-core.js';
 import { appLog, listen, emit, invoke, lsGet, esc } from './util.js';
 
@@ -52,17 +52,24 @@ window.addEventListener('DOMContentLoaded', async () => {
     frozen = meta.frozen;
     document.getElementById('output-black-curtain')?.classList.toggle('show', meta.black);
     document.getElementById('output-freeze-badge')?.classList.toggle('show', frozen);
+    // 遮罩或视频控制先于对应画面到达时，补取 PGM，不给缺失的帧回执。
+    if (!e.payload.kind && frame !== meta.frame) {
+      emit('output:ready', {}).catch(() => {});
+      return;
+    }
     if (meta.video) {
       if (frame !== meta.frame || frozen) return;
       controlVideo(meta.video.action, meta.video.value);
       return acknowledge();
     }
     if (!e.payload.kind || frame === meta.frame) return acknowledge();
+    if (meta.transition) stage().classList.remove('is-fading');
     applyTransitionMode(stage(), meta.transition || lsGet('sp.output.transition', 'fast'));
     try {
       // 视频的进度回报监听在 renderOutput 内部按元素绑定（opts.send），
       // 换片缓冲期有新旧两个 video，这里统一交给渲染层处理
       renderOutput(stage(), e.payload, {
+        take: !!meta.transition,
         send: (rep) => emit(VIDEO_TIME_EVENT, {...rep, frame:meta.frame}).catch(() => {}),
       });
     } catch (err) {
@@ -71,6 +78,9 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
+    // 同类型差分渲染不经过全量换页的淡入路径。
+    if (meta.transition === 'smooth' && !stage().classList.contains('is-fading') &&
+        e.payload.bg?.mode !== 'chroma') triggerStageFade(stage());
     frame = meta.frame;
     acknowledge();
   });

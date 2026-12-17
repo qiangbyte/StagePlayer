@@ -216,7 +216,7 @@ function setKind(stage, kind) {
 }
 
 /** 切屏淡入转场（遵循设置：fast=200ms / smooth=420ms / none=关闭；低配模式自动直切） */
-function triggerStageFade(stage) {
+export function triggerStageFade(stage) {
   if (!stage || stage.dataset.outTrans === 'none' || document.documentElement.hasAttribute('data-low-spec')) return;
   stage.classList.remove('is-fading');
   // 触发重排以重放淡入动画
@@ -538,7 +538,7 @@ export function renderOutput(stage, payload, opts = {}) {
       ? activeVideo
       : stage.querySelector('video.out-fit');
     const sameReady = old && !old.error && old.dataset.path === payload.path;
-    if (sameReady && updateVideoInPlace(stage, payload)) {
+    if (sameReady && updateVideoInPlace(stage, payload, opts.take)) {
       videoSwitchSeq += 1;
       stage.querySelectorAll('video.out-fit').forEach((v) => {
         if (v !== old) unloadVideoEl(v);
@@ -890,7 +890,7 @@ export function paintVideoTime(stage, rep, opts = {}) {
 
 /** 输出窗口：把当前视频的实际进度回报给主控（timeupdate 约 4 次/秒） */
 export /** 同 path 视频原地对账：成功返回 true（失败/异况落回全量重建） */
-function updateVideoInPlace(stage, payload) {
+function updateVideoInPlace(stage, payload, take = false) {
   const v = (activeVideo && stage.contains(activeVideo) && activeVideo.dataset.path === payload.path)
     ? activeVideo
     : stage.querySelector('video.out-fit');
@@ -916,7 +916,7 @@ function updateVideoInPlace(stage, payload) {
   }
   // startAt 与当前进度偏差超过阈值才 seek：解冻 / 重推时它通常是迟到的回报进度，
   // 强制 seek 会造成回跳；阈值与主控防抖 DRIFT_MAX 同量级
-  if (Number.isFinite(startAt) && startAt > 0 && Math.abs(v.currentTime - startAt) > 0.45) {
+  if (Number.isFinite(startAt) && startAt >= 0 && (take || (startAt > 0 && Math.abs(v.currentTime - startAt) > 0.45))) {
     try { v.currentTime = startAt; } catch { /* ignore */ }
   }
   return true;

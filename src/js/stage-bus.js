@@ -5,7 +5,7 @@ const native = !!window.__TAURI_INTERNALS__;
 const rehearsal = native ? null : await import('./stage-rehearsal.js');
 const clear = { kind: 'clear' };
 export let mixer = {
-  preview_revision: 0,
+  selection_revision: 0, preview_revision: 0,
   revision: 0, frame: 0, manual: false, pending: false, frozen: false, black: false,
   program: clear, preview: clear,
 };
@@ -70,7 +70,9 @@ export function bindStage({toggle, take, discard, changed}) {
   }
   listen('stage:applied', ({payload}) => {
     if (!connected || !Number.isSafeInteger(payload?.revision)) return;
-    if (payload.revision < awaiting) return;
+    if (!Number.isSafeInteger(payload.frame) || payload.revision < awaiting ||
+        payload.revision > mixer.revision + 1 || payload.frame < mixer.frame ||
+        payload.frame > mixer.frame + 1) return;
     // 输出窗可能比主控先收到 IPC。
     if (!early || early.revision <= payload.revision) early = payload;
     confirmOutput();
@@ -117,10 +119,16 @@ export function applyStage(change) {
   const command = structuredClone(change);
   if (rehearsal) {
     const result = rehearsal.rehearse(mixer, command);
+    if (result.error) {
+      toast(result.error);
+      return Promise.resolve(null);
+    }
     accept(result);
     if (result.message) emit('output:set', result.message);
     return Promise.resolve(mixer);
   }
+  const selection = mixer.selection_revision;
+  const editing = command.video && command.previewRevision === mixer.preview_revision;
   const issuedAt = Date.now();
   const id = String(++serial);
   const batch = generation;
@@ -128,6 +136,10 @@ export function applyStage(change) {
   queued++;
   queue = queue.then(async () => {
     if (failed || batch !== generation) return null;
+    // 连续拖动可接续同一片源已确认的编辑，切出与撤回始终绑定点击时的版本。
+    if (editing && selection === mixer.selection_revision && confirmed === mixer.revision) {
+      command.previewRevision = mixer.preview_revision;
+    }
     const request = {id, issuedAt, expectedRevision:confirmed, change:command};
     const result = await invoke('stage_apply', {request});
     if (result.id !== id || (!result.error && result.state.revision !== confirmed + 1)) {
