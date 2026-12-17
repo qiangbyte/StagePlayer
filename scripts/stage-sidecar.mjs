@@ -1,4 +1,4 @@
-// 把 release 编出来的 lyric-asr-sidecar 复制成 Tauri externalBin 需要的名字：
+// 把指定构建模式编出来的 lyric-asr-sidecar 复制成 Tauri externalBin 需要的名字：
 //   binaries/lyric-asr-sidecar-<target-triple>[.exe]
 // Windows / macOS 通用；目标三元组优先取 TAURI_ENV_TARGET_TRIPLE，否则取本机 rustc 的 host。
 import fs from 'node:fs';
@@ -27,18 +27,19 @@ const outName = `lyric-asr-sidecar-${triple}${ext}`;
 const destDir = path.join(srcTauri, 'binaries');
 const dest = path.join(destDir, outName);
 
+const profile = process.argv.includes('--debug') ? 'debug' : 'release';
 const candidates = [];
 if (process.env.CARGO_TARGET_DIR) {
-  candidates.push(path.join(process.env.CARGO_TARGET_DIR, 'release', built));
+  candidates.push(path.join(process.env.CARGO_TARGET_DIR, profile, built));
 }
 candidates.push(
-  path.join(srcTauri, 'target', 'release', built),
-  path.join(root, 'target', 'release', built),
+  path.join(srcTauri, 'target', profile, built),
+  path.join(root, 'target', profile, built),
 );
 
 const src = candidates.find((p) => fs.existsSync(p));
 if (!src) {
-  console.error(`找不到 ${built}（release）。候选路径：`);
+  console.error(`找不到 ${built}（${profile}）。候选路径：`);
   for (const p of candidates) console.error(' -', p);
   process.exit(1);
 }

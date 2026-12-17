@@ -7,7 +7,7 @@ import {
   pushToOutput,
   claimOutputSeq,
   setOutputBlack,
-  getCurrentOutput,
+  getCurrentOutput, isCurrentOutput, getProgramOutput, isManualPreview,
   isOutputBlack,
   isOutputFrozen,
   isOutputWindowOpen,
@@ -49,7 +49,7 @@ function queueCaption() {
     captionTimer = 0;
     if (!slaveConnected || slaveWs?.readyState !== WebSocket.OPEN) return;
     const state = slavePaused ? 'paused' : cfg.slaveMode !== 'chroma' ? 'mirror'
-      : isOutputFrozen() ? 'frozen' : isOutputBlack() || appliedCaption !== getCurrentOutput() ? 'local'
+      : isOutputFrozen() ? 'frozen' : isOutputBlack() || !isCurrentOutput(appliedCaption) ? 'local'
       : pendingRemoteBlack ? 'black' : subCleared ? 'clear' : 'live';
     const packet = captionPacket(remoteSeq, state, isOutputWindowOpen(), state === 'live' ? appliedCaption : null);
     try { slaveWs.send(packet); } catch { /* 心跳负责重连 */ }
@@ -747,7 +747,7 @@ async function startMaster() {
     masterStatus = await invoke('lan_sync_start_master', { pin, name: null });
     toast(`局域网主控已开启：${masterStatus.ip}:${masterStatus.port}`, 4500);
     // 立即写入当前画面，刚连上的从机能立刻同步
-    await broadcastOutputFromMaster(getCurrentOutput());
+    await broadcastOutputFromMaster(isManualPreview() ? getProgramOutput() : getCurrentOutput());
     await broadcastBlackFromMaster(isOutputBlack());
   } catch (err) {
     toast('开启局域网主控失败：' + (err?.message || err), 6000);
@@ -1008,7 +1008,7 @@ async function pullShowPackFromMaster() {
 
 export async function resendStage() {
   if (cfg.role !== 'master' || !masterStatus.running || !masterStatus.clients) return toast('请先连接从机');
-  const sent = await broadcastOutputFromMaster(getCurrentOutput(), {preserveClear:true});
+  const sent = await broadcastOutputFromMaster(isManualPreview() ? getProgramOutput() : getCurrentOutput(), {preserveClear:true});
   if (!sent) return toast('未能补发，请检查连接或当前画面是否已经切换');
   toast(subCleared ? '已补发，保留直播清字' : '已补发当前内容，请核对从机回传');
 }
@@ -1201,7 +1201,10 @@ export function initLanSync() {
 
   // 内容变化始终推给从机（含主控冻结时）：绿幕要跟字；镜像从机按 frozen 丢弃
   document.addEventListener('sp:output-changed', (e) => {
-    broadcastOutputFromMaster(e.detail);
+    if (!isManualPreview()) broadcastOutputFromMaster(e.detail);
+  });
+  document.addEventListener('sp:output-pushed', (e) => {
+    if (isManualPreview()) broadcastOutputFromMaster(e.detail);
   });
   document.addEventListener('sp:output-black-change', (e) => {
     broadcastBlackFromMaster(!!e.detail);
@@ -1210,7 +1213,7 @@ export function initLanSync() {
     if (cfg.role !== 'master' || !masterStatus.running) return;
     // 解冻时强制补发当前帧，让镜像从机与大屏对齐
     if (!e?.detail?.frozen) {
-      broadcastOutputFromMaster(getCurrentOutput(), { force: true });
+      broadcastOutputFromMaster(isManualPreview() ? getProgramOutput() : getCurrentOutput(), { force: true });
     }
   });
 

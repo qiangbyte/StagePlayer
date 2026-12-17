@@ -10,7 +10,6 @@ import { renderCountdownInto, updateCountdownInPlace, stopCountdownEffect } from
 import { mountTextOverlay } from './page-overrides.js';
 
 export const OUTPUT_EVENT = 'output:set';
-export const VIDEO_CTRL_EVENT = 'output:video';
 /** 输出窗口 → 主控：视频实际播放进度（以观众看到的为准） */
 export const VIDEO_TIME_EVENT = 'output:video-time';
 
@@ -1014,12 +1013,14 @@ export function reportVideoTime(stage, path, send) {
     : stage?.querySelector('video');
   if (!v) return;
   // 原地更新 / 换片会复用元素：同一元素同一路径不重复挂监听
+  // 同片源重推也会得到新帧号，保留监听器但更新回报函数。
+  v._stageReport = send;
   if (v.dataset.rtBound === path) return;
   v.dataset.rtBound = path;
   const report = () => {
     const raw = v.duration;
     const d = Number.isFinite(raw) && raw > 0 ? raw : 0;
-    send({
+    v._stageReport({
       path,
       t: v.currentTime || 0,
       d,
@@ -1038,7 +1039,7 @@ export function reportVideoTime(stage, path, send) {
     const why = code === 4 ? '文件不存在或格式不支持'
       : code === 3 ? '视频解码失败（编码格式不受支持）'
         : code === 2 ? '读取文件失败' : '未知错误';
-    send({ path, t: 0, d: 0, paused: true, ended: false, error: why });
+    v._stageReport({ path, t: 0, d: 0, paused: true, ended: false, error: why });
   });
 }
 

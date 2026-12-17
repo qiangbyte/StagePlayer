@@ -1,3 +1,6 @@
+import { hasPendingProgram } from './store-sync.js';
+import { persistProgram } from './program-persistence.js';
+import { renderProgramStart } from './program-start.js';
 import { partLabel, sermonBoundary, afterSermonIndex, isSermonPart } from './service-plan.js';
 import { initServiceFlow, paintService, dropServiceFiles } from './service-flow.js';
 import { applyProgramFilter, bindProgramSearch, clearProgramFilter } from './program-search.js';
@@ -37,7 +40,7 @@ import { isVideoLoop, toggleVideoLoopByPath } from './video.js';
 import { getPageCount as pptPages } from './ppt.js';
 import { getPageCount as pdfPages } from './pdf.js';
 import {
-  LS_BODIES, bodyStore, normalizeItem, normalizeEvents, countItems,
+  normalizeItem, normalizeEvents, countItems,
 } from './program-store.js';
 import { bindBlankHost, hideBlankPanels, initBlankPanels } from './program-blank.js';
 import { bindBibleHost, initBiblePanel } from './program-bible.js';
@@ -200,58 +203,11 @@ function ensureCurrentEvent() {
   return ev;
 }
 
-/** 把长歌词/圣经正文外置；bodies 失败时绝不把主表写成空正文（防重启空白） */
-function persistEventsToStorage() {
-  const bodies = { ...bodyStore() };
-  const used = new Set();
-  let needExternal = false;
-
-  const slim = events.map((ev) => ({
-    ...ev,
-    items: (ev.items || []).map((it) => {
-      if (it.type !== 'blank' && it.type !== 'bible') return it;
-      const body = it.body || '';
-      if (body.length < 64) {
-        const { _bodyRef, ...rest } = it;
-        return rest;
-      }
-      needExternal = true;
-      const id = it.id;
-      bodies[id] = body;
-      used.add(id);
-      const { body: _b, ...rest } = it;
-      return { ...rest, body: '', _bodyRef: id };
-    }),
-  }));
-
-  for (const k of Object.keys(bodies)) {
-    if (!used.has(k)) delete bodies[k];
-  }
-
-  // 无需外置：直接写完整事件
-  if (!needExternal) {
-    return lsSet(LS_EVENTS, slim);
-  }
-
-  // 先写 bodies，成功才写瘦身主表；失败则主表保留完整正文
-  const okBodies = lsSet(LS_BODIES, bodies);
-  if (!okBodies) {
-    return lsSet(LS_EVENTS, events);
-  }
-  const okEvents = lsSet(LS_EVENTS, slim);
-  if (!okEvents) {
-    // 主表失败时尽量回退写带正文的完整表，避免只剩空引用
-    return lsSet(LS_EVENTS, events);
-  }
-  return true;
-}
-
 /** 内存为权威；写入失败时绝不回读旧 LS 覆盖节目
  *  opts.soft：UI 只做软刷新（不拆缩略图）
  */
 function save(opts = {}) {
-  const ok = persistEventsToStorage();
-  lsSet(LS_CURRENT, currentId);
+  const ok = persistProgram(events, currentId);
   if (!ok) {
     const kb = Math.round(lsApproxBytes() / 1024);
     toast(`节目单未能写入本地存储（约已用 ${kb}KB，空间可能不足），当前列表仍保留在内存中`, 7000);
@@ -259,18 +215,19 @@ function save(opts = {}) {
   document.dispatchEvent(new CustomEvent('sp:program-changed', {
     detail: { source: 'program', soft: !!opts.soft },
   }));
+  return ok;
 }
 
 /** 仅在外部（如音频页）改 LS 时合并；禁止用更空的数据盖掉内存里的演出 */
 function adoptFromStorage() {
+  if (hasPendingProgram()) return;
   const next = normalizeEvents(lsGet(LS_EVENTS, null));
   if (!next.length && events.length) return;
   const memN = countItems(events);
   const lsN = countItems(next);
   if (lsN < memN) {
     // 外模块读到了过期空数据 — 把内存写回
-    lsSet(LS_EVENTS, events);
-    lsSet(LS_CURRENT, currentId);
+    persistProgram(events, currentId);
     return;
   }
   events = next;
@@ -412,7 +369,7 @@ export function relinkShowFiles(eventId, matches) {
     const changes = resolveShowChanges(ev, matches, undo, getLibrarySongsSnapshot());
     const before = changes.map(c => c.obj[c.field]);
     changes.forEach(c => { c.obj[c.field] = c.value; });
-    if (!persistEventsToStorage()) {
+    if (!persistProgram(events, currentId, false)) {
       changes.forEach((c, i) => { c.obj[c.field] = before[i]; });
       throw new Error('未能保存，已恢复原路径，请检查存储空间');
     }
@@ -578,7 +535,7 @@ export function initProgram() {
       const editing = events.some(e => e.id === ev.id);
       if (!editing) ev.lobby = { ...defaultLobby(ev.name), date: ev.service.date, autoStart: false };
       events = editing ? events.map(e => e.id === ev.id ? ev : e) : [...events, ev];
-      if (!persistEventsToStorage()) {
+      if (!persistProgram(events, currentId, false)) {
         events = before;
         throw new Error('本地空间不足，节目单未保存');
       }
@@ -2245,7 +2202,7 @@ export function programInsertItems(items, { play = false, focus = true } = {}) {
     if (i >= 0) at = i + 1;
   }
   insertItemsAt(ev, items, at);
-  save();
+  const cached = save();
   renderItems({ soft: false });
   updateNowBar();
   // 从歌词/视频等模块加入时，跳到节目单才能看见
@@ -2256,6 +2213,7 @@ export function programInsertItems(items, { play = false, focus = true } = {}) {
       row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     });
   }
+  if (!cached) return { ok: false, reason: 'cache', inMemory: true };
   if (play && items[0]) activate(items[0]);
   else if (items[0]) {
     // 标成当前条（不高亮投屏），方便用户确认已入库
@@ -2916,32 +2874,7 @@ function renderItems(opts = {}) {
   syncViewToggle();
   if (!ev || !items.length) {
     cancelThumbs();
-    box.innerHTML = `<section class="program-start">
-      <svg class="media-stack" viewBox="0 0 192 100" fill="none" aria-hidden="true">
-        <g transform="rotate(-14 57 58)">
-          <rect x="21" y="27" width="65" height="54" rx="9" fill="var(--stack-left)" stroke="var(--stack-left-edge)"/>
-          <path d="M34 58v-7m6 14V44m6 29V36m6 29V44m6 16V49" stroke="var(--stack-left-edge)" stroke-width="3" stroke-linecap="round"/>
-        </g>
-        <g transform="rotate(14 136 58)">
-          <rect x="106" y="27" width="65" height="54" rx="9" fill="var(--stack-right)" stroke="var(--stack-right-edge)"/>
-          <path d="M130 43h27m-27 10h27m-27 10h20" stroke="var(--stack-right-edge)" stroke-width="3" stroke-linecap="round"/>
-        </g>
-        <rect x="56" y="15" width="80" height="65" rx="11" fill="var(--sheet)" stroke="var(--link)"/>
-        <rect x="63" y="22" width="66" height="42" rx="5" fill="var(--primary)"/>
-        <path d="M91 35a1.2 1.2 0 0 1 1.8-1l13 8a1.2 1.2 0 0 1 0 2l-13 8a1.2 1.2 0 0 1-1.8-1z" fill="white"/>
-        <path d="M66 72h60" stroke="var(--line)" stroke-width="3" stroke-linecap="round"/>
-        <path d="M66 72h21" stroke="var(--link)" stroke-width="3" stroke-linecap="round"/>
-        <circle cx="88" cy="72" r="3" fill="var(--link)"/>
-      </svg>
-      <h2>添加第一个节目</h2>
-      <p>拖入音频、视频、图片、PPT 或 PDF，按演出顺序排列</p>
-      <div class="start-actions">
-        <button type="button" class="btn primary" id="pg-empty-import"><svg class="ui-icon" aria-hidden="true"><use href="#ic-import"/></svg>导入文件</button>
-        <button type="button" class="btn" id="pg-empty-blank"><svg class="ui-icon" aria-hidden="true"><use href="#ic-plus"/></svg>新建空白页</button>
-      </div>
-    </section>`;
-    $('pg-empty-import')?.addEventListener('click', () => $('pg-add-mixed')?.click());
-    $('pg-empty-blank')?.addEventListener('click', () => $('pg-add-blank')?.click());
+    if (!box.querySelector('.program-start')) renderProgramStart(box);
     if (selectMode) setSelectMode(false);
     applyProgramFilter();
     syncPlayGoBtn();

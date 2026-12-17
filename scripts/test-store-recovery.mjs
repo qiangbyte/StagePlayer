@@ -83,3 +83,51 @@ for (const scenario of ['ok','quota','backup','timeout','mid-save']) {
   assert.ok(!state.has('sp.__dirty'));
   console.log('Store recovery',scenario,'PASS');
 }
+
+blockSongs=false;
+window.__TAURI_INTERNALS__={};
+for (const scenario of ['patch','conflict','failed-read']) {
+  const store=await import('../src/js/store-sync.js?db-'+scenario);
+  state.clear();
+  state.set('sp.pref','old');
+  if (scenario==='conflict') {
+    state.set('sp.__dbRevision','2');
+    state.set('sp.__dirty','1');
+  }
+  const backups=[];
+  saves.length=0;
+  invoke=async(cmd,args)=>{
+    if (cmd==='store_load') {
+      if (scenario==='failed-read') throw Error('unavailable');
+      return JSON.stringify({version:2,revision:3,savedAt:20,data:{'sp.theme':'1','sp.program':'2'}});
+    }
+    if (cmd==='store_backup') return backups.push(JSON.parse(args.json));
+    assert.equal(cmd,'store_save');
+    saves.push(args);
+    if (saves.length===1) throw Error('disk full');
+    return args.patch.base+1;
+  };
+  const action=await store.hydrateFromFile();
+  if (scenario==='failed-read') {
+    assert.equal(action,'failed');
+    lsSet('sp.theme',2);
+    assert.equal(await store.flushStore(),false);
+    assert.equal(saves.length,0);
+    assert.ok(!state.has('sp.__dirty'));
+  } else {
+    assert.equal(action,'restore');
+    assert.equal(backups[0].data['sp.pref'],'old');
+    assert.ok(!state.has('sp.pref'));
+    assert.ok(!state.has('sp.__dirty'));
+    lsSet('sp.theme',2);
+    assert.equal(await store.flushStore(),false);
+    assert.equal(await store.flushStore(),true);
+    assert.deepEqual(saves[1].patch.changes,{'sp.theme':'2'});
+    assert.equal(saves[1].patch.base,3);
+    state.delete('sp.program');
+    assert.equal(await store.flushStore(),true);
+    assert.deepEqual(saves[2].patch.changes,{'sp.program':null});
+    assert.equal(saves[2].patch.base,4);
+  }
+  console.log('SQLite',scenario,'PASS');
+}

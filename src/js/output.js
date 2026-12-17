@@ -1,7 +1,7 @@
 // 输出窗口入口
 
 import {
-  OUTPUT_EVENT, VIDEO_CTRL_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode, applyTransitionMode,
+  OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, controlVideo, applyFitMode, applyTransitionMode,
   setOutputAudioDevice,
 } from './output-core.js';
 import { appLog, listen, emit, invoke, lsGet, esc } from './util.js';
@@ -40,13 +40,30 @@ window.addEventListener('DOMContentLoaded', async () => {
   const reg = async (event, handler) => {
     try { await listen(event, handler); } catch (err) { reportError(`注册事件 ${event}`, err); }
   };
+  let revision = -1;
+  let frame = -1;
   await reg(OUTPUT_EVENT, (e) => {
-    if (frozen) return;
+    const meta = e.payload?.__stage;
+    const acknowledge = () => emit('stage:applied', {revision, frame}).catch(() => {});
+    if (!meta) return;
+    if (!Number.isSafeInteger(meta.revision) || !Number.isSafeInteger(meta.frame)
+        || meta.revision <= revision || meta.frame < frame) return;
+    revision = meta.revision;
+    frozen = meta.frozen;
+    document.getElementById('output-black-curtain')?.classList.toggle('show', meta.black);
+    document.getElementById('output-freeze-badge')?.classList.toggle('show', frozen);
+    if (meta.video) {
+      if (frame !== meta.frame || frozen) return;
+      controlVideo(meta.video.action, meta.video.value);
+      return acknowledge();
+    }
+    if (!e.payload.kind || frame === meta.frame) return acknowledge();
+    applyTransitionMode(stage(), meta.transition || lsGet('sp.output.transition', 'fast'));
     try {
       // 视频的进度回报监听在 renderOutput 内部按元素绑定（opts.send），
       // 换片缓冲期有新旧两个 video，这里统一交给渲染层处理
       renderOutput(stage(), e.payload, {
-        send: (rep) => emit(VIDEO_TIME_EVENT, rep).catch(() => {}),
+        send: (rep) => emit(VIDEO_TIME_EVENT, {...rep, frame:meta.frame}).catch(() => {}),
       });
     } catch (err) {
       // 渲染失败：大屏保持已显示的内容，不再做 fit / 视频回报，通知主控排查
@@ -54,6 +71,8 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain'));
+    frame = meta.frame;
+    acknowledge();
   });
   await reg('output:config', (e) => {
     if (e.payload?.fitMode) applyFitMode(stage(), e.payload.fitMode);
@@ -64,10 +83,6 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (typeof e.payload?.audioDeviceName === 'string') {
       setOutputAudioDevice(e.payload.audioDeviceName).catch(() => {});
     }
-  });
-  await reg('output:black', (e) => {
-    const on = !!e.payload?.black;
-    document.getElementById('output-black-curtain')?.classList.toggle('show', on);
   });
   await reg('output:notice', (e) => {
     const p = e.payload || {};
@@ -91,14 +106,6 @@ window.addEventListener('DOMContentLoaded', async () => {
       }
     }
     bar.classList.toggle('is-scroll', scrollOn);
-  });
-  await reg('output:freeze', (e) => {
-    frozen = !!e.payload?.frozen;
-    document.getElementById('output-freeze-badge')?.classList.toggle('show', frozen);
-  });
-  await reg(VIDEO_CTRL_EVENT, (e) => {
-    if (frozen) return;
-    controlVideo(e.payload.action, e.payload.value);
   });
   // 实时字幕覆盖层（主控 captions 模块推送；冻结时主控侧不发）
   await reg('output:captions', (e) => {

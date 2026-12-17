@@ -1,10 +1,10 @@
-// 节目单数据：条目规范化、长正文外置存储
+// 节目单数据：条目规范化、兼容旧版外置正文
 
 import { fileName, lsGet } from './util.js';
 import { kinds } from './service-plan.js';
 import { defaultPrayer } from './service-prayer.js';
 
-/** 空白页大段歌词外置，避免撑爆 localStorage */
+/** 仅读取旧版明确引用的歌词 */
 export const LS_BODIES = 'sp.program.bodies';
 
 export function bodyStore() {
@@ -15,9 +15,11 @@ export function bodyStore() {
 function hydrateBlankBody(it) {
   if (!it || (it.type !== 'blank' && it.type !== 'bible')) return it;
   if (it.body) return it;
-  const bodies = bodyStore();
-  const ref = it._bodyRef || it.id;
-  if (ref && bodies[ref]) it.body = bodies[ref];
+  if (it._bodyRef) {
+    const body = bodyStore()[it._bodyRef];
+    if (typeof body === 'string') it.body = body;
+    delete it._bodyRef;
+  }
   return it;
 }
 

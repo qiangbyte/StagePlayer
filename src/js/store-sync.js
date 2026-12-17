@@ -1,5 +1,4 @@
-// localStorage ⇄ 安装目录 data/store.json（不可写时回退 AppData）
-// localStorage 是运行时缓存；store.json 是真正的存档（转写文字、节目单），升级换 exe 也保留
+// localStorage 是运行时缓存。Rust 将旧存档迁移进 stage.db，并按版本提交变更。
 // 启动：boot.js 先 hydrateFromFile()，再加载 main.js
 import { invoke, setLsWriteHook, toast } from './util.js';
 
@@ -7,6 +6,7 @@ const PREFIX = 'sp.';
 /** 内部标记，不进存档 */
 const SAVED_AT = 'sp.__savedAt';
 const DIRTY = 'sp.__dirty';
+const BASE = 'sp.__dbRevision';
 const DEBOUNCE_MS = 800;
 const VERSION = 1;
 
@@ -30,9 +30,45 @@ function hasLocalData() {
   return false;
 }
 
-let lastSaved = '';
+let lastSaved = {};
+let databaseRevision = null;
+let diskTime = 0;
+let blocked = false;
+const pending = new Map();
+
+// 多键更新要么一起进入下一轮快照，要么回滚并在 flush 时从最新内存重试。
+function writeGroup(build) {
+  const prior = new Map();
+  try {
+    for (const [key, value] of Object.entries(build())) {
+      const old = localStorage.getItem(key);
+      if (old === value) continue;
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+      prior.set(key, old);
+    }
+    return true;
+  } catch (err) {
+    for (const key of prior.keys()) localStorage.removeItem(key);
+    for (const [key, value] of prior) if (value !== null) localStorage.setItem(key, value);
+    console.warn('[store] 缓存提交失败', err);
+    return false;
+  }
+}
+
+export function commitCacheGroup(name, build, retry = true) {
+  const ok = writeGroup(build);
+  if (ok) pending.delete(name);
+  else if (retry) pending.set(name, build);
+  if (ok || retry) markDirty();
+  return ok;
+}
+
+export function hasPendingProgram() {
+  return pending.has('program');
+}
+
 let timer = 0;
-let saving = null;
 /** 保存排队执行：同时只有一次写盘，避免两次写同一个临时文件、旧快照后写完盖掉新快照 */
 let saveChain = Promise.resolve();
 let failWarned = false;
@@ -44,8 +80,6 @@ function saveNow(opts = {}) {
   timer = 0;
   const run = saveChain.then(() => saveOnce(opts));
   saveChain = run.catch(() => {});
-  saving = run;
-  run.finally(() => { if (saving === run) saving = null; }).catch(() => {});
   return run;
 }
 
@@ -53,20 +87,36 @@ function saveNow(opts = {}) {
 async function saveOnce({ backup = false } = {}) {
   const startRevision = revision;
   requireBackup ||= backup;
-  const data = snapshotData();
-  const body = JSON.stringify(data);
-  if (body === lastSaved && !requireBackup) {
-    localStorage.removeItem(DIRTY);
-    return true;
-  }
-  const savedAt = Date.now();
-  const json = `{"version":${VERSION},"savedAt":${savedAt},"data":${body}}`;
+  if (blocked) return false;
   try {
-    await invoke('store_save', { json, backup:requireBackup });
+    for (const [name, build] of pending) {
+      if (!writeGroup(build)) return false;
+      pending.delete(name);
+    }
+    const data = snapshotData();
+    const changes = {};
+    for (const [k,v] of Object.entries(data)) if (lastSaved[k] !== v) changes[k] = v;
+    for (const k of Object.keys(lastSaved)) if (!(k in data)) changes[k] = null;
+    if (!Object.keys(changes).length && !requireBackup) {
+      localStorage.removeItem(DIRTY);
+      return true;
+    }
+    const savedAt = Math.max(Date.now(), diskTime + 1);
+    if (databaseRevision !== null) {
+      const next = await invoke('store_save', {
+        patch: { base: databaseRevision, savedAt, changes }, backup: requireBackup,
+      });
+      if (next !== databaseRevision + 1) throw Error('存档版本未确认');
+      databaseRevision = next;
+    } else {
+      // 兼容尚未切换到 SQLite 的主机。
+      await invoke('store_save', {json: JSON.stringify({version:VERSION,savedAt,data}), backup:requireBackup});
+    }
     requireBackup = false;
-    lastSaved = body;
+    lastSaved = data;
+    diskTime = savedAt;
     localStorage.setItem(SAVED_AT, String(savedAt));
-    // 写盘期间可能又改了歌词，不能替下一次写入清掉未保存标记。
+    if (databaseRevision !== null) localStorage.setItem(BASE, String(databaseRevision));
     if (revision === startRevision) localStorage.removeItem(DIRTY);
     failWarned = false;
     return true;
@@ -82,6 +132,7 @@ async function saveOnce({ backup = false } = {}) {
 }
 
 function markDirty() {
+  if (blocked) return;
   revision++;
   try {
     if (!localStorage.getItem(DIRTY)) localStorage.setItem(DIRTY, '1');
@@ -91,10 +142,12 @@ function markDirty() {
 }
 
 /** 立即落盘（导出、关闭前） */
-export function flushStore() {
-  return timer || localStorage.getItem(DIRTY)
-    ? saveNow()
-    : saving || Promise.resolve(true);
+export async function flushStore({ drain = false } = {}) {
+  if (blocked) return false;
+  do {
+    if (!await saveNow()) return false;
+  } while (drain && (timer || pending.size));
+  return true;
 }
 
 // 超时仅中止等待 IO。迟到的存档不能再写入已启动的主控。
@@ -115,6 +168,14 @@ async function readBeforeStartup(command, args, timeout) {
 function restoreCache(file, local) {
   const changed = [];
   try {
+    if (file.version === 2) {
+      for (const key of Object.keys(local)) {
+        if (!(key in file.data)) {
+          localStorage.removeItem(key);
+          changed.push(key);
+        }
+      }
+    }
     for (const [k,v] of Object.entries(file.data)) {
       if (!isDataKey(k) || typeof v !== 'string' || local[k] === v) continue;
       localStorage.setItem(k,v);
@@ -151,18 +212,34 @@ export async function hydrateFromFile(timeout = 12000) {
   const localAt = +localStorage.getItem(SAVED_AT) || 0;
   const dirty = !!localStorage.getItem(DIRTY);
   const fileAt = +file?.savedAt || 0;
+  if (file?.version === 2) {
+    databaseRevision = file.revision;
+    diskTime = fileAt;
+    lastSaved = file.data;
+  }
   let action = 'none';
 
   if (readFailed) {
     action = 'failed';
-  } else if (!file?.data) {
+  } else if (!file?.data || (databaseRevision === 0 && !fileAt)) {
     action = hasLocalData() ? 'migrate' : 'none';
+  } else if (databaseRevision !== null && dirty && localStorage.getItem(BASE) !== null &&
+      Number(localStorage.getItem(BASE)) !== databaseRevision) {
+    // 另一主控已经保存过，不能把上次冲突的缓存当作新的修改重放。
+    action = 'restore';
+    toast('存档版本有变动，将先备份本机未同步的内容，再使用数据库版本。', 8000);
   } else if (dirty) {
+    action = 'local';
+  } else if (databaseRevision !== null && (fileAt >= localAt || localStorage.getItem(BASE) !== null)) {
+    const local = snapshotData();
+    if (fileAt !== localAt || Object.keys(local).length !== Object.keys(file.data).length ||
+        Object.keys(local).some(key => local[key] !== file.data[key])) action = 'restore';
+  } else if (databaseRevision !== null) {
     action = 'local';
   } else if (!localAt && hasLocalData()) {
     // 旧版本留下的本地数据，从未写过存档：以本地为准，存档内容转为备份
     action = 'migrate';
-  } else if (fileAt > localAt) {
+  } else if (fileAt > localAt || (databaseRevision !== null && !hasLocalData())) {
     action = 'restore';
   }
 
@@ -174,17 +251,25 @@ export async function hydrateFromFile(timeout = 12000) {
         await readBeforeStartup('store_backup', {json, tag:'local'}, Math.max(0, deadline-Date.now()));
       }
       restoreCache(file,local);
-      lastSaved = JSON.stringify(snapshotData());
+      lastSaved = snapshotData();
     } catch (err) {
       console.warn('[store] 恢复失败', err);
       action = 'failed';
       toast('未完成存档恢复，已保留本机数据。请检查存储空间和数据目录权限。', 9000);
     }
   } else if (action === 'none' && file?.data) {
-    lastSaved = JSON.stringify(snapshotData());
+    lastSaved = snapshotData();
   }
 
-  if (action === 'failed') requireBackup = true;
+  if (action === 'failed') {
+    requireBackup = true;
+    // 未读到数据库版本或恢复不完整时不允许把残缺缓存覆盖到数据库。
+    blocked = databaseRevision !== null || !!window.__TAURI_INTERNALS__;
+  }
+  if (!blocked && databaseRevision !== null) {
+    try { localStorage.setItem(BASE, String(databaseRevision)); } catch { /* 缓存已满 */ }
+    if (action === 'restore') localStorage.removeItem(DIRTY);
+  }
   setLsWriteHook(markDirty);
   // migrate / local 都会覆盖旧存档：一律先把旧存档备份（快速重启场景也不例外）
   if (action === 'migrate' || action === 'local') {

@@ -16,3 +16,4 @@ src-tauri/data/
 data/score-library/
 .tmp-sample-*
 .zcode/
+/src/generated/

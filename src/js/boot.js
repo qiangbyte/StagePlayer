@@ -9,4 +9,8 @@ try {
   window.__spStoreAction = 'skip';
 }
 
+const { initWorkspace } = await import('./workspace.js');
+await initWorkspace();
+const { restoreStage } = await import('./stage-bus.js');
+await restoreStage();
 await import('./main.js');

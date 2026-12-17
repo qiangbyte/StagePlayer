@@ -6,10 +6,10 @@
 
 ```mermaid
 flowchart LR
-  boot[boot.js] --> main[main.js]
+  boot[boot.js] --> workspace[workspace.js + Vue / Pinia] --> main[main.js]
   main --> modules[program_audio_ppt_pdf]
   modules --> output[output-main.js]
-  output --> outWin[output.html]
+  output --> bus[stage-bus.js] --> mixer[stage.rs] --> outWin[output.html]
   main --> storeSync[store-sync.js]
   storeSync --> storeRs[store.rs]
   modules --> invoke[Tauri_invoke]
@@ -20,7 +20,7 @@ flowchart LR
 
 | 内容 | 位置 |
 |------|------|
-| 主数据 | 安装旁 `data/store.json`（不可写则 `%APPDATA%\com.stageplayer.app\store.json`） |
+| 主数据 | 安装旁 `data/stage.db`（不可写则 `%APPDATA%\com.stageplayer.app\stage.db`） |
 | 本地歌谱库 | `data/score-library/`：`songs.db`、`scores.db`、`images/`（不进 git） |
 | 备份 | `data/backups/`（约 10 分钟轮转） |
 | AI Key | `%APPDATA%\com.stageplayer.app\ai.json`（不进导出） |
@@ -32,7 +32,9 @@ flowchart LR
 ## 前后端通信（要点）
 
 - 前端：`util.js` 的 `invoke` / `listen`  
-- 推屏：`output:set`；视频控制：`output:video`；进度回报：`output:video-time`  
+- 主控启动订阅 `stage:state` 再用 `stage_read` 恢复。桌面端由 Rust 独占 PVW、PGM、冻结、黑屏和切出状态。
+- `stage_apply` 检查指令编号、期望版本和发起时间（最多 3 秒，允许时钟超前 500 毫秒）。切出、撤回和视频操作还需匹配预监版本。冲突返回快照，取消依赖该指令的队列，不自动重放。
+- `output:set` 只向输出窗发送 PGM、遮罩和视频控制。输出窗用 `stage:applied` 回报版本和帧号，视频进度走 `output:video-time`。
 - 前端总线：`sp-bus.js`（事件表见 MODULE_SPLIT）  
 - 新 command：改 `lib.rs` `generate_handler!` + `permissions/app.toml`（见 AI_CHANGELOG_HINTS）
 
@@ -45,10 +47,14 @@ flowchart LR
 | 文件 | 职责 |
 |------|------|
 | `boot.js` | 先 hydrate 存档再加载 main |
-| `main.js` | 页签、快捷键、各模块 init、`sp:module-change` |
+| `main.js` | 快捷键、各模块 init、输出控制 |
+| `workspace.js` | 挂载 Vue、页签、分栏、原生回退、`sp:module-change` |
+| 仓库根目录 `ui/` | Vue 主控导航、布局面板、输出按钮、Pinia 状态，Vite 编译到 `src/generated/` |
+| `ui/actions.ts`、`ui/QuickFind.vue` | 主控操作接口、Ctrl+K 跨模块查找。定位只调用 revealProgramItem |
+| `program-start.js`、`ui/ProgramStart.vue` | 节目单空白页及原生回退，使用无 Shadow DOM 的 Vue 自定义元素 |
 | `util.js` | invoke/listen、LS、toast、选文件等工具 |
 | `sp-bus.js` | 轻量事件总线 |
-| `store-sync.js` | LS ⇄ store.json |
+| `store-sync.js` | LS ⇄ SQLite 增量补丁及恢复 |
 | `features.js` | 模块/按钮按需隐藏（不删数据） |
 | `theme.js` | 界面主题 |
 | `undo.js` | 撤销条 |
@@ -72,7 +78,8 @@ flowchart LR
 | `program-activate.js` | activate / go / step / 播放按钮 |
 | `program-card-actions.js`, `../css/program-card-actions.css` | 节目卡片操作菜单、防连点、移动和播放反馈 |
 | `program-outline.js` | 左侧整组目录、播放页码跟随、预选、整组操作与调序 |
-| `program-store.js` | 条目规范化、长正文外置 |
+| `program-store.js` | 条目规范化、旧正文引用恢复 |
+| `program-persistence.js` | 场次与正文一起写入缓存，失败重试 |
 | `program-io.js` | 单场导出/导入 `.json`；整场包桥接 |
 | `program-thumbs.js` | 网格缩略图 LRU |
 | `program-tick.js` | 剩余时间 LED、走台计时 |
@@ -154,6 +161,8 @@ flowchart LR
 
 | 文件 | 职责 |
 |------|------|
+| `stage-bus.js` | 串行提交画面指令、订阅 Rust 快照、预监切出控件、输出回执 |
+| `stage-rehearsal.js` | 无 Tauri 的浏览器演练模拟，桌面端不加载 |
 | `output-main.js` | 推屏、预览、冻结/黑屏、`sp:output-pushed` |
 | `output-core.js` | 载荷渲染核心 |
 | `output.js` | 输出窗口入口 |
@@ -194,7 +203,11 @@ flowchart LR
 |------|------|
 | `lib.rs` | 模块挂载 + `generate_handler!` |
 | `main.rs` | 进程入口 |
-| `store.rs` | store.json 读写、备份、转写正文文件 |
+| `store.rs` | 存档命令、迁移、恢复、转写正文文件 |
+| `stage.rs` | Rust 画面状态与输出窗口定向事件 |
+| `store/db.rs` | stage.db 表、迁移、版本校验、备份与导出 |
+| `store/disk.rs` | 原子写入、快照、备份轮转 |
+| `main_window.rs`、`main_window/geometry.rs` | 主窗口尺寸与多屏定位 |
 | `logger.rs` | 日志落盘 |
 | `dialog.rs` | 文件选择对话框 |
 | `updater.rs` | 在线更新 |

@@ -13,7 +13,7 @@ import {
   buildBibleItems, bibleToOutputPayload,
   BIBLE_THEME_LIST, DEFAULT_BIBLE_THEME, renderBibleInto,
 } from './bible-page.js';
-import { pushToOutput, claimOutputSeq, getCurrentOutput } from './output-main.js';
+import { pushToOutput, claimOutputSeq, isCurrentOutput, getCurrentOutput } from './output-main.js';
 import { programInsertItems } from './program.js';
 import { renderLyricShowInto, defaultLshowBg, parseLyricSheet } from './lyrics-show-render.js';
 import { readingPageLines } from './lyrics-layout.js';
@@ -358,7 +358,7 @@ async function projectNow() {
     const items = await resolveItems();
     if (!items) return;
     const out = getCurrentOutput();
-    returnDoc = ['ppt','pdf'].includes(out?.kind) ? out : out === sessionOutput ? returnDoc : null;
+    returnDoc = ['ppt','pdf'].includes(out?.kind) ? out : isCurrentOutput(sessionOutput) ? returnDoc : null;
     session = items;
     sessionIdx = 0;
     document.dispatchEvent(new CustomEvent('sp:temporary-reading'));
@@ -399,6 +399,11 @@ async function addToProgram({ play = false } = {}) {
     const mod = getActiveModule?.() || '';
     const focus = play || mod === 'program';
     const res = programInsertItems(items, { play, focus });
+    if (res?.inMemory) {
+      closeBibleQuick();
+      toast('已加入内存，尚未保存，未自动播放。请释放存储空间后重试保存。', 7000);
+      return;
+    }
     if (!res?.ok) {
       toast(res?.reason === 'no-event' ? '请先在节目单新建一场演出' : '加入节目单失败');
       return;
@@ -504,7 +509,7 @@ export function openBibleQuick(forLyrics = false) {
 /** 临时会话翻页（未入节目单 / 或刚快投时） */
 export function bibleQuickNavigate(delta) {
   if (!session.length) return false;
-  if (getCurrentOutput() !== sessionOutput) { clearSession(); return false; }
+  if (!isCurrentOutput(sessionOutput)) { clearSession(); return false; }
   const next = sessionIdx + delta;
   if (next < 0 || next >= session.length) {
     if (returnDoc) {

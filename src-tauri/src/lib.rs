@@ -24,98 +24,16 @@ mod song_bible_db;
 mod spl;
 mod stem;
 mod store;
+mod stage;
 mod sysvol;
 mod transcribe;
 mod updater;
 mod video_compat;
 mod wave;
 
-use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
-
-/// 按当前主屏可用工作区自适应窗口尺寸：先设定舒适的还原尺寸（工作区 ~88%），再自动最大化，
-/// 彻底告别固定 1240×680 扁平比例，适配 768p / 1080p / 2K / 4K 各类屏幕且不遮挡任务栏。
-fn adapt_main_window_to_screen(win: &tauri::WebviewWindow) {
-    let mon = win
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| win.primary_monitor().ok().flatten())
-        .or_else(|| win.available_monitors().ok().and_then(|v| v.into_iter().next()));
-    let Some(mon) = mon else {
-        let _ = win.maximize();
-        return;
-    };
-    let wa = mon.work_area();
-    let scale = mon.scale_factor().max(1.0);
-    let max_w = (1760.0 * scale).round() as u32;
-    let max_h = (1080.0 * scale).round() as u32;
-    let min_w = (960.0 * scale).round() as u32;
-    let min_h = (620.0 * scale).round() as u32;
-
-    let w = ((wa.size.width as f64 * 0.88).round() as u32)
-        .min(max_w)
-        .min(wa.size.width)
-        .max(min_w.min(wa.size.width));
-    let h = ((wa.size.height as f64 * 0.88).round() as u32)
-        .min(max_h)
-        .min(wa.size.height)
-        .max(min_h.min(wa.size.height));
-    let x = wa.position.x + ((wa.size.width.saturating_sub(w)) / 2) as i32;
-    let y = wa.position.y + ((wa.size.height.saturating_sub(h)) / 2) as i32;
-
-    let _ = win.set_size(PhysicalSize::new(w, h));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
-    let _ = win.maximize();
-}
-
-/// 若主窗口完全落在所有显示器之外，拉回主显示器居中。
-fn ensure_main_on_screen(win: &tauri::WebviewWindow) {
-    if win.is_minimized().unwrap_or(false) {
-        return;
-    }
-    let Ok(pos) = win.outer_position() else {
-        return;
-    };
-    let Ok(size) = win.outer_size() else {
-        return;
-    };
-    let monitors = win.available_monitors().unwrap_or_default();
-    if monitors.is_empty() {
-        return;
-    }
-    let on_any = monitors.iter().any(|m| {
-        let mp = m.position();
-        let ms = m.size();
-        let left = mp.x;
-        let top = mp.y;
-        let right = mp.x + ms.width as i32;
-        let bottom = mp.y + ms.height as i32;
-        // 窗口至少有一部分与显示器相交
-        pos.x < right
-            && pos.x + size.width as i32 > left
-            && pos.y < bottom
-            && pos.y + size.height as i32 > top
-    });
-    if on_any {
-        return;
-    }
-    let mon = win
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| monitors.into_iter().next());
-    let Some(mon) = mon else {
-        return;
-    };
-    let mp = mon.position();
-    let ms = mon.size();
-    let w = size.width.min(ms.width).max(800);
-    let h = size.height.min(ms.height).max(600);
-    let x = mp.x + ((ms.width.saturating_sub(w)) / 2) as i32;
-    let y = mp.y + ((ms.height.saturating_sub(h)) / 2) as i32;
-    let _ = win.set_size(PhysicalSize::new(w, h));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
-}
+mod main_window;
+use main_window::{adapt_main_window_to_screen, ensure_main_on_screen};
+use tauri::{Emitter, Manager};
 
 pub fn run() {
     // 原地更新助手模式：在 Tauri 与 single-instance 插件初始化之前直接执行替换并退出
@@ -135,6 +53,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(stage::Stage::default())
         .manage(fileio::ApprovedSavePaths::default())
         .manage(stem::StemLock(std::sync::atomic::AtomicBool::new(false)))
         .manage(stem::StemCancel(std::sync::atomic::AtomicBool::new(false)))
@@ -198,8 +117,11 @@ pub fn run() {
             fileio::existing_files,
             fileio::write_text_file,
             fileio::read_show_file,
+            stage::stage_read,
+            stage::stage_apply,
             store::store_load,
             store::store_save,
+            store::store_export,
             store::store_backup,
             store::store_dir,
             media_server::media_url,

@@ -5,7 +5,7 @@ import { initAudio, toggleAudio, toggleAudioDuck, fadeOutPauseAudio, getAudioSna
 import { initVideo, restartVideo, toggleVideo, nudgeVideoVolume } from './video.js';
 import { initPpt, pptNavigate } from './ppt.js';
 import { initPdf, pdfNavigate } from './pdf.js';
-import { initProgram, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio, setProgramSelectMode, selectVisiblePrograms, clearProgramFilter } from './program.js';
+import { initProgram, getCurrentProgramEvent, revealProgramItem, programGo, programStep, programActiveType, programActiveItem, stepBgAudio, toggleBgAudio, setProgramSelectMode, selectVisiblePrograms, clearProgramFilter } from './program.js';
 import { browseStandby, takeStandby, cancelStandby } from './program-standby.js';
 import { cancelPendingNextAll, getPendingNextAll, toggleSplitAvMode } from './program-audio-dock.js';
 import { initBibleQuick, openBibleQuick, closeBibleQuick, isBibleQuickOpen, bibleQuickNavigate } from './bible-quick.js';
@@ -17,8 +17,8 @@ import { initTranscribe, flushTranscribe } from './transcribe.js';
 import { initTheme } from './theme.js';
 import { initStageNotes } from './stage-notes.js';
 import {
-  setPreviewEl, getCurrentOutput, pushFitMode, pushTransitionMode, toggleBlack, isOutputBlack,
-  setOutputFrozen, isOutputFrozen, isLowSpecMode, pushLowSpecMode, pushAudioOutputDevice, resyncOutput, setOutputAspect,
+  isPreviewPending, initStageBuses, setPreviewEl, getCurrentOutput, pushFitMode, pushTransitionMode, toggleBlack, isOutputBlack,
+  setOutputFrozen, toggleFreeze, setOutputBlack, isOutputFrozen, isLowSpecMode, pushLowSpecMode, pushAudioOutputDevice, resyncOutput, setOutputAspect,
   noteOutputWindowOpen, getOutputFrozenElapsedSec, getOutputBlackElapsedSec, formatOutputGateElapsed,
 } from './output-main.js';
 import { appLog, invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
@@ -39,7 +39,10 @@ import { uiConfirm } from './ui-dialog.js';
 import { initAiSettingsPanel } from './ai-settings.js';
 import { initUpdater } from './updater.js';
 import { initMediaIndex } from './media-index.js';
-import { emitBus } from './sp-bus.js';
+import {
+  workspace, bindProgramSource, syncOutputControls, MODULES, MODULE_NAMES, getActiveModule, switchModule, initPreviewCollapse, initSplitters,
+} from './workspace.js';
+export { getActiveModule };
 
 const $ = (id) => document.getElementById(id);
 
@@ -54,226 +57,18 @@ window.addEventListener('unhandledrejection', (e) => {
   appLog('ERROR', 'ui-reject', detail);
 });
 
-const MODULES = {
-  audio: { listTitle: '目录', importEv: 'sp:import-audio' },
-  video: { listTitle: '目录', importEv: 'sp:import-video' },
-  ppt: { listTitle: '文稿库', importEv: 'sp:import-ppt' },
-  pdf: { listTitle: '目录 · 文档', importEv: 'sp:import-pdf' },
-  program: { listTitle: '演出列表' },
-  lyrics: { listTitle: '歌词库', importEv: 'sp:import-lyrics', noClear: true },
-  spl: { listTitle: '声压测量' },
-  talk: { listTitle: '讲话记录', noClear: true },
-  transcribe: { listTitle: '转写记录', noClear: true },
-};
-
-const SIDEBAR_MAP = {
-  audio: 'audio-list-wrap',
-  video: 'video-list-wrap',
-  ppt: 'ppt-docs-wrap',
-  pdf: 'pdf-docs-wrap',
-  program: 'program-events-wrap',
-  lyrics: 'lyrics-list-wrap',
-  talk: 'talk-list-wrap',
-  transcribe: 'tr-list-wrap',
-};
-
-let module = 'audio';
-
-/** 其它模块（如圣经快插）读取当前页签 */
-export function getActiveModule() {
-  return module;
-}
-
-const MODULE_NAMES = {
-  program: '节目单',
-  lyrics: '歌词投屏',
-  audio: '音频库',
-  video: '视频库',
-  ppt: '演示文稿',
-  pdf: '演示文稿',
-  spl: '声压测量',
-  talk: '讲话记录',
-  transcribe: '录音转写',
-};
-
-const AUTO_WIDE_MODULES = new Set(['spl', 'transcribe']);
-let previewUserCollapsed = !!lsGet('sp.ui.previewCollapsed', false);
-
-function applyPreviewCollapsed(collapsed) {
-  const app = $('app');
-  const btn = $('preview-toggle');
-  if (!app || !btn) return;
-  app.classList.toggle('preview-collapsed', !!collapsed);
-  btn.textContent = collapsed ? '◂' : '▸';
-  btn.title = collapsed ? '展开右侧栏（输出预览 / 演出备忘）' : '收起右侧栏（腾出更多空间）';
-}
-
-function switchModule(m) {
-  if (m === 'pdf') m = 'ppt';
-  if (!MODULES[m]) return;
-  module = m;
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.module === m));
-  document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.dataset.module === m));
-  document.querySelectorAll('#sidebar .file-list-wrap').forEach((w) => (w.style.display = 'none'));
-  const hasSidebar = !!SIDEBAR_MAP[m];
-  $('app')?.classList.toggle('no-sidebar', !hasSidebar);
-  const wrap = hasSidebar ? document.getElementById(SIDEBAR_MAP[m]) : null;
-  if (wrap) wrap.style.display = 'flex';
-  const showIO = !!MODULES[m].importEv;
-  $('btn-import').style.display = showIO ? '' : 'none';
-  $('btn-clear').style.display = showIO && !MODULES[m].noClear ? '' : 'none';
-  $('list-title').textContent = MODULES[m].listTitle;
-  const modBadge = $('topbar-mod-badge');
-  if (modBadge) modBadge.textContent = MODULE_NAMES[m] || m;
-  // 声压 / 转写等宽屏工具页自动轻收起右侧预览栏；切回演播模块自动恢复用户偏好
-  applyPreviewCollapsed(AUTO_WIDE_MODULES.has(m) ? true : previewUserCollapsed);
-  document.dispatchEvent(new CustomEvent('sp:module-change', { detail: m }));
-  emitBus('sp:module-change', m);
-}
-
-document.addEventListener('sp:switch-module', (e) => {
-  if (e.detail && MODULES[e.detail]) switchModule(e.detail);
-});
-
-/** 右侧「输出预览 + 演出备忘」栏、左侧模块导航、左侧列表栏与顶部计时器均可折叠；状态会记住 */
-function initPreviewCollapse() {
-  const app = $('app');
-  const btn = $('preview-toggle');
-  if (app && btn) {
-    applyPreviewCollapsed(previewUserCollapsed);
-    btn.addEventListener('click', () => {
-      const next = !app.classList.contains('preview-collapsed');
-      applyPreviewCollapsed(next);
-      // 仅在常规演播模块保存用户偏好，工具页临时展开/收起不覆盖演播偏好
-      if (!AUTO_WIDE_MODULES.has(module)) {
-        previewUserCollapsed = next;
-        lsSet('sp.ui.previewCollapsed', next);
-      }
-    });
-    $('preview')?.querySelector('.preview-head-title')?.addEventListener('click', () => {
-      if (app.classList.contains('preview-collapsed')) btn.click();
-    });
-  }
-
-  // 左侧模块导航轨折叠（Alt+N）
-  const railBtn = $('btn-rail-toggle');
-  const applyRailCollapsed = (collapsed) => {
-    if (!app) return;
-    app.classList.toggle('rail-collapsed', !!collapsed);
-    if (railBtn) {
-      railBtn.classList.toggle('is-active', !!collapsed);
-      railBtn.title = collapsed ? '展开左侧模块导航（Alt+N）' : '收起左侧模块导航（Alt+N）';
-    }
-  };
-  applyRailCollapsed(!!lsGet('sp.ui.railCollapsed', false));
-  railBtn?.addEventListener('click', () => {
-    const next = !app.classList.contains('rail-collapsed');
-    applyRailCollapsed(next);
-    lsSet('sp.ui.railCollapsed', next);
-  });
-
-  // 左侧目录/列表栏折叠（Alt+S）
-  const sideBtn = $('sidebar-toggle');
-  const applySidebarCollapsed = (collapsed) => {
-    if (!app) return;
-    app.classList.toggle('sidebar-collapsed', !!collapsed);
-    if (sideBtn) {
-      sideBtn.textContent = collapsed ? '▸' : '◂';
-      sideBtn.title = collapsed ? '展开左侧列表栏（Alt+S）' : '收起左侧列表栏（Alt+S）';
-    }
-  };
-  applySidebarCollapsed(!!lsGet('sp.ui.sidebarCollapsed', false));
-  sideBtn?.addEventListener('click', () => {
-    const next = !app.classList.contains('sidebar-collapsed');
-    applySidebarCollapsed(next);
-    lsSet('sp.ui.sidebarCollapsed', next);
-  });
-  $('list-title')?.addEventListener('click', () => {
-    if (app?.classList.contains('sidebar-collapsed')) sideBtn?.click();
-  });
-
-  // 顶部计时器条显示状态（默认折叠，可在「聚会倒计时」弹窗中开关；Alt+T 打开聚会倒计时弹窗）
-  const applyTimersCollapsed = (collapsed) => {
-    if (!app) return;
-    app.classList.toggle('timers-collapsed', !!collapsed);
-    const chk = $('cd-show-topbar-bar');
-    if (chk) chk.checked = !collapsed;
-  };
-  applyTimersCollapsed(lsGet('sp.ui.timersCollapsed', true) !== false);
-  $('cd-show-topbar-bar')?.addEventListener('change', (e) => {
-    const collapsed = !e.target.checked;
-    applyTimersCollapsed(collapsed);
-    lsSet('sp.ui.timersCollapsed', collapsed);
-  });
-}
-
-/** 左侧目录栏 & 右侧预览栏可拖拽调宽（记住上次宽度，双击分隔线恢复默认） */
-function initSplitters() {
-  const bindDrag = (handleId, targetId, lsKey, minW, maxW, fromRight = false) => {
-    const handle = $(handleId);
-    const target = $(targetId);
-    if (!handle || !target) return;
-    const applyW = (w) => {
-      if (w == null) {
-        target.style.width = '';
-        target.style.flexBasis = '';
-        return;
-      }
-      const clamped = Math.round(Math.max(minW, Math.min(maxW, w)));
-      target.style.width = `${clamped}px`;
-      target.style.flexBasis = `${clamped}px`;
-    };
-    const saved = Number(lsGet(lsKey, 0));
-    if (saved >= minW && saved <= maxW) applyW(saved);
-
-    handle.addEventListener('dblclick', () => {
-      applyW(null);
-      lsSet(lsKey, 0);
-    });
-    handle.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      if (fromRight && $('app')?.classList.contains('preview-collapsed')) return;
-      if (!fromRight && $('app')?.classList.contains('sidebar-collapsed')) return;
-      e.preventDefault();
-      handle.setPointerCapture?.(e.pointerId);
-      handle.classList.add('is-dragging');
-      document.body.classList.add('is-resizing');
-      const startX = e.clientX;
-      const startW = target.getBoundingClientRect().width;
-      const onMove = (ev) => {
-        const dx = ev.clientX - startX;
-        applyW(fromRight ? startW - dx : startW + dx);
-      };
-      const onUp = () => {
-        handle.classList.remove('is-dragging');
-        document.body.classList.remove('is-resizing');
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        const finalW = Math.round(target.getBoundingClientRect().width);
-        if (finalW >= minW && finalW <= maxW) lsSet(lsKey, finalW);
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-    });
-  };
-  bindDrag('split-sidebar', 'sidebar', 'sp.ui.sidebarW', 165, 360, false);
-  bindDrag('split-preview', 'preview', 'sp.ui.previewW', 260, 560, true);
-}
-
 function initTabs() {
-  document.querySelectorAll('.tab').forEach((tab) => {
-    tab.addEventListener('click', () => switchModule(tab.dataset.module));
-  });
+  bindProgramSource(getCurrentProgramEvent, revealProgramItem, isLiveUiBlocking);
   $('btn-import').addEventListener('click', () => {
-    const ev = MODULES[module].importEv;
+    const ev = MODULES[workspace.active].importEv;
     if (ev) document.dispatchEvent(new CustomEvent(ev));
   });
   $('btn-clear').addEventListener('click', async () => {
-    if (liveLocked) {
+    if (workspace.liveLocked) {
       toast('已开启现场防误触锁（Ctrl+L 或点顶部「已锁定」解锁）');
       return;
     }
-    const name = MODULE_NAMES[module] || '当前列表';
+    const name = MODULE_NAMES[workspace.active] || '当前列表';
     if (!(await uiConfirm(
       `清空「${name}」列表？\n（不会删除电脑上的原文件；可用 Ctrl+Z 撤销）`,
       { title: '清空列表确认', okText: '清空', danger: true },
@@ -438,7 +233,7 @@ function initSettings() {
         if (target !== null) selMonitor.value = String(target);
         // 未开输出窗时，也按目标扩展屏的真实分辨率提前对齐监看比例（换现场不同尺寸屏即刻生效）
         const targetMon = target !== null ? monitors.find((m) => m.index === target) : null;
-        if (!outputOpen && targetMon && targetMon.width > 0 && targetMon.height > 0) {
+        if (!workspace.outputOpen && targetMon && targetMon.width > 0 && targetMon.height > 0) {
           setOutputAspect(Math.round((targetMon.width / targetMon.height) * 1000) / 1000);
         }
         if (hadPrev && monitors.length > prevCount && !manual) {
@@ -622,7 +417,6 @@ function initSettings() {
 }
 
 let outputReadyAt = 0;
-let outputOpen = false;
 /** 上次主动/被动关屏时间：二次打开时给 Windows 收回独占全屏留一点时间 */
 let lastOutputClosedAt = 0;
 /** 当前输出是否落在主屏（常驻提醒，避免盖住主控） */
@@ -631,13 +425,13 @@ let primaryCastToastAt = 0;
 
 function setOutputOpenState(open) {
   const next = !!open;
-  if (outputOpen && !next) {
+  if (workspace.outputOpen && !next) {
     lastOutputClosedAt = Date.now();
     lastCastIsPrimary = false;
   }
-  outputOpen = next;
-  noteOutputWindowOpen(outputOpen);
-  document.dispatchEvent(new CustomEvent('sp:output-open-change', { detail: { open: outputOpen } }));
+  workspace.outputOpen = next;
+  noteOutputWindowOpen(workspace.outputOpen);
+  document.dispatchEvent(new CustomEvent('sp:output-open-change', { detail: { open: workspace.outputOpen } }));
 }
 
 /** 刷新右侧预览标题栏的 ON AIR 实时状态徽标 + 顶栏输出按钮状态 + 监看屏 Tally 灯边 */
@@ -647,7 +441,7 @@ function updateOnAirBadge() {
   const wrap = $('preview-wrap');
   const fsBtn = $('btn-fs-output');
   const fsSpan = fsBtn?.querySelector('span');
-  const state = !outputOpen
+  const state = !workspace.outputOpen
     ? 'is-off'
     : isOutputBlack()
       ? 'is-black'
@@ -695,7 +489,7 @@ function updateOnAirBadge() {
     txt.textContent = `已冻结${clock}`;
     badge.title = '大屏已冻结 · 点指挥条「冻结」一键解冻，或 Shift+F';
   } else {
-    txt.textContent = lastCastIsPrimary ? '主屏全屏中' : '投屏中';
+    txt.textContent = isPreviewPending() ? '待切出' : lastCastIsPrimary ? '主屏全屏中' : '投屏中';
     badge.title = lastCastIsPrimary
       ? '输出落在主屏 · 可能盖住主控窗口 · 有扩展屏请改到「设置 → 投屏」'
       : '大屏正在实时输出（ON AIR）';
@@ -717,7 +511,7 @@ function updateOnAirBadge() {
       const blackClock = blackSec > 0 ? ` ${formatOutputGateElapsed(blackSec)}` : '';
       const frozenClock = frozenSec > 0 ? ` ${formatOutputGateElapsed(frozenSec)}` : '';
       nowTally.textContent = state === 'is-live'
-        ? (lastCastIsPrimary ? '主屏全屏' : 'ON AIR')
+        ? (isPreviewPending() ? '待切出' : lastCastIsPrimary ? '主屏全屏' : 'ON AIR')
         : state === 'is-frozen' ? `冻结${frozenClock} · 点恢复`
           : state === 'is-black' ? (both ? `黑屏·冻${blackClock} · 点恢复` : `黑屏${blackClock} · 点恢复`)
             : '未投屏';
@@ -850,8 +644,8 @@ let closingOutputIntentional = false;
 
 /** 从主控关闭扩展屏输出（演出场景不必跑到大屏点关闭） */
 async function closeOutputFromMain({ skipConfirm = false } = {}) {
-  if (!outputOpen) return;
-  if (liveLocked) {
+  if (!workspace.outputOpen) return;
+  if (workspace.liveLocked) {
     toast('已开启现场锁：已拦截关大屏（Ctrl+L 解锁后再关）');
     return;
   }
@@ -901,44 +695,43 @@ function ensureCloseOutputButton() {
   return btn;
 }
 
-let liveLocked = false;
 
 function setLiveLock(next, silent = false) {
   $('pg-card-actions')?.querySelector('[data-op="close"]')?.click();
-  liveLocked = !!next;
-  document.body.classList.toggle('live-locked', liveLocked);
-  if (!liveLocked) document.dispatchEvent(new CustomEvent('sp:room-unlock'));
+  workspace.liveLocked = !!next;
+  document.body.classList.toggle('live-locked', workspace.liveLocked);
+  if (!workspace.liveLocked) document.dispatchEvent(new CustomEvent('sp:room-unlock'));
   const btn = $('btn-live-lock');
   if (btn) {
-    btn.classList.toggle('is-locked', liveLocked);
+    btn.classList.toggle('is-locked', workspace.liveLocked);
     const txt = btn.querySelector('.lock-txt');
-    if (txt) txt.textContent = liveLocked ? '已锁定' : '现场锁';
-    else btn.textContent = liveLocked ? '已锁定' : '现场锁';
-    btn.title = liveLocked
+    if (txt) txt.textContent = workspace.liveLocked ? '已锁定' : '现场锁';
+    else btn.textContent = workspace.liveLocked ? '已锁定' : '现场锁';
+    btn.title = workspace.liveLocked
       ? '已上锁 · 仍可走台 / 黑屏(B) / 冻结(Shift+F)；禁清空、删除、导入、切整场、调序；开/关大屏请用顶栏或先 Ctrl+L'
       : '现场防误触锁（Ctrl+L）：锁定后禁用清空、删除、导入、切整场、调序与误关大屏单键；黑屏/冻结/走台仍可用';
   }
   const clearBtn = $('btn-clear');
   if (clearBtn) {
-    clearBtn.disabled = liveLocked;
-    clearBtn.classList.toggle('is-disabled', liveLocked);
+    clearBtn.disabled = workspace.liveLocked;
+    clearBtn.classList.toggle('is-disabled', workspace.liveLocked);
   }
   // 上锁时退出多选，避免误删
-  if (liveLocked) {
+  if (workspace.liveLocked) {
     try { setProgramSelectMode(false); } catch { /* ignore */ }
   }
   if (!silent) {
-    toast(liveLocked
+    toast(workspace.liveLocked
       ? '已上锁 · 仍可走台 / 黑屏(B) / 冻结；已禁清空、删除、导入、切整场、调序（开大屏用顶栏或 Ctrl+L）'
       : '已关闭现场防误触锁');
   }
 }
 
 function initLiveLock() {
-  $('btn-live-lock')?.addEventListener('click', () => setLiveLock(!liveLocked));
+  $('btn-live-lock')?.addEventListener('click', () => setLiveLock(!workspace.liveLocked));
   // 捕获阶段拦截危险按钮与危险右键项，无需改写所有模块事件逻辑
   document.addEventListener('click', (e) => {
-    if (!liveLocked) return;
+    if (!workspace.liveLocked) return;
     const hit = e.target?.closest?.(
       '#btn-clear, #btn-import, [data-act="del"], [data-op="del"], [data-op="up"], [data-op="down"], #pg-rename, #pg-delete, #pg-del-sel, #pg-clear-items, #pg-import, #pg-add-mixed, #bg-audio-add, #lshow-del, #lyrics-batch-del, #lyrics-import, #lyrics-import-chooser, #lyrics-import-ppt, #lyrics-import-live-ppt, #talk-del, #tr-del, #ai-key-clear, #audio-dir-del, #video-dir-del, #ppt-dir-del, #pdf-dir-del, #btn-venue-del, #btn-media-clean, .sp-ctx-item.is-danger',
     );
@@ -951,6 +744,7 @@ function initLiveLock() {
 
 /** 弹窗 / 内联面板打开时，屏蔽 Enter / G / 空格等走台键，避免翻页笔误切条 */
 function isLiveUiBlocking() {
+  if (workspace.menuOpen) return true;
   const modalIds = [
     'countdown-modal', 'notice-modal', 'shortcuts-modal', 'settings-pop', 'bible-quick-modal',
   ];
@@ -998,16 +792,8 @@ function paintLowSpecPill(on) {
   pill.title = '低配流畅模式开启中 · 点击关闭（恢复动画与预览双路）';
 }
 
-function syncFreezeBtn(frozen) {
-  const btnFreeze = $('btn-freeze');
-  if (!btnFreeze) return;
-  const on = !!frozen;
-  btnFreeze.classList.toggle('active', on);
-  btnFreeze.classList.toggle('primary', on);
-  btnFreeze.textContent = on ? '解冻' : '冻结';
-}
-
 function initOutputControls() {
+  initStageBuses();
   initLiveLock();
   const btnClose = ensureCloseOutputButton();
   $('btn-open-output')?.addEventListener('click', () => openOutput(false));
@@ -1020,7 +806,7 @@ function initOutputControls() {
   });
   document.addEventListener('sp:venue-applied', async (e) => {
     const name = e.detail?.name || '场地方案';
-    if (outputOpen) return;
+    if (workspace.outputOpen) return;
     const ok = await uiConfirm(`场地方案「${name}」已套用。是否立刻全屏输出到该屏？`, {
       title: '投屏确认',
       okText: '全屏输出 (F)',
@@ -1029,9 +815,8 @@ function initOutputControls() {
     if (ok) openOutput(true);
   });
   btnClose.addEventListener('click', () => { closeOutputFromMain(); });
-  $('btn-black').addEventListener('click', () => {
-    const next = toggleBlack();
-    updateOnAirBadge();
+  $('btn-black').addEventListener('click', async () => {
+    const next = (await toggleBlack())?.black;
     if (next) {
       toast(
         isOutputFrozen()
@@ -1041,27 +826,26 @@ function initOutputControls() {
       );
     }
   });
-  document.addEventListener('sp:output-black-change', () => updateOnAirBadge());
-  document.addEventListener('sp:output-freeze-change', (e) => {
-    syncFreezeBtn(e.detail?.frozen);
+  const refreshControls = () => {
+    syncOutputControls(isOutputBlack(), isOutputFrozen());
     updateOnAirBadge();
-  });
+  };
+  document.addEventListener('sp:output-black-change', refreshControls);
+  document.addEventListener('sp:output-freeze-change', refreshControls);
   document.addEventListener('sp:onair-refresh', () => updateOnAirBadge());
   // 冻/黑屏时每秒刷新「已持续」计时
   setInterval(() => {
     if (isOutputBlack() || isOutputFrozen()) updateOnAirBadge();
   }, 1000);
-  syncFreezeBtn(isOutputFrozen());
+  refreshControls();
   const btnFreeze = $('btn-freeze');
   // 指挥条 tally：黑屏 / 冻结一键恢复观众画面
-  document.addEventListener('sp:restore-output-view', () => {
+  document.addEventListener('sp:restore-output-view', async () => {
     const wasBlack = isOutputBlack();
     const wasFrozen = isOutputFrozen();
     if (!wasBlack && !wasFrozen) return;
-    if (wasBlack) toggleBlack();
-    if (isOutputFrozen()) setOutputFrozen(false);
-    syncFreezeBtn(false);
-    updateOnAirBadge();
+    if (wasBlack && !await setOutputBlack(false)) return;
+    if (wasFrozen && !await setOutputFrozen(false)) return;
     toast(
       wasBlack && wasFrozen ? '已取消黑屏并解冻 · 观众画面已恢复'
         : wasBlack ? '已取消黑屏 · 观众画面已恢复'
@@ -1069,11 +853,11 @@ function initOutputControls() {
       2200,
     );
   });
-  btnFreeze.addEventListener('click', () => {
-    const next = !isOutputFrozen();
-    setOutputFrozen(next);
+  btnFreeze.addEventListener('click', async () => {
+    const next = (await toggleFreeze())?.frozen;
+    if (next == null) return;
     // 样式由 sp:output-freeze-change 统一刷新，避免与遥控不同步
-    if (next && !outputOpen) {
+    if (next && !workspace.outputOpen) {
       toast('已标记冻结 · 当前未投屏，观众暂无画面可冻；开大屏后生效', 2800);
     } else {
       toast(next ? '已冻结大屏 · 主控可继续换页，观众仍看旧画面' : '已解冻 · 观众画面跟随主控', 2200);
@@ -1090,14 +874,16 @@ function initOutputControls() {
 
     try { await flushTranscribe(); } catch { /* ignore */ }
     let saved = false;
-    try { saved = await flushStore(); } catch { saved = false; }
-    while (!saved) {
-      const retry = await uiConfirm(
-        '演出数据保存失败，目前改动只在本机缓存中。\n\n选择“重试保存”再次尝试；选择“仍然退出”放弃落盘。',
-        { title: '保存失败', okText: '重试保存', cancelText: '仍然退出' },
+    try { saved = await flushStore({drain:true}); } catch { saved = false; }
+    if (!saved) {
+      const discard = await uiConfirm(
+        '演出数据尚未保存，部分改动可能只在内存中。退出可能丢失这些改动。\n\n建议返回主控，检查存储空间后再次保存或退出。',
+        { title: '保存失败', okText: '放弃改动并退出', cancelText: '返回主控', danger: true },
       );
-      if (!retry) break;
-      try { saved = await flushStore(); } catch { saved = false; }
+      if (!discard) {
+        try { await invoke('close_request_handled', { active: false }); } catch { /* ignore */ }
+        return;
+      }
     }
 
     try {
@@ -1118,7 +904,7 @@ function initOutputControls() {
 
   // 无论从主控按钮、扩展屏右上角还是 Alt+F4 关闭输出窗口，ON AIR 与 Tally 灯边均立刻归位
   listen('output:closed', () => {
-    const wasOpen = outputOpen;
+    const wasOpen = workspace.outputOpen;
     const intentional = closingOutputIntentional;
     closingOutputIntentional = false;
     setOutputOpenState(false);
@@ -1135,13 +921,12 @@ function initOutputControls() {
     }
   }).catch(() => {});
 
-  listen('output:set', () => {
-    updateOnAirBadge();
-  }).catch(() => {});
+  document.addEventListener('sp:output-changed', updateOnAirBadge);
+  document.addEventListener('sp:output-pushed', updateOnAirBadge);
 
   // 首次观众上线走台：轻提示开现场锁（只提示一次）
   document.addEventListener('sp:program-activated', () => {
-    if (!outputOpen || liveLocked || lsGet('sp.liveLock.tipSeen', false)) return;
+    if (!workspace.outputOpen || workspace.liveLocked || lsGet('sp.liveLock.tipSeen', false)) return;
     lsSet('sp.liveLock.tipSeen', true);
     toast('观众已上线 · 建议 Ctrl+L 开现场锁，防误删/误导入', 3200);
   });
@@ -1154,7 +939,7 @@ function initUiPopovers() {
   // 1) 快捷键速查弹窗（按当前模块灰显不适用项）
   const kbModal = $('shortcuts-modal');
   const paintKbForModule = () => {
-    const m = module || 'program';
+    const m = workspace.active || 'program';
     const hint = $('shortcuts-mod-hint');
     if (hint) hint.textContent = `当前模块：${MODULE_NAMES[m] || m}（灰色项在本页不适用）`;
     kbModal?.querySelectorAll('.sp-kb-row[data-kb-mod]').forEach((row) => {
@@ -1232,12 +1017,12 @@ function initUiPopovers() {
 
 /** 根据当前模块或输出内容翻页 / 切歌 */
 function navigatePages(delta) {
-  if ((module === 'ppt' || module === 'pdf') && bibleQuickNavigate(delta)) return true;
+  if ((workspace.active === 'ppt' || workspace.active === 'pdf') && bibleQuickNavigate(delta)) return true;
   // 音频页：←/→ 上一曲 / 下一曲
-  if (module === 'audio') return audioStep(delta);
-  if (module === 'ppt') return pptNavigate(delta);
-  if (module === 'pdf') return pdfNavigate(delta);
-  if (module === 'program') {
+  if (workspace.active === 'audio') return audioStep(delta);
+  if (workspace.active === 'ppt') return pptNavigate(delta);
+  if (workspace.active === 'pdf') return pdfNavigate(delta);
+  if (workspace.active === 'program') {
     // 节目单走台：含音乐在内，方向键与 Enter 一样翻条
     const t = programActiveType();
     if (t === 'audio' || t === 'ppt' || t === 'pdf' || t === 'bible' || t === 'blank' || t === 'image' || t === 'video' || t === 'lyrics') {
@@ -1307,12 +1092,12 @@ function initKeyboard() {
   // 即使主控同工正在切到「歌词」页、打开「搜诗歌」弹窗或在搜索框打字准备回应诗歌，
   // 翻页笔按键依然优先直达证道翻页（并受 sermonBoundary 锁在证道内，绝不误跳其它环节）。
   document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || $('studio-find')?.open) return;
     if ($('pg-card-actions')?.open) return;
     const pageKey = e.key === 'PageDown' || e.key === 'PageUp';
     // 方向键、空格和 Enter 只在节目单走台时抑制长按，不干扰其他模块及文本输入。
     if (!pageKey) {
-      if (module === 'program' && !isTyping(document.activeElement) && !isLiveUiBlocking() &&
+      if (workspace.active === 'program' && !isTyping(document.activeElement) && !isLiveUiBlocking() &&
           ['ArrowRight','ArrowLeft','ArrowDown','ArrowUp','Enter',' '].includes(e.key) &&
           (sermonLoading() || (e.repeat && isSermonPart(programActiveItem()?.servicePart)))) {
         e.preventDefault();
@@ -1335,19 +1120,19 @@ function initKeyboard() {
     if (!e.repeat) programStep(e.key === 'PageDown' ? 1 : -1);
   }, true);
 
-  document.addEventListener('keydown', (e) => {
+  document.addEventListener('keydown', async (e) => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     // Esc 交给浏览器收起从机放大预览，不能同时取消预选或影响大屏。
     if (e.key === 'Escape' && $('lan-return-zoom')?.getClientRects().length) return;
     // Ctrl+L：切换现场防误触锁（即使光标在输入框中也可随时锁定/解锁）
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'l' || e.key === 'L')) {
       e.preventDefault();
-      setLiveLock(!liveLocked);
+      setLiveLock(!workspace.liveLocked);
       return;
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
     if (document.querySelector('.director-sheet[open]')) return;
-    if ($('pg-inspect-dialog')?.open || $('preshow')?.open || $('import-wait')?.open || $('pg-card-actions')?.open) {
+    if (workspace.menuOpen || $('pg-inspect-dialog')?.open || $('preshow')?.open || $('import-wait')?.open || $('pg-card-actions')?.open) {
       if (e.key === 'b' || e.key === 'B' || e.key === '.' || e.key === '。') {
         e.preventDefault();
         if (!e.repeat) $('btn-black')?.click();
@@ -1380,7 +1165,7 @@ function initKeyboard() {
     if (active?.matches('#monitor-volume, #pg-audio-seek, .pg-item-seek') &&
         ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) return;
 
-    if (module === 'program') {
+    if (workspace.active === 'program') {
       const take = (e.ctrlKey || e.metaKey) && e.key === 'Enter';
       const browse = e.altKey && ['ArrowUp', 'ArrowDown'].includes(e.key);
       if (take || browse) {
@@ -1396,7 +1181,7 @@ function initKeyboard() {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       if (e.key.toLowerCase() === 'f') {
         const search = $({ program: 'pg-search', lyrics: 'lyrics-search', audio: 'audio-search',
-          video: 'video-search', talk: 'talk-search' }[module]);
+          video: 'video-search', talk: 'talk-search' }[workspace.active]);
         if (search && !isLiveUiBlocking()) {
           e.preventDefault();
           if (search.closest('#sidebar') && $('app').classList.contains('sidebar-collapsed')) $('sidebar-toggle')?.click();
@@ -1405,7 +1190,7 @@ function initKeyboard() {
         }
         return;
       }
-      if (e.key.toLowerCase() === 'a' && module === 'program' && !isLiveUiBlocking()) {
+      if (e.key.toLowerCase() === 'a' && workspace.active === 'program' && !isLiveUiBlocking()) {
         e.preventDefault();
         selectVisiblePrograms();
         return;
@@ -1413,7 +1198,7 @@ function initKeyboard() {
     }
 
     // 打开下拉菜单时，空格、Enter 和方向键只操作菜单。
-    if (module === 'program' && document.querySelector('[data-pg-menu][aria-expanded="true"]')
+    if (workspace.active === 'program' && document.querySelector('[data-pg-menu][aria-expanded="true"]')
         && [' ', 'Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(e.key)) return;
 
     const isSpace = e.key === ' ';
@@ -1468,7 +1253,7 @@ function initKeyboard() {
     } else {
       // 歌词模块：点过滑块 / 下拉框 / 按钮后焦点留在控件上，上下键仍要能换行
       if (
-        module === 'lyrics' &&
+        workspace.active === 'lyrics' &&
         !isEnter &&
         active &&
         active !== document.body &&
@@ -1478,7 +1263,7 @@ function initKeyboard() {
       }
       // 翻页笔（PageUp/PageDown）以及 PPT/PDF 页面的方向键/空格：只要不在打字，自动移出下拉框/滑块/按钮焦点，确保翻页笔随时灵敏
       const isClickerKey = e.key === 'PageDown' || e.key === 'PageUp'
-        || ((module === 'ppt' || module === 'pdf') && (
+        || ((workspace.active === 'ppt' || workspace.active === 'pdf') && (
           e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === ' '
         ));
       if (isClickerKey && active && !isTyping(active) && active !== document.body) {
@@ -1489,7 +1274,7 @@ function initKeyboard() {
       // Enter 聚焦按钮时只保留按钮自身点击，避免同时切歌或推进节目
       if (active?.tagName === 'BUTTON' && isEnter) return;
       // 其它模块：焦点在文本以外的 INPUT（如音量滑块）上时不抢快捷键
-      if (module !== 'lyrics' && active?.tagName === 'INPUT') return;
+      if (workspace.active !== 'lyrics' && active?.tagName === 'INPUT') return;
     }
 
     // Ctrl+Z：撤销最近一次移除 / 清空（文字输入框里仍是普通的撤销输入）
@@ -1529,7 +1314,7 @@ function initKeyboard() {
       if (k === 'v') { e.preventDefault(); toggleSplitAvMode(); return; }
     }
 
-    if (module==='program' && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.shiftKey && e.key===' ') &&
+    if (workspace.active==='program' && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.shiftKey && e.key===' ') &&
         ['ArrowLeft','ArrowUp','PageUp','ArrowRight','ArrowDown','PageDown',' ','Enter','g','G'].includes(e.key) &&
         stageInterruptionStep(e.key.toLowerCase()==='g' ? 0 :
           ['ArrowLeft','ArrowUp','PageUp'].includes(e.key) || (e.key==='Enter' && e.shiftKey) ? -1 : 1, e.repeat)) {
@@ -1537,14 +1322,14 @@ function initKeyboard() {
       return;
     }
     // 歌词投屏：换行 / 段落跳转（B、F、Esc 等全局键不拦）
-    if (module === 'lyrics' && lyricsHandleKey(e)) {
+    if (workspace.active === 'lyrics' && lyricsHandleKey(e)) {
       e.preventDefault();
       return;
     }
     // 节目单当前条是未展开的整首歌词时：↑/↓ 换行、C/V/Q… 跳段落；
     // 已按段展开的独立歌词卡（带 sectionIndex）直接交给节目单翻下一张卡（翻页笔/方向键逐卡切换）
     if (
-      module === 'program'
+      workspace.active === 'program'
       && programActiveType() === 'lyrics'
       && !Number.isInteger(programActiveItem()?.sectionIndex)
       && lyricsProgramKey(e)
@@ -1554,7 +1339,7 @@ function initKeyboard() {
     }
 
     // 演出节目单：Enter = 下一条；Shift+Enter = 上一条
-    if (module === 'program' && e.key === 'Enter') {
+    if (workspace.active === 'program' && e.key === 'Enter') {
       e.preventDefault();
       // 搜索定位后焦点回到走台，长按同一次回车不能继续切换大屏。
       if (e.repeat) return;
@@ -1567,13 +1352,13 @@ function initKeyboard() {
     if (e.key === 'g' || e.key === 'G') {
       if (e.repeat) return;
       const bgAudioLive = !!(getAudioSnapshot()?.path);
-      const onAudio = module === 'audio' || (module === 'program' && (programActiveType() === 'audio' || (programActiveType() !== 'video' && bgAudioLive)));
-      const onVideo = module === 'video' || (module === 'program' && programActiveType() === 'video');
-      const onProgram = module === 'program';
+      const onAudio = workspace.active === 'audio' || (workspace.active === 'program' && (programActiveType() === 'audio' || (programActiveType() !== 'video' && bgAudioLive)));
+      const onVideo = workspace.active === 'video' || (workspace.active === 'program' && programActiveType() === 'video');
+      const onProgram = workspace.active === 'program';
       if (onAudio || onVideo || onProgram) {
         e.preventDefault();
         const now = performance.now();
-        const target = module + '/' + (onProgram ? programActiveItem()?.id || '' : '') +
+        const target = workspace.active + '/' + (onProgram ? programActiveItem()?.id || '' : '') +
           '/' + (onVideo ? getCurrentOutput().path : getAudioSnapshot()?.path);
         const isDouble = target === lastGTarget && now - lastGAt < G_DOUBLE_MS;
         lastGTarget = target;
@@ -1584,8 +1369,8 @@ function initKeyboard() {
           return;
         }
         if (onProgram) programGo();
-        else if (module === 'audio') toggleAudio();
-        else if (module === 'video') toggleVideo();
+        else if (workspace.active === 'audio') toggleAudio();
+        else if (workspace.active === 'video') toggleVideo();
         return;
       }
     }
@@ -1594,31 +1379,31 @@ function initKeyboard() {
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
       if (e.key === '[' || e.key === '【') {
         e.preventDefault();
-        if (module === 'audio') audioStep(-1);
+        if (workspace.active === 'audio') audioStep(-1);
         else stepBgAudio(-1);
         return;
       }
       if (e.key === ']' || e.key === '】') {
         e.preventDefault();
-        if (module === 'audio') audioStep(1);
+        if (workspace.active === 'audio') audioStep(1);
         else stepBgAudio(1);
         return;
       }
       if (e.key === '\\' || e.key === '、') {
         e.preventDefault();
-        if (module === 'audio') toggleAudio();
+        if (workspace.active === 'audio') toggleAudio();
         else toggleBgAudio();
         return;
       }
     }
 
     // 音频页：方向键预选歌曲，Enter 确认播放；PPT / PDF 页：Enter 也当作翻下一页（兼容翻页笔）
-    if (module === 'audio' && e.key === 'Enter') {
+    if (workspace.active === 'audio' && e.key === 'Enter') {
       e.preventDefault();
       playSelectedAudio();
       return;
     }
-    if ((module === 'ppt' || module === 'pdf') && e.key === 'Enter') {
+    if ((workspace.active === 'ppt' || workspace.active === 'pdf') && e.key === 'Enter') {
       e.preventDefault();
       navigatePages(1);
       return;
@@ -1629,7 +1414,7 @@ function initKeyboard() {
       $('btn-black')?.click();
       return;
     }
-    if (module === 'audio' && (e.key === 'a' || e.key === 'A' || e.key === 'd' || e.key === 'D')) {
+    if (workspace.active === 'audio' && (e.key === 'a' || e.key === 'A' || e.key === 'd' || e.key === 'D')) {
       e.preventDefault();
       audioSelectStep(e.key.toLowerCase() === 'a' ? -1 : 1);
       return;
@@ -1642,13 +1427,13 @@ function initKeyboard() {
           fadeOutPauseAudio(2.5);
           break;
         }
-        if (module === 'program') {
+        if (workspace.active === 'program') {
           // 当前是音乐/视频则暂停/继续（并刷新指挥条播停态），否则当作下一条
           if (programActiveType() === 'audio' || programActiveType() === 'video') programGo();
           else programStep(1);
-        } else if (module === 'audio') {
+        } else if (workspace.active === 'audio') {
           toggleAudio();
-        } else if (module === 'video') {
+        } else if (workspace.active === 'video') {
           toggleVideo();
         } else {
           navigatePages(1);
@@ -1657,35 +1442,35 @@ function initKeyboard() {
       case 'ArrowRight':
       case 'PageDown':
         e.preventDefault();
-        if (!navigatePages(1) && module === 'audio') toast('请先导入音频');
+        if (!navigatePages(1) && workspace.active === 'audio') toast('请先导入音频');
         break;
       case 'ArrowLeft':
       case 'PageUp':
         e.preventDefault();
-        if (!navigatePages(-1) && module === 'audio') toast('请先导入音频');
+        if (!navigatePages(-1) && workspace.active === 'audio') toast('请先导入音频');
         break;
       case 'ArrowUp':
       case 'ArrowDown': {
         // PPT / PDF 页：↑/↓ 直接翻上/下一页（兼容主流翻页笔上下键）
-        if (module === 'ppt' || module === 'pdf') {
+        if (workspace.active === 'ppt' || workspace.active === 'pdf') {
           e.preventDefault();
           navigatePages(e.key === 'ArrowUp' ? -1 : 1);
           break;
         }
         // 节目单在非音视频条目（如 PPT/PDF/图片/圣经）时，↑/↓ 快速翻上/下一条（配合背景音乐音画分离）
-        if (module === 'program' && !['audio', 'video'].includes(programActiveType())) {
+        if (workspace.active === 'program' && !['audio', 'video'].includes(programActiveType())) {
           e.preventDefault();
           programStep(e.key === 'ArrowUp' ? -1 : 1);
           break;
         }
         // 音量推子：↑/↓ 每次 5%，Shift 微调 1%（系统音量键与此无关）
-        const onAudio = module === 'audio' || (module === 'program' && programActiveType() === 'audio');
-        const onVideo = module === 'video' || (module === 'program' && programActiveType() === 'video');
+        const onAudio = workspace.active === 'audio' || (workspace.active === 'program' && programActiveType() === 'audio');
+        const onVideo = workspace.active === 'video' || (workspace.active === 'program' && programActiveType() === 'video');
         if (!onAudio && !onVideo) break;
         e.preventDefault();
         const step = (e.shiftKey ? 0.01 : 0.05) * (e.key === 'ArrowUp' ? 1 : -1);
         const v = onAudio ? nudgeAudioVolume(step) : nudgeVideoVolume(step);
-        if (v != null && ((onAudio && module !== 'audio') || (onVideo && module !== 'video'))) {
+        if (v != null && ((onAudio && workspace.active !== 'audio') || (onVideo && workspace.active !== 'video'))) {
           showVolumeToast(v, onVideo ? 'video' : 'audio');
         }
         break;
@@ -1699,7 +1484,7 @@ function initKeyboard() {
         }
         e.preventDefault();
         // 现场锁下仍允许「开」大屏；若已投屏则 F 不重复打扰
-        if (liveLocked && outputOpen) {
+        if (workspace.liveLocked && workspace.outputOpen) {
           toast('已投屏 · 现场锁开启中（关屏请用顶栏「关闭」并先 Ctrl+L 解锁）');
           break;
         }
@@ -1708,7 +1493,7 @@ function initKeyboard() {
       case 'b':
       case 'B': {
         // 现场锁仍允许黑屏（与顶栏按钮、翻页笔「.」一致）
-        const next = toggleBlack();
+        const next = (await toggleBlack())?.black;
         updateOnAirBadge();
         if (next) {
           toast(
@@ -1760,7 +1545,7 @@ function initKeyboard() {
           else topMask.remove();
           break;
         }
-        if (module === 'lyrics' && !$('lyric-cue-cancel')?.classList.contains('hidden')) {
+        if (workspace.active === 'lyrics' && !$('lyric-cue-cancel')?.classList.contains('hidden')) {
           $('lyric-cue-cancel')?.click();
           break;
         }
@@ -1779,22 +1564,22 @@ function initKeyboard() {
           toast('已退出多选', 1400);
           break;
         }
-        if (module === 'program' && (cancelStandby() || clearProgramFilter())) break;
+        if (workspace.active === 'program' && (cancelStandby() || clearProgramFilter())) break;
         const lyBatchBar = $('lyrics-batch-bar');
         if (lyBatchBar && !lyBatchBar.classList.contains('hidden')) {
           $('lyrics-batch')?.click();
           break;
         }
         // 5) 关屏：统一走 closeOutputFromMain（含现场锁拦截 + 二次确认）
-        if (!outputOpen) break;
+        if (!workspace.outputOpen) break;
         closeOutputFromMain();
         break;
       }
       case 'x':
       case 'X':
-        if (!outputOpen) break;
+        if (!workspace.outputOpen) break;
         // 节目单里 X 容易误触，仅非节目单时关闭输出
-        if (module !== 'program') {
+        if (workspace.active !== 'program') {
           e.preventDefault();
           closeOutputFromMain();
         }
@@ -1855,17 +1640,27 @@ function boot() {
   safeInit('现场操作', () => initStageRoom(setLiveLock));
   safeInit('通知条', initNotice);
   safeInit('演前自检', initPreShowCheck);
+  $('btn-store-export')?.addEventListener('click', async () => {
+    const status = $('store-status');
+    try {
+      if (!await flushStore({drain:true})) throw Error('存档未保存，请检查缓存空间和数据目录');
+      status.textContent = '已导出至 ' + await invoke('store_export');
+    } catch (err) {
+      status.textContent = '导出失败：' + err;
+    }
+  });
   // 每日自动静默快照备份（存入 data/backups，防误删或断电丢配置）
   setTimeout(() => {
     try {
+      if (window.__spStoreAction === 'failed') return;
       const today = new Date().toISOString().slice(0, 10);
       if (lsGet('sp.backup.lastDay', '') === today) return;
       const snap = {};
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && k.startsWith('sp.')) snap[k] = localStorage.getItem(k);
+        if (k && k.startsWith('sp.') && !k.startsWith('sp.__')) snap[k] = localStorage.getItem(k);
       }
-      invoke('store_backup', { json: JSON.stringify(snap), tag: 'daily' })
+      invoke('store_backup', { json: JSON.stringify({version:1, savedAt:Date.now(), data:snap}), tag: 'daily' })
         .then(() => lsSet('sp.backup.lastDay', today))
         .catch(() => {});
     } catch { /* ignore */ }

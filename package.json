@@ -8,7 +8,7 @@
     "sidecar": "cargo build -p lyric-asr-sidecar --manifest-path src-tauri/Cargo.toml",
     "sidecar:release": "cargo build -p lyric-asr-sidecar --release --manifest-path src-tauri/Cargo.toml",
     "sidecar:stage": "node scripts/stage-sidecar.mjs",
-    "dev": "npm run sidecar && tauri dev",
+    "dev": "npm run sidecar && node scripts/stage-sidecar.mjs --debug && tauri dev",
     "build": "npm run sidecar:release && npm run sidecar:stage && node scripts/build-release.mjs",
     "build:songs": "npm run build -- --with-songs",
     "release:prep": "node scripts/prepare-release.mjs",
@@ -17,12 +17,25 @@
     "release:zip": "node scripts/prepare-release.mjs --zip",
     "release:publish": "node scripts/publish-cnb-release.mjs",
     "version:bump": "node scripts/bump-version.mjs",
-    "ffmpeg:fetch": "node scripts/fetch-ffmpeg.mjs"
+    "ffmpeg:fetch": "node scripts/fetch-ffmpeg.mjs",
+    "ui:build": "vue-tsc --noEmit && vite build",
+    "ui:watch": "vite build --watch",
+    "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.9.0"
+    "@tauri-apps/cli": "^2.13.1",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "playwright-core": "^1.66.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vue-tsc": "^3.4.2",
+    "ws": "^8.23.3"
   },
   "dependencies": {
-    "pdfjs-dist": "^4.10.38"
+    "lucide-vue-next": "^1.0.0",
+    "pdfjs-dist": "^4.10.38",
+    "pinia": "^3.0.4",
+    "reka-ui": "^2.12.0",
+    "vue": "^3.5.47"
   }
 }

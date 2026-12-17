@@ -7,7 +7,7 @@ import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import {
   pushToOutput, clearOutput, currentOutputSeq, sendVideoControl, getCurrentOutput, getOutputVideoReport,
-  getLiveVideoProgress, noteVideoDuration, isOutputWindowOpen, isOutputFrozen,
+  isPreviewPending, getLiveVideoProgress, noteVideoDuration, isOutputWindowOpen, isOutputFrozen,
 } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
@@ -1213,13 +1213,13 @@ function initMonitorVideo() {
     const projected = isOutputWindowOpen();
     const frozen = projected && isOutputFrozen();
     bar.classList.toggle('is-frozen', frozen);
-    $('monitor-route').textContent = frozen ? '冻结' : projected ? '投屏' : '本机';
-    $('monitor-route').title = frozen ? '大屏已冻结，解冻后可操作' :
+    $('monitor-route').textContent = isPreviewPending() ? '预监' : frozen ? '冻结' : projected ? '投屏' : '本机';
+    $('monitor-route').title = isPreviewPending() ? '仅预监，尚未切出' : frozen ? '大屏已冻结，解冻后可操作' :
       projected ? '输出窗口播放声音，主控静音' : '主控播放声音，未投屏';
     bar.querySelectorAll('button,input').forEach(el => { el.disabled = frozen; });
     syncMonitorVolume(out.volume ?? Number($('video-volume').value));
   };
-  for (const type of ['sp:output-changed','sp:output-open-change','sp:output-freeze-change']) {
+  for (const type of ['sp:output-changed','sp:output-pushed','sp:output-open-change','sp:output-freeze-change']) {
     document.addEventListener(type, sync);
   }
   $('monitor-volume').addEventListener('input', e => setVideoVolume(+e.target.value / 100));

@@ -10,6 +10,8 @@
   <link rel="stylesheet" href="css/service-console.css" />
   <link rel="stylesheet" href="css/program-card-actions.css" />
   <link rel="stylesheet" href="css/import-progress.css" />
+  <link rel="stylesheet" href="css/workspace.css" />
+  <link rel="stylesheet" href="css/studio.css" />
   <script>
     // 首屏前先套上上次选的主题，避免从深色闪到浅色（正式逻辑在 js/theme.js）
     try {
@@ -448,6 +450,11 @@
               </div>
 
               <div class="pop-pane hidden" data-pop-pane="storage">
+                <div class="pop-title">演出存档</div>
+                <div class="pop-row">
+                  <button type="button" class="mini-btn" id="btn-store-export">保存并导出 JSON</button>
+                  <span class="pop-tip" id="store-status" role="status">包含场次与设置，不含媒体原文件</span>
+                </div>
                 <div class="pop-title">素材库与配置空间</div>
                 <div id="media-vault-box">
                   <div id="media-vault-summary" class="pop-tip" style="margin-top:0">正在统计素材库空间…</div>
@@ -1740,6 +1747,21 @@
           <div class="monitor-idle" aria-hidden="true"><svg class="ui-icon"><use href="#ic-monitor"/></svg>等待播放</div>
           <div id="preview-notice-bar" class="preview-notice-bar hidden"></div>
         </div>
+        <section id="stage-buses" aria-label="预监与直播">
+          <div class="stage-row">
+            <button type="button" id="stage-manual" aria-pressed="false" title="开启后，换页只更新预监，直切或转场才会送到大屏。音频和通知独立。">手动预监</button>
+            <span id="stage-receipt">未连接</span>
+          </div>
+          <div class="stage-lines">
+            <b>预监</b><span id="stage-preview"></span>
+            <b>直播</b><span id="stage-program"></span>
+          </div>
+          <div class="stage-row stage-actions">
+            <button type="button" id="stage-discard">撤回</button>
+            <button type="button" data-take="none">直切</button>
+            <button type="button" data-take="smooth">转场</button>
+          </div>
+        </section>
         <details id="lan-return" class="hidden" open>
           <summary title="从机回传当前页文字与样式，按 16:9 模拟字幕区。点击收起或展开">从机字幕 <span id="lan-return-state"></span></summary>
           <select hidden id="lan-return-peer" aria-label="选择预览的从机"></select>

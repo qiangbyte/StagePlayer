@@ -8,7 +8,7 @@
 ## 已落地
 
 - `src/js/sp-bus.js`：轻量事件总线（`on` / `emitBus`；`emitBus` 同步桥到 DOM `CustomEvent`）
-- `main.js` 模块切换发出 `sp:module-change`
+- `workspace.js` 模块切换发出 `sp:module-change`
 - `program.js` 激活条目发出 `sp:program-activate`
 - `media-index.js`：媒体存在性独立索引（减轻 LS 全能快照）
 - `output-main.js` 推屏发出 `sp:output-pushed`（经 `emitBus`）
@@ -48,14 +48,15 @@
 
 | 事件 | 发出方 | 用途 |
 |------|--------|------|
-| `sp:module-change` | `main.js` | 切模块 |
+| `sp:module-change` | `workspace.js` | 切模块 |
 | `sp:program-activate` | `program.js` | 激活节目条目 |
 | `sp:program-transport` | `program.js` | 现场插播优先处理翻页和播放。同步设置 `handled` 后不再执行节目单默认动作 |
 | `sp:program-locate` | `program.js` | 现场模式按节目 ID 定位当前或预选卡片，不触发播放 |
 | `sp:media-index-saved` | `media-index.js` | 媒体索引落盘 |
 | `sp:media-note-changed` | `audio.js` | 音频备注变更（节目单同步） |
 | `sp:audio-list-invalidate` | `audio.js`（soft） | 列表 soft 高亮 / 全量重渲 |
-| `sp:output-pushed` | `output-main.js` | 大屏推送（LAN 等订阅） |
+| `sp:output-changed` | `output-main.js` | 主控预监内容，手动模式下不直接送到大屏或从机 |
+| `sp:output-pushed` | `output-main.js` | 直播画面切出意图（LAN 等订阅），输出窗处理后另发 stage:applied 回执 |
 | `sp:transcribe-job-progress` | `transcribe-jobs.js` | 转写任务进度 |
 | `sp:transcribe-job-finished` | `transcribe-jobs.js` | 转写任务结束 |
 | `sp:transcribe-ai-progress` | `transcribe-ai.js` | 总结 / 精修 / 校对进度 |

@@ -1,7 +1,7 @@
 // 功能模块按需开关：不同教会 / 场地可自由隐藏用不到的模块与按钮（仅隐藏界面，绝不删除任何已有数据）
 
 import { lsGet, lsSet, toast } from './util.js';
-import { getActiveModule } from './main.js';
+import { getActiveModule } from './workspace.js';
 
 const LS_KEY = 'sp.ui.features';
 const LS_PROMPT = 'sp.ui.features.sundayPrompted';

@@ -1,0 +1,149 @@
+// 主控同步投影状态，原生端按顺序提交给 Rust。浏览器演练使用同一输出信封。
+import { invoke, emit, listen, toast } from './util.js';
+
+const native = !!window.__TAURI_INTERNALS__;
+const rehearsal = native ? null : await import('./stage-rehearsal.js');
+const clear = { kind: 'clear' };
+export let mixer = {
+  preview_revision: 0,
+  revision: 0, frame: 0, manual: false, pending: false, frozen: false, black: false,
+  program: clear, preview: clear,
+};
+let queue = Promise.resolve();
+let connected = false;
+let receipt = '未连接';
+let awaiting = 0;
+let failed = false;
+let timeout;
+
+export async function restoreStage() {
+  if (!native) return;
+  try {
+    await listen('stage:state', ({payload}) => accept(payload));
+    const state = await invoke('stage_read');
+    if (state.revision >= mixer.revision) mixer = state;
+  } catch (err) { fault(err); }
+}
+
+function fault(err) {
+  if (!failed) toast('画面同步异常，请重新加载主控并核对输出。' + err, 9000);
+  failed = true;
+  paint();
+}
+
+function label(p) {
+  return p.title || p.name || p.path?.split(/[\\/]/).pop() || ({
+    clear:'空屏', blank:'文字', lyrics:'歌词', image:'图片', video:'视频', bible:'经文',
+  })[p.kind] || p.kind;
+}
+
+function paint() {
+  const root = document.getElementById('stage-buses');
+  if (!root) return;
+  const {manual, pending, frozen, program, preview} = mixer;
+  root.classList.toggle('manual', manual);
+  root.classList.toggle('pending', pending);
+  root.querySelector('#stage-manual').setAttribute('aria-pressed', String(manual));
+  root.querySelector('#stage-receipt').textContent = failed ? '同步异常' : receipt;
+  root.querySelector('#stage-program').textContent = label(program);
+  root.querySelector('#stage-preview').textContent = label(preview);
+  for (const el of root.querySelectorAll('[data-take]')) el.disabled = failed || frozen || !pending;
+  root.querySelector('#stage-discard').disabled = failed || !pending;
+}
+
+export function setConnected(open) {
+  connected = open;
+  awaiting = 0;
+  early = null;
+  receipt = open ? '等待回执' : '未连接';
+  clearTimeout(timeout);
+  paint();
+}
+
+let onState;
+export function bindStage({toggle, take, discard, changed}) {
+  onState = changed;
+  document.getElementById('stage-manual').onclick = toggle;
+  document.getElementById('stage-discard').onclick = discard;
+  for (const el of document.querySelectorAll('#stage-buses [data-take]')) {
+    el.onclick = () => take(el.dataset.take);
+  }
+  listen('stage:applied', ({payload}) => {
+    if (!connected || !Number.isSafeInteger(payload?.revision)) return;
+    if (payload.revision < awaiting) return;
+    // 输出窗可能比主控先收到 IPC。
+    if (!early || early.revision <= payload.revision) early = payload;
+    confirmOutput();
+  }).catch(() => {});
+  paint();
+}
+
+let early = null;
+function confirmOutput() {
+  if (!awaiting || early?.revision !== awaiting || early.frame !== mixer.frame) return;
+  clearTimeout(timeout);
+  receipt = '输出已接收';
+  paint();
+}
+
+function accept({state, output, delivery_error}) {
+  if (state.revision <= mixer.revision) return;
+  const previous = mixer;
+  mixer = state;
+  if (delivery_error) {
+    clearTimeout(timeout);
+    awaiting = 0;
+    receipt = '发送失败';
+    toast('输出发送失败，请重连输出窗口。' + delivery_error);
+  } else if (connected && output) {
+    awaiting = state.revision;
+    receipt = '同步中';
+    clearTimeout(timeout);
+    timeout = setTimeout(() => { receipt = '未收到回执'; paint(); }, 3000);
+    confirmOutput();
+  }
+  paint();
+  onState?.(previous);
+}
+
+let serial = 0;
+let generation = 0;
+let queued = 0;
+let confirmed = 0;
+
+// 同批指令只能接在上一条成功回执之后，冲突时丢弃依赖它的排队操作。
+export function applyStage(change) {
+  if (failed) return Promise.resolve(null);
+  const command = structuredClone(change);
+  if (rehearsal) {
+    const result = rehearsal.rehearse(mixer, command);
+    accept(result);
+    if (result.message) emit('output:set', result.message);
+    return Promise.resolve(mixer);
+  }
+  const issuedAt = Date.now();
+  const id = String(++serial);
+  const batch = generation;
+  if (queued === 0) confirmed = mixer.revision;
+  queued++;
+  queue = queue.then(async () => {
+    if (failed || batch !== generation) return null;
+    const request = {id, issuedAt, expectedRevision:confirmed, change:command};
+    const result = await invoke('stage_apply', {request});
+    if (result.id !== id || (!result.error && result.state.revision !== confirmed + 1)) {
+      throw Error('画面指令回执不匹配');
+    }
+    confirmed = result.state.revision;
+    if (result.error) {
+      generation++;
+      toast('画面操作未执行，请核对后重试。' + result.error);
+    }
+    accept(result);
+    return result.error ? null : result.state;
+  }).catch(err => {
+    generation++;
+    fault(err);
+    return null;
+  }).finally(() => { queued--; });
+  return queue;
+}

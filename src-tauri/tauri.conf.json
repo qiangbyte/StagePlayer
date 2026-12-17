@@ -4,6 +4,8 @@
   "version": "0.1.101",
   "identifier": "com.stageplayer.app",
   "build": {
+    "beforeDevCommand": "npm run ui:build",
+    "beforeBuildCommand": "npm run ui:build",
     "frontendDist": "../src"
   },
   "app": {

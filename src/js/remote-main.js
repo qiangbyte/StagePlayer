@@ -4,12 +4,12 @@ import { interruptionInfo } from './stage-room.js';
 import { showTiming } from './show-plan.js';
 // 手机 & Pad 远程控制主控侧：
 // 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
-// 状态推送以事件驱动为主（output:set / 走台变更），仅在远程服务运行时启用 500ms 兜底轮询。
+// 状态推送以事件驱动为主（预监、切出 / 走台变更），仅在远程服务运行时启用 500ms 兜底轮询。
 
 import { emit, invoke, listen, toast, lsGet, lsSet } from './util.js';
 import { uiConfirm } from './ui-dialog.js';
 import {
-  toggleBlack, isOutputBlack, clearOutput, getCurrentOutput, isOutputFrozen, setOutputFrozen, getLiveVideoProgress,
+  isPreviewPending, toggleBlack, isOutputBlack, clearOutput, getCurrentOutput, isOutputFrozen, toggleFreeze, getLiveVideoProgress,
 } from './output-main.js';
 import {
   getAudioSnapshot, toggleAudio, audioStep, getAudioNeighbors,
@@ -482,7 +482,7 @@ function buildState() {
       moduleLabel: MODULE_LABEL[mod] || mod,
       programType: programActiveType() || '',
       now: {
-        name: nowName,
+        name: isPreviewPending() ? '预监 · ' + nowName : nowName,
         step,
         show: now?.show || MODULE_LABEL[mod] || '',
         kind,
@@ -539,15 +539,9 @@ function switchToModule(m) {
   pushState();
 }
 
-function toggleFreezeFromRemote() {
-  const next = !isOutputFrozen();
-  setOutputFrozen(next);
-  const btn = $('btn-freeze');
-  if (btn) {
-    btn.classList.toggle('active', next);
-    btn.classList.toggle('primary', next);
-    btn.textContent = next ? '解冻' : '冻结';
-  }
+async function toggleFreezeFromRemote() {
+  const next = (await toggleFreeze())?.frozen;
+  if (next == null) return;
   toast(next ? '已冻结大屏输出' : '已解冻大屏输出', 1800);
 }
 
@@ -793,13 +787,12 @@ export function initRemote() {
     pushState();
   }).catch(() => {});
 
-  for (const type of ['sp:output-changed', 'sp:output-black-change']) {
+  for (const type of ['sp:output-changed', 'sp:output-pushed', 'sp:output-black-change', 'sp:output-freeze-change']) {
     document.addEventListener(type, () => {
       refreshRemotePreview();
       if (remoteRunning && peerCount) pushState();
     });
   }
-  listen('output:set', () => pushState()).catch(() => {});
   listen('sp:program-changed', () => pushState()).catch(() => {});
   document.addEventListener('sp:module-change', () => {
     lastState = '';

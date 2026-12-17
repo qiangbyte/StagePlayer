@@ -4,7 +4,7 @@
 
 同时提供 **录音转文字**（本地离线识别）和 **AI 总结**（DeepSeek / 千问），方便把讲道、会议录音整理成笔记。
 
-- 技术栈：Tauri 2 + Rust 后端，前端为原生 HTML / CSS / JavaScript（无前端框架，无打包步骤）
+- 技术栈：Tauri 2 + Rust 后端，主控导航与输出按钮使用 Vue 3 + TypeScript + Pinia + Reka UI，其余业务面板和输出窗保留原生 HTML / CSS / JavaScript
 - 平台：Windows 10 / 11（主要测试平台）；macOS 为实验性支持，见文末
 - 当前版本：0.1.101
 
@@ -28,6 +28,10 @@ AI / Agent 改代码入口见 [AGENTS.md](AGENTS.md)（地图：[docs/AI_MAP.md]
 ## 功能总览
 
 主控窗口顶部是模块页签，左侧是当前模块的列表，中间是操作区，右侧是输出预览和演出备忘。
+
+**手动预监** 默认关闭。开启后，先选好下一页，在右侧核对「预监」和「直播」两行，再点「直切」或「转场」。点「撤回」会把预监恢复为直播画面，节目单选中项和后台音乐不变。待切出时须先切出或撤回才能退出手动模式。冻结期间不能切出，手动模式解冻后仍需确认。输出窗口重连时只接收直播画面和当前黑屏、冻结状态。
+
+「输出已接收」表示输出窗口已处理该画面指令。视频解码、投影仪信号及声音仍需现场核对。手动预监控制画面，独立音频、通知条和实时字幕仍按各自开关运行。
 
 | 页签 | 说明 |
 |------|------|
@@ -238,16 +242,22 @@ AI / Agent 改代码入口见 [AGENTS.md](AGENTS.md)（地图：[docs/AI_MAP.md]
 环境要求：
 
 - Windows 10 / 11，已安装 **WebView2**（Win11 自带）
-- **Node.js 20+**
+- **Node.js 20.19+（20.x）或 22.12+**
 - **Rust**（stable，MSVC 工具链，可通过 [rustup](https://rustup.rs) 安装）
 - **Visual Studio Build Tools**（勾选「使用 C++ 的桌面开发」）
 
 步骤：
 
 ```powershell
-npm install        # 安装 Tauri CLI 与 pdfjs-dist
+npm ci             # 按锁文件安装前端和开发依赖
 npm run dev        # 编译语音识别辅助进程 sidecar，并启动开发版
 ```
+
+Tauri 在开发启动和打包之前自动执行 `npm run ui:build`。修改 `ui/` 时可以另开终端执行 `npm run ui:watch`。运行 `npm run test:workspace` 可在隔离的浏览器里测试主控，Windows 默认使用 Edge，其他平台默认使用 Chrome。
+
+按 **Ctrl+K**（macOS 也可用 **⌘K**）或点顶栏放大镜，输入模块名、节目名、备注或 `#序号`。用上下键选择，Enter 切换模块或定位本场节目，Esc 关闭。定位不会改变当前播放内容。管理和预备模式下，节目单播放控制位于底部。
+
+点击 StagePlayer 右侧的模块名或下拉箭头，可以调整导航、目录和输出预览。窗口宽度达到 1360 像素时可展开导航文字。设置会保存在本机，窄窗口自动使用紧凑导航。
 
 **sherpa-onnx 预编译库**：语音相关功能依赖 sherpa-onnx。`src-tauri/.cargo/config.toml` 指定了本地压缩包目录，请把 `sherpa-onnx-v2.0.1-win-x64-static-MT-Release-lib.tar.bz2` 放到 `src-tauri/native/sherpa/` 下（国内直连 GitHub 常失败，所以用本地包）。缺少这个文件时构建会失败。
 
@@ -296,10 +306,10 @@ npm run dev        # 编译语音识别辅助进程 sidecar，并启动开发版
 
 | 内容 | 位置 |
 |------|------|
-| 节目单、设置等主数据 | 优先放在安装目录旁 `data\store.json`（升级只换 exe 时数据仍在）；目录不可写时回退 `%APPDATA%\com.stageplayer.app\store.json` |
+| 节目单、设置等主数据 | 优先放在安装目录旁 `data\stage.db`（升级只换 exe 时数据仍在）；目录不可写时回退 `%APPDATA%\com.stageplayer.app\stage.db` |
 | 主数据备份 | `data\backups\`（跟随主数据位置；每 10 分钟轮转，保留 20 份） |
 | AI 设置与 API Key | `%APPDATA%\com.stageplayer.app\ai.json`（Key 只在本机读写，不回传前端，不进导出文件） |
-| 转写正文 | 安装目录旁 `data\transcribe\<记录id>.txt`（随 `data\` 整体迁移；store.json 里只存索引与摘要） |
+| 转写正文 | 安装目录旁 `data\transcribe\<记录id>.txt`（随 `data\` 整体迁移；stage.db 里只存索引与摘要） |
 | 本地诗歌库 / 歌谱库 | 项目或便携目录 `data\score-library\`：`songs.db` 诗歌快照、`scores.db` 歌谱关联、`images\` 谱图。不进 git，也不随节目单导出 |
 | 波形 / 频谱缓存 | 应用缓存目录 `wave\`（按文件内容哈希，音频文件改动自动失效） |
 | 语音识别模型 | 应用缓存目录下的 `asr-models\` |
@@ -307,9 +317,10 @@ npm run dev        # 编译语音识别辅助进程 sidecar，并启动开发版
 
 说明：
 
-- 运行时数据先写入浏览器本地存储（速度快），修改后约 0.8 秒合并写入 `store.json`（先写临时文件再替换，断电也不会留下半截文件）。
-- 启动时会自动判断以哪一份数据为准：上次异常退出时以本地为准；`store.json` 比本地新（例如本地数据被清掉）时用存档恢复，被覆盖的本地数据先另存备份，备份写不进磁盘时会中止覆盖并提示，不会无声丢数据。
-- 旧版本的数据会自动迁移进 `store.json`，原文件先备份，**不会删除任何旧数据**。
+- 首次启动时，程序将旧版 `store.json` 导入 SQLite，在事务中校验数据并保存迁移备份。原文件保留，后续更新写入 `stage.db`。节目单、曲库和视频列表分行保存。媒体原文件仍在原路径。
+- 运行时使用本机浏览器缓存，约 0.8 秒合并提交变更。缓存有容量限制。若提示仅保留在内存中，请先释放空间并重试保存。存档读取失败时会暂停覆盖数据库。发生版本冲突时，请保留两份数据并核对 `backups` 中的本机备份。
+- **导出及回退** 在设置的存储页点「保存并导出 JSON」，数据目录会生成 `store-export-*.json`。完全退出后复制整个数据目录留底，包括可能存在的 `stage.db-wal` 和 `stage.db-shm`。回退旧版时，将导出副本命名为 `store.json` 放入旧版数据目录。仅使用原来的 `store.json` 会缺少升级后的改动。
+- **从备份恢复新版** 先完整备份并退出所有实例，移走原目录内的 `stage.db`、同名 WAL 和 SHM 文件及旧 `store.json`，将所选 JSON 备份复制为 `store.json`。用干净的浏览器配置首次启动，避免残留的未保存缓存参与恢复。核对场次、歌词和媒体路径后再上场。
 - 只允许同时运行一个实例，重复启动会唤起已打开的主窗口。
 - **隐私**：录音转文字完全在本机完成；只有你主动点击「AI 总结」或「精修」时，转写文字才会发送给你所选的 DeepSeek 或千问。
 
@@ -318,13 +329,16 @@ npm run dev        # 编译语音识别辅助进程 sidecar，并启动开发版
 给 AI 的精简文件地图与连带修改提示：`AGENTS.md`、`docs/AI_MAP.md`、`docs/AI_CHANGELOG_HINTS.md`。
 
 ```
+ui/                       主控 Vue 组件与 Pinia 状态
 src/                      前端（主控窗口 + 输出窗口）
+  generated/              Vite 构建产物，不手工修改
   index.html              主控界面
   output.html             独立输出窗口
   css/app.css             界面样式；css/themes.css 为主题变量（由 scripts/themeify.mjs 生成）
   js/boot.js              入口：先恢复存档，再加载主程序
-  js/main.js              页签、快捷键与各模块的初始化
-  js/store-sync.js        localStorage ⇄ store.json 同步
+  js/workspace.js         工作区布局、模块切换、原生回退
+  js/main.js              快捷键与各模块的初始化
+  js/store-sync.js        浏览器缓存与 SQLite 增量同步
   js/output-core.js       输出渲染核心（主控预览与输出窗口共用）
   js/audio*.js            音频模块与频谱、波形、人声分离界面
   js/video.js / ppt.js / pdf.js
@@ -341,7 +355,9 @@ src/                      前端（主控窗口 + 输出窗口）
   data/bible-cuv.json     圣经经文数据
 
 src-tauri/                Rust 后端
-  src/store.rs            store.json 读写、原子替换与轮转备份
+  src/store.rs            存档命令与转写正文文件
+  src/store/db.rs         SQLite 事务、迁移和导出
+  src/stage.rs            预监、直播、冻结和黑屏状态
   src/output.rs           输出窗口的创建、全屏与关闭
   src/audio.rs            原生音频播放（rodio），音频线程异常自动重启
   src/audio_pack.rs       曲库打包导出 / 导入（.spaudio）
@@ -406,7 +422,7 @@ npm run build      # 编译 release 版 sidecar，并打包 NSIS 安装包
 - **正式版测速**：用同样的环境变量启动 `src-tauri/target/release/stage-player.exe`，再运行 `node scripts/diag/bench-release.mjs <音频> <视频> [pptx]`。
 - **在主控或输出窗口执行 JS**：`node scripts/diag/eval.mjs [--output] "<表达式>"`，或 `--file <脚本>`。
 - **Rust 单元测试**：`cargo test --manifest-path src-tauri/Cargo.toml`（部分需要模型或音频文件的测试默认跳过）。
-- 注意：开发版（`127.0.0.1:1430`）与安装版（`tauri.localhost`）的浏览器本地存储互不共享，但两者读写同一个 `store.json`，启动时较新的一方会恢复到另一方，被覆盖的数据在 `backups/` 里。
+- 注意：开发版（`127.0.0.1:1430`）与安装版（`tauri.localhost`）的浏览器本地存储互不共享，但两者可能使用不同的数据目录。请在设置里核对路径，避免同时修改同一份存档。
 
 ## 常见问题
 

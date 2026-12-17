@@ -1,15 +1,59 @@
 // 输出推送 + 主控预览
 
 import {
-  OUTPUT_EVENT, VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime, setOutputAudioDevice,
+  VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime, setOutputAudioDevice,
 } from './output-core.js';
 import { emit, listen, lsGet, lsSet, toast } from './util.js';
 import { emitBus } from './sp-bus.js';
 
+import { mixer, applyStage, bindStage, setConnected } from './stage-bus.js';
+
 let previewEl = null;
-let current = { kind: 'clear' };
-let frozen = false;
-let blacked = false;
+let current = mixer.preview;
+let programReport = null;
+export const isPreviewPending = () => mixer.pending;
+export const isManualPreview = () => mixer.manual;
+export const getProgramOutput = () => mixer.program;
+
+function reflectStage(previous) {
+  const {frozen, black, frame, preview_revision} = mixer;
+  const changed = previous.preview_revision !== preview_revision;
+  if (frame !== previous.frame) programReport = null;
+  if (changed) showPreview(mixer.preview);
+  else current = mixer.preview;
+  if (frame !== previous.frame) {
+    if (!changed && !outputWindowOpen && current.kind === 'video') renderCurrent();
+    emitBus('sp:output-pushed', mixer.program);
+  }
+  if (previous.frozen !== frozen) {
+    frozenSince = mixer.frozen ? performance.now() : 0;
+    document.dispatchEvent(new CustomEvent('sp:output-freeze-change', {detail:{frozen}}));
+    if (!frozen) document.dispatchEvent(new CustomEvent('sp:output-unfrozen'));
+  }
+  if (previous.black !== black) {
+    blackSince = black ? performance.now() : 0;
+    document.getElementById('preview-wrap')?.classList.toggle('is-blackout', black);
+    document.dispatchEvent(new CustomEvent('sp:output-black-change', {detail:black}));
+  }
+}
+
+export function initStageBuses() {
+  document.getElementById('preview-wrap')?.classList.toggle('is-blackout', mixer.black);
+  bindStage({
+    changed: reflectStage,
+    toggle() {
+      if (mixer.manual && mixer.pending) return toast('请先切出或撤回预监画面');
+      applyStage({toggle:'manual'});
+    },
+    take(take) {
+      applyStage({take, previewRevision:mixer.preview_revision});
+    },
+    discard() {
+      claimOutputSeq();
+      applyStage({discard:true, previewRevision:mixer.preview_revision, clock:programClock()});
+    },
+  });
+}
 /** 快速切条时只采纳最新一次输出 */
 let outputSeq = 0;
 /** 输出屏宽高比：预览框按它显示（2048×896 这类长条屏与 16:9 差别很大） */
@@ -104,7 +148,7 @@ function bindPreviewDurationHook() {
   v.dataset.durHook = '1';
   // 未投屏时由本机解码器校准进度和结束状态，避免播放受阻时倒计时仍向前走。
   const reportLocal = () => {
-    if (outputWindowOpen || !v.isConnected || v.seeking || current.kind !== 'video'
+    if (mixer.pending || outputWindowOpen || !v.isConnected || v.seeking || current.kind !== 'video'
         || current.path !== v.dataset.path || !v.hasAttribute('src')) return;
     const rep = { path: current.path, t: v.currentTime, d: v.duration,
       paused: v.paused, ended: v.ended };
@@ -177,7 +221,11 @@ function paintPreviewBadgesFromClock() {
 
 listen(VIDEO_TIME_EVENT, (e) => {
   const rep = e.payload;
-  if (!outputWindowOpen || !rep || current.kind !== 'video' || rep.path !== current.path) return;
+  if (rep?.frame != null && rep.frame !== mixer.frame) return;
+  if (rep && mixer.program.kind === 'video' && rep.path === mixer.program.path) {
+    programReport = {path:rep.path, t:Number(rep.t) || 0, playing:!rep.paused && !rep.ended};
+  }
+  if (mixer.pending || !outputWindowOpen || !rep || current.kind !== 'video' || rep.path !== current.path) return;
   const repD = Number(rep.d) || 0;
   const repT = Number(rep.t) || 0;
   const guarding = performance.now() < seekGuardUntil && !rep.ended;
@@ -234,9 +282,19 @@ export function transitionMode() {
 }
 
 export function setPreviewEl(el) {
+  current = mixer.preview;
+  if (current.kind === 'video') {
+    setVideoClock({path:current.path, t:Number(current.startAt) || 0, playing:current.autoplay !== false});
+  }
   previewEl = el;
   applyTransitionMode(previewEl, transitionMode());
   renderCurrent();
+}
+
+// IPC 会复制对象，用提交成功时的 PVW 版本识别快插和绿幕来源。
+const previewVersions = new WeakMap();
+export function isCurrentOutput(payload) {
+  return previewVersions.get(payload) === mixer.preview_revision;
 }
 
 export function getCurrentOutput() {
@@ -244,20 +302,20 @@ export function getCurrentOutput() {
 }
 
 export function isOutputFrozen() {
-  return frozen;
+  return mixer.frozen;
 }
 
 /** 冻结 / 黑屏开始时刻（performance.now），供指挥条「已持续」计时 */
-let frozenSince = 0;
-let blackSince = 0;
+let frozenSince = mixer.frozen ? performance.now() : 0;
+let blackSince = mixer.black ? performance.now() : 0;
 
 export function getOutputFrozenElapsedSec() {
-  if (!frozen || !frozenSince) return 0;
+  if (!mixer.frozen || !frozenSince) return 0;
   return Math.max(0, Math.floor((performance.now() - frozenSince) / 1000));
 }
 
 export function getOutputBlackElapsedSec() {
-  if (!blacked || !blackSince) return 0;
+  if (!mixer.black || !blackSince) return 0;
   return Math.max(0, Math.floor((performance.now() - blackSince) / 1000));
 }
 
@@ -277,10 +335,11 @@ let outputWindowOpen = false;
 export function noteOutputWindowOpen(v) {
   if (outputWindowOpen === !!v) return;
   outputWindowOpen = !!v;
+  setConnected(outputWindowOpen);
   if (current.kind !== 'video' || !previewEl) return;
   lastVideoReport = null;
   const video = previewEl.querySelector('video.out-preview-video');
-  if (video) video.muted = outputWindowOpen;
+  if (video) video.muted = outputWindowOpen || mixer.pending;
   if (!video || document.documentElement.hasAttribute('data-low-spec')) renderCurrent();
   else if (!outputWindowOpen) setOutputAudioDevice(lsGet('sp.audio.deviceName', ''));
 }
@@ -289,7 +348,7 @@ export function isOutputWindowOpen() {
 }
 
 export function isOutputBlack() {
-  return blacked;
+  return mixer.black;
 }
 
 export function isLowSpecMode() {
@@ -321,17 +380,11 @@ function liveVideoPayload() {
 }
 
 export function setOutputFrozen(v) {
-  const next = !!v;
-  if (next && !frozen) frozenSince = performance.now();
-  if (!next) frozenSince = 0;
-  frozen = next;
-  emit('output:freeze', { frozen });
-  document.dispatchEvent(new CustomEvent('sp:output-freeze-change', { detail: { frozen } }));
-  // 解冻时把主控当前画面与实时字幕重新推给输出窗口
-  if (!frozen) {
-    emit(OUTPUT_EVENT, liveVideoPayload());
-    document.dispatchEvent(new CustomEvent('sp:output-unfrozen'));
-  }
+  return applyStage({frozen:!!v});
+}
+
+export function toggleFreeze() {
+  return applyStage({toggle:'frozen'});
 }
 
 /** 声明新的输出世代；旧的异步 push 会被丢弃 */
@@ -343,26 +396,13 @@ export function currentOutputSeq() {
   return outputSeq;
 }
 
-/**
- * 演播级独立黑幕层：瞬时覆盖大屏与预览（<1ms），不销毁底层 PPT/歌词/视频；
- * 再按一次秒恢复原画面；即使处于「冻结」状态也强制立即生效。
- */
+/** 独立黑幕不销毁底层内容，冻结时也可切换。 */
 export function setOutputBlack(v) {
-  const next = !!v;
-  if (next && !blacked) blackSince = performance.now();
-  if (!next) blackSince = 0;
-  blacked = next;
-  const wrap = document.getElementById('preview-wrap');
-  if (wrap) wrap.classList.toggle('is-blackout', blacked);
-  const btn = document.getElementById('btn-black');
-  if (btn) btn.classList.toggle('active', blacked);
-  emit('output:black', { black: blacked });
-  document.dispatchEvent(new CustomEvent('sp:output-black-change', { detail: blacked }));
-  return blacked;
+  return applyStage({black:!!v});
 }
 
 export function toggleBlack() {
-  return setOutputBlack(!blacked);
+  return applyStage({toggle:'black'});
 }
 
 /** 手动清屏（同样作废在途的异步推送） */
@@ -372,7 +412,7 @@ export function clearOutput() {
 
 export function renderCurrent(payload = liveVideoPayload()) {
   if (previewEl) {
-    const localVideo = current.kind === 'video' && !outputWindowOpen;
+    const localVideo = current.kind === 'video' && !outputWindowOpen && !mixer.pending;
     renderOutput(previewEl, payload, { muted: !localVideo, videoPoster: true });
     if (localVideo) setOutputAudioDevice(lsGet('sp.audio.deviceName', ''));
     applyFitMode(previewEl, fitMode());
@@ -391,6 +431,13 @@ export function renderCurrent(payload = liveVideoPayload()) {
  */
 export function pushToOutput(payload, seq) {
   if (seq != null && seq !== outputSeq) return false;
+  applyStage({preview:payload}).then(state => {
+    if (state) previewVersions.set(payload, state.preview_revision);
+  });
+  return true;
+}
+
+function showPreview(payload) {
   if (current?.kind === 'video') emitBus('sp:leaving-video', liveVideoPayload());
   current = payload;
   if (payload?.kind === 'video') {
@@ -409,24 +456,27 @@ export function pushToOutput(payload, seq) {
   renderCurrent(payload);
   // 内容意图始终广播：直播绿幕从机即使主控「冻结」大屏也要跟着翻字
   emitBus('sp:output-changed', payload);
-  if (!frozen) {
-    emit(OUTPUT_EVENT, payload);
-    emitBus('sp:output-pushed', payload);
-  }
-  return true;
 }
 
 /** 强制把当前内容同步到输出窗口（打开窗口后调用） */
 export function resyncOutput() {
-  emit(OUTPUT_EVENT, liveVideoPayload());
   emit('output:config', {
     fitMode: fitMode(),
     transition: transitionMode(),
     lowSpec: isLowSpecMode(),
     audioDeviceName: lsGet('sp.audio.deviceName', null) || '',
   });
-  emit('output:freeze', { frozen });
-  emit('output:black', { black: blacked });
+  applyStage({sync:true, clock:programClock()});
+}
+
+function programClock() {
+  const pgm = mixer.pending ? mixer.program : liveVideoPayload();
+  if (pgm.kind !== 'video' || !pgm.path) return undefined;
+  return {
+    frame:mixer.frame, path: pgm.path, t: Number(pgm.startAt) || 0, playing: pgm.autoplay !== false,
+    ...(mixer.pending && programReport?.path === pgm.path ? programReport : {}),
+    volume: Number.isFinite(pgm.volume) ? pgm.volume : undefined, loop: !!pgm.loop,
+  };
 }
 
 /** 实时推送所选声卡到输出窗口（视频音频热切无需重启） */
@@ -460,10 +510,14 @@ export function armVideoSeekGuard(ms = 500) {
  * @param {*} value
  * @param {{ localOnly?: boolean }} [opts] localOnly=true 时只改时钟/预览，不推大屏（拖动中用）
  */
-export function sendVideoControl(action, value, opts = {}) {
-  if (!frozen && !opts.localOnly) emit('output:video', { action, value });
+export async function sendVideoControl(action, value, opts = {}) {
+  if (!opts.localOnly) {
+    if (current.kind !== 'video' || (mixer.frozen && !mixer.pending)) return;
+    const state = await applyStage({video:{path:current.path, action, value}, previewRevision:mixer.preview_revision});
+    if (!state || state.preview_revision !== mixer.preview_revision) return;
+  }
 
-  // 乐观更新时钟，节目单页 / 输出预览倒计时立即跟上；
+  // 按确认结果更新预览时钟，拖动进度时允许本地试看。
   // 播/停同样加短守卫，防止大屏刚发出的旧 paused 状态回报把刚按下的「继续播放」打回暂停造成卡顿
   if (action === 'play') {
     setVideoClock({ playing: true, ended: false });
@@ -480,10 +534,7 @@ export function sendVideoControl(action, value, opts = {}) {
   } else if (action === 'restart') {
     setVideoClock({ t: 0, playing: true, ended: false });
     if (!opts.localOnly) armVideoSeekGuard(550);
-  } else if (action === 'volume' && current.kind === 'video') {
-    current.volume = value;
   } else if (action === 'loop') {
-    if (current?.kind === 'video') current.loop = !!value;
     if (value && videoClock.d > 0 && videoClock.t >= videoClock.d - 0.15) {
       setVideoClock({ t: 0, playing: true, ended: false });
     }

@@ -1,30 +1,15 @@
-// 持久化：把前端 localStorage 里的 sp.* 数据落到磁盘 store.json
-// 优先：安装目录旁 data/（和 exe 同级，升级只换 exe 时转写/节目单都还在）
-// 回退：系统 AppData（安装目录不可写时，如 Program Files）
-// localStorage 仍是运行时缓存；写入先 .tmp 再 rename；旧文件定期轮转进 backups/
+// 主业务存档使用 stage.db。仅首次迁移读取 store.json，正文文件仍独立保存。
+mod db;
+mod disk;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use disk::{atomic_write, list_backups, unique_tmp_path, write_backup, BACKUP_DIR, STORE_FILE};
 use parking_lot::Mutex;
 use tauri::Manager;
 
 /// 串行化 store.json 与转写正文的原子读写，防止 Windows 并发覆盖触发 ERROR_SHARING_VIOLATION 或写花
 static STORE_LOCK: Mutex<()> = Mutex::new(());
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_tmp_path(dir: &Path, base: &str) -> PathBuf {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("{base}.tmp.{}.{seq}", std::process::id()))
-}
-
-const STORE_FILE: &str = "store.json";
-const BACKUP_DIR: &str = "backups";
 const PORTABLE_DIR: &str = "data";
-/// 自动备份最短间隔
-const BACKUP_EVERY: Duration = Duration::from_secs(10 * 60);
-/// 保留的备份份数
-const BACKUP_KEEP: usize = 20;
 
 fn appdata_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -63,34 +48,8 @@ pub(crate) fn portable_dir() -> Option<PathBuf> {
 }
 
 /// 从 AppData 迁到安装目录 data/（只在目标还没有有效 store 时）
-/// 原子写入：先写同目录 .tmp 并 fsync，再 rename 覆盖目标。
-/// sync_all 把断电丢失窗口从「整个自动备份周期」缩到「最后一笔」；
-/// 同卷 rename 是目录项级替换，进程崩溃不会留下半截的目标文件
-fn atomic_write(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(tmp).map_err(|e| format!("写入失败: {e}"))?;
-        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-            let _ = std::fs::remove_file(tmp);
-            return Err(format!("写入失败: {e}"));
-        }
-    }
-    // Windows 杀软/索引器偶尔短暂占用目标文件，短重试可避免误报写入失败
-    let mut last_err = None;
-    for attempt in 0..5 {
-        match std::fs::rename(tmp, target) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-            }
-        }
-    }
-    let _ = std::fs::remove_file(tmp);
-    Err(format!("写入失败: {}", last_err.map(|e| e.to_string()).unwrap_or_default()))
-}
-
 fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
+    if dest.join(db::FILE).exists() { return; }
     let dest_store = dest.join(STORE_FILE);
     if dest_store.is_file() {
         if let Ok(s) = std::fs::read_to_string(&dest_store) {
@@ -105,6 +64,7 @@ fn migrate_from_appdata(app: &tauri::AppHandle, dest: &Path) {
     if src_dir == dest {
         return;
     }
+    if src_dir.join(db::FILE).exists() { return; }
     let src_store = src_dir.join(STORE_FILE);
     if let Ok(bytes) = std::fs::read(&src_store) {
         if is_valid(&String::from_utf8_lossy(&bytes)) {
@@ -140,63 +100,6 @@ pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     appdata_dir(app)
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// backups/ 下按修改时间从新到旧
-fn list_backups(dir: &Path) -> Vec<(SystemTime, PathBuf)> {
-    let mut v: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
-    v
-}
-
-fn write_backup(dir: &Path, tag: &str, contents: &[u8]) -> Result<(), String> {
-    let bdir = dir.join(BACKUP_DIR);
-    std::fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
-    let name = format!("store-{}-{}-{}-{tag}.json", unix_now(), std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
-    atomic_write(&unique_tmp_path(&bdir, &name), &bdir.join(name), contents)?;
-    for (_, old) in list_backups(&bdir).into_iter().skip(BACKUP_KEEP) {
-        let _ = std::fs::remove_file(old);
-    }
-    // 新备份已落盘：刷新缓存，避免 10 分钟 due 误判成「刚备份过」或反过来
-    with_backup_cache(|cache| *cache = Some((Instant::now(), Some(SystemTime::now()))));
-    Ok(())
-}
-
-/// 备份缓存共享槽：mtime 查询与写入后刷新共用
-fn with_backup_cache<R>(
-    f: impl FnOnce(&mut Option<(Instant, Option<SystemTime>)>) -> R,
-) -> R {
-    static CACHE: std::sync::Mutex<Option<(Instant, Option<SystemTime>)>> =
-        std::sync::Mutex::new(None);
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
-}
-
-/// 最近一次备份的修改时间（60 秒内复用缓存，省掉每次保存的 read_dir + 逐个 stat）
-fn latest_backup_mtime(dir: &Path) -> Option<SystemTime> {
-    with_backup_cache(|cache| {
-        if let Some((at, mt)) = cache.as_ref() {
-            if at.elapsed() < Duration::from_secs(60) {
-                return *mt;
-            }
-        }
-        let mt = list_backups(dir).first().map(|(t, _)| *t);
-        *cache = Some((Instant::now(), mt));
-        mt
-    })
-}
-
 /// 轻量校验：整份文档可解析且顶层有 data 对象。不建 Value DOM——
 /// 几十 MB 存档每次保存都全量建树要数百 ms，流式校验快 5–10 倍
 fn is_valid(s: &str) -> bool {
@@ -224,68 +127,39 @@ fn try_load_from(dir: &Path) -> Option<String> {
     None
 }
 
-/// 读取 store.json；损坏时回退到最新的可用备份。没有任何数据返回 None
+/// 首次启动从旧数据目录迁移；有效的本地数据库永远优先。
 #[tauri::command]
-pub async fn store_load(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn store_load(app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = STORE_LOCK.lock();
         let dir = data_dir(&app)?;
-        // 清掉上次崩溃残留的 tmp（无害，但别让它一直躺着）
-        let _ = std::fs::remove_file(dir.join(format!("{STORE_FILE}.tmp")));
-        if let Some(s) = try_load_from(&dir) {
-            return Ok(Some(s));
-        }
-        // 安装目录还没有时，再读一次 AppData（旧版位置）
-        if let Ok(ad) = appdata_dir(&app) {
-            if ad != dir {
-                if let Some(s) = try_load_from(&ad) {
-                    // 写回安装目录，下次直接用
-                    let tmp = unique_tmp_path(&dir, STORE_FILE);
-                    let _ = atomic_write(&tmp, &dir.join(STORE_FILE), s.as_bytes());
-                    return Ok(Some(s));
+        let target = dir.join(db::FILE);
+        let fallback = appdata_dir(&app).ok().filter(|ad| ad != &dir);
+        if !target.exists() && !dir.join(STORE_FILE).exists() {
+            if let Some(ad) = &fallback {
+                if ad.join(db::FILE).exists() {
+                    db::copy_online(&ad.join(db::FILE), &target)?;
                 }
             }
         }
-        Ok(None)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        db::load(&dir, || try_load_from(&dir).or_else(|| fallback.and_then(|ad| try_load_from(&ad))))
+    }).await.map_err(|e| e.to_string())?
 }
 
-/// 保存整份快照。backup=true 时无论间隔都先把旧文件存一份（迁移 / 覆盖前用）
 #[tauri::command]
-pub async fn store_save(app: tauri::AppHandle, json: String, backup: Option<bool>) -> Result<(), String> {
+pub async fn store_save(app: tauri::AppHandle, patch: db::Patch, backup: Option<bool>) -> Result<i64, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if !is_valid(&json) {
-            return Err("数据格式不正确".into());
-        }
         let _guard = STORE_LOCK.lock();
-        let dir = data_dir(&app)?;
-        let path = dir.join(STORE_FILE);
-        let must_backup = backup.unwrap_or(false);
-        let old = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("无法读取原存档，已暂停覆盖：{e}")),
-        };
-        if let Some(old) = old {
-            let due = latest_backup_mtime(&dir.join(BACKUP_DIR))
-                .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age >= BACKUP_EVERY);
-            if must_backup {
-                write_backup(&dir, "pre", &old).map_err(|e| format!("原存档备份失败，已保留原文件：{e}"))?;
-            } else if due {
-                if let Err(e) = write_backup(&dir, "auto", &old) {
-                    eprintln!("[store] backup warning: {e}");
-                }
-            }
-        }
-        let tmp = unique_tmp_path(&dir, STORE_FILE);
-        atomic_write(&tmp, &path, json.as_bytes())?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        db::save(&data_dir(&app)?, patch, backup.unwrap_or(false))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn store_export(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = STORE_LOCK.lock();
+        db::export(&data_dir(&app)?)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 单独存一份备份（例如被文件数据覆盖前的本机旧数据）

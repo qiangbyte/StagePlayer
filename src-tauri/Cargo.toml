@@ -59,7 +59,7 @@ directories = "5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 pinyin = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 parking_lot = "0.12"
 # 手机远程控制：局域网 HTTP + WebSocket 服务（tokio/hyper 已被 reqwest 拉进依赖树，增量成本小）
 axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "query"] }
