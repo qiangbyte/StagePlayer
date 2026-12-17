@@ -15,6 +15,7 @@ commands.allow = [
   "existing_files",
   "write_text_file",
   "read_show_file",
+  "plugin_load", "plugin_list", "plugin_unload", "plugin_apply",
   "stage_read",
   "video_frame",
   "stage_apply",

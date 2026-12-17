@@ -1978,6 +1978,21 @@
           <button type="button" class="mini-btn" data-notice-preset="请车牌号【   】的车主尽快到停车场挪车">挪车模板</button>
         </div>
         <div class="pop-row" style="margin-top:8px">
+          <details id="notice-plugins" hidden style="width:100%">
+            <summary>通知插件 · 仅修改草稿</summary>
+            <div class="pop-row">
+              <input type="file" id="plugin-file" accept=".json" style="min-width:0;flex:1" aria-label="插件清单" />
+              <button type="button" class="mini-btn" id="plugin-load">加载</button>
+            </div>
+            <label class="check"><input type="checkbox" id="plugin-read" />允许所选插件在应用时读取通知草稿</label>
+            <div class="pop-row">
+              <select id="plugin-list" aria-label="已加载插件" style="min-width:0;flex:1"></select>
+              <button type="button" class="mini-btn" id="plugin-apply" disabled>应用到草稿</button>
+              <button type="button" class="mini-btn" id="plugin-unload" disabled>卸载</button>
+            </div>
+          </details>
+        </div>
+        <div class="pop-row" style="margin-top:8px">
           <label for="notice-duration">显示时长</label>
           <select id="notice-duration" style="flex:1">
             <option value="15">15 秒后自动关闭</option>

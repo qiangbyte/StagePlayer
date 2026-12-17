@@ -31,12 +31,18 @@ mod transcribe;
 mod updater;
 mod video_compat;
 mod wave;
+mod worker;
+mod worker_ipc;
+mod plugins;
 
 mod main_window;
 use main_window::{adapt_main_window_to_screen, ensure_main_on_screen};
 use tauri::{Emitter, Manager};
 
 pub fn run() {
+    if worker::start_if_worker() {
+        return;
+    }
     // 原地更新助手模式：在 Tauri 与 single-instance 插件初始化之前直接执行替换并退出
     if updater::maybe_run_update_helper() {
         return;
@@ -54,6 +60,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(plugins::Registry::default())
         .manage(stage::Stage::default())
         .manage(fileio::ApprovedSavePaths::default())
         .manage(stem::StemLock(std::sync::atomic::AtomicBool::new(false)))
@@ -119,6 +126,10 @@ pub fn run() {
             fileio::existing_files,
             fileio::write_text_file,
             fileio::read_show_file,
+            plugins::plugin_load,
+            plugins::plugin_list,
+            plugins::plugin_unload,
+            plugins::plugin_apply,
             stage::stage_read,
             native_video::video_frame,
             stage::stage_apply,

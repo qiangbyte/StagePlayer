@@ -4,6 +4,16 @@ import { convertFileSrc, invoke } from './util.js';
 
 let audioCtx = null;
 
+// 工作进程异常或超时时跳过波形，避免 WebView 重新读入整首素材。
+export async function decodeWave(path, isStale) {
+  try {
+    return await decodeWaveNative(path);
+  } catch (err) {
+    if (isStale() || !String(err).startsWith('无法解码:')) throw err;
+    return decodeWaveWeb(path, isStale);
+  }
+}
+
 /** Rust 侧解码：返回 peaks + band 表（二进制，见 src-tauri/src/wave.rs）。
  *  band 表：每 1024 mono 样本窗（≈93ms）一行 30 字节 = rmsDb(i8) + peakDb(i8) + 28 段 band(u8, vol=1 基准) */
 export async function decodeWaveNative(path) {

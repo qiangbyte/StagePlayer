@@ -11,7 +11,7 @@ import { runImport } from './import-progress.js';
 import {
   bindMetersHost, analyze, drawSpectrum, drawVU, resetMeters, resetClip, meterReadings,
 } from './audio-meters.js';
-import { decodeWaveNative, decodeWaveWeb } from './audio-wave.js';
+import { decodeWave } from './audio-wave.js';
 import {
   bindTransportHost, getEngineVol, setEngineVolState, cancelFade, setEngineVol, fadeTo, isFading, getFadeGen,
 } from './audio-transport.js';
@@ -1605,7 +1605,7 @@ async function buildWave(path, token = waveBuildToken) {
   }
   try {
     // 优先 Rust 原生解码（不占 WebView 内存）；不支持的格式回退到 WebAudio
-    const w = await decodeWaveNative(path).catch(() => null) || await decodeWaveWeb(path, () => token !== waveBuildToken);
+    const w = await decodeWave(path, () => token !== waveBuildToken);
     if (!w || token !== waveBuildToken) return;
     const arr = w.peaks;
     const dur = w.duration;

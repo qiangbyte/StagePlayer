@@ -96,6 +96,20 @@ fn build(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
         return Ok(hit);
     }
 
+    let out = crate::worker::Job::Wave { path: path.to_owned() }.run()?;
+    let header = 24 + PEAKS * 4;
+    if out.len() < header
+        || u32::from_le_bytes(out[16..20].try_into().unwrap()) as usize != PEAKS
+        || (out.len() - header) % ROW_BYTES != 0
+        || (out.len() - header) / ROW_BYTES != u32::from_le_bytes(out[20..24].try_into().unwrap()) as usize
+    {
+        return Err("波形数据无效".into());
+    }
+    store_cache(&dir, &key, &out);
+    Ok(out)
+}
+
+pub(crate) fn decode(path: &str) -> Result<Vec<u8>, String> {
     let decoder = SymFileSource::open(path).map_err(|e| format!("无法解码: {e}"))?;
     let channels = decoder.channels().max(1) as usize;
     let sr = decoder.sample_rate().max(1);
@@ -121,6 +135,9 @@ fn build(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
             hop_max = hop_max.max(v.abs());
             if window.len() == WINDOW {
                 emit_row(&window, sr / dec as u32, &mut rows);
+                if rows.len() > crate::worker_ipc::MAX_BODY - 4096 {
+                    return Err("音频过长，已跳过波形分析".into());
+                }
                 hops.push(hop_max);
                 window.clear();
                 hop_max = 0.0;
@@ -165,7 +182,6 @@ fn build(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
     }
     out.extend_from_slice(&rows);
 
-    store_cache(&dir, &key, &out);
     Ok(out)
 }
 

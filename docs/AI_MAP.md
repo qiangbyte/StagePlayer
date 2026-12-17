@@ -67,6 +67,7 @@ flowchart LR
 | `ctx-menu.js` | 右键菜单 |
 | `list-drag.js` | 列表拖拽排序 |
 | `notice.js` | 大屏临时通知条 |
+| `notice-plugins.js` | 通知草稿插件加载、授权、应用和卸载，见 [STAGE7](STAGE7.md) |
 | `stage-notes.js` | 演出备忘 |
 | `ai-settings.js` | AI 设置面板 |
 | `prompt-templates.js` | 提示词模板 |
@@ -209,6 +210,8 @@ flowchart LR
 |------|------|
 | `lib.rs` | 模块挂载 + `generate_handler!` |
 | `main.rs` | 进程入口 |
+| `worker.rs`、`worker_ipc.rs` | 独立波形分析和插件宿主、管道协议、超时与重启 |
+| `plugins.rs` | 插件清单、权限、主控命令与通知操作 |
 | `store.rs` | 存档命令、迁移、恢复、转写正文文件 |
 | `stage.rs` | Rust 画面状态与输出窗口定向事件 |
 | `store/db.rs` | stage.db 表、迁移、版本校验、备份与导出 |

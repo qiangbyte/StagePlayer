@@ -1,5 +1,6 @@
 // 大屏临时通知条（挪车 / 静音提醒）：独立覆盖在大屏底部，绝不打断正在播放的 PPT / 视频 / 歌词
 
+import { initNoticePlugins } from './notice-plugins.js';
 import { emit, listen, lsGet, lsSet, toast } from './util.js';
 
 const $ = (id) => document.getElementById(id);
@@ -152,6 +153,7 @@ export function openNoticeModal() {
 export function initNotice() {
   const modal = $('notice-modal');
   const input = $('notice-text');
+  initNoticePlugins(modal, input);
   const durSel = $('notice-duration');
   const scrollChk = $('notice-scroll');
   const sizeSel = $('notice-size');
