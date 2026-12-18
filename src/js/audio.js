@@ -1,4 +1,6 @@
-import { audioCommand, acceptAudioEnd, audioSource } from './audio-dispatch.js';
+import {
+  audioCommand, acceptAudioEnd, audioSource, trackAudioLoad, pendingAudioLoad, invalidateAudioLoad,
+} from './audio-dispatch.js';
 // 音频模块：波形 / 频谱 / LED 计时 + 活动目录绑定
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
@@ -1131,7 +1133,11 @@ function saveCueFromBar() {
   toast(parts.length ? `已保存：${parts.join(' · ')}` : '已清除本曲设置');
 }
 
-async function startPlayback(startAt = 0, opts = {}) {
+function startPlayback(startAt = 0, opts = {}) {
+  return trackAudioLoad(() => openTrack(startAt, opts));
+}
+
+async function openTrack(startAt, opts) {
   const targetPath = currentPath;
   if (!targetPath) return;
   const gen = opts.gen ?? loadGen;
@@ -1142,6 +1148,8 @@ async function startPlayback(startAt = 0, opts = {}) {
     : (Number.isFinite(startAt) && startAt > 0 ? startAt : (cue.startAt || 0));
   fadeOutStarted = false;
   cancelFade();
+  const fade = getFadeGen();
+  applySongVolumeToFader(targetPath, { writeEngine: false });
   // 起播期间引擎里还是旧歌：先不认它，旧歌此时报的「播完」一律忽略
   playPath = null;
 
@@ -1169,10 +1177,9 @@ async function startPlayback(startAt = 0, opts = {}) {
   // audio_play 本身会换曲，无需先 stop（少一次 IPC）；起播音量随命令一起给，
   // 渐起时从 0 开始，不会先按旧音量响一下
   // 有本曲预设用预设；否则用全局默认（切歌时恢复，避免上一首预设粘住）
-  applySongVolumeToFader(targetPath, { writeEngine: false });
-  const target = cue.volume != null ? cue.volume : globalDefaultVolume();
-  const withFade = cue.fadeIn > 0 && !opts.noFade;
-  await audioCommand('audio_play', { playSource,
+  const target = volume();
+  const withFade = cue.fadeIn > 0 && !opts.noFade && fade === getFadeGen();
+  const audio = await audioCommand('audio_play', { playSource, selectTrack:opts.selectTrack, stepTrack:opts.stepTrack,
     path: playPath,
     repeatAt: nativeRepeatAt(targetPath),
     ...deviceArgs(),
@@ -1184,7 +1191,10 @@ async function startPlayback(startAt = 0, opts = {}) {
   if (gen !== loadGen || currentPath !== targetPath) return;
   missingPaths.delete(targetPath);
   pos = at;
-  if (withFade) {
+  if (fade !== getFadeGen()) {
+    // 加载中操作了推子或取消了渐起，不能再覆盖操作员的目标音量。
+    if (withFade && !isFading()) setEngineVol(volume());
+  } else if (withFade) {
     setEngineVolState(0);
     syncVolReadout();
     fadeTo(target, cue.fadeIn);
@@ -1198,6 +1208,7 @@ async function startPlayback(startAt = 0, opts = {}) {
   // 起播路径默认不整表重渲，只刷高亮
   if (opts.skipList === false && currentModule() === 'audio') renderList();
   else paintSongActive();
+  return audio;
 }
 
 let ctlGen = 0;
@@ -1239,6 +1250,8 @@ export async function toggleAudio() {
   try {
     if (playing) {
       cancelFade();
+      const ready = pendingAudioLoad();
+      if (ready && (!await ready || myCtl !== ctlGen)) return;
       await audioCommand('audio_pause');
       if (myCtl !== ctlGen) return;
       playing = false;
@@ -1293,6 +1306,9 @@ function updatePlayBtn() {
  * @param {{ stay?: boolean, skipList?: boolean, pushOutput?: boolean }} [opts]
  */
 function loadFile(path, autoplay = true, opts = {}) {
+  ++ctlGen;
+  invalidateAudioLoad();
+  seekGuardUntil = 0;
   const myGen = ++loadGen;
   const stay = !!opts.stay;
   const skipList = opts.skipList ?? stay;
@@ -1320,7 +1336,7 @@ function loadFile(path, autoplay = true, opts = {}) {
   if (autoplay) {
     // ① 最先发 IPC 出声（含起播点 / 渐起），UI/波形全部让路
     playing = true;
-    const playP = startPlayback(0, { skipList: true, gen: myGen });
+    const playP = startPlayback(0, { skipList: true, gen: myGen, selectTrack:true, stepTrack:opts.stepTrack });
     updatePlayBtn();
     paintSongActive();
     // ② 出声后再刷波形缓存与 meta（避免抢主线程）
@@ -1497,7 +1513,7 @@ function step(d) {
   if (!items.length) return false;
   const idx = items.findIndex((i) => i.path === currentPath);
   const next = items[(((idx < 0 ? 0 : idx) + d) % items.length + items.length) % items.length];
-  loadFile(next.path, true).catch(() => {});
+  loadFile(next.path, true, { stepTrack:true }).catch(() => {});
   return true;
 }
 
@@ -1807,6 +1823,7 @@ export function initAudio() {
   });
 
   onBus('sp:audio-preview-closed', st => {
+    invalidateAudioLoad();
     cancelFade();
     ++loadGen;
     ++ctlGen;
@@ -2030,13 +2047,14 @@ export function initAudio() {
     // 没加载任何歌且音频页不可见时这拍没有可更新的内容（节目单浮条也只跟音频活动走）
     if (!currentPath && currentModule() !== 'audio') return;
     // 暂停时进度不走：每 500ms 同步一次即可，减少 IPC；同时避免上一轮 IPC 未回重叠并发
-    if (currentPath && !statePolling && (playing || pollTick % 5 === 0)) {
+    if (currentPath && !statePolling && !pendingAudioLoad() && (playing || pollTick % 5 === 0)) {
       statePolling = true;
       const pollGen = loadGen;
+      const pollCtl = ctlGen;
       const pollPath = currentPath;
       try {
         const st = await invoke('audio_state');
-        if (pollGen === loadGen && currentPath === pollPath) {
+        if (pollGen === loadGen && pollCtl === ctlGen && currentPath === pollPath) {
           if (st.exists && isEnginePath(st.path)) {
             if (st.playing) {
               playFalseStreak = 0;
@@ -2066,7 +2084,7 @@ export function initAudio() {
     // 扩展屏滚动歌词跟播放进度
     if (playing && currentPath) syncLyricsOutput();
     // 渐弱：剩余时间进入 fadeOut 窗口时自动压音量
-    if (playing && currentPath && !fadeOutStarted) {
+    if (playing && currentPath && !pendingAudioLoad() && !fadeOutStarted) {
       const cue = getItemCue(currentPath);
       const dur = waveDur || (meta.duration || 0);
       if (cue.fadeOut > 0 && dur > 0) {
@@ -2135,16 +2153,7 @@ export function initAudio() {
       selectedSongPath = path;
       fillCueBar(path);
       if (path === currentPath) {
-        if (playing) {
-          cancelFade();
-          audioCommand('audio_pause').then(() => {
-            playing = false;
-            updatePlayBtn();
-            paintSongActive();
-          }).catch((err) => toast('暂停失败：' + err));
-        } else {
-          play();
-        }
+        toggleAudio();
         return;
       }
       loadFile(path, true, { skipList: true }).catch(() => {});
@@ -2169,7 +2178,7 @@ export function initAudio() {
   let waveDragging = false;
   let waveSeekTimer = null;
   let waveSeekPending = null;
-  let waveSeekBusy = false;
+  let dragLoad = 0;
 
   function wavePosFromEvent(e) {
     const dur = waveDur || (meta.duration || 0);
@@ -2255,6 +2264,7 @@ export function initAudio() {
       if (!info) return;
       e.preventDefault();
       topSeekDragging = true;
+      dragLoad = loadGen;
       topSeek.classList.add('is-dragging');
       lastWaveSeekT = null;
       topSeek.setPointerCapture?.(e.pointerId);
@@ -2274,7 +2284,7 @@ export function initAudio() {
       const info = infoFromEvt(e);
       const finalT = info ? info.t : waveSeekPending;
       waveSeekPending = null;
-      if (finalT != null) applyWaveSeek(finalT);
+      if (finalT != null && dragLoad === loadGen) applyWaveSeek(finalT);
     };
     topSeek.addEventListener('pointerup', endTopDrag);
     topSeek.addEventListener('pointercancel', endTopDrag);
@@ -2282,39 +2292,17 @@ export function initAudio() {
 
   let lastWaveSeekT = null;
   async function applyWaveSeek(t) {
-    if (t == null || !currentPath || waveSeekBusy) return;
+    if (t == null || !currentPath || dragLoad !== loadGen) return;
     // 同一次点击/拖动里重复同点不二次 IPC
     if (lastWaveSeekT != null && Math.abs(lastWaveSeekT - t) < 0.04) return;
-    waveSeekBusy = true;
     lastWaveSeekT = t;
-    pos = t;
-    seekGuardUntil = Date.now() + 600;
-    fadeOutStarted = false;
-    cancelFade();
     draw();
-    try {
-      // 直接 seek，少一次 audio_state 往返
-      await audioCommand('audio_seek', { t });
-      pos = t;
-      seekGuardUntil = Date.now() + 350;
-      draw();
-    } catch (err) {
-      try {
-        const wasPlaying = playing;
-        await startPlayback(t, { noFade: true, skipList: true, paused: !wasPlaying });
-        pos = t;
-        seekGuardUntil = Date.now() + 350;
-        draw();
-      } catch (err2) {
-        console.warn('audio seek', err2 || err);
-        toast('跳转未成功，可再点一次波形');
-      }
-    } finally {
-      waveSeekBusy = false;
-    }
+    await seekAudio(t);
+    draw();
   }
 
   function scheduleWaveSeek(t) {
+    if (dragLoad !== loadGen) return;
     waveSeekPending = t;
     pos = t;
     seekGuardUntil = Date.now() + 400;
@@ -2347,6 +2335,8 @@ export function initAudio() {
     e.preventDefault();
     e.stopPropagation();
     waveDragging = true;
+    dragLoad = loadGen;
+    lastWaveSeekT = null;
     setWaveHover(info);
     try { (waveWrap || cv).setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
     if (waveSeekTimer) {
@@ -2771,15 +2761,26 @@ export async function playByPath(path, opts = {}) {
 
 /** 完全停止后台音乐（漂浮条「关闭」） */
 export async function stopAudio() {
+  const gen = ++loadGen;
+  ++ctlGen;
+  invalidateAudioLoad();
   cancelFade();
   fadeOutStarted = false;
   try {
-    await audioCommand('audio_stop');
-  } catch { /* ignore */ }
+    await audioCommand('audio_stop', {userStop:true});
+  } catch (err) {
+    if (gen === loadGen) toast('未确认音乐已停止，请检查播放状态');
+    return false;
+  }
+  if (gen !== loadGen) return false;
+  ++ctlGen;
+  playPath = null;
+  seekGuardUntil = 0;
   playing = false;
   pos = 0;
   updatePlayBtn();
   if (currentModule() === 'audio') renderList();
+  return true;
 }
 
 /**
@@ -2864,31 +2865,49 @@ export function setAudioVolume(v) {
   return clamped;
 }
 
-export async function seekAudio(t) {
+let seekSeq = 0;
+let seeking = Promise.resolve();
+export function seekAudio(t) {
   if (!currentPath || !Number.isFinite(t)) return;
+  const seq = ++seekSeq;
+  const load = loadGen;
+  const ready = pendingAudioLoad();
+  const current = () => seq === seekSeq && load === loadGen;
   const dur = waveDur || +($('audio-meta')?.duration) || 0;
   const target = Math.max(0, dur ? Math.min(t, dur) : t);
   pos = target;
+  seekGuardUntil = Date.now() + 10000;
   fadeOutStarted = false;
-  cancelFade();
-  try {
-    const st = await invoke('audio_state');
-    if (st.exists && isEnginePath(st.path)) {
-      await audioCommand('audio_seek', { t: target });
-      setEngineVol(volume());
-    } else {
-      await startPlayback(target, { noFade: true, skipList: true });
-    }
-  } catch (err) {
-    console.warn('seekAudio', err);
-    try {
-      await startPlayback(target, { noFade: true, skipList: true });
-      setEngineVol(volume());
-    } catch (err2) {
-      toast('跳转未成功，可再试一次');
-      console.warn('seekAudio fallback', err2);
-    }
+  if (isFading()) {
+    cancelFade();
+    setEngineVol(volume());
   }
+  // 最多一个定位在途。拖动中间点可跳过，松手位置必须执行。
+  seeking = seeking.then(async () => {
+    if (!current()) return;
+    if (ready && (!await ready || !current())) {
+      if (current()) seekGuardUntil = 0;
+      return;
+    }
+    const st = await invoke('audio_state');
+    if (!current()) return;
+    if (st?.exists && isEnginePath(st.path)) {
+      await audioCommand('audio_seek', { t: target });
+    } else if (!st?.exists && !playing && !ready) {
+      await startPlayback(target, { noFade:true, skipList:true, forceAt:true, paused:true });
+    } else {
+      throw Error('当前曲目已变化');
+    }
+    if (!current()) return;
+    pos = target;
+    seekGuardUntil = Date.now() + 350;
+  }).catch(err => {
+    if (!current()) return;
+    seekGuardUntil = 0;
+    toast('跳转未成功，请检查当前曲目');
+    console.warn('seekAudio', err);
+  });
+  return seeking;
 }
 
 export function cycleLoopMode() {

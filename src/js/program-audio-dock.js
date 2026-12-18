@@ -317,7 +317,7 @@ export function initBgAudioDock() {
     blurDock();
   });
   h.$('bg-audio-stop')?.addEventListener('click', async () => {
-    await stopAudio();
+    if (!await stopAudio()) return;
     bgAudioItemId = null;
     renderBgAudioDock();
     syncAudioFloat();
@@ -326,13 +326,23 @@ export function initBgAudioDock() {
   });
   const seekEl = h.$('bg-audio-seek');
   if (seekEl) {
-    seekEl.addEventListener('pointerdown', () => { seekEl._dragging = true; });
+    let dragPath;
+    seekEl.addEventListener('pointerdown', () => {
+      seekEl._dragging = true;
+      dragPath = getAudioSnapshot().path;
+    });
     const commitSeek = () => {
-      seekEl._dragging = false;
       const snap = getAudioSnapshot();
+      if (dragPath && dragPath !== snap.path) return;
       if (snap.duration > 0) seekAudio((+seekEl.value / 1000) * snap.duration);
     };
-    seekEl.addEventListener('pointerup', commitSeek);
+    const release = () => {
+      seekEl._dragging = false;
+      // change 在不同 WebView 中可能早于或晚于 pointerup。
+      setTimeout(() => { if (!seekEl._dragging) dragPath = null; }, 0);
+    };
+    seekEl.addEventListener('pointerup', release);
+    seekEl.addEventListener('pointercancel', release);
     seekEl.addEventListener('change', commitSeek);
   }
   const bgList = h.$('bg-audio-list');
@@ -552,7 +562,7 @@ export function initAudioFloat() {
     blurAudioFloat();
   });
   h.$('audio-float-stop')?.addEventListener('click', async () => {
-    await stopAudio();
+    if (!await stopAudio()) return;
     bgAudioItemId = null;
     paintBgAudioCards();
     syncAudioFloat();

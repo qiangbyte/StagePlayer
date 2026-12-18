@@ -82,3 +82,28 @@ assert.equal(calls.length - before, 6);
 assert.equal(calls.at(-1).change.audio.v, 0.25);
 assert.equal(transport.isFading(), false);
 console.log('Interrupted fades and final volume PASS');
+
+// 快速选曲时，旧曲的控制不能跟到新歌，也不能让后续选曲一起失败。
+const start = calls.length;
+const select = path => audioCommand('audio_play',{path,selectTrack:true});
+const [first, pause, seek, last] = await Promise.allSettled([
+  select('B'), audioCommand('audio_pause'), audioCommand('audio_seek',{t:55}), select('C'),
+]);
+assert.equal(first.status,'fulfilled');
+assert.equal(pause.status,'rejected');
+assert.equal(seek.status,'rejected');
+assert.equal(last.status,'fulfilled');
+assert.deepEqual(calls.slice(start).map(c=>c.change.audio.path),['B','C']);
+assert.equal(calls.at(-1).change.audio.session,first.value.session);
+console.log('Rapid track selection and stale control isolation PASS');
+
+// 同一轮的连续方向键只保留最终目标，显式点歌分隔两组方向键。
+const step = path => audioCommand('audio_play',{path,selectTrack:true,stepTrack:true});
+const offset = calls.length;
+const burst = await Promise.allSettled([
+  step('D'), step('E'), select('F'), step('G'), step('H'),
+]);
+assert.deepEqual(burst.map(r=>r.status),['rejected','fulfilled','fulfilled','rejected','fulfilled']);
+assert.deepEqual(calls.slice(offset).map(c=>c.change.audio.path),['E','F','H']);
+assert.ok(calls.slice(offset).every(c=>!('stepTrack' in c.change.audio)));
+console.log('Audio step coalescing and direct selection boundary PASS');

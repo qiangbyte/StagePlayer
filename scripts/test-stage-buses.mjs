@@ -520,5 +520,138 @@ try {
     assert.equal(await page.evaluate(()=>window.readings),Number(ok))
   }
   assert.deepEqual(errors,[])
-  console.log('Stage buses, reconnect, stale events, cache retry PASS')
+  // 首次切歌回执延迟时接连前进两首、后退两首。
+  await page.addInitScript(()=>{
+    localStorage.setItem('sp.audio.library',JSON.stringify(['A','B','C','D'].map(name=>({name,path:name+'.mp3'}))))
+  })
+  await page.route(/\/[A-D]\.mp3$/,route=>route.abort())
+  await page.reload()
+  await ready()
+  for (const keys of [['ArrowRight','ArrowRight','ArrowLeft','ArrowLeft'],[']',']','[','[']]) {
+    const music = await page.evaluate(async keys=>{
+      const audio = await import('/js/audio.js')
+      const stage = await import('/js/stage-bus.js')
+      const original=window.__TAURI__.core.invoke
+      const played=[], rejected=[]
+      let engine=stage.mixer.audio_live || {session:0,exists:false}
+      let release
+      const gate=new Promise(resolve=>{release=resolve})
+      window.__TAURI__.core.invoke=async(cmd,args)=>{
+        if(cmd==='audio_state') return engine
+        if(cmd!=='stage_apply') return original(cmd,args)
+        const {id,change,expectedRevision,issuedAt}=args.request
+        const a=change.audio, revision=expectedRevision+1
+        if(a?.action==='play') {
+          // Rust 在执行前检查 3 秒时限。第一首已受理，但打开设备和回执可能很慢。
+          if(Date.now()-issuedAt>3000) {
+            rejected.push('过期:'+a.path)
+            return {id,state:stage.mixer,error:'画面指令已过期'}
+          }
+          if(played.length===1) await gate
+          if(a.session!==engine.session) {
+            rejected.push(a.path)
+            return {id,state:stage.mixer,error:'音频已切换'}
+          }
+          played.push(a.path)
+          engine={session:revision,path:a.path,playing:true,exists:true,position:0}
+        }
+        return {id,state:{...stage.mixer,revision,audio_live:engine}}
+      }
+      await audio.playByPath('B.mp3',{pushOutput:false})
+      await new Promise(requestAnimationFrame)
+      for(const key of keys){
+        document.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}))
+        await new Promise(requestAnimationFrame)
+      }
+      if(keys[0]==='ArrowRight') await new Promise(resolve=>setTimeout(resolve,3200))
+      release()
+      await stage.applyStage({sync:true})
+      await new Promise(requestAnimationFrame)
+      const {path,playing}=audio.getAudioSnapshot()
+      window.__TAURI__.core.invoke=original
+      return {played,rejected,path,playing,engine:engine.path}
+    },keys)
+    assert.deepEqual(music,{played:['B.mp3','C.mp3','B.mp3'],rejected:[],path:'B.mp3',playing:true,engine:'B.mp3'})
+  }
+  assert.deepEqual(errors,[])
+  // 模拟慢声卡。检查实际下发的操作，不能只看 UI 图标。
+  const controls = await page.evaluate(async () => {
+    const audio = await import('/js/audio.js')
+    const stage = await import('/js/stage-bus.js')
+    const original = window.__TAURI__.core.invoke
+    let engine = stage.mixer.audio_live, gate, release, trace, rejectStop
+    const results = {}
+    const tick = () => new Promise(requestAnimationFrame)
+    window.__TAURI__.core.invoke = async (cmd,args) => {
+      if (cmd === 'audio_state') return engine
+      if (cmd !== 'stage_apply') return original(cmd,args)
+      const {id,change,expectedRevision} = args.request
+      const op = change.audio, revision = expectedRevision+1
+      if (op) {
+        if (op.session !== engine.session) throw Error('控制目标已变化')
+        trace.push([op.action,op.path ?? op.t ?? op.v ?? null])
+        if (op.action === 'play') {
+          await gate
+          engine = {session:revision,path:op.path,playing:true,exists:true,position:0}
+        }
+        if (op.action === 'stop') {
+          if (rejectStop) return {id,state:stage.mixer,error:'模拟停止失败'}
+          engine = {session:revision,exists:false,playing:false}
+        }
+        if (op.action === 'pause') engine = {...engine,playing:false,paused:true}
+        if (op.action === 'seek') {
+          await gate
+          engine = {...engine,position:op.t}
+        }
+      }
+      return {id,state:{...stage.mixer,revision,audio_live:engine}}
+    }
+    try {
+      for (const action of ['pause','volume','seek','drag','stopFail','stop']) {
+        gate = null
+        trace = []
+        await audio.playByPath('A.mp3',{pushOutput:false})
+        trace = []
+        gate = new Promise(resolve => {release=resolve})
+        rejectStop = action === 'stopFail'
+        if (action === 'drag') audio.seekAudio(10)
+        else audio.audioStep(1)
+        await tick()
+        let done
+        if (action === 'pause') done = audio.toggleAudio()
+        if (action === 'volume') {
+          audio.setAudioVolume(0.6)
+          audio.setAudioVolume(0.33)
+          await new Promise(resolve => setTimeout(resolve,200))
+        }
+        if (action === 'seek' || action === 'drag') {
+          audio.seekAudio(20)
+          done = audio.seekAudio(42)
+        }
+        if (action === 'stop') {
+          audio.audioStep(1)
+          document.querySelector('#bg-audio-stop').click()
+        }
+        if (rejectStop) document.querySelector('#bg-audio-stop').click()
+        release()
+        await done
+        await tick()
+        await stage.applyStage({sync:true})
+        const status = document.querySelector('#sp-toast-box').textContent
+        results[action] = {trace,playing:engine.playing,ui:audio.getAudioSnapshot().playing,
+          stopped:status.includes('已停止背景音乐')}
+      }
+    } finally {window.__TAURI__.core.invoke=original}
+    return results
+  })
+  const playB = ['play','B.mp3']
+  const live = {playing:true,ui:true,stopped:false}
+  assert.deepEqual(controls.pause,{trace:[playB,['pause',null]],playing:false,ui:false,stopped:false})
+  assert.deepEqual(controls.volume,{...live,trace:[playB,['set_volume',0.33]]})
+  assert.deepEqual(controls.seek,{...live,trace:[playB,['seek',42]]})
+  assert.deepEqual(controls.drag,{...live,trace:[['seek',10],['seek',42]]})
+  assert.deepEqual(controls.stopFail,{...live,trace:[playB,['stop',null]]})
+  assert.deepEqual(controls.stop,{trace:[playB,['stop',null]],playing:false,ui:false,stopped:true})
+  assert.deepEqual(errors,[])
+  console.log('Stage buses, reconnect, stale events, cache retry, rapid audio keys and controls PASS')
 } finally {await browser.close()}

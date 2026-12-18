@@ -16,6 +16,7 @@ let receipt = '未连接';
 let awaiting = 0;
 let failed = false;
 let timeout;
+const IPC_TIMEOUT_MS = 10000;
 
 // IPC 无响应时走现有同步异常路径，不能自动重发可能已生效的指令。
 async function stageRequest(command, args) {
@@ -24,7 +25,7 @@ async function stageRequest(command, args) {
     return await Promise.race([
       invoke(command, args),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Error('舞台请求超时，执行结果未知')), 10000);
+        timer = setTimeout(() => reject(Error('舞台请求超时，执行结果未知')), IPC_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -144,9 +145,16 @@ let serial = 0;
 let generation = 0;
 let queued = 0;
 let confirmed = 0;
+let pendingEdit = null;
+
+export function audioTarget() {
+  const preview = mixer.manual || mixer.pending || mixer.frozen || !!mixer.audio_preview;
+  const session = (mixer.audio_preview || mixer.audio_live)?.session || 0;
+  return {bus:preview ? 'pvw' : 'pgm', session};
+}
 
 // 同批指令只能接在上一条成功回执之后，冲突时丢弃依赖它的排队操作。
-export function applyStage(change, beforeChange) {
+export function applyStage(change, beforeChange, {selectTrack = false, stepTrack = false, userStop = false} = {}) {
   if (failed) return Promise.resolve(null);
   const command = structuredClone(change);
   if (rehearsal) {
@@ -164,15 +172,41 @@ export function applyStage(change, beforeChange) {
   const issuedAt = Date.now();
   const id = String(++serial);
   const batch = generation;
+  const stop = userStop && command.audio?.action === 'stop';
+  const step = stepTrack && selectTrack && command.audio?.action === 'play';
+  const volume = command.audio?.action === 'set_volume';
+  const queuedAt = (step || stop || volume) && queued > 0 ? performance.now() : null;
+  // 相邻的切歌或推子只保留最后一次。停止也可取消尚未送出的切歌和推子。
+  const edit = step || volume ? {bus:command.audio.bus, selection, batch, volume} : null;
+  if (pendingEdit && (stop || (edit && edit.volume === pendingEdit.volume)) &&
+      pendingEdit.bus === command.audio.bus && pendingEdit.selection === selection &&
+      pendingEdit.batch === batch) pendingEdit.superseded = true;
+  pendingEdit = edit;
   if (queued === 0) confirmed = mixer.revision;
   queued++;
   queue = queue.then(async () => {
-    if (failed || batch !== generation) return null;
+    if (edit && pendingEdit === edit) pendingEdit = null;
+    if (failed || batch !== generation || edit?.superseded) return null;
+    let sentAt = issuedAt;
     // 连续拖动可接续同一片源已确认的编辑，切出与撤回始终绑定点击时的版本。
     if (editing && selection === mixer.selection_revision && confirmed === mixer.revision) {
       command.previewRevision = mixer.preview_revision;
+      // 连续选曲在入队时可能共用旧会话。明确选曲和用户停止可接续已确认的会话，
+      // 旧曲的暂停、拖动、伴奏和声卡操作不能跟到下一曲，也不能取消后续选曲。
+      const audio = command.audio;
+      if (audio) {
+        const {bus, session} = audioTarget();
+        // 慢声卡的上一曲回执可能耗尽 3 秒。仅在同一输出和已确认版本上
+        // 为最终操作生成新请求，仍受 IPC 超时上限约束，绝不重发已发送的操作。
+        if (audio.bus === bus && queuedAt !== null &&
+            performance.now() - queuedAt < IPC_TIMEOUT_MS) sentAt = Date.now();
+        if (audio.bus === bus && audio.session !== session) {
+          if (!stop && (audio.action !== 'play' || !selectTrack)) return null;
+          audio.session = session;
+        }
+      }
     }
-    const request = {id, issuedAt, expectedRevision:confirmed, change:command};
+    const request = {id, issuedAt:sentAt, expectedRevision:confirmed, change:command};
     if (beforeChange) pendingHook = {id, beforeChange};
     const result = await stageRequest('stage_apply', {request});
     if (result.id !== id || (!result.error && result.state.revision !== confirmed + 1)) {
