@@ -114,8 +114,13 @@
 
 - 核对 4 个受 Git 跟踪的 HTML。主控的 `initial-theme.ts` 在 head 同步执行，`boot-fallback.ts` 在 `boot.js` 之前执行，保留主题、错误提示、秒表接管与导入兜底。输出窗与提词窗原本已使用外部模块。
 - `core/remote-page.ts` 复用主控的 RemoteState 和命令名。Pad 缩略图用捕获阶段的错误监听器重试一次并回退到文字。Rust 在编译时嵌入生成的 JS，由同源 `/remote-page.js` 返回。首次直接跑 Cargo 前需先生成核心 JS。三个新增脚本均为经典脚本，另计于原有 119 个模块之外。
-- `scripts/*.mjs` 原有 37 个，已迁 **18/37**。12 个构建、发布与辅助脚本全部迁入同名 `.mts`，另迁移 test-lyrics-layout、test-ppt-lyrics-algo、test-program-relink、test-release-files、test-service-songlist 和 test-show-plan。原 .mjs 仅作 tsx 入口，保留 npm 命令和直接 node 调用。
-- 余下 **19 个**。9 个 `cdp-*.mjs` 和 10 个测试，分别是 test-recent-deep-cdp、test-recent-features、test-service-plan、test-stage-buses、test-stage-dispatch、test-stage-media、test-stage-plugins、test-stage-screens、test-store-recovery、test-workspace。迁移时需为 CDP 响应、模拟 DOM、IPC 和旧存档样本建模。
+- `scripts/*.mjs` 原有 37 个，子批 A 迁移 18 个。12 个构建、发布与辅助脚本全部迁入同名 `.mts`，另迁移 test-lyrics-layout、test-ppt-lyrics-algo、test-program-relink、test-release-files、test-service-songlist 和 test-show-plan。原 .mjs 仅作 tsx 入口，保留 npm 命令和直接 node 调用。
+
+### 第八批子批 B（收尾）
+
+- 迁完 9 个 CDP 脚本及 10 个回归测试。**scripts 37/37，剩余 0 个**。所有原 `.mjs` 入口均由 tsx 加载同名 `.mts`，npm 命令和直接 Node 调用保持不变。
+- 脚本严格检查覆盖 CDP 目标、回包与待处理请求，模拟 DOM、Tauri IPC、旧场次和存档样本。浏览器内的 `/js/*` 导入复用核心声明。查询串继续隔离单例状态。Playwright 序列化函数时不携带 tsx 的命名助手，在模拟页面内提供该助手。
+- 类型声明和断言不做运行时校验。旧数据和模拟控件可以缺少正式接口的字段，测试保留原样本。
 - 未改静音预监下 live 音频自然结束续播规则，未改插播返回画面识别与引用比较。保留第三方 PDF.js 及 GitHub 语言统计配置。
 
 ## 构建与开发

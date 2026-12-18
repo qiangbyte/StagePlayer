@@ -3,7 +3,11 @@
   "compilerOptions": {
     "types": ["node"],
     "allowImportingTsExtensions": true,
-    "paths": {"#core/*": ["./.tmp-test/types/*"]}
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "paths": {
+      "#core/*": ["./.tmp-test/types/*"],
+      "/js/*": ["./.tmp-test/types/*"]
+    }
   },
-  "include": ["scripts/*.mts", "scripts/vue-shim.d.ts"]
+  "include": ["scripts/*.mts", "scripts/*.d.ts"]
 }
