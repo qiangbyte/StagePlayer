@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "allowImportingTsExtensions": true,
+    "paths": {"#core/*": ["./.tmp-test/types/*"]}
+  },
+  "include": ["scripts/*.mts", "scripts/vue-shim.d.ts"]
+}

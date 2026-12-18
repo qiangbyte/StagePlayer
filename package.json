@@ -3,6 +3,10 @@
   "version": "0.2.0",
   "description": "演出播放器：音频 / 视频 / PPT / PDF 一体化演出播放",
   "private": true,
+  "type": "module",
+  "imports": {
+    "#core/*": "./src/js/*"
+  },
   "scripts": {
     "tauri": "tauri",
     "sidecar": "cargo build -p lyric-asr-sidecar --manifest-path src-tauri/Cargo.toml",
@@ -23,13 +27,16 @@
     "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs",
     "core:build": "tsc -p tsconfig.core.json",
     "core:watch": "npm run core:build -- --watch",
-    "typecheck": "tsc --noEmit && npm run check --workspace stage-vue-check",
-    "prepare": "npm run core:build"
+    "typecheck": "tsc --noEmit && npm run check:scripts && npm run check --workspace stage-vue-check",
+    "prepare": "npm run core:build",
+    "check:scripts": "tsc -p tsconfig.core.json --declaration --emitDeclarationOnly --outDir .tmp-test/types && node --import tsx/esm scripts/copy-core-types.mts && tsc -p tsconfig.scripts.json"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^24.12.2",
     "@vitejs/plugin-vue": "^6.1.1",
     "playwright-core": "^1.66.0",
+    "tsx": "^4.21.0",
     "typescript": "7.1.2",
     "vite": "^7.3.8",
     "ws": "^8.23.3"

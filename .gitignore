@@ -138,3 +138,7 @@ data/score-library/
 /src/js/workspace.js
 /src/js/main.js
 /src/js/boot.js
+
+/src/js/initial-theme.js
+/src/js/boot-fallback.js
+/src/js/remote-page.js
