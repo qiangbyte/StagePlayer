@@ -13,23 +13,18 @@ main:
         - name: 类型检查与前端构建
           script: npm run ui:build
         - name: 运行纯 Node 单元测试
-          script: |
-            set -eu
-            for script in \
-              scripts/test-service-plan.mjs \
-              scripts/test-service-songlist.mjs \
-              scripts/test-stage-media.mjs \
-              scripts/test-stage-dispatch.mjs \
-              scripts/test-stage-plugins.mjs \
-              scripts/test-ppt-lyrics-algo.mjs \
-              scripts/test-lyrics-layout.mjs \
-              scripts/test-show-plan.mjs \
-              scripts/test-store-recovery.mjs \
-              scripts/test-program-relink.mjs \
-              scripts/test-release-files.mjs; do
-              echo "=== Running $script ==="
-              node "$script"
-            done
+          script:
+            - node scripts/test-service-plan.mjs
+            - node scripts/test-service-songlist.mjs
+            - node scripts/test-stage-media.mjs
+            - node scripts/test-stage-dispatch.mjs
+            - node scripts/test-stage-plugins.mjs
+            - node scripts/test-ppt-lyrics-algo.mjs
+            - node scripts/test-lyrics-layout.mjs
+            - node scripts/test-show-plan.mjs
+            - node scripts/test-store-recovery.mjs
+            - node scripts/test-program-relink.mjs
+            - node scripts/test-release-files.mjs
   pull_request:
     - docker:
         image: node:22-bookworm
@@ -39,20 +34,15 @@ main:
         - name: 类型检查与前端构建
           script: npm run ui:build
         - name: 运行纯 Node 单元测试
-          script: |
-            set -eu
-            for script in \
-              scripts/test-service-plan.mjs \
-              scripts/test-service-songlist.mjs \
-              scripts/test-stage-media.mjs \
-              scripts/test-stage-dispatch.mjs \
-              scripts/test-stage-plugins.mjs \
-              scripts/test-ppt-lyrics-algo.mjs \
-              scripts/test-lyrics-layout.mjs \
-              scripts/test-show-plan.mjs \
-              scripts/test-store-recovery.mjs \
-              scripts/test-program-relink.mjs \
-              scripts/test-release-files.mjs; do
-              echo "=== Running $script ==="
-              node "$script"
-            done
+          script:
+            - node scripts/test-service-plan.mjs
+            - node scripts/test-service-songlist.mjs
+            - node scripts/test-stage-media.mjs
+            - node scripts/test-stage-dispatch.mjs
+            - node scripts/test-stage-plugins.mjs
+            - node scripts/test-ppt-lyrics-algo.mjs
+            - node scripts/test-lyrics-layout.mjs
+            - node scripts/test-show-plan.mjs
+            - node scripts/test-store-recovery.mjs
+            - node scripts/test-program-relink.mjs
+            - node scripts/test-release-files.mjs
