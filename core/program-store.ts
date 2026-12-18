@@ -1,5 +1,12 @@
 // 旧版节目行可能缺少字段。保留其他模块存入的扩展数据。
+export type SongBackground = Partial<NonNullable<import('./render.js').LyricShow['bg']>> & {
+  relinkedFrom?: string;
+};
 export interface StoredItem {
+  songId?: string;
+  text?: string;
+  bg?: SongBackground;
+  packedLyricBg?: boolean;
   id?: string | number;
   type?: 'blank' | 'bible' | 'ppt' | 'pdf' | 'audio' | 'video' | 'image' | 'lyrics';
   path?: string;
@@ -85,6 +92,8 @@ function hydrateBlankBody(it: ProgramItem) {
   return it;
 }
 
+export function normalizeItem(it: StoredItem): ProgramItem;
+export function normalizeItem(it: StoredItem | null): ProgramItem | null;
 export function normalizeItem(it: StoredItem | null): ProgramItem | null {
   if (!it || typeof it !== 'object') return null;
   if (it.type === 'blank') {

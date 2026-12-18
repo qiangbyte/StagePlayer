@@ -2,10 +2,14 @@
 import { audioCommand } from '../core/audio-dispatch.js';
 import { emitBus, on } from '../core/sp-bus.js';
 import { applyStage } from '../core/stage-bus.js';
-import { invoke } from '../core/util.js';
+import { emit, invoke } from '../core/util.js';
 import { commitCacheGroup } from '../core/store-sync.js';
 import { saveCustomTemplate } from '../core/service-plan.js';
 import type { NativeReport } from '../core/native-video.js';
+
+import { pushToOutput, sendVideoControl } from '../core/output-main.js';
+import { importShowPackFromPath } from '../core/program-io.js';
+import type { ProgramEvent } from '../core/program-store.js';
 
 audioCommand('audio_seek', {t: 5});
 applyStage({previewRevision: 4, video: {bus: 'pvw', action: 'loop', path: 'demo', value: true}});
@@ -42,3 +46,29 @@ applyStage({preview: {kind: 'video', volume: 1}});
 failed.t;
 // @ts-expect-error PDF 页图必须是字符串
 applyStage({preview: {kind: 'pdf', dataUrl: 1}});
+
+pushToOutput({kind: 'ppt', slide: {raster: 'page.png', overlay: {text: '校对', bgStyle: 'dim'}}});
+pushToOutput({kind: 'lyricshow', lines: ['第一行'], bg: {mode: 'chroma'}, style: {valign: 'upper'}});
+sendVideoControl('pause');
+sendVideoControl('seek', 10, {localOnly: true});
+emit('output:set', {__stage: {revision: 2, frame: 1, black: true, frozen: false}});
+emit('stage:applied', {revision: 2, frame: 1});
+emit('output:set', {__stage: {
+  revision: 3, frame: 1, black: false, frozen: false, video: {path: 'demo', action: 'pause', value: null},
+}});
+const imported: Promise<ProgramEvent | null> = importShowPackFromPath('demo.spshow', () => 'id');
+
+// @ts-expect-error 合成页图片需要位置与尺寸
+pushToOutput({kind: 'ppt', slide: {pictures: [{src: 'image.png'}]}});
+// @ts-expect-error 单页叠字的缩放值必须是数字
+pushToOutput({kind: 'pdf', dataUrl: 'page', overlay: {text: '标题', fontScale: '大'}});
+// @ts-expect-error 歌词背景不能直接传空白页的 CSS 字符串
+pushToOutput({kind: 'lyricshow', bg: 'black'});
+// @ts-expect-error 跳转需要秒数
+sendVideoControl('seek');
+// @ts-expect-error 回执不能省略帧号
+emit('stage:applied', {revision: 2});
+// @ts-expect-error 完整输出消息中的视频必须带路径
+emit('output:set', {kind: 'video', __stage: {revision: 2, frame: 1, black: false, frozen: false}});
+// @ts-expect-error 解包后仍是外部数据，需要重新生成 ID 和规范化条目
+const raw: Promise<ProgramEvent | null> = invoke('show_pack_import', {path: 'demo'}).then(result => result.event);

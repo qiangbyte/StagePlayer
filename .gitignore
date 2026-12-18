@@ -32,3 +32,7 @@ data/score-library/
 /src/js/service-prayer.js
 /src/js/native-video.js
 /src/js/screens.js
+/src/js/output.js
+/src/js/output-core.js
+/src/js/output-main.js
+/src/js/program-io.js

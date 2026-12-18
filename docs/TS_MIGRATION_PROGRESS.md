@@ -1,10 +1,10 @@
 # StagePlayer 前端 TypeScript 迁移
 
-2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第二批（起点 `519deb9`）
+2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第三批（起点 `5cde8cd`）
 
 ## 范围
 
-基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，累计 13/119（按文件数 10.9%），剩余 106 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
+基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，累计 17/119（按文件数 14.3%），剩余 102 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
 
 ### 第一批
 
@@ -29,7 +29,20 @@
 | core/native-video.ts | 原生视频源、二进制拉帧、JPEG 前的 JSON 头、时钟回报与失败回报、呈现回调 | test-stage-media.mjs |
 | core/screens.ts | 提词文本与定向消息、显示器选择、分辨率和运行统计 | test-stage-screens.mjs |
 
-四份同名 JS 边界声明已由前四个实现替换。`core/program-store.ts` 补齐场次流程、经文、文稿页码、回应诗歌和空白页字段。`Frame` 按画面种类区分视频、文稿、歌词、经文、音频、图片、空白页、倒计时、开场页与黑屏/清屏。仍允许扩展字段，PPT 内部结构、样式和叠加层待细化。演练模块只收紧视频补丁类型。
+四份同名 JS 边界声明已由前四个实现替换。`core/program-store.ts` 补齐场次流程、经文、文稿页码、回应诗歌和空白页字段。`Frame` 按画面种类区分视频、文稿、歌词、经文、音频、图片、空白页、倒计时、开场页与黑屏/清屏。第二批保留扩展字段，PPT 内部结构、样式和叠加层在第三批细化。演练模块只收紧视频补丁类型。
+
+### 第三批
+
+| 新源码 | 已覆盖接口 | 主要回归脚本（scripts/） |
+|---|---|---|
+| core/output-core.ts | 按画面类型渲染与原地更新、PPT 位图及图文合成、PDF 和图片叠字、歌词背景与样式、视频切换与时钟 | test-stage-buses.mjs、test-stage-media.mjs、test-document-grid.py |
+| core/output.ts | 输出窗完整画面与仅控制消息、版本和帧号回执、首帧呈现、多屏统计、配置、通知及字幕 | test-stage-buses.mjs、test-stage-screens.mjs |
+| core/output-main.ts | 预览和直播、推屏确认、冻结与黑屏、原生与 WebView 视频回报、控制动作与参数 | test-stage-dispatch.mjs、test-stage-media.mjs、test-lyrics-ui.py |
+| core/program-io.ts | 单场 JSON、整场包、.pect、素材引用、找回后的歌词背景和单页覆盖合并 | test-recent-features.mjs、test-program-relink.mjs、test-lyrics-ui.py |
+
+`core/render.d.ts` 定义渲染选项、文稿、叠字、歌词样式和输出事件。输出端复用 `NativeReport`、原生呈现回调与 `ScreenStats`，区分 Rust 发给输出窗的精简视频控制与主控提交的完整指令。未迁移渲染器和导入工具的同名声明只描述已接入的接口，后续迁移时用实现替换。
+
+导入沿用旧格式检查，允许 `StoredEvent` 和 `StoredItem` 缺少字段，保留扩展数据、旧正文引用恢复、逐条规范化和重新生成 ID。导入成功返回带 ID 的 `ProgramEvent`，失败或取消返回 null。未增加文件格式限制或修改真实存档。
 
 `core/stage.d.ts` 对应 Rust 的 stage.rs 和 audio.rs，`core/events.d.ts` 定义总线负载。`core/environment.d.ts` 描述窗口桥接接口。严格模式、声明文件检查已开启，迁移源码无显式 any。扩展字段和模拟调用的未知返回值使用 unknown。声明不会在运行时验证外部数据，旧 JS 调用方仍可能传入错误值。静音预监续播和插播返回画面识别保留现状。
 
@@ -40,6 +53,13 @@
 - `npm run typecheck` 运行根目录 `tsc --noEmit` 和独立的 Vue 检查。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
 - `npm run ui:build` 依次检查、编译核心、执行 Vite。Tauri 已有开发与构建钩子继续使用该命令。核心编译为原路径的浏览器 ES 模块，Vue 仍输出到 src/generated/。不要编辑生成的 JS。
 - 后续逐个迁移时先确认同名 JS 没有独立变更，再将其移入 core、更新精确的 .gitignore 条目并停止跟踪旧 JS。保留 import 的 .js 后缀。每次重新生成后执行相应测试。
+
+## 第三批验证
+
+- TypeScript 7.1.2 `tsc --noEmit` 零错误，Vue 模板检查（TypeScript 5.9.3）和 `npm run ui:build` 通过。类型用例新增合成页、叠字、歌词背景、视频控制、画面消息、回执和解包结果。
+- 临时脚本对比 `5cde8cd` 和生成 JS，忽略格式、注释与冗余括号后，output、output-main、program-io 的语法树一致。output-core 仅将画面判别字段直接取为 `payload?.kind`，便于类型收窄。原先的默认值 clear 和缺省值都进入末尾空闲分支。用模拟 DOM 对照 12 种前序画面和 5 种清屏或缺省输入，60 组均与基线一致。
+- `cargo test --offline --manifest-path src-tauri/Cargo.toml` 通过 91 项，失败 0 项，按原配置忽略 4 项。
+- 16 个前端 JS 脚本和 3 个 Python UI 脚本全部通过。recent 两个脚本仅连接临时 Chrome 的 9223 端口和模拟 Tauri 的 stage.test 页面。未加载真实存档，未验证 Windows 实机多屏、声卡或安装包。
 
 ## 第二批验证
 
@@ -58,7 +78,6 @@
 
 ## 后续清单
 
-1. 继续迁移 `output-core`、`output`、`output-main`。细化各画面的渲染参数、文稿与叠加层、输出事件和呈现回执，接入本批的原生视频回报和多屏类型。静音预监续播、插播返回画面识别仍待设计决定。
-2. 继续覆盖 `program-io`、`program`、`program-activate` 等导入导出、宿主和激活调用方。区分外部数据与规范化结果，保留旧场次兼容、缓存失败及重试验证。
-3. 迁移音视频控制、遥控和 LAN 等调用方，收紧命令与事件的组合约束。
-4. 按模块推进 PPT/PDF、歌词、圣经、聚会 UI、转写、媒体库及其余 UI。最后检查启动入口、原生回退和 Windows 多屏。
+1. 下一批优先迁移 `program` 和 `program-activate`，连接已迁移的存储、导入导出、输出确认和激活宿主。验证旧场次、缓存失败与重试、异步激活过期和连续切换。静音预监续播、插播返回画面识别仍待设计决定。
+2. 迁移音视频控制、遥控和 LAN 等调用方，继续收紧命令与事件的组合约束。
+3. 按模块推进文稿、单页覆盖、歌词、圣经、倒计时、多屏运行时、聚会 UI、转写、媒体库及其余 UI。最后检查启动入口、原生回退和 Windows 多屏。

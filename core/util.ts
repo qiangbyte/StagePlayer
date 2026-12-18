@@ -1,3 +1,4 @@
+import type { OutputEvents } from './render.js';
 import type { Applied, AudioAction, AudioArgs, Message, Mixer, Receipt, Request } from './stage.js';
 import type { StorePatch } from './store-sync.js';
 import type { ScreenStats } from './screens.js';
@@ -10,6 +11,14 @@ export interface StartupCommands {
 }
 
 interface Invoke {
+  (command: 'pick_save_path', args: {defaultName: string; extensions: string[]}): Promise<string | null>;
+  (command: 'write_text_file', args: {path: string; text: string}): Promise<void>;
+  (command: 'read_show_file', args: {path: string}): Promise<string>;
+  (command: 'existing_files', args: {paths: string[]}): Promise<string[]>;
+  (command: 'show_pack_export', args: {dest: string; event: import('./program-io.js').PackedEvent}): Promise<string>;
+  (command: 'show_pack_import', args: {path: string}): Promise<import('./program-io.js').PackResult>;
+  (command: 'set_output_fullscreen', args: {fullscreen: boolean}): Promise<void>;
+  (command: 'close_output_window'): Promise<void>;
   (command: 'plugin_list'): Promise<PluginInfo[]>;
   (command: 'plugin_load', args: {source: string; allowRead: boolean}): Promise<PluginInfo>;
   (command: 'plugin_unload', args: {id: string}): Promise<void>;
@@ -24,7 +33,8 @@ interface Invoke {
   (command: 'set_prompt_window', args: {monitorIndex: number | null}): Promise<void>;
 }
 
-interface Incoming {
+export interface Incoming extends OutputEvents {
+  'output:set': Message;
   'stage:state': Receipt;
   'stage:applied': Applied;
   'screen:stats': ScreenStats;
@@ -32,9 +42,10 @@ interface Incoming {
   'prompt:closed': void;
   'output:closed': void;
 }
-interface Outgoing {
+interface Outgoing extends OutputEvents {
+  'stage:applied': Applied;
+  'screen:stats': ScreenStats;
   'output:set': Message;
-  'output:config': {resolution: string};
   'prompt:probe': Record<string, never>;
 }
 type WriteHook = (key: string) => void;
@@ -52,7 +63,7 @@ export const emit = <K extends keyof Outgoing>(event: K, payload: Outgoing[K]) =
 export const emitAsync = emit;
 export const convertFileSrc = (p: string) => window.__TAURI__!.core.convertFileSrc(p);
 
-export async function pickFiles(extensions: (string | {extensions: string[]})[], title = '选择文件') {
+export async function pickFiles(extensions: (string | {name?: string; extensions: string[]})[], title = '选择文件') {
   // extensions: 字符串数组 或 [{ extensions: [...] }] 混合形式
   const flat = (extensions || [])
     .flatMap((e) => (typeof e === 'string' ? [e] : (e.extensions || [])));

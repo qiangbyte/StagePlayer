@@ -1,6 +1,14 @@
 interface Window {
   __TAURI_INTERNALS__?: unknown;
   __TAURI__?: {
+    window: {
+      getCurrentWindow(): {
+        isFullscreen(): Promise<boolean>;
+        setFullscreen(value: boolean): Promise<void>;
+        onResized(handler: () => void): Promise<() => void>;
+        destroy(): Promise<void>;
+      };
+    };
     core: {
       invoke<T = unknown>(command: string, args: object): Promise<T>;
       convertFileSrc(path: string): string;

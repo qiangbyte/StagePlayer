@@ -1,3 +1,4 @@
+import type { LyricShow, PageOverlay, Slide } from './render.js';
 // 与 stage.rs / audio.rs 一致。初始快照与浏览器演练没有原生媒体字段。
 export type Bus = 'pvw' | 'pgm';
 export type Toggle = 'manual' | 'black' | 'frozen';
@@ -11,7 +12,7 @@ interface FrameBase {
   subtitle?: string;
   sub?: string;
   ref?: string;
-  lines?: (string | {text: string; t?: number})[];
+  lines?: (string | {text: string; t?: number | null})[];
   active?: number;
   [field: string]: unknown;
 }
@@ -32,7 +33,14 @@ export interface VideoFrame extends FrameBase {
 export interface NativeVideoFrame extends VideoFrame {
   nativeFrame: number;
 }
+interface StyledFrame extends FrameBase {
+  bg?: string;
+  bgImage?: string;
+  accent?: string;
+}
 interface DocumentFrame extends FrameBase {
+  src?: string;
+  overlay?: PageOverlay | null;
   page?: number;
   index?: number;
   total?: number;
@@ -40,15 +48,17 @@ interface DocumentFrame extends FrameBase {
 export type Frame =
   | VideoFrame
   | (FrameBase & {kind: 'clear' | 'black'})
-  | (FrameBase & {kind: 'blank'; blankKind?: 'title' | 'lyric' | 'prayer'; accent?: string; light?: boolean})
-  | (FrameBase & {kind: 'bible'; passageRef?: string; versionLabel?: string; fontPercent?: number})
-  | (FrameBase & {kind: 'audio'; mode?: 'lyrics'; timed?: boolean})
-  | (FrameBase & {kind: 'lyricshow'; songId?: string; cleared?: boolean; preview?: number; secOf?: number[]})
-  | (FrameBase & {kind: 'image'; src?: string; dataUrl?: string})
-  | (DocumentFrame & {kind: 'ppt'; slide: object})
+  | (StyledFrame & {kind: 'blank'; blankKind?: 'title' | 'lyric' | 'prayer'; light?: boolean})
+  | (FrameBase & {kind: 'bible'; readingLayout?: 'passage' | 'verse'; theme?: string; accent?: string;
+      pageIndex?: number; pageTotal?: number; refFull?: string; passageRef?: string; versionLabel?: string; fontPercent?: number})
+  | (FrameBase & {kind: 'audio'; mode?: 'lyrics'; lines?: {text: string; t?: number | null}[]; timed?: boolean})
+  | (FrameBase & LyricShow)
+  | (DocumentFrame & {kind: 'image'; dataUrl?: string})
+  | (DocumentFrame & {kind: 'ppt'; slide: Slide})
   | (DocumentFrame & {kind: 'pdf'; dataUrl: string})
-  | (FrameBase & {kind: 'countdown'; running: boolean; endAt: number; remainSec: number})
-  | (FrameBase & {kind: 'lobby'; startAt: number; startLabel?: string; note?: string; kicker?: string});
+  | (FrameBase & {kind: 'countdown'; theme?: string; bgImage?: string; bgAnim?: string; digitAnim?: string;
+      digitStyle?: string; endText?: string; fontFamily?: string; running: boolean; endAt: number; remainSec: number})
+  | (StyledFrame & {kind: 'lobby'; startedText?: string; countingText?: string; startAt: number; startLabel?: string; note?: string; kicker?: string});
 export interface AudioState {
   session: number;
   path: string | null;
@@ -73,12 +83,14 @@ export interface Mixer extends Record<Toggle, boolean> {
   video_revision?: number;
   preview_video_revision?: number;
 }
-export type VideoEdit = { bus: Bus; path: string; position?: number } & (
-  | { action: 'play' | 'pause' | 'stop' | 'restart'; value?: undefined }
+type VideoCommand<Empty> =
+  | { action: 'play' | 'pause' | 'stop' | 'restart'; value?: Empty }
   | { action: 'seek' | 'volume'; value: number }
   | { action: 'loop'; value: boolean }
-  | { action: 'device'; value: string }
-);
+  | { action: 'device'; value: string };
+export type VideoEdit = { bus: Bus; path: string; position?: number } & VideoCommand<undefined>;
+// stage.rs 序列化时跳过 bus、position，缺省 value 为 null。浏览器演练直接转发 VideoEdit。
+export type OutputVideo = {path: string; bus?: Bus; position?: number} & VideoCommand<null | undefined>;
 export type AudioAction = 'play' | 'pause' | 'resume' | 'stop' | 'repeat' | 'seek' | 'set_volume' | 'set_vocal_cancel';
 export interface AudioArgs {
   path?: string;
@@ -118,8 +130,8 @@ export interface Receipt {
   delivery_error: string | null;
 }
 export interface Applied { revision: number; frame: number }
-export type Message = Partial<Frame> & {
-  __stage: Applied & { black: boolean; frozen: boolean; video?: VideoEdit; transition?: Transition };
+export type Message = (Frame | {kind?: never}) & {
+  __stage: Applied & { black: boolean; frozen: boolean; issuedAt?: number; video?: OutputVideo | null; transition?: Transition | null };
 };
 export interface Rehearsal {
   state: Mixer;
@@ -129,3 +141,5 @@ export interface Rehearsal {
   id?: never;
   delivery_error?: never;
 }
+
+export type Picture<K extends Frame['kind']> = Extract<Frame, {kind: K}>;
