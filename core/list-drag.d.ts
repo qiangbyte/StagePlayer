@@ -1,1 +1,0 @@
-export function bindCardDrag(container: HTMLElement, options: {cardSelector: string; dataKey: string; handleSelector: string; disabled(): boolean; onReorder(src: string, target: string, where: 'before' | 'after'): void}): {consumeClickIfDragged(): boolean};
