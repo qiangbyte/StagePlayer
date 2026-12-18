@@ -31,7 +31,7 @@ export interface LyricShow {
   preview?: number;
   lines?: string[];
   secOf?: number[];
-  sections?: {name: string; type: string; start: number; end: number; auto?: boolean; fontPercent?: number}[];
+  sections?: {name?: string; type: string; start: number; end: number; auto?: boolean; fontPercent?: number}[];
   jianpu?: (string | null)[];
   autoPlay?: boolean;
   step?: 1 | 2;
@@ -44,7 +44,7 @@ export interface LyricShow {
     scale?: number; coverScale?: number | null; font?: string; anim?: string;
     showLabel?: boolean; showTitle?: boolean; showJianpu?: boolean;
     letterSpacing?: number; lineHeight?: number; textColor?: string;
-    chromaBox?: boolean; chromaBottom?: number;
+    chromaLayout?: string; chromaBox?: boolean; chromaBottom?: number;
     valign?: 'top' | 'upper' | 'center';
     textFx?: 'depth' | 'stroke' | 'band' | 'glow';
   };

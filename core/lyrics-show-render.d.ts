@@ -1,4 +1,5 @@
-export type LyricSheet = Required<Pick<import('./render.js').LyricShow, 'lines' | 'sections'>>;
+type Section = NonNullable<import('./render.js').LyricShow['sections']>[number];
+export type LyricSheet = {lines: string[]; sections: (Section & {name: string})[]};
 import type { Picture } from './stage.js';
 import type { RenderOptions } from './render.js';
 export function updateLyricShowInPlace(stage: HTMLElement, payload: Picture<'lyricshow'>): boolean;
@@ -8,3 +9,4 @@ export function lyricPreviewSnippet(text: string, options: {maxLines: number; ma
 export function parseLyricSheet(text: string): LyricSheet;
 export function buildCoverPage(song: {title: string}): string;
 export function defaultLshowBg(): import('./program-store.js').SongBackground;
+export function mountLyricsPreview(el: HTMLElement, item: import('./program-store.js').ProgramItem): void;

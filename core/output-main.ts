@@ -487,7 +487,7 @@ export function renderCurrent(payload: Frame = liveVideoPayload()) {
  * @param {number} [seq] 传入时必须等于当前 outputSeq，否则忽略（防乱序）
  * @param {Function} [beforeChange] 采纳后、刷新预监前同步执行
  */
-export function pushToOutput(payload: Frame, seq?: number, beforeChange?: Parameters<typeof applyStage>[1]) {
+export function pushToOutput(payload: Frame, seq?: number | null, beforeChange?: Parameters<typeof applyStage>[1]) {
   if (seq != null && seq !== outputSeq) return false;
   const original = payload;
   if (payload.kind === 'video') payload = {...payload, deviceName:lsGet('sp.audio.deviceName','') as string};

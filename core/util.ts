@@ -1,3 +1,6 @@
+import type { RemoteStatus } from './remote-main.js';
+import type { LanStatus } from './lan-sync.js';
+import type { SystemVolume, Track, PackSettings, StemProgress } from './audio-types.js';
 import type { OutputEvents } from './render.js';
 import type { Applied, AudioAction, AudioArgs, Message, Mixer, Receipt, Request } from './stage.js';
 import type { StorePatch } from './store-sync.js';
@@ -10,7 +13,43 @@ export interface StartupCommands {
   store_backup: {args: {json: string; tag: string}; result: void};
 }
 
+export interface Probes {
+  existing_files: {args: {paths: string[]}; result: string[]};
+  parse_pptx: {args: {path: string}; result: {slides: import('./render.js').Slide[]}};
+  list_monitors: {args: undefined; result: import('./venue.js').Monitor[]};
+  list_audio_output_devices: {args: undefined; result: {index: number; name: string; is_default: boolean}[]};
+  ffmpeg_available: {args: undefined; result: boolean};
+  lyric_asr_status: {args: undefined; result: {ready: boolean; message: string}};
+  output_window_is_open: {args: undefined; result: boolean};
+  songdb_status: {args: undefined; result: {available: boolean; songCount: number}};
+}
 interface Invoke {
+  <K extends keyof Probes>(command: K, args: Probes[K]['args']): Promise<Probes[K]['result']>;
+  (command: 'list_monitors'): Promise<Probes['list_monitors']['result']>;
+  (command: 'set_output_always_on_top', args: {onTop: boolean}): Promise<void>;
+  (command: 'remote_status' | 'remote_start'): Promise<RemoteStatus>;
+  (command: 'remote_stop'): Promise<void>;
+  (command: 'remote_register_thumb_files' | 'remote_register_thumb_data', args: {entries: [string, string][]}): Promise<void>;
+  (command: 'lan_sync_register_media', args: {path: string}): Promise<string>;
+  (command: 'lan_sync_broadcast', args: {msgJson: string; isOutput: boolean; black: boolean | null; clearSub?: boolean}): Promise<number>;
+  (command: 'lan_sync_start_master', args: {pin: string | null; name: string | null}): Promise<LanStatus>;
+  (command: 'lan_sync_stop_master' | 'lan_sync_status'): Promise<LanStatus>;
+  (command: 'lan_sync_discover'): Promise<{name: string; ip: string; port: number; hasPin: boolean; version: string}[]>;
+  (command: 'lan_sync_temp_pack_path'): Promise<string>;
+  (command: 'lan_sync_stage_pack', args: {path: string; name: string}): Promise<{name: string; size: number; packId: string}>;
+  (command: 'lan_sync_pull_pack', args: {host: string; port: number; pin: string | null}): Promise<string>;
+  (command: 'ensure_playable_video' | 'media_url', args: {path: string}): Promise<string>;
+  (command: 'media_warm', args: {path: string}): Promise<void>;
+  (command: 'make_video_thumb' | 'make_image_thumb', args: {path: string}): Promise<string | null>;
+  (command: 'audio_state'): Promise<import('./stage.js').AudioState>;
+  (command: 'system_volume_get'): Promise<SystemVolume>;
+  (command: 'system_volume_set', args: {v: number}): Promise<SystemVolume>;
+  (command: 'list_audio_output_devices'): Promise<Probes['list_audio_output_devices']['result']>;
+  (command: 'stem_cancel'): Promise<void>;
+  (command: 'stem_job_status'): Promise<Required<StemProgress>>;
+  (command: 'stem_get_instrumental' | 'stem_ensure_instrumental', args: {path: string}): Promise<{ready: boolean; instrumentalPath: string | null; message: string}>;
+  (command: 'audio_pack_import', args: {path: string}): Promise<{mediaRoot: string; library: Track[]; settings?: PackSettings; message: string; imported: number; missing: number}>;
+  (command: 'audio_pack_export', args: {req: {dest: string; library: Track[]; settings: PackSettings; includeStems: boolean}}): Promise<string>;
   (command: 'media_library_stats', args: {keepPaths: string[]}): Promise<{
     dir: string; fileCount: number; totalBytes: number; orphanCount: number; orphanBytes: number;
   }>;
@@ -42,6 +81,16 @@ interface Invoke {
 }
 
 export interface Incoming extends OutputEvents {
+  'remote:cmd': import('./remote-main.js').RemoteCommand;
+  'sp-remote-status': import('./remote-main.js').PeerStatus;
+  'sp:program-changed': void;
+  'lan-sync:clients': number;
+  'lan-sync:caption': import('./lan-caption.js').CaptionEvent;
+  'sp-stem-progress': Required<StemProgress>;
+  'sp-audio-device-fallback': string;
+  'sp-audio-error': string;
+  'sp-audio-ended': {path: string; session: number};
+  'sp-audio-pack': {phase: string; message: string; current: number; total: number; percent: number};
   'tauri://drag-drop': {paths: string[]};
   'tauri://drag-enter': {paths: string[]};
   'tauri://drag-over': {position: {x: number; y: number}};
@@ -57,6 +106,7 @@ export interface Incoming extends OutputEvents {
   'output:closed': void;
 }
 interface Outgoing extends OutputEvents {
+  'sp-remote-state': import('./remote-main.js').RemoteState;
   'prompt:ready': Record<string, never>;
   'stage:applied': Applied;
   'screen:stats': ScreenStats;

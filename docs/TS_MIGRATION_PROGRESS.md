@@ -1,10 +1,10 @@
 # StagePlayer 前端 TypeScript 迁移
 
-2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第四批（起点 `f82aeb1`）
+2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第五批子批（起点 `0571c60`）
 
 ## 范围
 
-基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，第四批迁移 26 个，累计 43/119（按文件数 36.1%），剩余 76 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
+基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，第四批迁移 26 个，第五批本次迁移 31 个，累计 74/119（按文件数 62.2%），剩余 45 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
 
 ### 第一批
 
@@ -64,6 +64,23 @@
 
 原有 6 份同名声明由实现替换。未迁移的 JS 模块通过同名声明描述已接入的调用。节目单子模块使用 `Pick<Host, …>` 约束各自接收的回调。旧场次字段和外部缓存仍按原逻辑读取，DOM 与存储边界的类型断言不提供运行时校验。
 
+### 第五批子批
+
+本次完成音视频控制、Pad 遥控、LAN、节目单子模块与预检，以及这些模块直接使用的歌词读取、媒体库、索引和场地方案。表中每项对应 `core/<模块名>.ts`，编译后仍从 `src/js/<模块名>.js` 加载。
+
+| 范围 | 模块 |
+|---|---|
+| 音视频控制、遥控与 LAN（10） | audio、video、audio-list-actions、audio-list-ui、audio-meters、audio-stem-ui、audio-wave-ui、remote-main、lan-sync、lan-caption |
+| 节目单子模块及预检（17） | program-audio-dock、program-bible、program-blank、program-card-actions、program-cue、program-live-preview、program-lobby、program-outline、program-relink、program-search、program-seek-ui、program-standby、program-thumbs、program-tick、show-plan、preshow-check、list-drag |
+| 文稿、空白页、歌词与圣经（1） | lyrics |
+| 媒体库与搜索（2） | media-index、media-library |
+| 其余界面与启动（1） | venue |
+
+- `audio-types.d.ts` 描述曲目、起播与渐变、波形缓存、伴奏进度和音频包设置。列表和电平表通过宿主接口接收数据与回调。
+- `remote-main.ts` 按动作区分 Pad 命令，`lan-sync.ts` 按消息类型区分主从机通信，`lan-caption.ts` 区分从机上报和主控显示的状态。`util.ts` 补齐调用参数、返回值和事件负载。
+- 节目单子模块复用 `Host`、`ProgramEvent` 和 `ProgramItem`，覆盖音频栏、预选、搜索、走台、定时、缩略图和找回素材。未迁移模块仍由声明文件描述已使用的接口。
+- 严格检查未放宽，迁移源码无显式 `any`。DOM、旧存档和外部消息的类型断言不提供运行时校验。静音预监续播、插播返回画面识别维持原逻辑。
+
 ## 构建与开发
 
 - 根项目锁定 npm latest 的 TypeScript 7.1.2。Volar 2 依赖 TypeScript <7，vue-tsc 3.4.3 需要旧版 JS 编译器 API。仅把 Vue 模板检查放在 scripts/vue-check 工作区，使用 5.9.3。保留锁文件中的工作区依赖布局，升级后检查 `npm ls typescript`。
@@ -71,6 +88,13 @@
 - `npm run typecheck` 运行根目录 `tsc --noEmit` 和独立的 Vue 检查。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
 - `npm run ui:build` 依次检查、编译核心、执行 Vite。Tauri 已有开发与构建钩子继续使用该命令。核心编译为原路径的浏览器 ES 模块，Vue 仍输出到 src/generated/。不要编辑生成的 JS。
 - 后续逐个迁移时先确认同名 JS 没有独立变更，再将其移入 core、更新精确的 .gitignore 条目并停止跟踪旧 JS。保留 import 的 .js 后缀。每次重新生成后执行相应测试。
+
+## 第五批子批验证
+
+- TypeScript 7.1.2 `tsc --noEmit` 零错误，Vue 独立检查和 `npm run ui:build` 通过。新增编译期用例覆盖 Pad 预选与跳转、LAN 字幕状态、音视频播放参数、列表拖拽和缩略图注册。
+- 临时脚本对照 `0571c60`，本次 31 个生成 JS 忽略注释、格式与冗余括号后语法树全部一致。
+- `cargo test --offline --manifest-path src-tauri/Cargo.toml` 通过 91 项，失败 0 项，按原配置忽略 4 项。
+- 16 个前端 JS 脚本和 3 个 Python UI 脚本全部通过。浏览器测试使用临时 Chrome 用户目录和模拟 Tauri，两个 recent 脚本连接临时 9223 端口的 `stage.test` 页面。未使用真实存档，未验证 Windows 实机多屏、声卡及双机联动。
 
 ## 第四批验证
 
@@ -104,14 +128,12 @@
 
 ## 后续清单
 
-下一批先接入音视频主控、遥控和 LAN，再逐步替换节目单子模块的声明。按需穿插边界清晰的 UI。静音预监续播、插播返回画面识别仍待设计决定。最后检查启动入口、原生回退和 Windows 多屏。
+剩余 45 个模块。接下来从文稿、空白页、歌词与圣经开始。最后核对启动入口、原生回退和 Windows 多屏。
 
 | 剩余范围 | 模块 |
 |---|---|
-| 音视频控制、遥控与 LAN（10） | audio、video、audio-list-actions、audio-list-ui、audio-meters、audio-stem-ui、audio-wave-ui、remote-main、lan-sync、lan-caption |
-| 节目单子模块及预检（17） | program-audio-dock、program-bible、program-blank、program-card-actions、program-cue、program-live-preview、program-lobby、program-outline、program-relink、program-search、program-seek-ui、program-standby、program-thumbs、program-tick、show-plan、preshow-check、list-drag |
-| 文稿、空白页、歌词与圣经（16） | ppt、pdf、pdf-text、page-edit、blank-page、ppt-lyrics-import、lyrics、lyrics-io、lyrics-layout、lyrics-show、lyrics-show-render、jianpu、karaoke、bible-data、bible-page、bible-quick |
+| 文稿、空白页、歌词与圣经（15） | ppt、pdf、pdf-text、page-edit、blank-page、ppt-lyrics-import、lyrics-io、lyrics-layout、lyrics-show、lyrics-show-render、jianpu、karaoke、bible-data、bible-page、bible-quick |
 | 倒计时、聚会与现场（12） | countdown-render、timers、service-batch、service-flow、service-songlist、service-templates-ui、stage-notes、stage-room、stage-song、talk-notes、captions、notice |
 | 转写与 AI（7） | transcribe、transcribe-ai、transcribe-feedback、transcribe-jobs、ai-settings、markdown、prompt-templates |
-| 媒体库与搜索（6） | media-bg-picker、media-index、media-library、score-lyrics-format、score-search-ui、song-db-ui |
-| 其余界面与启动（8） | features、spl、ui-dialog、updater、venue、workspace、main、boot |
+| 媒体库与搜索（4） | media-bg-picker、score-lyrics-format、score-search-ui、song-db-ui |
+| 其余界面与启动（7） | features、spl、ui-dialog、updater、workspace、main、boot |

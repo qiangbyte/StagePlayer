@@ -101,3 +101,30 @@ startScreen('main', () => {});
 setOverride('test', {bgStyle: 'full'});
 // @ts-expect-error Pad 画面需要版本号
 invoke('remote_publish_preview', {frame: 'test'});
+
+// 第五批，覆盖主控、Pad 指令和双机同步的调用边界。
+import { playByPath as startAudio } from '../core/audio.js';
+import { playByPath as startVideo } from '../core/video.js';
+import { captionPacket } from '../core/lan-caption.js';
+import type { RemoteCommand } from '../core/remote-main.js';
+import { bindCardDrag } from '../core/list-drag.js';
+const byIndex: RemoteCommand = {name: 'jumpProgram', clientId: 1, index: 0};
+const byId: RemoteCommand = {name: 'jumpProgram', clientId: 1, id: 'p1'};
+startAudio('song.wav', {source: 'program', outputSeq: 1, stay: true});
+startVideo('clip.mp4', {verify: true, signal: new AbortController().signal});
+captionPacket(2, 'empty', false);
+invoke('lan_sync_broadcast', {msgJson: '{}', black: null, isOutput: true});
+// @ts-expect-error Pad 预选必须携带版本号
+const staleCue: RemoteCommand = {name: 'cueProgram', clientId: 1, id: 'p1', eventId: 'ev'};
+// @ts-expect-error 跳转指令只能选择一种定位方式
+const ambiguous: RemoteCommand = {...byId, index: 0};
+// @ts-expect-error 仅主控显示的超时状态不能由从机上报
+captionPacket(2, 'late', true);
+// @ts-expect-error 播放世代为数字
+startAudio('song.wav', {outputSeq: '1'});
+// @ts-expect-error 视频首帧验证需要 AbortSignal
+startVideo('clip.mp4', {signal: true});
+// @ts-expect-error 拖动排序依赖宿主回调
+bindCardDrag(null, {cardSelector: '.card'});
+// @ts-expect-error 缩略图注册需要键和路径组成的二元组
+invoke('remote_register_thumb_files', {entries: ['a.png']});

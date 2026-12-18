@@ -3,6 +3,10 @@ export type SongBackground = Partial<NonNullable<import('./render.js').LyricShow
   relinkedFrom?: string;
 };
 export interface StoredItem {
+  planSec?: number | null;
+  duration?: number;
+  _walkSec?: number;
+  _startedAt?: number | null;
   startAt?: number;
   fadeIn?: number;
   fadeOut?: number;
@@ -15,6 +19,7 @@ export interface StoredItem {
   cueTime?: string;
   cueDate?: string;
   cueFired?: boolean;
+  _cueRetryAt?: number;
   songId?: string;
   text?: string;
   bg?: SongBackground;
@@ -59,6 +64,10 @@ export interface ProgramItem extends StoredItem {
   name: string;
 }
 export interface StoredEvent {
+  lobby?: Partial<ReturnType<typeof import('./program-lobby.js').defaultLobby>>;
+  audioMode?: string;
+  splitAv?: boolean;
+  planEnabled?: boolean;
   id?: string;
   name?: string;
   service?: {

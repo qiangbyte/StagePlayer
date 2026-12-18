@@ -5,7 +5,10 @@ import { convertFileSrc, invoke } from './util.js';
 let audioCtx: AudioContext | null = null;
 
 // 工作进程异常或超时时跳过波形，避免 WebView 重新读入整首素材。
-export async function decodeWave(path: string, isStale: () => boolean) {
+type DecodedWave =
+  | (Awaited<ReturnType<typeof decodeWaveNative>> & {mono?: never})
+  | (NonNullable<Awaited<ReturnType<typeof decodeWaveWeb>>> & {bands?: never; nWindows?: never});
+export async function decodeWave(path: string, isStale: () => boolean): Promise<DecodedWave | null> {
   try {
     return await decodeWaveNative(path);
   } catch (err) {

@@ -1,4 +1,5 @@
 interface Window {
+  __spStoreAction?: Awaited<ReturnType<typeof import('./store-sync.js').hydrateFromFile>> | 'skip';
   webkitAudioContext: typeof AudioContext;
   __TAURI_INTERNALS__?: unknown;
   __TAURI__?: {

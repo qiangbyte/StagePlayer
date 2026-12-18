@@ -1,4 +1,4 @@
-interface MenuItem {label?: string; action?: () => void; danger?: boolean; disabled?: boolean; sep?: boolean}
+interface MenuItem {label?: string; action?: (() => void) | null; danger?: boolean; disabled?: boolean; sep?: boolean}
 // 简易右键菜单：点一项执行回调，点别处 / Esc 关闭
 
 import { esc } from './util.js';
@@ -29,7 +29,7 @@ export function hideCtxMenu() {
 
 /**
  * @param {MouseEvent} e
- * @param {{ label?: string, action?: () => void, danger?: boolean, disabled?: boolean, sep?: boolean }[]} items
+ * @param {{ label?: string, action?: (() => void) | null, danger?: boolean, disabled?: boolean, sep?: boolean }[]} items
  */
 export function showCtxMenu(e: MouseEvent, items: MenuItem[]) {
   e.preventDefault();
