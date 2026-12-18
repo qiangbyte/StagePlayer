@@ -8,6 +8,7 @@ export interface Events {
   'sp:output-pushed': Frame;
   'sp:leaving-video': Frame | null;
   'sp:module-change': string;
+  'sp:ppt-rasters-ready': string;
   'sp:program-locate': {id: string};
   'sp:program-activate': {id: string; type: string; name: string};
   'sp:program-transport': {delta: number; handled: boolean};

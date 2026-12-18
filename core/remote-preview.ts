@@ -1,6 +1,6 @@
 // 仅采集主控输出舞台。Pad 收到 JPEG，不接触桌面、主控备注或源文件路径。
 import { invoke } from './util.js';
-import { getCurrentOutput, isOutputBlack } from './output-main.js';
+import { getCurrentOutput, isOutputBlack, isPreviewPending, isOutputFrozen } from './output-main.js';
 
 const properties = `display position left top width height box-sizing min-width min-height max-width max-height
   margin padding border border-radius box-shadow opacity color background-color background-size background-position
@@ -152,7 +152,7 @@ async function publish() {
   let delay = motion ? 250 : ['lobby','countdown','audio'].includes(kind) ? 900 : 4000;
   busy = true;
   try {
-    if (!stage || isOutputBlack() || !kind || kind === 'clear' || kind === 'black') return;
+    if (!stage || isOutputBlack() || isPreviewPending() || isOutputFrozen() || !kind || kind === 'clear' || kind === 'black') return;
     if (stage.querySelector('.out-video-poster.is-low-spec')) return;
     const frame = await captureStage(stage);
     if (!running || rev !== revision || isOutputBlack()) return;

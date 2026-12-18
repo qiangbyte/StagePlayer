@@ -627,13 +627,19 @@ struct AppState {
 
 async fn control_script() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../src/js/remote-page.js"),
     )
 }
 
-async fn control_page() -> Html<&'static str> {
-    Html(REMOTE_HTML)
+async fn control_page() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(REMOTE_HTML),
+    )
 }
 
 async fn ws_upgrade(

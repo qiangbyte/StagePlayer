@@ -1,3 +1,5 @@
+import { getActiveModule } from './workspace.js';
+import { emitBus } from './sp-bus.js';
 import type { Progress } from './import-progress.js';
 type Playback = { stay?: boolean; outputSeq?: number; page?: number };
 import type { Slide, Presentation } from './render.js';
@@ -40,22 +42,52 @@ let currentSlide = -1;
 let selectDocToken = 0;
 /** path → 正在解析的 Promise，节目单并发取缩略图时只解析一次 */
 const parsing = new Map<string, Promise<Presentation>>();
+const preparing = new WeakMap<Presentation, Promise<void>>();
 
 const $ = (id: string) => document.getElementById(id)!;
 
 function parseOnce(path: string) {
   let p = parsing.get(path);
   if (!p) {
-    p = invoke('parse_pptx', { path }).then(doc => {
+    p = invoke('parse_pptx', { path, phase: 'preview' }).then(doc => {
       // 预热和缩略图也走这里。空结果不能进入缓存，否则重新播放时总是“页码越界”。
       if (!Array.isArray(doc?.slides) || !doc.slides.length) {
         throw new Error('未读取到幻灯片，请检查文稿后重试');
       }
+      if (doc.slides.every(s => s.raster)) parsing.delete(path);
+      else preparing.set(doc, prepareRasters(path, doc));
       return doc;
-    }).finally(() => parsing.delete(path));
+    }).catch(err => { parsing.delete(path); throw err; });
     parsing.set(path, p);
   }
   return p;
+}
+
+/** 解析结果立即用于编排，原稿导出期间同一路径的请求共享该文稿。 */
+async function prepareRasters(path: string, doc: Presentation) {
+  let ready = false;
+  try {
+    const full = await invoke('parse_pptx', { path, phase: 'rasters' });
+    if (full.slides.length === doc.slides.length && full.slides.every(s => s.raster)) {
+      doc.slides.forEach((slide, i) => { slide.raster = full.slides[i].raster; });
+      ready = true;
+    }
+  } catch (err) {
+    console.warn('原稿导出失败', err);
+  } finally {
+    preparing.delete(doc);
+    parsing.delete(path);
+  }
+  // 仅刷新缩略图，不抢占当前输出，也不切回已移除或替换的文稿。
+  if (docs[currentDoc]?.doc === doc) {
+    const grid = $('ppt-grid');
+    const top = grid.scrollTop;
+    renderGrid();
+    grid.scrollTop = top;
+    if (ready && wantRasterTips()) toast(`已按原稿样式加载全部 ${doc.slides.length} 页`, 4000);
+  }
+  if (ready) emitBus('sp:ppt-rasters-ready', path);
+  else toast(`「${fileName(path)}」未能导出原稿画面，当前为近似还原，请在投屏前核对`, 8000);
 }
 
 function docItems() {
@@ -217,8 +249,6 @@ function wantRasterTips() {
   return !!lsGet('sp.ppt.rasterTips', false);
 }
 
-const rasterTipBusy = new Set<string>();
-
 async function ensureDocLoaded(i: number, token = selectDocToken) {
   if (i < 0 || i >= docs.length) return -1;
   const path = docs[i].path;
@@ -232,31 +262,11 @@ async function ensureDocLoaded(i: number, token = selectDocToken) {
     return j;
   }
   if (docs[i].doc) return i;
-  const tipBusy = rasterTipBusy.has(path);
-  if (wantRasterTips() && !tipBusy) {
-    rasterTipBusy.add(path);
-    toast('正在按原稿导出幻灯片画面（首次较慢，请稍候）…', 8000);
-  }
-  try {
-    const doc = await parseOnce(path);
-    const j = docs.findIndex((d) => d.path === path);
-    if (j < 0) return -1; // 解析期间列表被清空
-    docs[j] = { name: docs[j].name || defaultDocName(path), path, doc };
-    if (token !== selectDocToken) return j;
-    const slides = doc.slides || [];
-    const rastered = slides.filter((s) => s.raster).length;
-    if (rastered > 0 && rastered >= slides.length) {
-      if (wantRasterTips()) toast(`已按原稿样式加载全部 ${rastered} 页`, 4000);
-    } else if (rastered > 0) {
-      if (wantRasterTips()) toast(`已按原稿加载 ${rastered}/${slides.length} 页（其余为近似还原）`, 6000);
-    } else {
-      // 失败提示始终保留：现场需要知道画面是近似还原
-      toast('未能导出原稿画面，当前为近似还原。请确认已安装 PowerPoint 后重新打开该文稿', 8000);
-    }
-    return j;
-  } finally {
-    rasterTipBusy.delete(path);
-  }
+  const doc = await parseOnce(path);
+  const j = docs.findIndex((d) => d.path === path);
+  if (j < 0) return -1;
+  docs[j] = { name: docs[j].name || defaultDocName(path), path, doc };
+  return j;
 }
 
 async function selectDoc(i: number) {
@@ -298,6 +308,9 @@ function highlightSlide(i: number) {
   if (info && currentDoc >= 0 && docPageCount(docs[currentDoc]) > 0) {
     const total = docPageCount(docs[currentDoc]);
     info.textContent = i >= 0 ? `${i + 1} / ${total}` : `共 ${total} 页`;
+    const doc = docs[currentDoc].doc;
+    if (doc && preparing.has(doc)) info.textContent += ' · 原稿生成中，可先编排';
+    else if (doc && !doc.slides[0]?.raster) info.textContent += ' · 近似还原';
   }
   return true;
 }
@@ -330,6 +343,10 @@ function goto(i: number, opts: Playback = {}) {
   if (!doc) return false;
   const slides = doc.slides;
   if (i < 0 || i >= slides.length) return false;
+  if (preparing.has(doc)) {
+    toast('原稿画面生成中，请稍后再投屏', 3000);
+    return false;
+  }
   currentSlide = i;
   if (!highlightSlide(i)) renderGrid();
   const path = docs[currentDoc]?.path || '';
@@ -471,12 +488,14 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     newName: keepName,
     updatedEvents: 0,
     updatedBlocks: 0,
+    shortened: false,
   };
   document.dispatchEvent(new CustomEvent('sp:replace-media-doc', { detail }));
   const evTip = detail.updatedEvents > 0
     ? `，已同步更新 ${detail.updatedEvents} 个节目单`
     : '';
-  toast(`已覆盖替换「${keepName}」（共 ${newPages} 页）${evTip}`, 4200);
+  const pageTip = detail.shortened ? '，页数减少，请核对穿插位置' : '';
+  toast(`已覆盖替换「${keepName}」（共 ${newPages} 页）${evTip}${pageTip}`, 5000);
   return true;
 }
 
@@ -512,9 +531,6 @@ async function editCurrentPage() {
   });
 }
 
-function currentModule() {
-  return document.querySelector<HTMLElement>('.tab.active')?.dataset.module;
-}
 
 // 节目单的页数、缩略图和走台只借用解析结果，不能把已移除文稿重新写进库。
 const programDocs = new Map<string, Presentation>();
@@ -602,8 +618,7 @@ export function initPpt() {
     if (!cell) return;
     if (editBtn) {
       e.stopPropagation();
-      goto(+cell.dataset.i!);
-      editCurrentPage();
+      if (goto(+cell.dataset.i!)) editCurrentPage();
       return;
     }
     goto(+cell.dataset.i!);
@@ -612,15 +627,14 @@ export function initPpt() {
     const cell = (e.target as Element).closest<HTMLElement>('.thumb-cell');
     if (!cell) return;
     e.preventDefault();
-    goto(+cell.dataset.i!);
-    editCurrentPage();
+    if (goto(+cell.dataset.i!)) editCurrentPage();
   });
   grid.addEventListener('contextmenu', (e) => {
     const cell = (e.target as Element).closest<HTMLElement>('.thumb-cell');
     if (!cell || currentDoc < 0) return;
     const i = +cell.dataset.i!;
     showCtxMenu(e, [
-      { label: '编辑本页文字', action: () => { goto(i); editCurrentPage(); } },
+      { label: '编辑本页文字', action: () => { if (goto(i)) editCurrentPage(); } },
       { label: '播放本页', action: () => goto(i) },
     ]);
   });
@@ -634,7 +648,7 @@ export function initPpt() {
     // 未挂载的页在滚入时读取最新叠字，无需重建网格或重绘 PDF。
     const stage = grid.children[page]?.querySelector<HTMLElement>('.slide-canvas, .pg-page-stage');
     if (stage) applyOverlayToContainer(stage, d.path, page);
-    if (currentModule() === 'ppt' && currentSlide === page) goto(page);
+    if (getActiveModule() === 'ppt' && currentSlide === page) goto(page);
   });
 
   document.addEventListener('sp:module-change', (e) => {
@@ -732,7 +746,7 @@ export function initPpt() {
   });
 
   document.addEventListener('sp:clear-list', () => {
-    if (currentModule() !== 'ppt') return;
+    if (getActiveModule() !== 'ppt') return;
     const snap = docs.slice();
     if (!snap.length) return;
     pushUndo(`清空文稿列表（${snap.length} 个）`, () => {
@@ -870,12 +884,18 @@ export async function mountSlidePreview(container: HTMLElement, path: string, pa
 
 /** 播放指定页（0-based）；opts.stay 时跳过 Tab 切换与整表网格重建 */
 export async function playPage(path: string, pageIndex = 0, opts: Playback = {}) {
+  const outputSeq = opts.outputSeq ?? claimOutputSeq();
   if (!opts.stay) {
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'ppt' }));
   }
   const doc = await readPresentation(path);
+  const pending = preparing.get(doc);
+  if (pending) {
+    toast('正在生成原稿画面，完成后播放所选页…', 4000);
+    await pending;
+  }
   let di = docs.findIndex(d => d.path === path);
-  if (opts.outputSeq != null && opts.outputSeq !== currentOutputSeq()) {
+  if (outputSeq !== currentOutputSeq()) {
     throw new Error('输出已被更新的节目取代');
   }
   const slides = doc.slides;
@@ -894,10 +914,10 @@ export async function playPage(path: string, pageIndex = 0, opts: Playback = {})
         path: pathNow,
         page: pageIndex,
       },
-      opts.outputSeq,
+      outputSeq,
     );
     if (ok === false) throw new Error('输出已被更新的节目取代');
-    if (di >= 0 && currentModule() === 'ppt') {
+    if (di >= 0 && getActiveModule() === 'ppt') {
       renderDocs();
       if (!highlightSlide(pageIndex)) renderGrid();
     }
@@ -910,7 +930,7 @@ export async function playPage(path: string, pageIndex = 0, opts: Playback = {})
     renderDocs();
   }
   await selectDoc(di);
-  if (!goto(pageIndex, opts)) throw new Error(`页码越界或输出未采纳：${pageIndex + 1}`);
+  if (outputSeq !== currentOutputSeq() || !goto(pageIndex, {...opts, outputSeq})) throw new Error(`页码越界或输出未采纳：${pageIndex + 1}`);
 }
 
 /** 节目单/外部调用；opts.stay=true 时不切换 Tab */

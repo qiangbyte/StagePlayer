@@ -11,8 +11,8 @@ export class Quality {
   reduced = false;
   streak = 0;
   sample(fps: number, missed: number, frames: number) {
-    const slow = fps < 24 || (frames + missed >= 12 && missed / (frames + missed) > .25);
-    const stable = fps >= 28 && missed <= frames * .1;
+    const slow = fps < 22 || (frames + missed >= 12 && missed / (frames + missed) > .25);
+    const stable = fps >= 23 && missed <= frames * .1;
     this.streak = (this.reduced ? stable : slow) ? this.streak + 1 : 0;
     if (this.streak >= (this.reduced ? 5 : 2)) {
       this.reduced = !this.reduced;
@@ -29,7 +29,15 @@ export function startScreen(role: ScreenStats['role'], publish: (data: ScreenSta
   let since = performance.now(), latest = 0;
   let frameDelay = 0, samples = 0;
   let video: HTMLVideoElement | null | undefined, previous: VideoPlaybackQuality | undefined;
+  let dprQuery: MediaQueryList | null = null;
+  function watchDpr() {
+    if (typeof matchMedia !== 'function') return;
+    dprQuery?.removeEventListener?.('change', resize);
+    dprQuery = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+    dprQuery.addEventListener?.('change', resize, { once: true });
+  }
   function resize() {
+    watchDpr();
     if (!innerWidth || !innerHeight) return;
     size = dimensions(mode, innerWidth, innerHeight, devicePixelRatio);
     const {width, height, scale} = size;

@@ -404,7 +404,18 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
     if (action.is_some() && mixer.audio_preview.is_none())
         || (discard && mixer.audio_preview.is_some())
     {
-        mixer.audio_live = Some(engine.snapshot()?);
+        match engine.snapshot() {
+            Ok(st) => mixer.audio_live = Some(st),
+            Err(err) => {
+                return Ok(Receipt {
+                    id: request.id,
+                    state: mixer.clone(),
+                    output: false,
+                    delivery_error: None,
+                    error: Some(err),
+                });
+            }
+        }
     }
     let before = mixer.clone();
     if let Some(p) = mixer.audio_preview.as_mut() {

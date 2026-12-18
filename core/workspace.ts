@@ -267,10 +267,16 @@ export function syncOutputControls(black: boolean, frozen: boolean) {
   workspace.black = black;
   workspace.frozen = frozen;
   if (hasConsole) return;
-  $('btn-black')?.classList.toggle('active', black);
-  const button = $('btn-freeze') as HTMLButtonElement;
+  const blackBtn = $('btn-black') as HTMLButtonElement | null;
+  if (blackBtn) {
+    blackBtn.classList.toggle('active', black);
+    blackBtn.textContent = black ? '取消黑屏' : '黑屏';
+    blackBtn.setAttribute('aria-pressed', String(black));
+  }
+  const button = $('btn-freeze') as HTMLButtonElement | null;
   if (!button) return;
   button.classList.toggle('active', frozen);
   button.classList.toggle('primary', frozen);
   button.textContent = frozen ? '解冻' : '冻结';
+  button.setAttribute('aria-pressed', String(frozen));
 }

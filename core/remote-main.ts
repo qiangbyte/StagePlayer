@@ -35,8 +35,9 @@ import { showTiming } from './show-plan.js';
 import { emit, invoke, listen, toast, lsGet, lsSet } from './util.js';
 import { uiConfirm } from './ui-dialog.js';
 import {
-  isPreviewPending, toggleBlack, isOutputBlack, clearOutput, getCurrentOutput, isOutputFrozen, toggleFreeze, getLiveVideoProgress,
+  isPreviewPending, toggleBlack, isOutputBlack, clearOutput, getProgramOutput, isOutputFrozen, toggleFreeze, getLiveVideoProgress,
 } from './output-main.js';
+import { getActiveModule } from './workspace.js';
 import {
   getAudioSnapshot, toggleAudio, audioStep, getAudioNeighbors,
   getAudioRemoteList, playByPath as playAudioByPath, setAudioVolume, nudgeAudioVolume, seekAudio,
@@ -177,7 +178,7 @@ function setRemotePolling(running: boolean) {
 }
 
 function currentModule() {
-  const active = document.querySelector<HTMLElement>('.tab.active')?.dataset.module || '';
+  const active = getActiveModule();
   if (MODULE_LABEL[active]) stageMod = active;
   return active;
 }
@@ -193,7 +194,8 @@ function fmtPos(sec: number) {
 }
 
 function buildState() {
-  const cur = getCurrentOutput() as Frame & {
+  // 讲台提词器与 Pad 直播状态始终读取 PGM（正在大屏播出的画面），绝不把手动预监/冻结时的后台找歌泄露给讲台。
+  const cur = getProgramOutput() as Frame & {
     index?: number; total?: number; slide?: Slide & {text?: string}; secOf?: number[];
     sections?: LyricShow['sections']; verses?: {n?: number; text: string}[]; dataUrl?: string;
   };
@@ -732,7 +734,7 @@ export function initRemote() {
       }
       case 'toggleBlack': toggleBlack(); break;
       case 'toggleFreeze': toggleFreezeFromRemote(); break;
-      case 'clearOutput': clearOutput(); break;
+      case 'clearOutput': clearOutput(true); break;
       case 'switchModule':
         switchToModule(p.module);
         return;
@@ -778,19 +780,19 @@ export function initRemote() {
         else playAudioByPath(p.path);
         break;
       case 'setVolume': {
-        const curKind = getCurrentOutput()?.kind;
+        const curKind = getProgramOutput()?.kind;
         if (curKind === 'video' || mod === 'video') setVideoVolume(p.value);
         else setAudioVolume(p.value);
         break;
       }
       case 'nudgeVolume': {
-        const curKind = getCurrentOutput()?.kind;
+        const curKind = getProgramOutput()?.kind;
         if (curKind === 'video' || mod === 'video') nudgeVideoVolume(p.delta);
         else nudgeAudioVolume(p.delta);
         break;
       }
       case 'seekMedia': {
-        const curKind = getCurrentOutput()?.kind;
+        const curKind = getProgramOutput()?.kind;
         if (curKind === 'video' || mod === 'video') seekVideo(p.value);
         else seekAudio(p.value);
         break;

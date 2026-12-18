@@ -463,11 +463,11 @@ export function paintBgAudioCards() {
 }
 
 let bgRequest = 0;
-export async function playBgAudioItem(item: Item) {
+export async function playBgAudioItem(item: Item, opts?: { stepTrack?: boolean }) {
   if (!item || item.type !== 'audio') return false;
   const request = ++bgRequest;
   try {
-    await Promise.resolve(audioPlay(item.path, { stay: true, pushOutput: false }));
+    await Promise.resolve(audioPlay(item.path, { stay: true, pushOutput: false, stepTrack: opts?.stepTrack }));
     if (request !== bgRequest || getAudioSnapshot().path !== item.path) return false;
     bgAudioItemId = item.id;
     syncAudioFloat();
@@ -514,7 +514,7 @@ export function stepBgAudio(delta: number) {
   if (idx < 0) idx = delta > 0 ? -1 : 0;
   const next = (idx + delta + audios.length) % audios.length;
   const target = audios[next];
-  playBgAudioItem(target);
+  playBgAudioItem(target, { stepTrack: true });
   toast(`♪ ${target.name || fileName(target.path)}`, 1400);
   return true;
 }

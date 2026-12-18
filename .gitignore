@@ -37,6 +37,7 @@ data/score-library/
 /src/js/output-main.js
 /src/js/program-io.js
 /src/js/program.js
+/src/js/program-document.js
 /src/js/program-activate.js
 /src/js/program-start.js
 /src/js/program-bridge.js
@@ -146,3 +147,5 @@ data/score-library/
 # npm run core:build (pdfjs-dist)
 /src/lib/pdfjs/pdf.min.mjs
 /src/lib/pdfjs/pdf.worker.min.mjs
+/src/lib/pdfjs/cmaps/
+/src/lib/pdfjs/standard_fonts/

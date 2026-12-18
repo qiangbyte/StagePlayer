@@ -26,7 +26,7 @@
     "ui:watch": "vite build --watch",
     "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs",
     "core:build": "tsc -p tsconfig.core.json && node --import tsx/esm scripts/copy-pdfjs.mts",
-    "core:watch": "npm run core:build -- --watch",
+    "core:watch": "node --import tsx/esm scripts/copy-pdfjs.mts && tsc -p tsconfig.core.json --watch",
     "typecheck": "tsc --noEmit && npm run check:scripts && npm run check --workspace stage-vue-check",
     "prepare": "npm run core:build",
     "check:scripts": "tsc -p tsconfig.core.json --declaration --emitDeclarationOnly --outDir .tmp-test/types && node --import tsx/esm scripts/copy-core-types.mts && tsc -p tsconfig.scripts.json"

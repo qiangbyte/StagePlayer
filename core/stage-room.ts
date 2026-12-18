@@ -277,8 +277,7 @@ function pushEmergencyBg(cfg = loadEmergencyBg()) {
   } else if (cfg.mode === 'video' && !cfg.video) {
     toast('未选择应急背景视频，已使用预设渐变');
   }
-  pin('背景');
-  pushToOutput(emergencyBgPayload(cfg), claimOutputSeq());
+  pushToOutput(emergencyBgPayload(cfg), claimOutputSeq(), () => pin('背景'), { direct: true });
 }
 
 function openEmergencyBgEditor() {

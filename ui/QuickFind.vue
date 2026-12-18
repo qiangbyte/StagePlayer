@@ -8,6 +8,7 @@ interface Result {
   title: string
   hint: string
   keywords: string
+  number?: string
   icon: LucideIcon
   run(): void
 }
@@ -20,12 +21,14 @@ const index = ref(0)
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase().trim()
 const matches = computed(() => {
   const term = normalize(query.value)
+  if (/^#\d+$/.test(term)) return options.value.filter(item => item.number === term)
   return options.value.filter(item => item.keywords.includes(term))
 })
-function open() {
-  if (!dialog.value || dialog.value.open || !actions.canOpenFinder()) return
-  query.value = ''
+function resetSelection() {
   index.value = 0
+  document.getElementById('find-list')?.scrollTo(0, 0)
+}
+function refresh() {
   const rows: Result[] = []
   modules.forEach(([id, title, icon], i) => {
     if (document.documentElement.hasAttribute('data-hide-mod_' + id)) return
@@ -35,12 +38,21 @@ function open() {
   })
   actions.entries().forEach(({id, label, note}, i) => {
     const number = '#' + (i+1)
-    rows.push({title: label, icon: ListVideo, hint: number + ' · 定位',
+    rows.push({title: label, number, icon: ListVideo, hint: number + ' · 定位',
       keywords: normalize([number, label, note].join(' ')), run: () => actions.locate(id)})
   })
   options.value = rows
+  resetSelection()
+}
+function onProgramChange() {
+  // 等节目单宿主同步完存档，再读取新的序号和备注。
+  if (dialog.value?.open) queueMicrotask(() => { if (dialog.value?.open) refresh() })
+}
+function open() {
+  if (!dialog.value || dialog.value.open || !actions.canOpenFinder()) return
+  query.value = ''
+  refresh()
   dialog.value.showModal()
-  document.getElementById('find-list')?.scrollTo(0, 0)
   input.value?.focus()
 }
 function releaseResults() {
@@ -66,7 +78,7 @@ function shortcut(e: KeyboardEvent) {
   }
 }
 function handle(e: KeyboardEvent) {
-  if (e.isComposing) return
+  if (e.isComposing || e.target !== input.value) return
   if (e.key === 'Enter') {
     e.preventDefault()
     if (!e.repeat) choose(matches.value[index.value])
@@ -77,6 +89,8 @@ function handle(e: KeyboardEvent) {
 }
 onMounted(() => document.addEventListener('keydown', shortcut, true))
 onUnmounted(() => document.removeEventListener('keydown', shortcut, true))
+onMounted(() => document.addEventListener('sp:program-changed', onProgramChange))
+onUnmounted(() => document.removeEventListener('sp:program-changed', onProgramChange))
 </script>
 
 <template>
@@ -91,7 +105,7 @@ onUnmounted(() => document.removeEventListener('keydown', shortcut, true))
           <Search :size="20"/>
           <input ref="input" v-model="query" placeholder="搜索模块、节目名称、备注或 #序号" role="combobox"
             aria-label="搜索模块或节目" aria-expanded="true" aria-controls="find-list"
-            :aria-activedescendant="matches.length ? 'result-' + index : undefined" @input="index = 0"/>
+            :aria-activedescendant="matches.length ? 'result-' + index : undefined" @input="resetSelection"/>
           <button type="button" @click="dialog?.close()">Esc</button>
         </div>
         <div id="find-list" role="listbox">

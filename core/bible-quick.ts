@@ -1,3 +1,4 @@
+import { getActiveModule } from './workspace.js';
 import type {Frame} from './stage.js';
 import type {Book} from './bible-data.js';
 
@@ -36,9 +37,6 @@ import { renderLyricShowInto, defaultLshowBg, parseLyricSheet } from './lyrics-s
 import { readingPageLines } from './lyrics-layout.js';
 import { readingStyle, insertBibleLyricPages, getCurrentLyricSong } from './lyrics-show.js';
 
-function getActiveModule() {
-  return document.querySelector<HTMLElement>('#nav-rail .tab.active, .tab.active')?.dataset?.module || '';
-}
 
 const $ = <K extends string>(id: K) =>
   document.getElementById(id) as K extends keyof Controls ? Controls[K] : HTMLElement;
@@ -431,7 +429,7 @@ async function addToProgram({ play = false } = {}) {
   try {
     const items = await resolveItems();
     if (!items) return;
-    const mod = getActiveModule?.() || '';
+    const mod = getActiveModule();
     const focus = play || mod === 'program';
     const res: ReturnType<typeof programInsertItems> & {inMemory?: boolean} = programInsertItems(items, { play, focus });
     if (res?.inMemory) {

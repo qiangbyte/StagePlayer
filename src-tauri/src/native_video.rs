@@ -179,25 +179,29 @@ fn spawn(bin: &Path, path: &str, offset: f64, args: &[&str]) -> Result<Process, 
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    cmd.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-ss",
-        &offset.to_string(),
-        "-protocol_whitelist",
-        "file,pipe",
-        "-i",
-        path,
-    ])
-    .args(args)
-    .arg("pipe:1")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .map(|child| Process(Arc::new(Mutex::new(child))))
-    .map_err(|e| format!("无法启动视频解码：{e}"))
+    cmd.args(["-nostdin", "-v", "error"]);
+    // 快跳 + 精确后跳（-ss 放 -i 后做 2s 内精定位），避免视频关键帧与音频帧起点偏移导致口型错位。
+    let fine_seek = if offset > 2.5 {
+        let coarse = (offset - 2.0).max(0.0);
+        cmd.args(["-ss", &format!("{coarse:.3}")]);
+        Some(offset - coarse)
+    } else if offset > 0.0 {
+        Some(offset)
+    } else {
+        None
+    };
+    cmd.args(["-protocol_whitelist", "file,pipe", "-i", path]);
+    if let Some(fine) = fine_seek {
+        cmd.args(["-ss", &format!("{fine:.3}")]);
+    }
+    cmd.args(args)
+        .arg("pipe:1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|child| Process(Arc::new(Mutex::new(child))))
+        .map_err(|e| format!("无法启动视频解码：{e}"))
 }
 
 fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
@@ -302,6 +306,7 @@ fn decode(
     let mut output = None;
     let mut count = 0;
     let mut next = Instant::now();
+    let mut high_water_since: Option<Instant> = None;
     loop {
         let jpeg = read_frame(&mut reader).map_err(|e| e.to_string())?;
         loop {
@@ -377,8 +382,19 @@ fn decode(
                 if s.paused {
                     sink.pause();
                 }
-                if sink.len() > 10 {
-                    return Err("视频声卡未及时消费音频，请检查输出设备".into());
+                let qlen = sink.len();
+                if qlen >= 4 {
+                    // 柔性时钟背压：用声卡实际消费节奏微调视频帧节拍，吸收长视频晶振频偏，避免误停。
+                    let extra_ms = ((qlen - 3) as u64).min(8) * 3;
+                    next += Duration::from_millis(extra_ms);
+                }
+                if qlen > 16 {
+                    let since = high_water_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(3) {
+                        return Err("视频声卡未及时消费音频，请检查输出设备".into());
+                    }
+                } else {
+                    high_water_since = None;
                 }
                 sink.append(rodio::buffer::SamplesBuffer::new(2, 48000, samples));
             }

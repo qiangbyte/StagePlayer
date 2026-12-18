@@ -396,9 +396,8 @@ function bgHtml(bg: SongBackground, opts: RenderOptions) {
   const speed = Math.max(6, +bg.speed! || 24);
   const lowSpec = document.documentElement.hasAttribute('data-low-spec');
   const flow = !lowSpec && bg.anim !== false && !(bg.mode === 'image' && bg.image) && !(bg.mode === 'video' && bg.video && !opts.videoPoster) ? ' is-anim' : '';
-  // 背景用一张低分辨率 canvas 绘制后拉伸：渐变本身很柔，放大无损；
-  // 不再用 CSS 大图层 + transform 动画（扩展屏上会颤 / 边角闪）
-  const lite = opts.videoPoster ? ' is-lite' : '';
+  // 媒体底下的占位渐变和小预览限制画布大小。
+  const lite = opts.videoPoster || (bg.mode === 'image' && bg.image) || (bg.mode === 'video' && bg.video) ? ' is-lite' : '';
   const grad = `<canvas class="lshow-canvas${flow}${lite}" style="position:absolute;inset:0;width:100%;height:100%;display:block" data-c1="${c1}" data-c2="${c2}" data-c3="${c3}" data-glow="${pal.glow}" data-spd="${speed}"></canvas>`;
   const dim = `<div class="lshow-dim" style="--dim:${Math.min(0.9, Math.max(0, +bg.dim! || 0))}"></div>`;
   if (bg.mode === 'image' && bg.image) {
@@ -678,14 +677,17 @@ const mix = (a: number[], b: number[], k: number) => a.map((v, i) => Math.round(
 /** 0→1→0 的往返缓动，等同 CSS ease-in-out alternate */
 const swing = (t: number, period: number) => (1 - Math.cos((Math.PI * t) / period)) / 2;
 
-/** 背景画布宽度（像素）。内容是大面积柔和渐变，低分辨率放大后肉眼无差别 */
-const BG_W = 320;
-
 function sizeBgCanvas(cv: BackgroundCanvas) {
-  const w = cv.clientWidth, h = cv.clientHeight;
+  // 外屏有独立的场景缩放，按最终物理像素绘制，避免把渐变的抖色点放大成网格。
+  const { width: w, height: h } = cv.getBoundingClientRect();
   if (!(w > 0 && h > 0)) return false;
-  const H = Math.max(2, Math.round((BG_W * h) / w));
-  if (cv.width !== BG_W || cv.height !== H) { cv.width = BG_W; cv.height = H; }
+  const limit = cv.classList.contains('is-lite') ? 960 :
+    document.documentElement.hasAttribute('data-low-spec') ? 1920 : 3840;
+  const scale = Math.min(window.devicePixelRatio || 1, limit / Math.max(w, h),
+    Math.sqrt((limit * limit * 9 / 16) / (w * h)));
+  const W = Math.max(2, Math.round(w * scale)), H = Math.max(2, Math.round(h * scale));
+  if (cv.width !== W) cv.width = W;
+  if (cv.height !== H) cv.height = H;
   return true;
 }
 
@@ -714,16 +716,17 @@ function drawBg(cv: BackgroundCanvas, t: number) {
   const blob = (x: number, y: number, r: number, col: number[], a: number) => {
     const rg = g.createRadialGradient(x, y, 0, x, y, r);
     rg.addColorStop(0, rgba(col, a));
-    rg.addColorStop(0.3, rgba(col, a * 0.7));
-    rg.addColorStop(0.6, rgba(col, a * 0.3));
-    rg.addColorStop(0.82, rgba(col, a * 0.08));
+    rg.addColorStop(0.15, rgba(col, a * 0.93));
+    rg.addColorStop(0.35, rgba(col, a * 0.69));
+    rg.addColorStop(0.58, rgba(col, a * 0.34));
+    rg.addColorStop(0.8, rgba(col, a * 0.09));
     rg.addColorStop(1, rgba(col, 0));
     g.fillStyle = rg;
     g.fillRect(x - r, y - r, r * 2, r * 2);
   };
   const u1 = swing(t, P * 1.3), u2 = swing(t, P * 1.7);
   blob(W * (0.2 + 0.3 * u1), W * 0.05 + H * 0.18 * u1, W * 0.45, c2, 0.55);
-  blob(W * (0.9 - 0.26 * u2), H * (0.15 - 0.2 * u2) + W * 0.45, W * 0.45, mix(glow, c1, 0.4), 0.4);
+  blob(W * (0.9 - 0.26 * u2), H * (0.82 - 0.2 * u2), W * 0.48, mix(glow, c1, 0.45), 0.46);
 }
 
 /** 所有动态背景共用一个 rAF 循环；画布离开页面自动移除。
@@ -731,8 +734,7 @@ function drawBg(cv: BackgroundCanvas, t: number) {
 const bgSet = new Set<BackgroundCanvas>();
 let bgRaf = 0;
 let bgLast = 0;
-/** 主控里的小预览降到约 15fps，给输出窗口让出 GPU */
-const LITE_MS = 66;
+/** 仅降低慢速背景的重绘频率，歌词动画和时间累积仍跟随 rAF。 */
 function bgLoop(now: number) {
   bgRaf = 0;
   const dt = bgLast ? Math.min(50, Math.max(0, now - bgLast)) : 16;
@@ -741,10 +743,9 @@ function bgLoop(now: number) {
     if (!cv.isConnected) { bgSet.delete(cv); continue; }
     if (cv.closest('#scene.reduced')) continue;
     cv._t = (cv._t || 0) + dt / 1000;
-    if (cv.classList.contains('is-lite')) {
-      if (now - (cv._drawn || 0) < LITE_MS) continue;
-      cv._drawn = now;
-    }
+    const interval = cv.classList.contains('is-lite') || cv.width * cv.height > 2560 * 1440 ? 66 : 33;
+    if (cv._drawn != null && now - cv._drawn < interval) continue;
+    cv._drawn = now;
     if (sizeBgCanvas(cv)) drawBg(cv, cv._t);
   }
   if (bgSet.size) bgRaf = requestAnimationFrame(bgLoop);
@@ -753,10 +754,17 @@ function bgLoop(now: number) {
 
 /** 背景整页重建（换歌 / 改样式）时沿用上一块画布的进度，动画不会从头跳 */
 let bgCarryT = 0;
+const observedScenes = new WeakSet<Element>();
 
 function startBg(wrap: Wrapper) {
   const cv = wrap.querySelector<BackgroundCanvas>('.lshow-canvas');
   if (!cv) return;
+  // 固定输出规格下，切全屏可能只改变场景 transform，ResizeObserver 不会触发。
+  const scene = cv.closest('#scene');
+  if (scene && !observedScenes.has(scene)) {
+    observedScenes.add(scene);
+    scene.addEventListener('layout', () => redrawStaticBg(scene));
+  }
   if (cv.classList.contains('is-anim')) {
     if (!cv.classList.contains('is-lite')) {
       // 接上旧画布的进度
@@ -770,7 +778,7 @@ function startBg(wrap: Wrapper) {
   if (sizeBgCanvas(cv)) drawBg(cv, cv._t || 0);
 }
 
-function redrawStaticBg(wrap: Wrapper) {
+function redrawStaticBg(wrap: Element) {
   const cv = wrap.querySelector<BackgroundCanvas>('.lshow-canvas');
   if (cv && !cv.classList.contains('is-anim') && sizeBgCanvas(cv)) drawBg(cv, 0);
 }

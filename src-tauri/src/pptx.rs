@@ -743,11 +743,17 @@ fn background_from_xml(
 /// 解析 pptx；放到阻塞线程池执行，避免大文件卡住主线程（窗口/输出无响应）
 /// 前端按路径缓存结果，后端不再常驻一份含 base64 图片的副本
 #[tauri::command]
-pub async fn parse_pptx(app: AppHandle, path: String, lyrics_only: Option<bool>) -> Result<PptxDoc, String> {
+pub async fn parse_pptx(app: AppHandle, path: String, lyrics_only: Option<bool>, phase: Option<String>) -> Result<PptxDoc, String> {
     let cache_root = app.path().app_cache_dir().ok();
     tauri::async_runtime::spawn_blocking(move || {
         if lyrics_only.unwrap_or(false) { parse_lyrics_file(path) }
-        else { parse_pptx_blocking(path, cache_root) }
+        else {
+            match phase.as_deref() {
+                Some("preview") => parse_deck(path, cache_root, DeckMode::Preview),
+                Some("rasters") => parse_deck(path, cache_root, DeckMode::Rasters),
+                _ => parse_pptx_blocking(path, cache_root),
+            }
+        }
     })
         .await
         .map_err(|e| e.to_string())?
@@ -761,14 +767,17 @@ fn parse_lyrics_file(path: String) -> Result<PptxDoc, String> {
     if is_ole_ppt(&file_magic(file)?) {
         return legacy_text::read(file).ok_or_else(|| "旧版 PPT 需要转换".to_string());
     }
-    parse_deck(path, None, true)
+    parse_deck(path, None, DeckMode::Lyrics)
 }
 
 fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<PptxDoc, String> {
-    parse_deck(path, cache_root, false)
+    parse_deck(path, cache_root, DeckMode::Full)
 }
 
-fn parse_deck(path: String, cache_root: Option<PathBuf>, lyrics_only: bool) -> Result<PptxDoc, String> {
+#[derive(PartialEq)]
+enum DeckMode { Full, Lyrics, Preview, Rasters }
+
+fn parse_deck(path: String, cache_root: Option<PathBuf>, mode: DeckMode) -> Result<PptxDoc, String> {
     let canon = fs::canonicalize(&path).ok();
     let dir = cache_root
         .as_ref()
@@ -841,8 +850,19 @@ fn parse_deck(path: String, cache_root: Option<PathBuf>, lyrics_only: bool) -> R
         slide_targets = names;
     }
 
+    // 后台仅返回原稿图路径，不重复解压图片和解析版式。
+    if mode == DeckMode::Rasters {
+        let mut slides: Vec<_> = (0..slide_targets.len())
+            .map(|index| Slide { index, ..Default::default() }).collect();
+        #[cfg(windows)]
+        if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
+            attach_slide_rasters(c, root, cx, cy, &mut slides, true);
+        }
+        return Ok(PptxDoc { name: String::new(), slide_width: cx as f64, slide_height: cy as f64, slides });
+    }
+
     // 歌词导入只读文字，避免加载图片或启动 Office 渲染整页。
-    if lyrics_only {
+    if mode == DeckMode::Lyrics {
         let mut slides = Vec::new();
         for (index, target) in slide_targets.iter().enumerate() {
             let bytes = read_zip_entry(&mut archive, target).ok_or_else(|| format!("缺少第 {} 页", index + 1))?;
@@ -984,7 +1004,7 @@ fn parse_deck(path: String, cache_root: Option<PathBuf>, lyrics_only: bool) -> R
     // 有 PowerPoint 时导出整页位图，保证舞台上看到的样式与原稿一致
     #[cfg(windows)]
     if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
-        attach_slide_rasters(c, root, cx, cy, &mut slides);
+        attach_slide_rasters(c, root, cx, cy, &mut slides, mode == DeckMode::Full);
     }
 
     let doc = PptxDoc {
@@ -1025,7 +1045,7 @@ fn path_for_office(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slides: &mut [Slide]) {
+fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slides: &mut [Slide], allow_export: bool) {
     let n = slides.len();
     if n == 0 {
         return;
@@ -1043,6 +1063,7 @@ fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slide
         }
         return;
     }
+    if !allow_export { return; }
     // 若同一份文件之前导出失败过，记录 .skip 避免每次启动反复拉起 PowerPoint/WPS
     let skip_marker = raster_dir.join(".skip");
     let src_sig = fs::metadata(canon)
@@ -1145,6 +1166,10 @@ fn export_slides_with_powerpoint(
     // 串行化 PowerPoint/WPS COM 导出，避免多份 PPT 并发解析互相覆盖脚本/强关对方 COM 实例
     let _com_guard = COM_EXPORT_LOCK.lock();
 
+    // 排队期间其它请求可能已完成同一文稿，不能删掉正在投屏的缓存。
+    if let Some(paths) = load_raster_cache(out_dir, expected) {
+        return Ok(paths);
+    }
     fs::create_dir_all(out_dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
     // 清掉半成品，避免旧碎片混进新缓存
     for i in 1..=expected {
@@ -1212,7 +1237,7 @@ try {{
       $out = Join-Path $dir ("slide-$i.png")
       if (Test-Path -LiteralPath $out) {{ Remove-Item -LiteralPath $out -Force }}
       $pres.Slides.Item($i).Export($out, 'PNG', $w, $h)
-      Start-Sleep -Milliseconds 40
+      if (-not [IO.File]::Exists($out)) {{ Start-Sleep -Milliseconds 40 }}
       if (-not (Test-Path -LiteralPath $out)) {{
         $alt = Get-ChildItem -LiteralPath $dir -Filter ("slide-$i.*") -ErrorAction SilentlyContinue |
           Where-Object {{ $_.Extension -match '^\.png$' }} |
@@ -1508,6 +1533,19 @@ fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(
 #[cfg(test)]
 mod lyrics_import_tests {
   use super::*;
+
+  #[test]
+  #[ignore = "通过 SP_PPT_BENCH 指定本地 PPTX，使用独立缓存测量首次预览"]
+  fn preview_without_office() {
+    let path = std::env::var("SP_PPT_BENCH").unwrap();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ppt-preview-bench")
+      .join(std::process::id().to_string());
+    let start = std::time::Instant::now();
+    let doc = parse_deck(path, Some(root), DeckMode::Preview).unwrap();
+    eprintln!("PPTX preview: {} slides in {:?}", doc.slides.len(), start.elapsed());
+    assert!(!doc.slides.is_empty());
+    assert!(doc.slides.iter().all(|s| s.raster.is_none()));
+  }
 
   fn slide_plain(s: &Slide) -> Vec<String> {
     let mut boxes = s.text_boxes.clone();

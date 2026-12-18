@@ -460,9 +460,9 @@ export function toggleBlack() {
   return applyStage({toggle:'black'});
 }
 
-/** 手动清屏（同样作废在途的异步推送） */
-export function clearOutput() {
-  return pushToOutput({ kind: 'clear' }, claimOutputSeq());
+/** 手动清屏（同样作废在途的异步推送）；direct=true 时即使处于手动预监也直切清屏 */
+export function clearOutput(direct = false) {
+  return pushToOutput({ kind: 'clear' }, claimOutputSeq(), undefined, direct ? { direct: true } : undefined);
 }
 
 export function renderCurrent(payload: Frame = liveVideoPayload()) {
@@ -487,13 +487,18 @@ export function renderCurrent(payload: Frame = liveVideoPayload()) {
  * @param {number} [seq] 传入时必须等于当前 outputSeq，否则忽略（防乱序）
  * @param {Function} [beforeChange] 采纳后、刷新预监前同步执行
  */
-export function pushToOutput(payload: Frame, seq?: number | null, beforeChange?: Parameters<typeof applyStage>[1]) {
+export function pushToOutput(
+  payload: Frame,
+  seq?: number | null,
+  beforeChange?: Parameters<typeof applyStage>[1],
+  opts?: { direct?: boolean },
+) {
   if (seq != null && seq !== outputSeq) return false;
   const original = payload;
   // 撤回和插播恢复会跨 IPC 复制载荷，保留原选择的标识。
   if (!payload.selectionId) payload = {...payload, selectionId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')};
   if (payload.kind === 'video') payload = {...payload, deviceName:lsGet('sp.audio.deviceName','') as string};
-  const change: Change = mixer.manual ? {preview:payload} : {preview:payload, take:'auto'};
+  const change: Change = (mixer.manual && !opts?.direct) ? {preview:payload} : {preview:payload, take:'auto'};
   const confirmed = applyStage(change, beforeChange).then(state => {
     if (state) previewVersions.set(original, state.selection_revision);
     return !!state && state.selection_revision === mixer.selection_revision;

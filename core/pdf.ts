@@ -1,3 +1,4 @@
+import { getActiveModule } from './workspace.js';
 import type { Progress } from './import-progress.js';
 type Playback = { stay?: boolean; outputSeq?: number; page?: number };
 interface Entry {
@@ -251,7 +252,7 @@ async function renderThumbsLazy(d: Entry) {
       await page.render({ canvasContext: canvas.getContext('2d')!, viewport: vp }).promise;
       releasePage(page);
       d.thumbs[n - 1] = canvas.toDataURL('image/jpeg', 0.8);
-      if (docs[currentDoc] === d && currentModule() === 'pdf') {
+      if (docs[currentDoc] === d && getActiveModule() === 'pdf') {
         const cell = $('pdf-grid')?.querySelector<HTMLImageElement>(`.thumb-cell[data-i="${n - 1}"] img`);
         if (cell) cell.src = d.thumbs[n - 1];
       }
@@ -334,10 +335,10 @@ async function showPage(i: number, opts: Playback = {}) {
     const dataUrl = await renderPageDataUrl(d, i);
     if (seq !== showSeq || outSeq !== currentOutputSeq() || docs[currentDoc] !== d) return false;
     currentPage = i;
-    if (!opts.stay && currentModule() === 'pdf') {
+    if (!opts.stay && getActiveModule() === 'pdf') {
       if (d.thumbs?.length) highlightPdfPage(i);
       else renderGrid(d);
-    } else if (currentModule() === 'pdf' && d.thumbs?.length) {
+    } else if (getActiveModule() === 'pdf' && d.thumbs?.length) {
       highlightPdfPage(i);
     }
     const overlay = overlayFromOverride(getOverride(mediaPageKey(d.path, i)));
@@ -395,9 +396,6 @@ function persistPaths() {
   lsSet(LS_KEY, docs.map((d) => ({ path: d.path, name: d.name })));
 }
 
-function currentModule() {
-  return document.querySelector<HTMLElement>('.tab.active')?.dataset.module;
-}
 
 function defaultDocName(path: string) {
   return getDisplayName(path, fileName(path).replace(/\.pdf$/i, ''));
@@ -465,12 +463,18 @@ function openPdf(path: string) {
   return p;
 }
 
+const PDF_FONT_OPTS = {
+  cMapUrl: new URL('../lib/pdfjs/cmaps/', import.meta.url).href,
+  cMapPacked: true,
+  standardFontDataUrl: new URL('../lib/pdfjs/standard_fonts/', import.meta.url).href,
+};
+
 async function readPdf(path: string) {
   let pdfDoc = null;
   const streamUrl = await invoke('media_url', { path }).catch(() => null);
   if (streamUrl) {
     try {
-      pdfDoc = await pdfjsLib.getDocument({ url: streamUrl, rangeChunkSize: 65536 }).promise;
+      pdfDoc = await pdfjsLib.getDocument({ url: streamUrl, rangeChunkSize: 65536, ...PDF_FONT_OPTS }).promise;
     } catch {
       pdfDoc = null;
     }
@@ -479,7 +483,7 @@ async function readPdf(path: string) {
     const resp = await fetch(convertFileSrc(path));
     if (!resp.ok) throw new Error('无法读取文件');
     const data = new Uint8Array(await resp.arrayBuffer());
-    pdfDoc = await pdfjsLib.getDocument({ data }).promise;
+    pdfDoc = await pdfjsLib.getDocument({ data, ...PDF_FONT_OPTS }).promise;
   }
   return pdfDoc;
 }
@@ -592,7 +596,7 @@ export function initPdf() {
   });
 
   document.addEventListener('sp:page-override-changed', () => {
-    if (document.querySelector<HTMLElement>('.tab.active')?.dataset.module !== 'pdf') return;
+    if (getActiveModule() !== 'pdf') return;
     if (currentDoc < 0 || currentPage < 0) return;
     showPage(currentPage, { stay: true }).catch(() => {});
   });
@@ -652,7 +656,7 @@ export function initPdf() {
   });
 
   document.addEventListener('sp:clear-list', () => {
-    if (currentModule() !== 'pdf') return;
+    if (getActiveModule() !== 'pdf') return;
     const snap = docs.map((d) => ({ path: d.path, name: d.name }));
     if (!snap.length) return;
     pushUndo(`清空文档列表（${snap.length} 个）`, () => {

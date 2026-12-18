@@ -16,7 +16,7 @@ export interface StartupCommands {
 export interface Probes {
   existing_files: {args: {paths: string[]}; result: string[]};
   ensure_pptx: {args: {path: string}; result: string};
-  parse_pptx: {args: {path: string; lyricsOnly?: boolean}; result: import('./render.js').Presentation};
+  parse_pptx: {args: {path: string; lyricsOnly?: boolean; phase?: 'preview' | 'rasters'}; result: import('./render.js').Presentation};
   list_monitors: {args: undefined; result: import('./venue.js').Monitor[]};
   list_audio_output_devices: {args: undefined; result: {index: number; name: string; is_default: boolean}[]};
   ffmpeg_available: {args: undefined; result: boolean};

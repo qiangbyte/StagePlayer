@@ -57,7 +57,11 @@ fn is_sensitive_config_file(path: &std::path::Path, blocked_dirs: &[PathBuf]) ->
     let lower = name.to_ascii_lowercase();
     let sensitive_name = lower == "ai.json"
         || lower == "store.json"
-        || (lower.starts_with("store-") && lower.ends_with(".json"));
+        || lower == "stage.db"
+        || lower == "stage.db-wal"
+        || lower == "stage.db-shm"
+        || (lower.starts_with("store-") && lower.ends_with(".json"))
+        || (lower.starts_with("stage-v2-") && lower.ends_with(".json"));
     if !sensitive_name {
         return false;
     }

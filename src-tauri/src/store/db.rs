@@ -248,7 +248,9 @@ fn check(db: &Connection) -> Result<()> {
 pub(super) fn has_saved_data(path: &Path) -> Result<bool> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(err)?;
-    schema_version(&db)?;
+    if schema_version(&db)? == 0 {
+        return Ok(false);
+    }
     db.query_row("SELECT revision <> 0 FROM metadata WHERE id=1", [], |row| {
         row.get(0)
     })

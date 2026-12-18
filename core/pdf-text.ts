@@ -41,17 +41,23 @@ function itemsToText(items: pdfjsLib.TextItem[]) {
   return out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const PDF_FONT_OPTS = {
+  cMapUrl: new URL('../lib/pdfjs/cmaps/', import.meta.url).href,
+  cMapPacked: true,
+  standardFontDataUrl: new URL('../lib/pdfjs/standard_fonts/', import.meta.url).href,
+};
+
 async function loadPdfDoc(path: string) {
   const streamUrl = await invoke('media_url', { path }).catch(() => null);
   if (streamUrl) {
     try {
-      return await pdfjsLib.getDocument({ url: streamUrl, rangeChunkSize: 65536 }).promise;
+      return await pdfjsLib.getDocument({ url: streamUrl, rangeChunkSize: 65536, ...PDF_FONT_OPTS }).promise;
     } catch { /* fallback below */ }
   }
   const resp = await fetch(convertFileSrc(path));
   if (!resp.ok) throw new Error(`无法读取 PDF（HTTP ${resp.status}）`);
   const data = new Uint8Array(await resp.arrayBuffer());
-  return pdfjsLib.getDocument({ data }).promise;
+  return pdfjsLib.getDocument({ data, ...PDF_FONT_OPTS }).promise;
 }
 
 async function pageTextLayer(page: pdfjsLib.PdfPage) {

@@ -8,6 +8,7 @@ import { upsertMediaMeta } from './media-index.js';
 
 import { esc, convertFileSrc, invoke } from './util.js';
 import { mountSlidePreview } from './ppt.js';
+import { on } from './sp-bus.js';
 import { renderPdfThumbnail } from './pdf.js';
 import { mountBlankPreview } from './blank-page.js';
 import { mountBiblePreview } from './bible-page.js';
@@ -25,6 +26,18 @@ if (typeof document !== 'undefined') {
 /** 节目缩略图缓存（LRU），避免切换/重绘时重复解码 */
 const thumbCache = new Map<string, Node | string>();
 const THUMB_CONCURRENCY = 2; // 2 路并发：兼顾速度与内存
+on('sp:ppt-rasters-ready', path => {
+  const prefix = `ppt|${path}|`;
+  for (const key of thumbCache.keys()) if (key.startsWith(prefix)) thumbCache.delete(key);
+  if (!viewMode || viewMode() !== 'grid') return;
+  let changed = false;
+  for (const el of document.querySelectorAll<HTMLElement>('#pg-items .pg-thumb')) {
+    if (!el.dataset.thumbKey?.startsWith(prefix)) continue;
+    delete el.dataset.thumbKey;
+    changed = true;
+  }
+  if (changed) void fillItemThumbs();
+});
 
 /** 作废进行中的缩略图任务（列表清空/切换视图时） */
 export function cancelThumbs() {

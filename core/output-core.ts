@@ -728,6 +728,27 @@ export function renderOutput(stage: Stage | null, payload: Frame, opts: RenderOp
     return;
   }
 
+  if (kind === 'video' && opts.videoPoster && opts.muted && document.documentElement.hasAttribute('data-low-spec')) {
+    // 低配流畅模式：主控预览不创建第二路解码器（含原生帧流），仅展示轻量化视频状态卡与实时倒计时
+    const ph = document.createElement('div');
+    ph.className = 'out-video-poster is-low-spec';
+    const card = document.createElement('div');
+    card.className = 'out-video-lite-card';
+    const title = String(payload.title || payload.path || '视频输出中').replace(/^.*[\\/]/, '');
+    card.innerHTML = '<div class="out-video-lite-ic">▶</div><div class="out-video-lite-name"></div><div class="out-video-lite-tip">低配模式 · 仅大屏解码播放</div>';
+    card.querySelector<HTMLElement>('.out-video-lite-name')!.textContent = title;
+    const badge = document.createElement('span');
+    badge.className = 'out-video-time';
+    badge.textContent = '▶ 输出中';
+    const rem = document.createElement('span');
+    rem.className = 'out-video-remain';
+    rem.textContent = '剩余 --:--:--';
+    ph.append(card, videoStatus(badge, rem));
+    stage.appendChild(ph);
+    setKind(stage, 'video');
+    return;
+  }
+
   if (nativeVideo) {
     mountNativeVideo(stage, payload as NativeVideoFrame, opts.nativeReport, opts.present, opts.onMediaError);
     setKind(stage, 'video');
@@ -735,26 +756,6 @@ export function renderOutput(stage: Stage | null, payload: Frame, opts: RenderOp
   }
 
   if (kind === 'video' && opts.videoPoster) {
-    // 低配流畅模式：主控预览不创建第二路 <video> 解码器，仅展示轻量化视频状态卡与实时倒计时
-    if (opts.muted && document.documentElement.hasAttribute('data-low-spec')) {
-      const ph = document.createElement('div');
-      ph.className = 'out-video-poster is-low-spec';
-      const card = document.createElement('div');
-      card.className = 'out-video-lite-card';
-      const title = String(payload.title || payload.path || '视频输出中').replace(/^.*[\\/]/, '');
-      card.innerHTML = '<div class="out-video-lite-ic">▶</div><div class="out-video-lite-name"></div><div class="out-video-lite-tip">低配模式 · 仅大屏解码播放</div>';
-      card.querySelector<HTMLElement>('.out-video-lite-name')!.textContent = title;
-      const badge = document.createElement('span');
-      badge.className = 'out-video-time';
-      badge.textContent = '▶ 输出中';
-      const rem = document.createElement('span');
-      rem.className = 'out-video-remain';
-      rem.textContent = '剩余 --:--:--';
-      ph.append(card, videoStatus(badge, rem));
-      stage.appendChild(ph);
-      setKind(stage, 'video');
-      return;
-    }
     // 右侧输出预览复用同一个解码器，本机播放与投屏跟播仅切换声音归属。
     const ph = document.createElement('div');
     ph.className = 'out-video-poster';

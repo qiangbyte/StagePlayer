@@ -264,8 +264,9 @@ export async function hydrateFromFile(timeout = 12000) {
     action = 'local';
   } else if (databaseRevision !== null && (fileAt >= localAt || localStorage.getItem(BASE) !== null || !hasLocalData())) {
     const local = snapshotData();
-    if (fileAt !== localAt || Object.keys(local).length !== Object.keys(file.data).length ||
-        Object.keys(local).some(key => local[key] !== file.data[key])) action = 'restore';
+    const fileKeys = Object.keys(file.data).filter(isDataKey);
+    if (fileAt !== localAt || Object.keys(local).length !== fileKeys.length ||
+        fileKeys.some(key => local[key] !== file.data[key])) action = 'restore';
   } else if (databaseRevision !== null) {
     action = 'local';
   } else if (!localAt && hasLocalData()) {
@@ -280,7 +281,7 @@ export async function hydrateFromFile(timeout = 12000) {
     try {
       if (Object.keys(local).length) {
         const json = JSON.stringify({version:VERSION, savedAt:localAt || Date.now(), data:local});
-        await readBeforeStartup('store_backup', {json, tag:'local'}, Math.max(0, deadline-Date.now()));
+        await readBeforeStartup('store_backup', {json, tag:'local'}, Math.max(Math.min(timeout, 6000), deadline-Date.now()));
       }
       restoreCache(file!,local);
       lastSaved = snapshotData();
@@ -297,6 +298,17 @@ export async function hydrateFromFile(timeout = 12000) {
     requireBackup = true;
     // 未读到数据库版本或恢复不完整时不允许把残缺缓存覆盖到数据库。
     blocked = databaseRevision !== null || !!window.__TAURI_INTERNALS__;
+    if (blocked && typeof document !== 'undefined' && document.body && typeof document.body.appendChild === 'function') {
+      const id = 'sp-store-blocked-banner';
+      if (!document.getElementById(id)) {
+        const bar = document.createElement('div');
+        bar.id = id;
+        bar.setAttribute('role', 'alert');
+        bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#b91c1c;color:#fff;font-size:13px;padding:6px 14px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.35);';
+        bar.textContent = '⚠ 存档读取或恢复未完成，当前已进入只读保护模式（本次改动不会写入磁盘）。请检查数据目录权限或重启软件。';
+        document.body.appendChild(bar);
+      }
+    }
   }
   if (!blocked && databaseRevision !== null) {
     try { localStorage.setItem(BASE, String(databaseRevision)); } catch { /* 缓存已满 */ }

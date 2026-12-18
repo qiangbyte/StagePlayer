@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { replaceDocumentPages } from '#core/program-document.js';
+import type { ProgramItem } from '#core/program-store.js';
 import { programLyricBg, showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '#core/program-relink.js';
 
 const show = { id:'one', lobby:{bgImage:'P:/old/sky.png'}, items:[
@@ -10,6 +12,40 @@ const show = { id:'one', lobby:{bgImage:'P:/old/sky.png'}, items:[
   {id:'f',type:'lyrics',bg:{mode:'image',image:'P:/old/sky.png'}},
 ]} satisfies Parameters<typeof showFileRefs>[0];
 const original = structuredClone(show);
+for (const type of ['ppt', 'pdf'] as const) {
+  const pages: ProgramItem[] = Array.from({length: 4}, (_, page) => ({
+    type, path: 'old', name: 'old', id: 'p'+page, page, pages: 4, servicePart: 'sermon',
+    note: '备注'+page, planSec: 20, cue: {time: '08:00'},
+  }));
+  const video = (id: string): ProgramItem => ({id, type:'video', path:id, name:id, startAt:5, loop:true});
+  const a = video('A'), b = video('B'), tail = video('tail');
+  const order = [pages[0], pages[1], a, pages[2], b, pages[3], tail];
+  const snapshot = structuredClone(order);
+  let n = 0;
+  const replace = (count: number, items = order) => replaceDocumentPages(items,
+    it => it.path === 'old', {path:'new', type, pages:count, name:p => 'new'+p}, () => 'added'+(++n));
+  const same = replace(4);
+  assert.deepEqual(same.items.map(it => it.id), order.map(it => it.id));
+  assert.deepEqual(same.items[3], {...pages[2], path:'new', name:'new2'});
+  assert.equal(same.items[2], a);
+  assert.equal(same.items[4], b);
+  assert.equal(same.shortened, false);
+  const longer = replace(6);
+  assert.deepEqual(longer.items.map(it => it.page ?? it.id), [0,1,'A',2,'B',3,4,5,'tail']);
+  assert.equal(longer.items[6].servicePart, 'sermon');
+  assert.equal(longer.items[6].note, '');
+  const shorter = replace(2);
+  assert.equal(shorter.shortened, true);
+  assert.deepEqual(shorter.items.map(it => it.id), ['p0','p1','A','B','tail']);
+  assert.deepEqual(shorter.groups[0].removed, pages.slice(2));
+  assert.deepEqual(replace(5,[pages[2],a,pages[0],b]).items.map(it => it.page ?? it.id), [2,'A',0,4,'B']);
+  const repeat = replace(5, [...order,...pages.map(it => ({...it,id:'copy'+it.id}))]);
+  assert.equal(repeat.groups.length, 2);
+  assert.equal(repeat.items.filter(it => it.page === 4).length, 2);
+  assert.equal(new Set(repeat.items.map(it => it.id)).size, repeat.items.length);
+  assert.deepEqual(order, snapshot);
+}
+console.log('PPT/PDF in-place replacement with interleaved videos PASS');
 const refs = showFileRefs(show);
 const matches = matchShowFiles(refs, ['D:/sky.png', 'D:/BOOK.PDF','D:/intro.mp3']);
 assert.equal(matches.length,4);

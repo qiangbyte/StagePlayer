@@ -14,5 +14,10 @@ declare module '*/lib/pdfjs/pdf.min.mjs' {
     getPage(page: number): Promise<PdfPage>;
     destroy(): Promise<void>;
   }
-  export function getDocument(options: {url: string; rangeChunkSize: number} | {data: Uint8Array}): {promise: Promise<PdfDocument>};
+  type DocumentOptions = ({url: string; rangeChunkSize: number} | {data: Uint8Array}) & {
+    cMapUrl?: string;
+    cMapPacked?: boolean;
+    standardFontDataUrl?: string;
+  };
+  export function getDocument(options: DocumentOptions): {promise: Promise<PdfDocument>};
 }

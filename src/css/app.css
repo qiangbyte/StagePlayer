@@ -4148,7 +4148,7 @@ body:has(#sp-undo-bar.show) #sp-toast-box { bottom: 84px; }
   font-synthesis-weight: none;
 }
 .lshow-bg, .lshow-media, .lshow-dim { position: absolute; inset: 0; }
-/* 背景：低分辨率 canvas 拉伸铺满（JS 逐帧绘制），无大图层合成、无 filter，扩展屏不颤不闪 */
+/* 背景画布按显示尺寸绘制，独立于歌词层。 */
 .lshow-bg { overflow: hidden; contain: strict; background: #000; }
 .lshow-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .lshow-media { width: 100%; height: 100%; object-fit: cover; }

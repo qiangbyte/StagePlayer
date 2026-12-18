@@ -54,8 +54,30 @@ export async function restoreStage() {
   } catch (err) { fault(err); }
 }
 
+export async function recoverStage() {
+  if (!native) {
+    failed = false;
+    paint();
+    return true;
+  }
+  try {
+    const state = await stageRequest('stage_read', undefined);
+    if (state.revision >= mixer.revision) mixer = state;
+    confirmed = mixer.revision;
+    generation++;
+    failed = false;
+    receipt = connected ? '已重新同步' : '未连接';
+    paint();
+    toast('已重新同步舞台状态');
+    return true;
+  } catch (err) {
+    fault(err);
+    return false;
+  }
+}
+
 function fault(err: unknown) {
-  if (!failed) toast('画面同步异常，请重新加载主控并核对输出。' + err, 9000);
+  if (!failed) toast('画面同步异常，可点击状态栏「同步异常 · 重试」恢复。' + err, 9000);
   failed = true;
   paint();
 }
@@ -74,8 +96,13 @@ function paint() {
   root.classList.toggle('manual', manual);
   root.classList.toggle('pending', pending);
   root.querySelector('#stage-manual')?.setAttribute('aria-pressed', String(manual));
-  const receiptEl = root.querySelector('#stage-receipt');
-  if (receiptEl) receiptEl.textContent = failed ? '同步异常' : receipt;
+  const receiptEl = root.querySelector<HTMLElement>('#stage-receipt');
+  if (receiptEl) {
+    receiptEl.textContent = failed ? '同步异常' : receipt;
+    if (receiptEl.style) receiptEl.style.cursor = failed ? 'pointer' : '';
+    receiptEl.title = failed ? '点击重新与后端同步舞台状态' : '';
+    receiptEl.onclick = failed ? () => { recoverStage(); } : null;
+  }
   const programEl = root.querySelector('#stage-program');
   if (programEl) programEl.textContent = label(program);
   const previewEl = root.querySelector('#stage-preview');
@@ -169,7 +196,8 @@ let serial = 0;
 let generation = 0;
 let queued = 0;
 let confirmed = 0;
-let pendingEdit: PendingEdit | null = null;
+let pendingStep: PendingEdit | null = null;
+let pendingVolume: PendingEdit | null = null;
 
 export function audioTarget(): {bus: 'pvw' | 'pgm'; session: number} {
   const preview = mixer.manual || mixer.pending || mixer.frozen || !!mixer.audio_preview;
@@ -200,17 +228,33 @@ export function applyStage(change: Change, beforeChange?: ChangeHook, {selectTra
   const step = stepTrack && selectTrack && command.audio?.action === 'play';
   const volume = command.audio?.action === 'set_volume';
   const queuedAt = (step || stop || volume) && queued > 0 ? performance.now() : null;
-  // 相邻的切歌或推子只保留最后一次。停止也可取消尚未送出的切歌和推子。
+  // 相邻的切歌或推子按类型各自合并只留最后一次。停止同时取消尚未送出的切歌和推子。
   const audioCmd = command.audio;
+  const sameScope = (p: PendingEdit | null) =>
+    !!p && !!audioCmd && p.bus === audioCmd.bus && p.selection === selection && p.batch === batch;
   const edit: PendingEdit | null = (step || volume) && audioCmd ? {bus:audioCmd.bus, selection, batch, volume} : null;
-  if (pendingEdit && audioCmd && (stop || (edit && edit.volume === pendingEdit.volume)) &&
-      pendingEdit.bus === audioCmd.bus && pendingEdit.selection === selection &&
-      pendingEdit.batch === batch) pendingEdit.superseded = true;
-  pendingEdit = edit;
+  if (stop) {
+    if (sameScope(pendingStep)) pendingStep!.superseded = true;
+    if (sameScope(pendingVolume)) pendingVolume!.superseded = true;
+    pendingStep = null;
+    pendingVolume = null;
+  } else if (edit) {
+    if (volume) {
+      if (sameScope(pendingVolume)) pendingVolume!.superseded = true;
+      pendingVolume = edit;
+    } else {
+      if (sameScope(pendingStep)) pendingStep!.superseded = true;
+      pendingStep = edit;
+    }
+  } else {
+    pendingStep = null;
+    pendingVolume = null;
+  }
   if (queued === 0) confirmed = mixer.revision;
   queued++;
   const next = queue.then(async () => {
-    if (edit && pendingEdit === edit) pendingEdit = null;
+    if (edit && pendingStep === edit) pendingStep = null;
+    if (edit && pendingVolume === edit) pendingVolume = null;
     if (failed || batch !== generation || edit?.superseded) return null;
     let sentAt = issuedAt;
     // 连续拖动可接续同一片源已确认的编辑，切出与撤回始终绑定点击时的版本。

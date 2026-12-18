@@ -1,3 +1,4 @@
+import { getActiveModule } from './workspace.js';
 declare global {
   interface DocumentEventMap {
     'sp:drop-files': CustomEvent<{module: string; paths: string[]}>;
@@ -291,7 +292,7 @@ function emptyLyricsPayload(bgSource: SongBackground | undefined): import('./sta
 
 function toggleClearLyricsText({ fromShortcut = false } = {}) {
   const curOut = getCurrentOutput();
-  const onLyricsTab = document.querySelector<HTMLElement>('.tab.active')?.dataset.module === 'lyrics';
+  const onLyricsTab = getActiveModule() === 'lyrics';
   if (!textCleared) {
     // 快捷键 Alt+K 保护：若当前大屏在放 PPT / 视频且不在歌词页，绝不误覆盖正在播放的 PPT / 视频
     if (fromShortcut && !onLyricsTab && curOut?.kind !== 'lyricshow') {

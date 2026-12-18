@@ -1,3 +1,4 @@
+import { getActiveModule } from './workspace.js';
 import type { Track, Cue, PackSettings, WaveCache, Hover, SystemVolume } from './audio-types.js';
 import type { Library } from './media-library.js';
 
@@ -1277,7 +1278,7 @@ async function openTrack(startAt: number, opts: StartPlaybackOpts) {
   updatePlayBtn();
   fillCueBar(targetPath);
   // 起播路径默认不整表重渲，只刷高亮
-  if (opts.skipList === false && currentModule() === 'audio') renderList();
+  if (opts.skipList === false && getActiveModule() === 'audio') renderList();
   else paintSongActive();
   return audio;
 }
@@ -1801,9 +1802,6 @@ function renderList() {
 }
 
 
-function currentModule() {
-  return document.querySelector<HTMLElement>('.tab.active')?.dataset.module;
-}
 
 export function initAudio() {
   migrateLibrary();
@@ -2121,7 +2119,7 @@ export function initAudio() {
   setInterval(async () => {
     pollTick++;
     // 没加载任何歌且音频页不可见时这拍没有可更新的内容（节目单浮条也只跟音频活动走）
-    if (!currentPath && currentModule() !== 'audio') return;
+    if (!currentPath && getActiveModule() !== 'audio') return;
     // 暂停时进度不走：每 500ms 同步一次即可，减少 IPC；同时避免上一轮 IPC 未回重叠并发
     if (currentPath && !statePolling && !pendingAudioLoad() && (playing || pollTick % 5 === 0)) {
       statePolling = true;
@@ -2661,14 +2659,14 @@ export function initAudio() {
     const p = e?.payload || e;
     if (!p?.message) return;
     const tip = $('list-title');
-    if (tip && currentModule() === 'audio') {
+    if (tip && getActiveModule() === 'audio') {
       if (!tip.dataset.packMsg) tip.dataset.packMsg = tip.textContent;
       tip.textContent = p.message;
     }
   });
 
   document.addEventListener('sp:clear-list', () => {
-    if (currentModule() !== 'audio') return;
+    if (getActiveModule() !== 'audio') return;
     // 只清音乐库，节目单里的歌不动
     const snap = libraryRaw().map((i) => ({ ...i }));
     if (!snap.length) return;
@@ -2759,7 +2757,7 @@ function initSystemVolume() {
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
     // 音频页：高频跟滑条；其它页：约 1.2s 一拍只为顶栏「系统静音」告警
-    if (currentModule() === 'audio') {
+    if (getActiveModule() === 'audio') {
       refresh();
       return;
     }
@@ -2768,7 +2766,7 @@ function initSystemVolume() {
   }, 400);
   // 切回音乐页时立刻刷新，不等下一拍（顺带覆盖 visibilitychange 的场景）
   document.addEventListener('visibilitychange', () => {
-    if (currentModule() === 'audio') refresh();
+    if (getActiveModule() === 'audio') refresh();
     else refreshMuteWatch();
   });
   document.addEventListener('sp:module-change', (e) => {
@@ -2832,6 +2830,7 @@ export async function playByPath(path: string, opts: LoadOptions = {}) {
     stay: !!opts.stay,
     skipList: !!opts.stay,
     pushOutput: opts.pushOutput,
+    stepTrack: opts.stepTrack,
   });
 }
 
@@ -2855,7 +2854,7 @@ export async function stopAudio() {
   playing = false;
   pos = 0;
   updatePlayBtn();
-  if (currentModule() === 'audio') renderList();
+  if (getActiveModule() === 'audio') renderList();
   return true;
 }
 
@@ -3140,6 +3139,8 @@ export async function fadeOutPauseAudio(durationSec = 2.5) {
   try {
     await fadeTo(0, durationSec);
     if (getFadeGen() !== genBefore || !playing) return false;
+    const ready = pendingAudioLoad();
+    if (ready && (!await ready || getFadeGen() !== genBefore || !playing)) return false;
     const control = ++ctlGen;
     const load = loadGen;
     await audioCommand('audio_pause');

@@ -1,3 +1,4 @@
+import { getActiveModule } from './workspace.js';
 import type { VideoTime } from './render.js';
 interface VideoElements {
   'btn-video-convert-pill': HTMLButtonElement;
@@ -1208,9 +1209,6 @@ function updatePlayBtn() {
   paintMonitorTag();
 }
 
-function currentModule() {
-  return document.querySelector<HTMLElement>('.tab.active')?.dataset.module;
-}
 
 let lastAudibleVolume = 0.9;
 
@@ -1631,7 +1629,7 @@ export function initVideo() {
   });
 
   document.addEventListener('sp:clear-list', () => {
-    if (currentModule() !== 'video') return;
+    if (getActiveModule() !== 'video') return;
     const snap = libraryVideos();
     if (!snap.length) return;
     pushUndo(`清空视频列表（${snap.length} 个）`, () => restoreVideos(snap));

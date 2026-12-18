@@ -69,11 +69,16 @@ function initTabs() {
       toast('已开启现场防误触锁（Ctrl+L 或点顶部「已锁定」解锁）');
       return;
     }
-    const name = MODULE_NAMES[workspace.active] || '当前列表';
+    const target = workspace.active;
+    const name = MODULE_NAMES[target] || '当前列表';
     if (!(await uiConfirm(
       `清空「${name}」列表？\n（不会删除电脑上的原文件；可用 Ctrl+Z 撤销）`,
       { title: '清空列表确认', okText: '清空', danger: true },
     ))) return;
+    if (workspace.active !== target || workspace.liveLocked) {
+      toast('页面或现场锁状态已变化，已取消清空');
+      return;
+    }
     document.dispatchEvent(new CustomEvent('sp:clear-list'));
   });
 }
@@ -780,7 +785,7 @@ function isLiveUiBlocking() {
   }
   // 动态确认框等：只认「未 hidden」的 mask。页面里常驻的 notice/countdown 等
   // 也带 .sp-modal-mask，若用 querySelector('.sp-modal-mask') 会永远命中，空格/翻页全废。
-  if (document.querySelector<HTMLElement>('.sp-modal-mask:not(.hidden), #preshow[open], .director-sheet[open], #import-wait[open], #pg-card-actions[open]')) return true;
+  if (document.querySelector<HTMLElement>('.sp-modal-mask:not(.hidden), #studio-find[open], #preshow[open], .director-sheet[open], #import-wait[open], #pg-card-actions[open]')) return true;
   const inlineIds = ['pg-lobby-panel', 'pg-blank-panel', 'pg-songset-panel', 'pg-bible-panel', 'pg-lyrics-panel', 'pg-rename-row'];
   for (const id of inlineIds) {
     const el = $(id);
@@ -1168,7 +1173,7 @@ function initKeyboard() {
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
     if (document.querySelector<HTMLElement>('.director-sheet[open]')) return;
-    if (workspace.menuOpen || ($('pg-inspect-dialog') as HTMLDialogElement)?.open || ($('preshow') as HTMLDialogElement)?.open || ($('import-wait') as HTMLDialogElement)?.open || ($('pg-card-actions') as HTMLDialogElement)?.open) {
+    if (workspace.menuOpen || ($('studio-find') as HTMLDialogElement)?.open || ($('pg-inspect-dialog') as HTMLDialogElement)?.open || ($('preshow') as HTMLDialogElement)?.open || ($('import-wait') as HTMLDialogElement)?.open || ($('pg-card-actions') as HTMLDialogElement)?.open) {
       if (!e.ctrlKey && !e.altKey && !e.metaKey && !isTyping(document.activeElement) &&
           ['b', 'B', '.', '。'].includes(e.key)) {
         e.preventDefault();
@@ -1328,11 +1333,12 @@ function initKeyboard() {
       if (workspace.active !== 'lyrics' && active?.tagName === 'INPUT') return;
     }
 
-    // Alt+1~6：快速切换 6 个主演播模块（节目单/歌词/音频/视频/PPT/PDF）
+    // Alt+1~6：快速切换主演播模块（已通过功能开关隐藏的模块跳过）
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[1-6]$/.test(e.key)) {
       const quickMods = ['program', 'lyrics', 'audio', 'video', 'ppt', 'pdf'];
       const targetMod = quickMods[Number(e.key) - 1];
-      if (targetMod) {
+      const featKey = targetMod === 'pdf' ? 'ppt' : targetMod;
+      if (targetMod && !document.documentElement.hasAttribute(`data-hide-mod_${featKey}`)) {
         e.preventDefault();
         switchModule(targetMod);
         return;

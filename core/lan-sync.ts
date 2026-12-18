@@ -529,7 +529,7 @@ function applyRemoteState(payload: Frame | null, black: boolean) {
         chromaPayload = makeEmptyChromaPayload();
       }
       appliedCaption = chromaPayload;
-      pushToOutput(chromaPayload, claimOutputSeq());
+      pushToOutput(chromaPayload, claimOutputSeq(), undefined, { direct: true });
       appLog(
         'INFO',
         'lan-slave',
@@ -537,7 +537,7 @@ function applyRemoteState(payload: Frame | null, black: boolean) {
       );
     } else {
       // 主备镜像模式：完整同步画面与黑屏
-      if (payload) pushToOutput(payload, claimOutputSeq());
+      if (payload) pushToOutput(payload, claimOutputSeq(), undefined, { direct: true });
       setOutputBlack(!!black);
       appLog(
         'INFO',

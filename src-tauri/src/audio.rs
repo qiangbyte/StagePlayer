@@ -973,7 +973,8 @@ impl AudioHandle {
     pub fn snapshot(&self) -> Result<AudioState, String> {
         let (reply, rx) = channel();
         self.send(AudioCmd::State { reply })?;
-        rx.recv().map_err(|_| "音频引擎异常".into())
+        rx.recv_timeout(Duration::from_secs(7))
+            .map_err(|_| "音频引擎响应超时".into())
     }
 
     // 由 stage 在 blocking 线程串行调用。查询作为队列屏障，收到后才确认执行。
@@ -992,14 +993,16 @@ impl AudioHandle {
                     start_paused: state.paused,
                     reply,
                 })?;
-                rx.recv().map_err(|_| "音频引擎异常")??;
+                rx.recv_timeout(Duration::from_secs(7))
+                    .map_err(|_| "音频加载响应超时")??;
             }
             "seek" => {
                 self.send(AudioCmd::Seek {
                     t: state.position,
                     reply,
                 })?;
-                rx.recv().map_err(|_| "音频引擎异常")??;
+                rx.recv_timeout(Duration::from_secs(7))
+                    .map_err(|_| "音频定位响应超时")??;
             }
             "pause" => self.send(AudioCmd::Pause)?,
             "resume" => self.send(AudioCmd::Resume)?,

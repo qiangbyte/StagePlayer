@@ -10,8 +10,9 @@ declare const window: {
     core: {convertFileSrc(path: string): string; invoke(name: string, args: {after: number}): Promise<unknown>};
   };
 };
-// 只使用临时浏览器上下文、路由拦截和内存生成的 JPEG。
+// 只使用临时浏览器上下文、本地测试素材和内存生成的 JPEG。
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import { chromium } from 'playwright-core';
 import { resolve, sep } from 'node:path';
 import { dimensions, Quality } from '#core/screen-runtime.js';
@@ -96,25 +97,15 @@ try {
   });
   await live.waitForSelector('#output-captions',{state:'visible'});
   assert.equal(await live.locator('.video-mix').count(),0);
-  await live.evaluate(async () => {
-    const c = document.createElement('canvas');
-    c.width = 160; c.height = 90;
-    const g = c.getContext('2d')!;
-    const recorder = new MediaRecorder(c.captureStream(15));
-    const data = new Promise<Blob>(resolve => { recorder.ondataavailable = e => resolve(e.data); });
-    recorder.start();
-    for (const color of ['green','blue','green']) {
-      g.fillStyle = color;
-      g.fillRect(0,0,160,90);
-      await new Promise(resolve => setTimeout(resolve,90));
-    }
-    recorder.stop();
-    const video = URL.createObjectURL(await data);
+  // 无头浏览器录制 canvas 偶尔只生成 WebM 文件头。固定 1 秒 VP8 片段，仍走真实视频解码。
+  const clip = readFileSync(new URL('./fixtures/green.webm', import.meta.url));
+  await live.evaluate(bytes => {
+    const video = URL.createObjectURL(new Blob([new Uint8Array(bytes)], {type:'video/webm'}));
     send('output:set',{kind:'lyricshow',lines:['第一句','第二句'],secOf:[0,0],
       sections:[{start:0,end:2}],active:0,view:'scroll',bg:{mode:'video',video},
       __stage:{revision:2,frame:2,transition:'smooth'}});
     send('output:notice',{on:true,text:'通知',scroll:false});
-  });
+  }, Array.from(clip));
   await live.waitForFunction(()=>document.querySelector<HTMLVideoElement>('video.lshow-media')?.readyState!>=2);
   assert.equal(await live.locator('.lshow-line.is-active').textContent(),'第一句');
   assert.equal(await live.locator('#output-stage').evaluate(el=>getComputedStyle(el).animationDuration),'0.42s');

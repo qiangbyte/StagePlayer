@@ -1,6 +1,8 @@
+import { getActiveModule } from './workspace.js';
 import type {ProgramItem as Item, ProgramEvent as Show, StoredEvent} from './program-store.js';
 import type {LibrarySong} from './lyrics-show.js';
 import type {Progress} from './import-progress.js';
+import {replaceDocumentPages} from './program-document.js';
 import type {Match} from './program-relink.js';
 
 type Id = Item['id'] | null;
@@ -28,7 +30,7 @@ declare global {
     'sp:output-open-change': CustomEvent<{open: boolean}>;
     'sp:media-note-changed': CustomEvent<{path: string; note: string}>;
     'sp:add-to-program': CustomEvent<Partial<import('./program-bridge.js').AddRequest> & {ok?: boolean; count?: number; error?: unknown}>;
-    'sp:replace-media-doc': CustomEvent<Replacement & {newType: 'ppt' | 'pdf'; newPages: number; updatedBlocks?: number}>;
+    'sp:replace-media-doc': CustomEvent<Replacement & {newType: 'ppt' | 'pdf'; newPages: number; updatedBlocks?: number; shortened?: boolean}>;
     'sp:replace-audio-path': CustomEvent<Replacement>;
     'sp:program-mutate': CustomEvent<{
       fn?(event: Show, index: number): void; insertedAfterSermon?: boolean; eventName?: string;
@@ -878,57 +880,15 @@ export function initProgram() {
       if (!Array.isArray(ev.items) || !ev.items.length) continue;
       if (!ev.items.some((it) => it && it.path === oldPath && (it.type === 'ppt' || it.type === 'pdf'))) continue;
       snapshots.push({ id: ev.id, items: ev.items.slice() });
-      const nextItems = [];
-      let i = 0;
-      let evChanged = false;
-      while (i < ev.items.length) {
-        const it = ev.items[i];
-        if (it && it.path === oldPath && (it.type === 'ppt' || it.type === 'pdf')) {
-          const block = [];
-          while (i < ev.items.length && ev.items[i]?.path === oldPath && ev.items[i].servicePart === it.servicePart && (ev.items[i]?.type === 'ppt' || ev.items[i]?.type === 'pdf')) {
-            block.push(ev.items[i]);
-            i += 1;
-          }
-          const byPage = new Map<number, Item>();
-          for (const b of block) {
-            const p = Number.isInteger(b.page) ? b.page! : 0;
-            if (!byPage.has(p)) byPage.set(p, b);
-          }
-          const hadActive = block.some((b) => b.id === activeItemId);
-          const replacedBlock = [];
-          for (let p = 0; p < newPages; p += 1) {
-            const prev = byPage.get(p);
-            const item: Item = {
-              id: prev ? prev.id : genId(),
-              type: newType,
-              path: newPath,
-              page: p,
-              pages: newPages,
-              name: newPages > 1 ? `${fallbackBase} · P${p + 1}/${newPages}` : fallbackBase,
-            };
-            if (it.servicePart) item.servicePart = it.servicePart;
-            if (prev?.note) item.note = prev.note;
-            if (prev?.cueTime) item.cueTime = prev.cueTime;
-            if (prev?.cueDate) item.cueDate = prev.cueDate;
-            if (prev?.cueFired) item.cueFired = prev.cueFired;
-            if (prev?.cue) item.cue = { ...prev.cue };
-            replacedBlock.push(item);
-          }
-          if (hadActive && !replacedBlock.some((b) => b.id === activeItemId) && replacedBlock.length) {
-            activeItemId = replacedBlock[replacedBlock.length - 1].id;
-          }
-          nextItems.push(...replacedBlock);
-          updatedBlocks += 1;
-          evChanged = true;
-        } else {
-          nextItems.push(it);
-          i += 1;
-        }
-      }
-      if (evChanged) {
-        ev.items = nextItems;
-        updatedEvents += 1;
-      }
+      const result = replaceDocumentPages(ev.items,
+        it => it.path === oldPath && (it.type === 'ppt' || it.type === 'pdf'),
+        {path: newPath, type: newType, pages: newPages,
+          name: p => newPages > 1 ? fallbackBase + ' · P' + (p + 1) + '/' + newPages : fallbackBase},
+        genId);
+      applyDocumentReplacement(ev, result);
+      if (result.shortened) d.shortened = true;
+      updatedBlocks += result.groups.length;
+      updatedEvents += 1;
     }
 
     d.updatedEvents = updatedEvents;
@@ -1939,7 +1899,18 @@ function insertItemsAt(ev: Show, newItems: Item[], at: number) {
   ev.items.splice(idx, 0, ...newItems);
 }
 
-/** 用新文件替换某 PPT/PDF 在节目单中的全部页（插回原位置） */
+function applyDocumentReplacement(ev: Show, result: ReturnType<typeof replaceDocumentPages>) {
+  ev.items = result.items;
+  if (ev !== curEvent()) return;
+  for (const group of result.groups) {
+    for (const old of group.removed) {
+      selectedIds.delete(old.id);
+      if (old.id === activeItemId) activeItemId = group.kept.at(-1)?.id ?? null;
+    }
+  }
+}
+
+/** 只替换当前节目单内同一环节的文稿。 */
 async function replaceDocAtItem(item: Item) {
   const ev = curEvent();
   if (!ev || !item || (item.type !== 'ppt' && item.type !== 'pdf')) return;
@@ -1962,27 +1933,28 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
   }
   const oldPath = item.path;
   const matches = (it: Item) => it.path === oldPath && it.type === type && it.servicePart === item.servicePart;
-  const firstIdx = ev.items.findIndex(matches);
-  if (firstIdx < 0) return;
-  const removed = ev.items.filter(matches);
+  const original = ev.items.filter(matches);
+  if (!original.includes(item)) return;
   progress.stage(documentPhase(type));
   const added = await buildMediaItems(path, type);
   if (!added.length) return;
-  if (ev !== curEvent() || ev.items[firstIdx] !== removed[0]) return toast('节目已变动，请重新替换');
+  const current = ev.items.filter(matches);
+  if (ev !== curEvent() || current.length !== original.length || current.some((it, i) => it !== original[i])) {
+    return toast('节目已变动，请重新替换');
+  }
   const pending = programTransition();
-  if (item.servicePart && removed.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
+  if (item.servicePart && original.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
     return toast('请先切离正在播放或加载的环节');
   }
-  if (item.servicePart) added.forEach(it => { it.servicePart = item.servicePart; });
-  ev.items = ev.items.filter(it => !matches(it));
-  ev.items.splice(firstIdx, 0, ...added);
-  if (removed.some((it) => it.id === activeItemId)) activeItemId = added[0]?.id || null;
-  removed.forEach((it) => selectedIds.delete(it.id));
+  const result = replaceDocumentPages(ev.items, matches,
+    {path, type, pages: added.length, name: p => added[p].name}, genId);
+  applyDocumentReplacement(ev, result);
   save();
   renderItems({ soft: false });
   updateNowBar();
   syncSelectionUi();
-  toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${added.length} 页），位置保持第 ${firstIdx + 1} 位起`);
+  const tip = result.shortened ? '，页数减少，请核对穿插位置' : '，已保留穿插顺序';
+  toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${added.length} 页）${tip}`, 5000);
 }
 
 /** 音视频/图片：只换路径，保留条目位置与备注（用于 U 盘路径变更等） */
@@ -2082,7 +2054,7 @@ function initProgramDragDrop() {
       document.querySelectorAll<HTMLElement>('.pg-drop-active').forEach((el) => el.classList.remove('pg-drop-active'));
       return;
     }
-    const tab = document.querySelector<HTMLElement>('.tab.active')?.dataset.module || 'program';
+    const tab = getActiveModule();
     if (!DROP_MODS.has(tab)) return;
     const activePanel = document.querySelector<HTMLElement>('.panel.active') || panel;
     activePanel.classList.add('pg-drop-active');
@@ -2106,7 +2078,7 @@ function initProgramDragDrop() {
     if (!list.length || importInProgress()) return;
     if (dropServiceFiles(list)) return;
     if (document.body.classList.contains('live-locked')) return toast('现场锁已开启，不能拖入节目');
-    const tab = document.querySelector<HTMLElement>('.tab.active')?.dataset.module || 'program';
+    const tab = getActiveModule();
     if (tab === 'program') {
       ingestPaths(list);
       return;
