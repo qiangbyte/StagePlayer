@@ -23,6 +23,10 @@ on:
         description: '手动触发时创建草稿 GitHub Release（按 package.json 版本）'
         type: boolean
         default: false
+      publish_cnb:
+        description: '同步发布 Windows 附件到 CNB Releases（需配置 Secret: CNB_TOKEN）'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -92,6 +96,33 @@ jobs:
           name: StagePlayer-Windows-x64
           path: dist-release/*
           if-no-files-found: error
+
+      - name: 同步发布到 CNB Releases
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_cnb)
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO }}
+          GH_EVENT: ${{ github.event_name }}
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:CNB_TOKEN) {
+            if ($env:GH_EVENT -eq 'workflow_dispatch') {
+              Write-Error '已勾选 publish_cnb，但未在仓库 Secrets 中配置 CNB_TOKEN。'
+              exit 1
+            }
+            Write-Host '未配置 CNB_TOKEN Secret，跳过同步到 CNB Releases。'
+            exit 0
+          }
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = if ($env:GH_REF.StartsWith('refs/tags/v')) { $env:GH_REF_NAME } else { "v$ver" }
+          if (-not (Test-Path "release-upload/$tag")) {
+            New-Item -ItemType Directory -Force "release-upload/$tag" | Out-Null
+            Copy-Item "release-upload/v$ver/*" "release-upload/$tag/"
+          }
+          $env:CNB_TAG = $tag
+          npm run release:publish
 
   build-macos:
     name: Build macOS (arm64)

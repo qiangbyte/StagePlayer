@@ -417,6 +417,7 @@ npm run build      # 编译 release 版 sidecar，并打包 NSIS 安装包
 
 - **自动发版**：推送 `v*` 标签（如 `git tag v0.2.1 && git push origin v0.2.1`），CI 自动产出 Windows NSIS 安装包、免安装便携 zip、独立 `stage-player.exe` / `lyric-asr-sidecar.exe`、macOS `.dmg` 与 `.sha256` 校验文件，并自动创建或更新对应的 GitHub Release。
 - **手动出包**：在 GitHub 仓库页 **Actions → Build & Release → Run workflow**，可按需勾选 Windows / macOS 构建，完成后在运行页面底部 **Artifacts** 下载；勾选 `publish_release` 还会顺带生成草稿 Release。
+- **同步到 CNB Releases**：在 GitHub 仓库 **Settings → Secrets and variables → Actions** 新增 Secret `CNB_TOKEN`（CNB 访问令牌，需 `repo-code:rw` 权限，可选 Variable `CNB_REPO` 覆盖目标仓库），推 `v*` 标签或手动勾选 `publish_cnb` 时会自动把 Windows 发布附件同步到 CNB Releases，供客户端「在线更新」使用。CNB 侧同时配置了 `.cnb.yml` 自动运行类型检查、前端构建和纯 Node 单元测试。
 
 ## 调试与测试
 

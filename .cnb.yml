@@ -1,0 +1,58 @@
+# CNB 云原生构建配置（https://cnb.cool/meilizhou/stagePlayer）
+# 负责在 Linux 容器中自动跑类型检查、前端构建与纯 Node 单元测试。
+# Windows (.exe / NSIS) 与 macOS (.dmg) 安装包需原生系统环境，
+# 由 GitHub Actions (.github/workflows/release.yml) 构建，配置 CNB_TOKEN 后可自动同步到 CNB Releases。
+
+main:
+  push:
+    - docker:
+        image: node:22-bookworm
+      stages:
+        - name: 安装依赖
+          script: npm ci
+        - name: 类型检查与前端构建
+          script: npm run ui:build
+        - name: 运行纯 Node 单元测试
+          script: |
+            set -euo pipefail
+            for script in \
+              scripts/test-service-plan.mjs \
+              scripts/test-service-songlist.mjs \
+              scripts/test-stage-media.mjs \
+              scripts/test-stage-dispatch.mjs \
+              scripts/test-stage-plugins.mjs \
+              scripts/test-ppt-lyrics-algo.mjs \
+              scripts/test-lyrics-layout.mjs \
+              scripts/test-show-plan.mjs \
+              scripts/test-store-recovery.mjs \
+              scripts/test-program-relink.mjs \
+              scripts/test-release-files.mjs; do
+              echo "=== Running $script ==="
+              node "$script"
+            done
+  pull_request:
+    - docker:
+        image: node:22-bookworm
+      stages:
+        - name: 安装依赖
+          script: npm ci
+        - name: 类型检查与前端构建
+          script: npm run ui:build
+        - name: 运行纯 Node 单元测试
+          script: |
+            set -euo pipefail
+            for script in \
+              scripts/test-service-plan.mjs \
+              scripts/test-service-songlist.mjs \
+              scripts/test-stage-media.mjs \
+              scripts/test-stage-dispatch.mjs \
+              scripts/test-stage-plugins.mjs \
+              scripts/test-ppt-lyrics-algo.mjs \
+              scripts/test-lyrics-layout.mjs \
+              scripts/test-show-plan.mjs \
+              scripts/test-store-recovery.mjs \
+              scripts/test-program-relink.mjs \
+              scripts/test-release-files.mjs; do
+              echo "=== Running $script ==="
+              node "$script"
+            done
