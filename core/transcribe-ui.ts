@@ -3,8 +3,7 @@ interface Transcript {
   durationSec?: number; sums: {text: string}[];
 }
 interface ListHost {
-  $(id: 'tr-search'): HTMLInputElement | null;
-  $(id: 'tr-list'): HTMLElement | null;
+  $: import('./transcribe-types.js').Lookup;
   records: Transcript[];
   curId: string | null;
   searchHits?: Set<string> | null;
@@ -14,8 +13,7 @@ interface ListHost {
   hasSummary(record: Transcript): boolean;
 }
 interface SummaryHost {
-  $(id: 'tr-summary'): HTMLTextAreaElement;
-  $(id: string): HTMLElement;
+  $: import('./transcribe-types.js').Lookup;
   renderMarkdown(text: string): string;
   summarizing(): boolean;
   getViewerOpen(): boolean;
@@ -79,7 +77,7 @@ export function createTranscribeSummaryUi(host: SummaryHost) {
     if (summarizing() && stick) view.scrollTop = view.scrollHeight;
     if (getViewerOpen()) refreshViewer(getActiveSumKey());
   };
-  const applySummaryMode = (summaryMode: 'source' | 'view') => {
+  const applySummaryMode = (summaryMode?: 'source' | 'view') => {
     const source = summaryMode === 'source';
     $('tr-summary').classList.toggle('hidden', !source);
     $('tr-summary-view').classList.toggle('hidden', source);

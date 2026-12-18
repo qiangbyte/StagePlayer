@@ -1,13 +1,13 @@
 import type {LyricSheet, LyricSection, SourceRow} from './lyrics-show-render.js';
 import type {LibrarySong} from './lyrics-show.js';
 
-type Song = Partial<Pick<LibrarySong, 'text' | 'bg' | 'origBg' | 'layout' | 'order'>>;
+type Song = Partial<Pick<LibrarySong, 'title' | 'text' | 'bg' | 'origBg' | 'layout' | 'order'>>;
 type LayoutSheet = LyricSheet & {sourceLine: number[]};
 
 import { defaultLshowBg, parseLyricSheet, parseSectionHeader } from './lyrics-show-render.js';
 import { splitLongSubtitleLine } from './score-lyrics-format.js';
 
-export function validOrder(song: Song, raw: LyricSheet) {
+export function validOrder(song: Song | null, raw: LyricSheet) {
   const order = song?.order;
   if (!Array.isArray(order?.sections) || !Array.isArray(order.sequence) || !order.sequence.length ||
       order.sections.length !== raw.sections.length ||
@@ -86,7 +86,7 @@ export function readingPageLines(song: Song | null) {
 }
 
 // 分页只作用于展示数据。sourceLine 用来在隐藏署名、拆长句后找回原稿位置。
-export function songSheet(song: Song): LyricSheet {
+export function songSheet(song: Song | null): LyricSheet {
   const raw = parseLyricSheet(song?.text || '');
   const order = validOrder(song, raw);
   const hasReading = raw.sections.some(sec => sec.type === 'bible');
@@ -127,7 +127,7 @@ export function songSheet(song: Song): LyricSheet {
   return out;
 }
 
-export function mapSongLine(before: LyricSheet, at: number, after: LyricSheet) {
+export function mapSongLine(before: Omit<LyricSheet, 'jianpu'>, at: number, after: Omit<LyricSheet, 'jianpu'>) {
   if (at >= 0 && at < before.lines.length) {
     const current = before.sections[before.secOf[at]];
     // 章号是生成的重复行，用所在页正文定位，避免每次切换都回到第一条。

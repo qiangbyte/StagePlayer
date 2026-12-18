@@ -23,7 +23,7 @@ const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase();
 const originalName = (path: string) => path.slice(folder(path).length).replace(/^[\da-f]{16}_/i, '');
 
 // 背景只跟随同一份原素材。歌词库主动换图、换视频或改成绿幕后，以新设置为准。
-export function programLyricBg(item: StoredItem, song?: LibrarySong) {
+export function programLyricBg(item: StoredItem | null, song?: LibrarySong | null) {
   if (!song) return item?.bg;
   const bg = song.bg;
   const local = item?.bg;

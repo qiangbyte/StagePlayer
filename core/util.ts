@@ -20,11 +20,64 @@ export interface Probes {
   list_monitors: {args: undefined; result: import('./venue.js').Monitor[]};
   list_audio_output_devices: {args: undefined; result: {index: number; name: string; is_default: boolean}[]};
   ffmpeg_available: {args: undefined; result: boolean};
-  lyric_asr_status: {args: undefined; result: {ready: boolean; message: string}};
+  lyric_asr_status: {args: undefined; result: {ready: boolean; path: string; message: string}};
   output_window_is_open: {args: undefined; result: boolean};
-  songdb_status: {args: undefined; result: {available: boolean; songCount: number}};
+  songdb_status: {args: undefined; result: {available: boolean; path: string; songCount: number; authorCount: number}};
 }
+export interface SongHit {id: number; name: string; authorId: number; authorName: string; lang: number; preview: string}
+export interface SongDetail extends Omit<SongHit, 'preview'> {content: string; lyricist: string; composer: string}
+export interface MicInput {index: number; name: string; maxChannels: number; max_channels?: number; isDefault: boolean; is_default?: boolean}
+interface UpdateConfig {currentVersion: string; repoUrl: string; hasToken: boolean; autoCheck: boolean}
+interface RefineModelStatus {senseVoiceReady: boolean; punctReady: boolean; senseVoicePath: string; punctPath: string; message: string}
 interface Invoke {
+  (command: 'spl_set_params', args: {response: string; calOffset: number}): Promise<void>;
+  (command: 'spl_start', args: {deviceIndex: number | null; channel: number}): Promise<void>;
+  (command: 'spl_stop' | 'quit_app'): Promise<void>;
+  (command: 'close_request_handled', args: {active: boolean}): Promise<void>;
+  (command: 'open_output_window', args: {monitorIndex: number | null}): Promise<void>;
+  (command: 'place_output_on_monitor', args: {index: number; fullscreen: boolean}): Promise<import('./venue.js').Monitor>;
+  (command: 'updater_download_and_apply', args: {downloadUrl: string; sha256Url: string | null; assetName: string | null}): Promise<void>;
+  (command: 'updater_get_config'): Promise<UpdateConfig>;
+  (command: 'updater_save_config', args: {input: {repoUrl: string; token: string | null; autoCheck: boolean}}): Promise<UpdateConfig>;
+  (command: 'updater_check'): Promise<import('./updater.js').Update>;
+  (command: 'output_window_is_open'): Promise<boolean>;
+  (command: 'app_open_log_dir' | 'store_export'): Promise<string>;
+  (command: 'songdb_authors', args: {lang: number}): Promise<import('./song-db-ui.js').Author[]>;
+  (command: 'songdb_set_file', args: {srcPath: string; copyLocal: boolean}): Promise<Probes['songdb_status']['result']>;
+  (command: 'export_lyrics_pptx', args: {path: string; slides: import('./song-db-ui.js').Slide[]; theme: string}): Promise<string>;
+  (command: 'generate_lyrics_pptx_local', args: {fileName: string; slides: import('./song-db-ui.js').Slide[]; theme: string}): Promise<string>;
+  (command: 'bg_assets_dir'): Promise<string>;
+  (command: 'list_media_files', args: {kind: string}): Promise<import('./media-bg-picker.js').Media[]>;
+  (command: 'ai_generate_bg_image', args: {prompt: string}): Promise<{path: string; prompt: string}>;
+  (command: 'search_song_scores', args: {keyword: string}): Promise<{title: string; img: string; hymnal: string; word?: string}[]>;
+  (command: 'score_fetch_png_base64', args: {img: string}): Promise<string>;
+  (command: 'score_save_image', args: {img: string; destPath: string}): Promise<string>;
+  (command: 'score_image_to_lyrics_ai', args: {img: string; title: string; hymnal: string}): Promise<{text: string; title: string; hymnal: string; lyricist?: string; singer?: string; img: string; rawLines: string[]; scorePath: string | null; imageDataUrl: string; source: string; warning: string | null; cues: unknown[]}>;
+  (command: 'ai_recall_lyrics', args: {title: string}): Promise<{text: string; title: string | null; artist: string | null; lyricist: string | null; singer: string | null}>;
+  (command: 'ai_settings_get'): Promise<import('./ai-settings.js').AiState>;
+  (command: 'ai_settings_set', args: {input: import('./ai-settings.js').AiInput}): Promise<import('./ai-settings.js').AiState>;
+  (command: 'ai_cancel' | 'transcribe_cancel'): Promise<void>;
+  (command: 'ai_summarize', args: {text: string; prompt: string; vendor: string}): Promise<string>;
+  (command: 'ai_refine', args: {text: string; summary: string; instruction: string; vendor: string}): Promise<string>;
+  (command: 'transcribe_file', args: {path: string; language: string}): Promise<{durationSec: number; elapsedSec: number; chunks: number; paragraphs: {start: number; text: string}[]}>;
+  (command: 'extract_doc_text', args: {path: string}): Promise<{title: string; text: string; kind: string; chars: number}>;
+  (command: 'transcribe_write_text', args: {id: string; text: string}): Promise<void>;
+  (command: 'transcribe_read_text', args: {id: string}): Promise<string>;
+  (command: 'transcribe_delete_text', args: {id: string}): Promise<void>;
+  (command: 'transcribe_search_text', args: {ids: string[]; query: string}): Promise<string[]>;
+  (command: 'songdb_status'): Promise<Probes['songdb_status']['result']>;
+  (command: 'dictation_start', args: {deviceIndex: number | null; channel: number}): Promise<void>;
+  (command: 'dictation_stop'): Promise<void>;
+  (command: 'dictation_refine_status' | 'dictation_ensure_refine_model'): Promise<RefineModelStatus>;
+  (command: 'dictation_polish_text', args: {text: string}): Promise<string>;
+  (command: 'songdb_search', args: {query: string | null; authorId?: number | null; lang: number; searchLyrics: boolean; titleOnly?: boolean; limit: number}): Promise<SongHit[]>;
+  (command: 'songdb_get', args: {songId: number}): Promise<SongDetail>;
+  (command: 'service_file_digest', args: {path: string}): Promise<string>;
+  (command: 'spl_list_inputs'): Promise<MicInput[]>;
+  (command: 'lyric_follow_stop'): Promise<void>;
+  (command: 'lyric_follow_sync', args: {index: number}): Promise<void>;
+  (command: 'lyric_follow_start', args: {lines: {text: string; songId: number; isTitle: boolean; sectionType: string}[]; startIndex: number; deviceIndex: number | null; channel: number; refChannel: number | null}): Promise<void>;
+  (command: 'lyric_asr_status' | 'lyric_asr_ensure_model'): Promise<Probes['lyric_asr_status']['result']>;
   <K extends keyof Probes>(command: K, args: Probes[K]['args']): Promise<Probes[K]['result']>;
   (command: 'karaoke_cancel'): Promise<void>;
   (command: 'vocal_cancel_export', args: {path: string; savePath: string; duration: number}): Promise<void>;
@@ -90,6 +143,16 @@ interface Invoke {
 }
 
 export interface Incoming extends OutputEvents {
+  'main:close-requested': boolean;
+  'spl:tick': import('./spl.js').Tick;
+  'sp-update-progress': {percent: number; total: number; downloaded: number; phase: string; message: string};
+  'sp-summary': {kind: 'delta' | 'start' | 'progress' | 'done' | 'error' | 'cancelled'; text?: string; message?: string; percent?: number};
+  'sp-transcribe': {message: string; percent: number} & (
+    {phase: 'para'; text: string; start: number} |
+    {phase: 'prepare' | 'download' | 'progress' | 'done' | 'error' | 'cancelled'; text: string | null; start: number | null}
+  );
+  'sp-dictation': {kind: 'refining' | 'download' | 'refined' | 'stop' | 'input' | 'level' | 'partial' | 'final' | 'start' | 'error'; percent?: number; rmsDb?: number; text?: string; message?: string};
+  'sp-lyric-follow': {kind: 'input' | 'level' | 'partial' | 'start' | 'download' | 'armed' | 'jump' | 'error' | 'stop'; text?: string; rmsDb?: number; percent?: number; message?: string; index?: number};
   'remote:cmd': import('./remote-main.js').RemoteCommand;
   'sp-remote-status': import('./remote-main.js').PeerStatus;
   'sp:program-changed': void;

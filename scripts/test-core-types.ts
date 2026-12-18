@@ -154,3 +154,37 @@ invoke('ocr_image', {bytes: 'image.png'});
 buildBibleItems({sn: 19, chapter: 1, from: 1, to: 2, readingLayout: 'scroll'});
 // @ts-expect-error 自定义顺序使用数字段索引
 songSheet({order: {sections: ['主歌'], sequence: ['0']}});
+
+import {addLyricSongs, lyricsStep} from '../core/lyrics-show.js';
+import {renderCountdownInto} from '../core/countdown-render.js';
+import {reviewServicePart} from '../core/service-flow.js';
+import {onTranscribeEvent} from '../core/transcribe-jobs.js';
+import {applyProofIssue} from '../core/transcribe-ai.js';
+import {openMediaBgPicker} from '../core/media-bg-picker.js';
+import {showNotice} from '../core/notice.js';
+
+addLyricSongs([{title: '示例', text: '[主歌]\n第一行', layout: {pageLines: 2, subtitle: true}}]);
+invoke('songdb_get', {songId: 1});
+onTranscribeEvent({phase: 'para', start: 3, text: '示例', percent: 50, message: ''});
+showNotice('示例', {size: 'large', pos: 'bottom'});
+// @ts-expect-error 歌词步进量必须为数字
+lyricsStep('1');
+// @ts-expect-error 倒计时载荷需要明确运行状态
+renderCountdownInto(document.body, {kind: 'countdown', endAt: 0, remainSec: 5});
+// @ts-expect-error 自检只能定位通知或待办
+reviewServicePart('demo', 'sermon');
+// @ts-expect-error 段落事件需要起始时间
+onTranscribeEvent({phase: 'para', text: '示例', percent: 50, message: ''});
+// @ts-expect-error 校对替换需要字符串
+applyProofIssue(0, 123);
+// @ts-expect-error 背景选择器不接受音频
+openMediaBgPicker({kind: 'audio'});
+// @ts-expect-error 歌库查询需要数字 ID
+invoke('songdb_get', {songId: '1'});
+
+// Vite 入口的真实参数和返回值必须兼容原生工作区的动态导入声明。
+import type {mountConsole} from '../ui/index.js';
+import type {ConsoleActions, Workspace} from '../core/workspace.js';
+declare const mount: typeof mountConsole;
+declare const actions: ConsoleActions;
+const mounted: Workspace = mount(false, () => {}, actions);

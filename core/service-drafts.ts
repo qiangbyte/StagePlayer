@@ -1,5 +1,5 @@
 import type {StoredEvent, StoredItem} from './program-store.js';
-interface Draft {
+export interface Draft {
   date: string;
   session?: string;
   combinedCreed?: boolean;
@@ -8,8 +8,8 @@ interface Draft {
   source?: string;
   baseId?: string;
   touched?: boolean;
-  proof?: [string, unknown[]][];
-  worshipWarnings?: [string, unknown[]][];
+  proof?: [string, import('./service-batch.js').Proof[]][] | import('./service-batch.js').Proof[];
+  worshipWarnings?: [string, string[]][] | string[];
 }
 import {lsGet,lsSet,toast} from './util.js';
 import {getServiceKinds} from './service-plan.js';

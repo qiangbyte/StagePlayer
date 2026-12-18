@@ -1,10 +1,10 @@
 # StagePlayer 前端 TypeScript 迁移
 
-2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第六批子批（起点 `9d5fdcd`）
+2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第七批完成（本批起点 `6b461ad`）
 
 ## 范围
 
-基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，第四批迁移 26 个，第五批迁移 31 个，第六批本次迁移 15 个，累计 89/119（按文件数 74.8%），剩余 30 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
+基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，第四批迁移 26 个，第五批迁移 31 个，第六批迁移 15 个，第七批迁移 30 个。**累计 119/119（按文件数 100%），剩余 0 个。**这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
 
 ### 第一批
 
@@ -40,7 +40,7 @@
 | core/output-main.ts | 预览和直播、推屏确认、冻结与黑屏、原生与 WebView 视频回报、控制动作与参数 | test-stage-dispatch.mjs、test-stage-media.mjs、test-lyrics-ui.py |
 | core/program-io.ts | 单场 JSON、整场包、.pect、素材引用、找回后的歌词背景和单页覆盖合并 | test-recent-features.mjs、test-program-relink.mjs、test-lyrics-ui.py |
 
-`core/render.d.ts` 定义渲染选项、文稿、叠字、歌词样式和输出事件。输出端复用 `NativeReport`、原生呈现回调与 `ScreenStats`，区分 Rust 发给输出窗的精简视频控制与主控提交的完整指令。未迁移渲染器和导入工具的同名声明只描述已接入的接口，后续迁移时用实现替换。
+`core/render.d.ts` 定义渲染选项、文稿、叠字、歌词样式和输出事件。输出端复用 `NativeReport`、原生呈现回调与 `ScreenStats`，区分 Rust 发给输出窗的精简视频控制与主控提交的完整指令。当时为渲染器和导入工具提供的过渡声明已由实现替换。
 
 导入沿用旧格式检查，允许 `StoredEvent` 和 `StoredItem` 缺少字段，保留扩展数据、旧正文引用恢复、逐条规范化和重新生成 ID。导入成功返回带 ID 的 `ProgramEvent`，失败或取消返回 null。未增加文件格式限制或修改真实存档。
 
@@ -62,7 +62,7 @@
 | 聚会、转写和媒体库 | service-drafts、transcribe-ui、media-vault | 聚会草稿、转写列表和总结视图、复制、库统计与清理命令 |
 | 通用 UI | theme、undo、ctx-menu | 主题选择、撤销栈、菜单项与键盘及指针事件 |
 
-原有 6 份同名声明由实现替换。未迁移的 JS 模块通过同名声明描述已接入的调用。节目单子模块使用 `Pick<Host, …>` 约束各自接收的回调。旧场次字段和外部缓存仍按原逻辑读取，DOM 与存储边界的类型断言不提供运行时校验。
+原有 6 份同名声明由实现替换。该阶段用同名声明衔接尚未迁移的调用。节目单子模块使用 `Pick<Host, …>` 约束各自接收的回调。旧场次字段和外部缓存仍按原逻辑读取，DOM 与存储边界的类型断言不提供运行时校验。
 
 ### 第五批子批
 
@@ -78,7 +78,7 @@
 
 - `audio-types.d.ts` 描述曲目、起播与渐变、波形缓存、伴奏进度和音频包设置。列表和电平表通过宿主接口接收数据与回调。
 - `remote-main.ts` 按动作区分 Pad 命令，`lan-sync.ts` 按消息类型区分主从机通信，`lan-caption.ts` 区分从机上报和主控显示的状态。`util.ts` 补齐调用参数、返回值和事件负载。
-- 节目单子模块复用 `Host`、`ProgramEvent` 和 `ProgramItem`，覆盖音频栏、预选、搜索、走台、定时、缩略图和找回素材。未迁移模块仍由声明文件描述已使用的接口。
+- 节目单子模块复用 `Host`、`ProgramEvent` 和 `ProgramItem`，覆盖音频栏、预选、搜索、走台、定时、缩略图和找回素材。该阶段通过声明文件衔接其他模块。
 - 严格检查未放宽，迁移源码无显式 `any`。DOM、旧存档和外部消息的类型断言不提供运行时校验。静音预监续播、插播返回画面识别维持原逻辑。
 
 ### 第六批子批
@@ -91,9 +91,24 @@
 | 媒体库与搜索（1） | score-lyrics-format |
 
 - 文稿模块共享 PPTX 解析结果、PDF.js 文档、页面与渲染任务类型，覆盖页图缓存、OCR 进度、编辑保存结果和输出序号。
-- 歌词模块共享分段、简谱、时间、原稿行号与读经分页类型。排版依赖的 `score-lyrics-format` 随本次迁移。歌词库主模块 `lyrics-show.js` 仍通过声明文件提供接口。
+- 歌词模块共享分段、简谱、时间、原稿行号与读经分页类型。排版依赖的 `score-lyrics-format` 随本次迁移。歌词库主模块的过渡声明在第七批由 `lyrics-show.ts` 替换。
 - 圣经模块覆盖译本、书卷、经节、主题、分页与快插输出。补齐 Tauri 命令和伴奏导出进度事件。DOM、旧存档及外部数据仍沿用原有运行时处理，类型断言不提供额外校验。
 - 静音预监续播、插播返回画面识别维持原逻辑。版本仍为 0.2.0。
+
+### 第七批（最后一批）
+
+| 范围 | 新源码（core/ 下的 .ts 文件） |
+|---|---|
+| 歌词库（1） | lyrics-show |
+| 倒计时、聚会与现场（12） | countdown-render、timers、service-batch、service-flow、service-songlist、service-templates-ui、stage-notes、stage-room、stage-song、talk-notes、captions、notice |
+| 转写与 AI（7） | transcribe、transcribe-ai、transcribe-feedback、transcribe-jobs、ai-settings、markdown、prompt-templates |
+| 媒体库与搜索（3） | media-bg-picker、score-search-ui、song-db-ui |
+| 其余界面与启动（7） | features、spl、ui-dialog、updater、workspace、main、boot |
+
+- 歌词库复用歌词分段、编排、读经分页和节目单快照类型。聚会模块共享环节、批量分配、校对页与草稿数据。倒计时和现场插播复用输出画面类型。
+- `transcribe-types.d.ts` 定义转写索引、旧记录、总结历史、校对区间和任务回调。媒体库与搜索覆盖离线诗歌、谱图、背景选择和导出。补齐 Tauri 命令及事件接口。
+- `workspace.ts`、`main.ts`、`boot.ts` 覆盖原生回退、Vue 挂载、快捷键、输出控制和启动恢复。移除最后 6 份同名过渡声明。DOM、旧数据和外部事件仍沿用原有的运行时处理，类型断言不增加运行时校验。
+- 版本维持 0.2.0。静音预监续播和插播返回画面识别保留原逻辑。
 
 ## 构建与开发
 
@@ -101,7 +116,14 @@
 - `npm ci` 的 prepare 自动生成核心 JS。跳过安装脚本时先执行 `npm run core:build`。更改 core 后可运行 `npm run core:watch`，Vue 继续使用 `npm run ui:watch`。
 - `npm run typecheck` 运行根目录 `tsc --noEmit` 和独立的 Vue 检查。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
 - `npm run ui:build` 依次检查、编译核心、执行 Vite。Tauri 已有开发与构建钩子继续使用该命令。核心编译为原路径的浏览器 ES 模块，Vue 仍输出到 src/generated/。不要编辑生成的 JS。
-- 后续逐个迁移时先确认同名 JS 没有独立变更，再将其移入 core、更新精确的 .gitignore 条目并停止跟踪旧 JS。保留 import 的 .js 后缀。每次重新生成后执行相应测试。
+- 119 个运行时模块均以 `core/*.ts` 为源码。保留 import 的 `.js` 后缀，编译到原 `src/js/*.js` 路径。生成文件按文件名逐个列入 `.gitignore`，不纳入 Git 跟踪。
+
+## 第七批验证
+
+- TypeScript 7.1.2 严格模式 `tsc --noEmit` 零错误，Vue 独立检查与 `npm run ui:build` 通过。新增类型用例覆盖歌词、倒计时、聚会自检、转写事件、校对、背景选择、歌库查询及 Vue 挂载接口。本批 30 个源码和临时生成的声明均无显式 `any`。
+- 用 Babel 解析 `6b461ad` 与新生成的 30 个 JS。忽略注释、位置、格式和冗余括号后，30 份语法树全部一致。119 个 TS 源文件、JS 产物和精确忽略条目按模块名逐一对应。
+- `cargo test --offline --manifest-path src-tauri/Cargo.toml` 通过 91 项，失败 0 项，按原配置忽略 4 项。
+- 16 个 JS 测试脚本和 3 个 Python UI 测试脚本全部通过，包括启动、Vue 与原生回退。使用临时 Chrome、模拟 Tauri 和隔离数据，两个 recent 脚本只连接端口 9223 上的临时 `stage.test` 页面。未使用真实存档，未验证 Windows 实机多屏、声卡或双机联动。
 
 ## 第六批子批验证
 
@@ -146,15 +168,3 @@
 - scripts/test-*.mjs 共 16 个脚本全部通过。两个 recent 脚本连接临时 Chrome 的 9223 端口及模拟 Tauri 页面。它们会写入页面缓存，只能对隔离页面运行。
 - Python UI 三个脚本均通过。本机使用临时 Playwright 环境及 SP_BROWSER=chrome，默认仍使用 Edge。文稿测试曾在基线和迁移版发生首帧光标竞争，改为等待编辑框获得焦点，再填充并验证原断言，两版复测通过。
 - 未启动真实桌面存档，未验证 Windows 实机投影、声卡或制作发行安装包。
-
-## 后续清单
-
-剩余 30 个模块。接下来从歌词库主模块 `lyrics-show` 继续。最后核对启动入口、原生回退和 Windows 多屏。
-
-| 剩余范围 | 模块 |
-|---|---|
-| 歌词库（1） | lyrics-show |
-| 倒计时、聚会与现场（12） | countdown-render、timers、service-batch、service-flow、service-songlist、service-templates-ui、stage-notes、stage-room、stage-song、talk-notes、captions、notice |
-| 转写与 AI（7） | transcribe、transcribe-ai、transcribe-feedback、transcribe-jobs、ai-settings、markdown、prompt-templates |
-| 媒体库与搜索（3） | media-bg-picker、score-search-ui、song-db-ui |
-| 其余界面与启动（7） | features、spl、ui-dialog、updater、workspace、main、boot |

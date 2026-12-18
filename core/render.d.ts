@@ -55,6 +55,7 @@ export interface VideoTime {
 }
 export type OutputTime = VideoTime & Applied;
 export interface RenderOptions {
+  preview?: boolean;
   muted?: boolean;
   videoPoster?: boolean;
   take?: boolean;

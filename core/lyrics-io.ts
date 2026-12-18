@@ -1,6 +1,7 @@
 import type {LibrarySong} from './lyrics-show.js';
 
 interface ExportContext {
+  batchMode?: boolean;
   songs: LibrarySong[];
   selectedIds: Set<string>;
   allCategories(): string[];

@@ -24,6 +24,8 @@ export interface StoredItem {
   songId?: string;
   text?: string;
   bg?: SongBackground;
+  fontScale?: number | null;
+  coverScale?: number | null;
   packedLyricBg?: boolean;
   id?: string | number;
   type?: 'blank' | 'bible' | 'ppt' | 'pdf' | 'audio' | 'video' | 'image' | 'lyrics';
@@ -60,6 +62,7 @@ export interface StoredItem {
   rangeTo?: number | string;
   pageIndex?: number | string;
   pageTotal?: number | string;
+  draftSong?: import('./lyrics-show.js').Draft & {pages?: number};
   servicePart?: string;
   legacyWelcome?: boolean;
   [key: string]: unknown;
@@ -77,6 +80,7 @@ export interface StoredEvent {
   name?: string;
   service?: {
     kind: string;
+    kindName?: string;
     date?: string;
     session?: string;
     parts?: import('./service-plan.js').Part[];

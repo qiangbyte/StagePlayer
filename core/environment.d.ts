@@ -1,8 +1,20 @@
+interface DocumentEventMap {
+  'sp:switch-module': CustomEvent<string>;
+  'sp:open-output': CustomEvent<{fullscreen?: boolean}>;
+  'sp:venue-applied': CustomEvent<{name?: string}>;
+}
+declare module '*/generated/console.js' {
+  export function mountConsole(expanded: boolean, save: (value: boolean) => void, actions: import('./workspace.js').ConsoleActions): import('./workspace.js').Workspace;
+}
 interface Window {
+  __spMainReady?: boolean;
+  __spBootMark?(label: string, ready: boolean): void;
+  __spTakeFallbackStopwatch?: () => {base: number; running: boolean} | null;
   __spStoreAction?: Awaited<ReturnType<typeof import('./store-sync.js').hydrateFromFile>> | 'skip';
   webkitAudioContext: typeof AudioContext;
   __TAURI_INTERNALS__?: unknown;
   __TAURI__?: {
+    app?: {getVersion(): Promise<string>};
     window: {
       getCurrentWindow(): {
         isFullscreen(): Promise<boolean>;

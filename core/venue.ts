@@ -1,4 +1,4 @@
-export interface Monitor {index: number; name: string; width: number; height: number; is_primary: boolean}
+export interface Monitor {x?: number; y?: number; scale_factor?: number; index: number; name: string; width: number; height: number; is_primary: boolean}
 interface Preset {
   name: string; monitor: number | null; monitorSig: ReturnType<typeof monitorSigOf>;
   fit: import('./render.js').Fit; aspect: number; topmost: boolean;
@@ -27,7 +27,7 @@ function savePresets(list: Preset[]) {
 }
 
 /** 提取显示器稳定特征，避免插拔副屏后序号漂移导致投错屏 */
-export function monitorSigOf(m: Monitor) {
+export function monitorSigOf(m: Monitor | undefined) {
   if (!m) return null;
   return {
     name: String(m.name || ''),

@@ -108,7 +108,7 @@ async function importPectEvent(path: string, genId: GenId): Promise<ImportedEven
   }
   const lib = addLyricSongs(pect.songs);
   const items = lib.map((s) => normalizeItem({
-    id: genId(), type: 'lyrics', songId: s.id, name: s.title, text: s.text, bg: s.bg, path: '', note: '',
+    id: genId(), type: 'lyrics', songId: s.id, name: s.title, text: s.text, bg: s.bg!, path: '', note: '',
   }));
   toast(`已导入「${pect.name}」（${items.length} 首歌，已同时加入歌词库）`, 5000);
   return { id: genId(), name: pect.name, items };
