@@ -1,0 +1,217 @@
+name: Build & Release
+
+# 用法：
+# 1. 自动发版：打版本标签并推送（如 git tag v0.2.1 && git push origin v0.2.1），
+#    CI 自动构建 Windows + macOS 安装包并发布到 GitHub Releases。
+# 2. 手动出包：GitHub 仓库 → Actions → Build & Release → Run workflow，
+#    跑完在页面底部 Artifacts 下载，勾选 publish_release 还可生成草稿 Release。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      build_windows:
+        description: '构建 Windows 安装包与免安装便携包 (x64)'
+        type: boolean
+        default: true
+      build_macos:
+        description: '构建 macOS 安装包 (Apple Silicon arm64 .dmg)'
+        type: boolean
+        default: true
+      publish_release:
+        description: '手动触发时创建草稿 GitHub Release（按 package.json 版本）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.build_windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: win-x64
+
+      - name: 缓存 ONNX Runtime / DirectML 预编译二进制
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ort.pyke.io
+          key: ort-win-x64-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ort-win-x64-
+
+      # src-tauri/.cargo/config.toml 指向本地被忽略的 native/sherpa 目录；
+      # 在 GitHub runner 上移除后，sherpa-onnx 会直接从 GitHub 自动下载预编译库。
+      - name: 移除本地离线 sherpa cargo 配置
+        run: Remove-Item -Force -ErrorAction SilentlyContinue src-tauri/.cargo/config.toml
+
+      - run: npm ci
+
+      - name: 编译主程序、sidecar 与 NSIS 安装包
+        run: npm run build
+
+      - name: 整理独立发布附件与 SHA256
+        run: npm run release:prep
+
+      - name: 打包 Windows 免安装便携包
+        run: npm run release:portable
+
+      - name: 汇总 Windows 构建产物
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          Copy-Item "release-upload/v$ver/*" dist-release/
+          Copy-Item "release-upload/StagePlayer-v$ver-win64-portable.zip*" dist-release/
+          Get-ChildItem dist-release | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StagePlayer-Windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (arm64)
+    if: github.event_name != 'workflow_dispatch' || inputs.build_macos
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: mac-arm64
+
+      - name: 缓存 ONNX Runtime 预编译二进制
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ort-mac-arm64-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ort-mac-arm64-
+
+      - name: 移除 Windows 专用的 cargo 配置
+        run: rm -f src-tauri/.cargo/config.toml
+
+      - run: npm ci
+
+      - name: 编译语音跟词 sidecar
+        run: |
+          npm run sidecar:release
+          npm run sidecar:stage
+
+      - name: 打包 macOS dmg
+        run: npx tauri build --bundles dmg --target aarch64-apple-darwin
+
+      - name: 汇总 macOS 构建产物与 SHA256
+        run: |
+          set -euo pipefail
+          VER=$(node -p "require('./package.json').version")
+          DMG=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          test -n "$DMG"
+          mkdir -p dist-release
+          OUT="StagePlayer-v${VER}-macOS-arm64.dmg"
+          cp "$DMG" "dist-release/$OUT"
+          (cd dist-release && shasum -a 256 "$OUT" > "${OUT}.sha256")
+          ls -lh dist-release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StagePlayer-macOS-arm64
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 创建或更新 GitHub Release 并上传安装包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          VER=$(node -p "require('./package.json').version")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            IS_DRAFT=false
+          else
+            TAG="v${VER}"
+            IS_DRAFT=true
+          fi
+
+          cat > release-notes.md <<EOF
+          ## StagePlayer ${TAG}
+
+          ### Windows (x64)
+          - **安装包（推荐首次安装）**：\`stage-player-setup.exe\`
+          - **免安装便携包（解压即用）**：\`StagePlayer-v${VER}-win64-portable.zip\`
+          - **独立主程序（原地覆盖更新，保留 data）**：\`stage-player.exe\`
+          - **语音跟词辅助进程**：\`lyric-asr-sidecar.exe\`
+
+          ### macOS (Apple Silicon / arm64，实验性)
+          - **磁盘镜像**：\`StagePlayer-v${VER}-macOS-arm64.dmg\`
+
+          > 所有主要产物均附带 \`.sha256\` 校验文件。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          elif [[ "$IS_DRAFT" == "true" ]]; then
+            gh release create "$TAG" release-assets/* \
+              --title "StagePlayer ${TAG}" \
+              --notes-file release-notes.md \
+              --draft \
+              --target "${GITHUB_SHA}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "StagePlayer ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi

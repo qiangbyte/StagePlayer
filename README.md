@@ -413,6 +413,11 @@ npm run build      # 编译 release 版 sidecar，并打包 NSIS 安装包
 - `src-tauri/tauri.conf.json`
 - `src-tauri/Cargo.toml`
 
+**GitHub Actions 自动打包**：仓库已配置 `.github/workflows/ci.yml`（推送 / PR 自动跑类型检查、前端构建与纯 Node 单元测试）和 `.github/workflows/release.yml`（Windows x64 + macOS arm64 打包）：
+
+- **自动发版**：推送 `v*` 标签（如 `git tag v0.2.1 && git push origin v0.2.1`），CI 自动产出 Windows NSIS 安装包、免安装便携 zip、独立 `stage-player.exe` / `lyric-asr-sidecar.exe`、macOS `.dmg` 与 `.sha256` 校验文件，并自动创建或更新对应的 GitHub Release。
+- **手动出包**：在 GitHub 仓库页 **Actions → Build & Release → Run workflow**，可按需勾选 Windows / macOS 构建，完成后在运行页面底部 **Artifacts** 下载；勾选 `publish_release` 还会顺带生成草稿 Release。
+
 ## 调试与测试
 
 - **文稿网格回归**：安装 Python 3.9+、Python 版 Playwright 和 Edge 后运行 `python scripts/test-document-grid.py`。测试在独立浏览器中生成 240 页 PDF 并模拟 PPT 解析结果，检查滚动、翻页、编辑和切稿，不读写演出数据。
@@ -465,7 +470,7 @@ npm run build      # 编译 release 版 sidecar，并打包 NSIS 安装包
 
 ## macOS（实验性）
 
-仓库里已经包含 macOS 的打包配置（`scripts/build-mac.sh`、`.github/workflows/build-mac.yml`、`src-tauri/tauri.macos.conf.json`），用于生成 Apple 芯片（arm64）的 `.dmg`。目前 **尚未在 macOS 上完整验证**，以下情况需要注意：
+仓库里已经包含 macOS 的打包配置（`scripts/build-mac.sh`、`.github/workflows/release.yml`、`src-tauri/tauri.macos.conf.json`），用于生成 Apple 芯片（arm64）的 `.dmg`。目前 **尚未在 macOS 上完整验证**，以下情况需要注意：
 
 - 安装包没有 Apple 开发者签名。若提示“已损坏”，在终端执行 `xattr -cr /Applications/演出播放器.app`，或右键 → 打开。
 - 视频缩略图在 Mac 上不生成，显示占位图；系统音量联动不可用。
