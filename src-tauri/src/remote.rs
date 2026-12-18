@@ -606,6 +606,7 @@ async fn run_server(app: AppHandle, shared: Arc<Shared>, shutdown_rx: tokio::syn
     };
     let routes = Router::new()
         .route("/", get(control_page))
+        .route("/remote-page.js", get(control_script))
         .route("/ws", get(ws_upgrade))
         .route("/thumb/{key}", get(serve_thumb))
         .with_state(st);
@@ -622,6 +623,13 @@ struct AppState {
     shared: Arc<Shared>,
     app: AppHandle,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+async fn control_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../../src/js/remote-page.js"),
+    )
 }
 
 async fn control_page() -> Html<&'static str> {

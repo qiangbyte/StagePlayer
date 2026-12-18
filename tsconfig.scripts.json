@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "paths": {
+      "#core/*": ["./.tmp-test/types/*"],
+      "/js/*": ["./.tmp-test/types/*"]
+    }
+  },
+  "include": ["scripts/*.mts", "scripts/*.d.ts"]
+}

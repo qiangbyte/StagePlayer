@@ -1870,7 +1870,16 @@ def check_pads(page, errors):
         pad = page.context.browser.new_page(viewport={'width': 1180, 'height': 820})
         pad.on("pageerror", lambda exc: errors.append(str(exc)))
         pad.set_default_timeout(3500)
-        pad.route("**/*", lambda route: route.fulfill(path=SRC.parent/'src-tauri/src/remote.html',content_type="text/html") if route.request.url == 'http://pad.test/' else route.abort())
+        retries = []
+        def serve_pad(route):
+            if route.request.url == 'http://pad.test/':
+                return route.fulfill(path=SRC.parent/'src-tauri/src/remote.html', content_type='text/html')
+            if route.request.url == 'http://pad.test/remote-page.js':
+                return route.fulfill(path=SRC/'js/remote-page.js', content_type='text/javascript')
+            if route.request.url.startswith("http://pad.test/thumb/missing?"):
+                retries.append(route.request.url)
+            return route.abort()
+        pad.route("**/*", serve_pad)
         pad.add_init_script("""
           sessionStorage.setItem('sp_code','123456');
           localStorage.setItem('sp_pad_1tap','0');
@@ -1882,6 +1891,17 @@ def check_pads(page, errors):
         pad.goto('http://pad.test/')
         pad.wait_for_function("window.socket && !document.querySelector('#app').classList.contains('hidden')")
         pad.evaluate("id=>socket.onmessage({data:JSON.stringify({type:'hello',clientId:id})})",cid)
+        # 缩略图首次失败后重试一次，第二次失败时显示文字。
+        if cid == 1:
+            pad.evaluate("""() => {
+              const box = document.createElement('div');
+              box.id = 'retry-test';
+              box.innerHTML = '<img src="/thumb/missing?code=test" data-fb="预览文字">';
+              document.body.append(box);
+            }""")
+            pad.wait_for_function("document.querySelector('#retry-test .vstage-text')?.textContent === '预览文字'")
+            assert len(retries) == 2 and "&r=" in retries[1]
+            pad.evaluate("document.querySelector('#retry-test').remove()")
         return pad
     def sync(pad):
         pad.evaluate("msg=>socket.onmessage({data:JSON.stringify(msg)})",page.evaluate("window.broadcast"))

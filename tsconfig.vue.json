@@ -1,4 +1,6 @@
 {
   "extends": "./tsconfig.json",
+  "vueCompilerOptions": {"strictTemplates": true, "dataAttributes": ["data-module"]},
+  "compilerOptions": {"types": ["web-bluetooth"]},
   "include": ["ui/**/*.ts", "ui/**/*.vue"]
 }

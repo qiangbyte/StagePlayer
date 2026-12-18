@@ -490,6 +490,8 @@ export function renderCurrent(payload: Frame = liveVideoPayload()) {
 export function pushToOutput(payload: Frame, seq?: number | null, beforeChange?: Parameters<typeof applyStage>[1]) {
   if (seq != null && seq !== outputSeq) return false;
   const original = payload;
+  // 撤回和插播恢复会跨 IPC 复制载荷，保留原选择的标识。
+  if (!payload.selectionId) payload = {...payload, selectionId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')};
   if (payload.kind === 'video') payload = {...payload, deviceName:lsGet('sp.audio.deviceName','') as string};
   const change: Change = mixer.manual ? {preview:payload} : {preview:payload, take:'auto'};
   const confirmed = applyStage(change, beforeChange).then(state => {

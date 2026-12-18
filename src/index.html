@@ -12,18 +12,7 @@
   <link rel="stylesheet" href="css/import-progress.css" />
   <link rel="stylesheet" href="css/workspace.css" />
   <link rel="stylesheet" href="css/studio.css" />
-  <script>
-    // 首屏前先套上上次选的主题，避免从深色闪到浅色（正式逻辑在 js/theme.js）
-    try {
-      var t = JSON.parse(localStorage.getItem('sp.ui.theme') || 'null');
-      var a = JSON.parse(localStorage.getItem('sp.ui.accent') || 'null');
-      var r = document.documentElement;
-      if (t === 'auto') t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-      if (t && t !== 'dark') r.setAttribute('data-theme', t);
-      if (a && a !== 'blue') r.setAttribute('data-accent', a);
-      if (JSON.parse(localStorage.getItem('sp.ui.lowSpec') || 'false')) r.setAttribute('data-low-spec', '1');
-    } catch (e) {}
-  </script>
+  <script src="js/initial-theme.js"></script>
 </head>
 <body>
   <svg class="console-symbols" aria-hidden="true" width="0" height="0" xmlns="http://www.w3.org/2000/svg">
@@ -2225,106 +2214,7 @@
   </div>
   <!-- 无模块兜底：ESM 挂了也能点正计时；并显示启动状态 -->
   <div id="sp-boot-badge" style="position:fixed;left:10px;bottom:10px;z-index:99999;padding:6px 10px;border-radius:8px;background:#3a2030;color:#ffd0e0;font-size:12px;border:1px solid #8a4058;pointer-events:none">启动中…</div>
-  <script>
-    (function () {
-      var badge = document.getElementById('sp-boot-badge');
-      function setBadge(t, ok) {
-        if (!badge) return;
-        badge.textContent = t;
-        badge.style.background = ok ? '#1d3a24' : '#3a2030';
-        badge.style.borderColor = ok ? '#2f6b45' : '#8a4058';
-        badge.style.color = ok ? '#c8ffd8' : '#ffd0e0';
-      }
-      window.__spBootMark = setBadge;
-      window.addEventListener('error', function (e) {
-        setBadge('脚本错误: ' + (e.message || e.error), false);
-      });
-      window.addEventListener('unhandledrejection', function (e) {
-        var r = e.reason;
-        setBadge('Promise 错误: ' + ((r && r.message) || r), false);
-      });
-
-      function pad(n) { return String(n).padStart(2, '0'); }
-      function fmt(sec) {
-        sec = Math.max(0, Math.floor(sec || 0));
-        return pad(Math.floor(sec / 3600)) + ':' + pad(Math.floor((sec % 3600) / 60)) + ':' + pad(sec % 60);
-      }
-
-      var swEl = document.getElementById('sw-display');
-      var swStart = document.getElementById('sw-start');
-      var swReset = document.getElementById('sw-reset');
-      if (swStart && swEl && !swStart.dataset.fallbackBound) {
-        swStart.dataset.fallbackBound = '1';
-        var running = false, base = 0, t0 = 0, timer = null;
-        window.__spTakeFallbackStopwatch = function () {
-          clearInterval(timer);
-          timer = null;
-          var snap = { running: running, base: running ? (base + performance.now() - t0) : base };
-          running = false;
-          base = 0;
-          return snap;
-        };
-        swStart.addEventListener('click', function (ev) {
-          // 主模块就绪后由 timers.js 接管；这里只负责启动等待期的兜底
-          if (window.__spMainReady) return;
-          ev.preventDefault();
-          ev.stopPropagation();
-          if (running) {
-            base += performance.now() - t0;
-            clearInterval(timer);
-            timer = null;
-            running = false;
-            swStart.textContent = '开始';
-            swStart.classList.remove('active');
-          } else {
-            t0 = performance.now();
-            timer = setInterval(function () {
-              if (window.__spMainReady) {
-                clearInterval(timer);
-                timer = null;
-                return;
-              }
-              swEl.textContent = fmt((base + performance.now() - t0) / 1000);
-            }, 100);
-            running = true;
-            swStart.textContent = '暂停';
-            swStart.classList.add('active');
-          }
-        }, true);
-        if (swReset) {
-          swReset.addEventListener('click', function (ev) {
-            if (window.__spMainReady) return;
-            ev.preventDefault();
-            ev.stopPropagation();
-            clearInterval(timer);
-            timer = null;
-            running = false;
-            base = 0;
-            swStart.textContent = '开始';
-            swStart.classList.remove('active');
-            swEl.textContent = fmt(0);
-          }, true);
-        }
-      }
-
-      var imp = document.getElementById('btn-import');
-      if (imp && !imp.dataset.fallbackBound) {
-        imp.dataset.fallbackBound = '1';
-        imp.addEventListener('click', function () {
-          if (!window.__spMainReady) {
-            setBadge('主脚本未就绪：导入暂不可用', false);
-          }
-        }, true);
-      }
-
-      setBadge('基础脚本已加载，等待主模块…', false);
-      setTimeout(function () {
-        if (!window.__spMainReady && badge && badge.textContent.indexOf('主模块') >= 0) {
-          setBadge('主模块未加载（检查控制台 / 路径）', false);
-        }
-      }, 4000);
-    })();
-  </script>
+  <script src="js/boot-fallback.js"></script>
   <script type="module" src="js/boot.js"></script>
 </body>
 </html>

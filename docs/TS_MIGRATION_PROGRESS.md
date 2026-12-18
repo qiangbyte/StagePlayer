@@ -1,6 +1,6 @@
 # StagePlayer 前端 TypeScript 迁移
 
-2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第七批完成（本批起点 `6b461ad`）
+2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第八批子批 A（起点 `d976d9e`）
 
 ## 范围
 
@@ -110,13 +110,33 @@
 - `workspace.ts`、`main.ts`、`boot.ts` 覆盖原生回退、Vue 挂载、快捷键、输出控制和启动恢复。移除最后 6 份同名过渡声明。DOM、旧数据和外部事件仍沿用原有的运行时处理，类型断言不增加运行时校验。
 - 版本维持 0.2.0。静音预监续播和插播返回画面识别保留原逻辑。
 
+### 第八批子批 A
+
+- 核对 4 个受 Git 跟踪的 HTML。主控的 `initial-theme.ts` 在 head 同步执行，`boot-fallback.ts` 在 `boot.js` 之前执行，保留主题、错误提示、秒表接管与导入兜底。输出窗与提词窗原本已使用外部模块。
+- `core/remote-page.ts` 复用主控的 RemoteState 和命令名。Pad 缩略图用捕获阶段的错误监听器重试一次并回退到文字。Rust 在编译时嵌入生成的 JS，由同源 `/remote-page.js` 返回。首次直接跑 Cargo 前需先生成核心 JS。三个新增脚本均为经典脚本，另计于原有 119 个模块之外。
+- `scripts/*.mjs` 原有 37 个，子批 A 迁移 18 个。12 个构建、发布与辅助脚本全部迁入同名 `.mts`，另迁移 test-lyrics-layout、test-ppt-lyrics-algo、test-program-relink、test-release-files、test-service-songlist 和 test-show-plan。原 .mjs 仅作 tsx 入口，保留 npm 命令和直接 node 调用。
+
+### 第八批子批 B（收尾）
+
+- 迁完 9 个 CDP 脚本及 10 个回归测试。**scripts 37/37，剩余 0 个**。所有原 `.mjs` 入口均由 tsx 加载同名 `.mts`，npm 命令和直接 Node 调用保持不变。
+- 脚本严格检查覆盖 CDP 目标、回包与待处理请求，模拟 DOM、Tauri IPC、旧场次和存档样本。浏览器内的 `/js/*` 导入复用核心声明。查询串继续隔离单例状态。Playwright 序列化函数时不携带 tsx 的命名助手，在模拟页面内提供该助手。
+- 类型声明和断言不做运行时校验。旧数据和模拟控件可以缺少正式接口的字段，测试保留原样本。
+- 未改静音预监下 live 音频自然结束续播规则，未改插播返回画面识别与引用比较。保留第三方 PDF.js 及 GitHub 语言统计配置。
+
 ## 构建与开发
 
 - 根项目锁定 npm latest 的 TypeScript 7.1.2。Volar 2 依赖 TypeScript <7，vue-tsc 3.4.3 需要旧版 JS 编译器 API。仅把 Vue 模板检查放在 scripts/vue-check 工作区，使用 5.9.3。保留锁文件中的工作区依赖布局，升级后检查 `npm ls typescript`。
 - `npm ci` 的 prepare 自动生成核心 JS。跳过安装脚本时先执行 `npm run core:build`。更改 core 后可运行 `npm run core:watch`，Vue 继续使用 `npm run ui:watch`。
-- `npm run typecheck` 运行根目录 `tsc --noEmit` 和独立的 Vue 检查。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
+- `npm run typecheck` 运行根目录 `tsc --noEmit`、`npm run check:scripts` 和独立的 Vue 检查。脚本检查在 .tmp-test/types 生成并补齐核心声明，隔离 Node 和 DOM 定时器类型。测试中的 `#core/*` 在运行时指向 src/js 的编译产物。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
 - `npm run ui:build` 依次检查、编译核心、执行 Vite。Tauri 已有开发与构建钩子继续使用该命令。核心编译为原路径的浏览器 ES 模块，Vue 仍输出到 src/generated/。不要编辑生成的 JS。
 - 119 个运行时模块均以 `core/*.ts` 为源码。保留 import 的 `.js` 后缀，编译到原 `src/js/*.js` 路径。生成文件按文件名逐个列入 `.gitignore`，不纳入 Git 跟踪。
+
+## 第八批子批 A 验证
+
+- 根目录与脚本严格检查、Vue 模板检查和 `npm run ui:build` 通过。在临时目录执行 `npm ci --offline` 后重新构建也通过。用模拟发布文件执行 DRY_RUN，仅验证本地哈希与文件清单，未连接发布服务。
+- 对照 `d976d9e` 主控内联脚本，5 种主题存储输入下的主题属性、启动超时、秒表暂停与接管、导入提示和错误提示一致。
+- `cargo test --offline --manifest-path src-tauri/Cargo.toml` 通过 91 项，失败 0 项，按原配置忽略 4 项。
+- 16 个 `scripts/test-*.mjs` 和 3 个 Python UI 脚本通过。新增 Pad 缩略图重试次数与文字回退检查。浏览器使用临时 Chrome、模拟 Tauri 和隔离页面。未验证 Windows 实机多屏、声卡、安装包或真实发布。
 
 ## 第七批验证
 

@@ -2,12 +2,13 @@
 import QuickFind from './QuickFind.vue'
 import {useActions} from './actions'
 import OutputControls from './OutputControls.vue'
-import {watchEffect} from 'vue'
+import {watchEffect, type ButtonHTMLAttributes} from 'vue'
 import {PopoverRoot, PopoverTrigger, PopoverPortal, PopoverContent, SwitchRoot, SwitchThumb} from 'reka-ui'
 import {ChevronDown, SlidersHorizontal} from 'lucide-vue-next'
 import {modules, panels, useWorkspace} from './workspace'
 
 const props = defineProps<{controls: HTMLElement, save: (expanded: boolean) => void}>()
+const layoutTrigger = {title: '调整工作区布局', 'aria-label': '调整工作区布局'} satisfies ButtonHTMLAttributes
 const state = useWorkspace()
 const actions = useActions()
 watchEffect(() => document.getElementById('app')?.classList.toggle('wide-nav', state.expanded))
@@ -15,7 +16,7 @@ function expand(value: boolean) {
   state.expanded = value
   props.save(value)
 }
-function toggle(id: string) {
+function toggle(id: typeof panels[number][3]) {
   document.getElementById(id)?.click()
 }
 </script>
@@ -35,7 +36,7 @@ function toggle(id: string) {
   </template>
   <Teleport to="#topbar-mod-badge">
     <PopoverRoot v-model:open="state.menuOpen">
-      <PopoverTrigger class="layout-trigger" title="调整工作区布局" aria-label="调整工作区布局">
+      <PopoverTrigger class="layout-trigger" v-bind="layoutTrigger">
         {{ modules.find(item => item[0] === state.active)?.[1] }} <ChevronDown :size="14"/>
       </PopoverTrigger>
       <PopoverPortal>

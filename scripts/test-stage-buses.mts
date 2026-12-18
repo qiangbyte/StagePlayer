@@ -1,0 +1,727 @@
+import type {ProgramEvent, ProgramItem} from '#core/program-store.js'
+import type {Request} from '#core/stage.js'
+type OutputWindow = Window & BrowserFixture
+interface Socket {onopen?: () => void; onmessage(event: {data: string}): void; close(): void}
+import type { BrowserFixture, Args } from './browser-fixture.js'
+declare const window: BrowserFixture
+import assert from 'node:assert/strict'
+import {chromium} from 'playwright-core'
+import {resolve, sep} from 'node:path'
+
+const root = resolve('src')
+const browser = await chromium.launch({channel: process.env.SP_BROWSER || (process.platform === 'win32' ? 'msedge' : 'chrome')})
+try {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(6000)
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  page.on('console', msg => {
+    if (msg.text().includes('[workspace]')) console.log(msg.text())
+  })
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url())
+    const path = resolve(root, url.pathname.slice(1) || 'index.html')
+    if (url.host !== 'stage.test' || !path.startsWith(root + sep)) return route.abort()
+    return route.fulfill({path, contentType: /\.m?js$/.test(path) ? 'text/javascript' : undefined})
+  })
+  await page.addInitScript(() => {
+    // Playwright 只传递函数源码，页面内补上 tsx 为嵌套函数生成的命名助手。
+    Object.defineProperty(window, '__name', {configurable: true, value<T extends object>(fn: T, name: string) {
+      return Object.defineProperty(fn, 'name', {value: name, configurable: true})
+    }})
+    window.hooks = {};window.sent=[];window.__TAURI__ = {
+      core: {invoke: async cmd => ['get_monitors','list_monitors','list_audio_devices'].includes(cmd) ? [] : null,
+        convertFileSrc: path => path},
+      event: {
+          listen: async (name,fn) => { (window.hooks[name]??=[]).push(fn);return ()=>{} },
+          emit: async (name,payload) => {window.sent.push([name,payload])},
+        },
+      window: {getCurrentWindow: () => ({onDragDropEvent: async () => {}, onCloseRequested: async () => {}})},
+    }
+    localStorage.setItem('sp.ui.features.sundayPrompted', 'true')
+    window.changes = []
+    document.addEventListener('sp:module-change', e => window.changes.push((e as CustomEvent<string>).detail))
+  })
+  const ready = () => page.waitForFunction(() => window.__spMainReady)
+  await page.goto('http://stage.test/')
+  await ready()
+  assert.ok(await page.evaluate(() => !!window.hooks['sp-audio-ended']?.length), '音频模块须成功初始化')
+
+  const keys = await page.evaluate(async () => {
+    const {mixer} = await import('/js/stage-bus.js')
+    const {uiPrompt,uiConfirm} = await import('/js/ui-dialog.js')
+    const {showCtxMenu} = await import('/js/ctx-menu.js')
+    const notice = await import('/js/notice.js')
+    const key = (key: string,opts: KeyboardEventInit={},el: EventTarget=document) => el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...opts}))
+    const start = mixer.revision
+    ;(document.activeElement as HTMLElement).blur()
+    for (const k of ['b','B','.','。','F']) {
+      key(k,{repeat:true,shiftKey:k==='F'})
+      if (k !== 'F') key(k,{ctrlKey:true})
+      key(k,{altKey:true})
+    }
+    const ignored = (await import('/js/stage-bus.js')).mixer.revision === start
+    key('b')
+    key('b',{repeat:true})
+    const black = (await import('/js/stage-bus.js')).mixer.black
+    key('b')
+    key('F',{shiftKey:true})
+    key('F',{shiftKey:true,repeat:true})
+    const frozen = (await import('/js/stage-bus.js')).mixer.frozen
+    key('F',{shiftKey:true})
+    const prompt = uiPrompt('名称')
+    const confirm = uiConfirm('删除？',{danger:true})
+    await new Promise(requestAnimationFrame)
+    key('Tab')
+    const tab = (document.activeElement as HTMLElement).dataset.role
+    key('Tab')
+    const wrapped = (document.activeElement as HTMLElement).dataset.role
+    key('Enter')
+    notice.openNoticeModal()
+    const input = document.querySelector<HTMLInputElement>('#notice-text')!
+    input.value='临时通知'
+    for (const opts of [{isComposing:true},{keyCode:229},{repeat:true}]) key('Enter',opts,input)
+    const unsent = !notice.isNoticeActive()
+    showCtxMenu(new MouseEvent('contextmenu'),[{label:'临时菜单'}])
+    key('Escape')
+    const layered = !!document.querySelector('.sp-ctx.hidden') && !document.querySelector<HTMLElement>('#notice-modal.hidden')!
+    const original = window.__TAURI__.event.emit
+    window.__TAURI__.event.emit = async () => { throw Error('测试失败') }
+    key('Enter',{},input)
+    await new Promise(resolve=>setTimeout(resolve,0))
+    const feedback = document.querySelector<HTMLElement>('#sp-toast-box')!.textContent
+    const button = document.querySelector<HTMLElement>('#btn-notice-open')!
+    if (button.dataset.label !== '通知未同步') throw Error('缺少通知失败标记')
+    button.click()
+    await new Promise(resolve=>setTimeout(resolve,0))
+    if ((button.dataset.label as string) !== '关闭未同步') throw Error('关闭失败不能伪装成已关闭')
+    window.__TAURI__.event.emit = original
+    button.click()
+    if (window.sent.at(-1)?.[1]?.on !== false || button.dataset.label) throw Error('未重新发送关闭指令')
+    return [ignored,black,frozen,await prompt,tab,wrapped,await confirm,unsent,layered,
+      feedback.includes('通知同步失败') && !feedback.includes('已发送通知条')]
+  })
+  assert.deepEqual(keys,[true,true,true,null,'ok','cancel',false,true,true,true])
+  const duck = await page.evaluate(async () => {
+    const audio = await import('/js/audio.js')
+    const transport = await import('/js/audio-transport.js')
+    document.querySelector<HTMLInputElement>('#audio-volume')!.value='0'
+    transport.setEngineVolState(0)
+    await audio.toggleAudioDuck()
+    const result = transport.getEngineVol()
+    await audio.toggleAudioDuck()
+    return result
+  })
+  assert.equal(duck,0)
+  const highlights = await page.evaluate(async () => {
+    const lyrics = await import('/js/lyrics-show.js')
+    document.dispatchEvent(new CustomEvent('sp:switch-module',{detail:'lyrics'}))
+    const text = Array.from({length:300},(_,i)=>'[经文'+(i+1)+']\n第一行'+i+'\n第二行\n第三行\n第四行').join('\n\n')
+    lyrics.insertBibleLyricPages({title:'临时压力',text})
+    const result = []
+    for (const delta of [1,1,-1,-1]) {
+      lyrics.lyricsStep(delta)
+      result.push([
+        ...Array.from(document.querySelectorAll<HTMLElement>('#lshow-lines .lshow-row.active'),el=>+el.dataset.i!),
+        ...Array.from(document.querySelectorAll<HTMLElement>('#lshow-lines .is-active'),el=>+el.dataset.secCard!),
+        ...Array.from(document.querySelectorAll<HTMLElement>('#lshow-secs .active'),el=>+el.dataset.sec!),
+      ])
+    }
+    return result
+  })
+  assert.deepEqual(highlights,[[4,5,6,7,1,1],[8,9,10,11,2,2],[4,5,6,7,1,1],[0,1,2,3,0,0]])
+  await page.reload()
+  await ready()
+  const result = await page.evaluate(async()=>{
+    const out=await import('/js/output-main.js')
+    const push=(title: string)=>out.pushToOutput({kind:'blank',title},out.claimOutputSeq())
+    const show=async()=>{
+      const win=document.createElement('iframe')
+      win.src='/output.html'
+      const loaded=new Promise(resolve=>win.onload=resolve)
+      document.body.appendChild(win)
+      await loaded
+      const w=win.contentWindow as OutputWindow
+      if (!w.hooks['output:set']) throw Error('missing event handler')
+      return {win,read:()=>w.document.querySelector<HTMLElement>('#output-stage')!.textContent.trim(),
+        deliver:()=>{for(const [name,payload] of window.sent.splice(0)) for (const fn of w.hooks[name]||[]) fn({payload})}}
+    }
+    const routed: string[][] = []
+    window.__TAURI__.event.emitTo = async (target,name,payload) => routed.push([target,name,payload.current])
+    for (const fn of window.hooks['prompt:ready']) fn({})
+    const one=await show()
+    const output = one.win.contentWindow as OutputWindow
+    const windowCalls: (boolean|string)[] = []
+    let full = true
+    output.__TAURI__.window.getCurrentWindow = () => ({
+      isFullscreen:async()=>full,
+      setFullscreen:async value=>{ full=value; windowCalls.push(value) },
+    })
+    output.__TAURI__.core.invoke = async cmd => windowCalls.push(cmd)
+    const key = async (key: string, opts: KeyboardEventInit={}) => {
+      output.document.dispatchEvent(new output.KeyboardEvent('keydown',{key,...opts}))
+      await new Promise(resolve=>setTimeout(resolve,0))
+    }
+    await key('Escape')
+    await key('Escape',{repeat:true})
+    await key('f',{ctrlKey:true})
+    await key('f',{repeat:true})
+    await key('F',{shiftKey:true})
+    if (windowCalls.join() !== 'false' || !output.sent.some(([name,k])=>name==='output:key' && k.shiftKey && k.key==='F')) {
+      throw Error('输出窗口全屏、冻结或 Esc 重复触发')
+    }
+    push('A-public');one.deliver()
+    const first=one.read()
+    out.setOutputFrozen(true);one.deliver()
+    push('B-preview');one.deliver()
+    const frozen=one.read()
+    if (routed.at(-1)!.join('/') !== 'prompt/prompt:set/A-public') throw Error('提词窗未跟随冻结的直播画面')
+    const source=document.getElementById('prompt-source') as HTMLSelectElement & {onchange(): void}
+    source.value='preview'
+    source.onchange()
+    if (routed.at(-1)!.join('/') !== 'prompt/prompt:set/B-preview' || one.read() !== first) throw Error('预监提词隔离失败')
+    source.value='live'
+    source.onchange()
+    one.win.remove()
+    const two=await show()
+    window.sent=[]
+    for(const fn of window.hooks['output:ready']) fn({payload:{}})
+    const stale=window.sent.find(([name])=>name==='output:set')![1]
+    two.deliver()
+    const reopened=two.read()
+    out.setOutputFrozen(false);two.deliver()
+    const resumed=two.read()
+    const click=(selector: string)=>document.querySelector<HTMLElement>(selector)!.click()
+    click('#stage-manual')
+    push('C');out.resyncOutput();two.deliver()
+    const preview=two.read()
+    click('[data-take=none]');two.deliver()
+    const cut=two.read()
+    const screen=two.win.contentDocument!.querySelector<HTMLElement>('#output-stage')!
+    const direct=!screen.classList.contains('is-fading')
+    push('D')
+    out.setOutputFrozen(true)
+    click('[data-take=smooth]')
+    out.setOutputFrozen(false);two.deliver()
+    const held=two.read()
+    click('[data-take=smooth]');two.deliver()
+    for(const fn of (two.win.contentWindow as OutputWindow).hooks['output:set']) fn({payload:stale})
+    const taken=two.read()
+    const transition=two.win.contentDocument!.querySelector<HTMLElement>('#output-stage')!.dataset.outTrans
+    const faded=screen.classList.contains('is-fading')
+    push('E');click('#stage-discard');two.deliver()
+    const discarded=out.getCurrentOutput().title
+    click('#stage-manual')
+    out.setOutputBlack(true);out.resyncOutput();two.deliver()
+    const black=two.win.contentDocument!.querySelector<HTMLElement>('#output-black-curtain')!.classList.contains('show')
+    click('#stage-manual')
+    push('private')
+    const visible=!document.querySelector<HTMLElement>('#preview-wrap')!.classList.contains('is-blackout')
+    out.resyncOutput();two.deliver()
+    const underneath=two.read()
+    click('#stage-discard')
+    click('#stage-manual')
+    out.setOutputBlack(false)
+    out.setOutputFrozen(true)
+    push('discard while frozen')
+    click('#stage-discard')
+    out.setOutputFrozen(false);two.deliver()
+    const afterDiscard=two.read()
+    const w=two.win.contentWindow as OutputWindow
+    w.sent=[]
+    const {mixer}=await import('/js/stage-bus.js')
+    for (const fn of w.hooks['output:set']) fn({payload:{__stage:{
+      revision:mixer.revision+1,frame:mixer.frame+1,black:true,frozen:false
+    }}})
+    const gap=w.sent.map(([name])=>name).filter(n=>['stage:applied','output:ready'].includes(n))
+    two.win.remove()
+    return {direct,faded,visible,underneath,afterDiscard,gap,first,frozen,reopened,resumed,preview,cut,held,taken,transition,discarded,black}
+  })
+  assert.deepEqual(result,{direct:true,faded:true,visible:true,underneath:'D',afterDiscard:'D',gap:['output:ready'],first:'A-public',frozen:'A-public',reopened:'A-public',resumed:'B-preview',
+    preview:'B-preview',cut:'C',held:'C',taken:'D',transition:'smooth',discarded:'D',black:true})
+  const lan = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const {resendStage} = await import('/js/lan-sync.js')
+    const core = window.__TAURI__.core
+    const invoke = core.invoke
+    const frames: {payload: {title: string}; frozen: boolean; nextChroma?: unknown}[] = []
+    let resumeRegistration!: (url: string) => void
+    core.invoke = async (cmd,args) => {
+      if (cmd === 'lan_sync_register_media') return new Promise(resolve=>{resumeRegistration=resolve})
+      if (cmd === 'lan_sync_start_master') return {running:true,clients:1,ip:'localhost',port:0}
+      if (cmd === 'lan_sync_stop_master') return {running:false,clients:0}
+      if (cmd === 'lan_sync_broadcast' && (args as {isOutput: boolean}).isOutput) frames.push(JSON.parse((args as {msgJson: string}).msgJson))
+      return invoke(cmd,args)
+    }
+    const role = document.querySelector<HTMLSelectElement>('#lan-role')!
+    role.value = 'master'
+    role.dispatchEvent(new Event('change'))
+    const toggle = document.querySelector<HTMLElement>('#btn-lan-master-toggle')!
+    await out.setOutputFrozen(true)
+    out.pushToOutput({kind:'blank',title:'frozen private'})
+    toggle.click()
+    await new Promise(requestAnimationFrame)
+    out.pushToOutput({kind:'blank',title:'edited private'})
+    await new Promise(requestAnimationFrame)
+    await resendStage()
+    document.querySelector<HTMLElement>('#stage-discard')!.click()
+    await out.setOutputFrozen(false)
+    document.querySelector<HTMLElement>('#stage-manual')!.click()
+    out.pushToOutput({kind:'blank',title:'approved'})
+    await new Promise(requestAnimationFrame)
+    document.querySelector<HTMLElement>('[data-take=none]')!.click()
+    await new Promise(requestAnimationFrame)
+    out.pushToOutput({kind:'image',path:'temporary.png',src:'data:image/png,invalid'})
+    document.querySelector<HTMLElement>('[data-take=none]')!.click()
+    await new Promise(requestAnimationFrame)
+    toggle.click()
+    await new Promise(requestAnimationFrame)
+    resumeRegistration('http://stage.test/late.png')
+    await new Promise(requestAnimationFrame)
+    core.invoke = invoke
+    return frames.map(m => [m.payload.title, m.frozen, 'nextChroma' in m])
+  })
+  assert.deepEqual(lan,[['D',true,false],['D',true,false],['approved',false,false]])
+  // 打开期间被销毁，迟到的 IPC 不能复活 ON AIR，重复点击只创建一个窗。
+  const windowRace = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const {core,event} = window.__TAURI__
+    const {invoke} = core
+    const {emit} = event
+    const closed = () => window.hooks['output:closed'].forEach(fn => fn({}))
+    closed()
+    let opens = 0, finish!: () => void
+    core.invoke = async (cmd,args) => {
+      if (cmd !== 'open_output_window') return invoke(cmd,args)
+      opens++
+      return new Promise<void>(resolve => { finish = resolve })
+    }
+    const open = () => document.querySelector<HTMLElement>('#btn-open-output')!.click()
+    open()
+    open()
+    await new Promise(requestAnimationFrame)
+    if (!finish) throw Error('未发起开屏')
+    closed()
+    finish()
+    await new Promise(resolve => setTimeout(resolve, 400))
+    core.invoke = invoke
+    await Promise.all(window.hooks['output:ready'].map(fn=>fn({payload:{}})))
+    event.emit = async () => { throw Error('模拟 IPC 断开') }
+    out.resyncOutput()
+    await new Promise(requestAnimationFrame)
+    event.emit = emit
+    return [opens, out.isOutputWindowOpen(),document.body.textContent.includes('输出设置同步失败')]
+  })
+  assert.deepEqual(windowRace,[1,false,true])
+
+  const media = await page.evaluate(async () => {
+    const iframe = document.createElement('iframe')
+    iframe.src = '/output.html'
+    const loaded = new Promise(resolve => iframe.onload = resolve)
+    document.body.appendChild(iframe)
+    await loaded
+    const w = iframe.contentWindow as OutputWindow
+    const stage = w.document.querySelector<HTMLElement>('#output-stage')!
+    const send = (src: string,revision: number,frame: number) => w.hooks['output:set'].forEach(fn => fn({payload:{
+      kind:'image',src,__stage:{revision,frame}
+    }}))
+    const good = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>')
+    send(good,1,1)
+    const img = stage.querySelector('img')!
+    await img.decode()
+    send('data:image/png,invalid',2,2)
+    for (let i=0;i<30 && !w.sent.some(([n])=>n==='output:error');i++) await new Promise(requestAnimationFrame)
+    const retained = img.isConnected && w.sent.some(([n])=>n==='output:error')
+    send(good+'#retry',3,2)
+    for (let i=0;i<30 && img.isConnected;i++) await new Promise(requestAnimationFrame)
+    const retried = !img.isConnected && stage.querySelector('img')!.naturalWidth === 3
+    // 首次加载失败后同路径补发，也必须重新请求。
+    const raw = stage.querySelector('img')!
+    Object.defineProperty(raw,'naturalWidth',{value:0})
+    send(good+'#retry',4,3)
+    for (let i=0;i<30 && raw.isConnected;i++) await new Promise(requestAnimationFrame)
+    if (raw.isConnected) throw Error('损坏图片未重新解码')
+    iframe.remove()
+
+    const {renderOutput,controlVideo: control,stopActiveVideo} = await import('/js/output-core.js')
+    const controlVideo = control as (action: Parameters<typeof control>[0], value?: Parameters<typeof control>[1]) => void
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const reports: import('#core/render.js').VideoTime[] = []
+    const video = (path: string) => renderOutput(host,{kind:'video',path,src:'data:video/mp4,',autoplay:false},
+      {muted:true,send:rep=>reports.push(rep)})
+    video('a')
+    video('buffering')
+    controlVideo('seek',8)
+    video('b')
+    const next = host.querySelectorAll('video')[1] as import('#core/output-core.js').Player
+    next.dispatchEvent(new Event('loadeddata'))
+    if (next.currentTime === 8) throw Error('过期定位套用了新片')
+    controlVideo('restart')
+    const signal = next._restartAbort!.signal
+    controlVideo('pause')
+    next.dispatchEvent(new Event('error'))
+    const active = next.isConnected && host.querySelectorAll('video').length === 1
+    stopActiveVideo(host)
+    host.remove()
+    return [retained,retried,signal.aborted,active,reports.filter(r=>r.error).length]
+  })
+  assert.deepEqual(media,[true,true,true,true,1])
+
+  const mirror = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const change = (id: string,value: string) => {
+      const el = document.getElementById(id) as HTMLInputElement
+      el.value = value
+      el.dispatchEvent(new Event('change'))
+    }
+    if (out.isManualPreview()) document.getElementById('stage-manual')!.click()
+    const original = window.WebSocket
+    let socket!: Socket
+    window.WebSocket = class {
+      declare onmessage: Socket["onmessage"]
+      constructor(){ socket = this }
+      close(){}
+    }
+    change('lan-role','slave')
+    change('lan-slave-mode','mirror')
+    change('lan-slave-host','stage.test')
+    const toggle = () => document.getElementById('btn-lan-slave-toggle')!.click()
+    toggle()
+    const push = (seq: number | undefined,title: string | null) => socket.onmessage({data:JSON.stringify({
+      type:'output',seq,payload:title ? {kind:'blank',title} : null
+    })})
+    push(8,'live')
+    push(undefined,'legacy')
+    push(4,'stale')
+    if (out.getProgramOutput()!.title !== 'live') throw Error('无序号消息重置了进度')
+    push(100,null)
+    push(9,'current')
+    const current = out.getProgramOutput()!.title
+    const old = socket
+    toggle()
+    toggle()
+    push(1,'reconnected')
+    const after = out.getProgramOutput()!.title
+    change('lan-role','off')
+    window.WebSocket = original
+    return [current,after,old.onopen,old.onmessage]
+  })
+  assert.deepEqual(mirror,['current','reconnected',null,null])
+  const cache = await page.evaluate(async()=>{
+    const pg=await import('/js/program.js')
+    const {flushStore}=await import('/js/store-sync.js')
+    const {normalizeEvents}=await import('/js/program-store.js')
+    const make=(id: string,body: string)=>({id,name:id,title:id,type:'blank',body} as ProgramItem)
+    pg.programInsertItems([make('long', 'X'.repeat(80))],{focus:false})
+    await flushStore()
+    const ev=pg.getCurrentProgramEvent()!
+    ev.items.find(x=>x.id==='long')!.body=''
+    pg.programInsertItems([make('short','hello')],{focus:false})
+    const stored=(): ProgramEvent[]=>JSON.parse(localStorage.getItem('sp.program.events')!)
+    const restoredLength=normalizeEvents(stored()).flatMap(e=>e.items).find(i=>i.id==='long')!.body!.length
+    await flushStore()
+    const orig=Storage.prototype.setItem
+    Storage.prototype.setItem=function(k,v){
+      if(k==='sp.program.events')throw new DOMException('quota','QuotaExceededError')
+      return orig.call(this,k,v)
+    }
+    const result=pg.programInsertItems([make('new-item','hello')],{focus:false})
+    const flushed=await flushStore()
+    const before: Record<string,boolean|number> = {restoredLength,insertReportedOk:result.ok,flushed,inMemory:pg.getCurrentProgramEvent()!.items.some(i=>i.id==='new-item'),saved:stored().flatMap(e=>e.items).some(i=>i.id==='new-item')}
+    const calls: [string,Args][]=[]
+    const invoke=window.__TAURI__.core.invoke
+    window.__TAURI__.core.invoke=async(cmd,args)=>{
+      calls.push([cmd,args])
+      return invoke(cmd,args)
+    }
+    const closing=window.hooks['main:close-requested'][0]({payload:false})
+    for(let i=0;i<60 && !document.querySelector<HTMLElement>('[data-role="cancel"]')!;i++) {
+      await new Promise(requestAnimationFrame)
+    }
+    if(!document.querySelector<HTMLElement>('[data-role="cancel"]')!) throw Error('missing close warning')
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
+    await closing
+    before.cancelSafe=!calls.some(([cmd])=>cmd==='quit_app') &&
+      calls.some(([cmd,args])=>cmd==='close_request_handled' && args.active===false)
+    window.__TAURI__.core.invoke=invoke
+    Storage.prototype.setItem=orig
+    const retry=await flushStore({drain:true})
+    return {...before,retry,restored:stored().flatMap(e=>e.items).some(i=>i.id==='new-item')}
+  })
+  assert.deepEqual(cache,{restoredLength:0,insertReportedOk:false,flushed:false,inMemory:true,saved:false,cancelSafe:true,retry:true,restored:true})
+  assert.deepEqual(errors,[])
+  // 旧场次外置正文仍可恢复。首条图片未解码时连续前进，迟到的结果不能覆盖最后一条。
+  const switches = await page.evaluate(async () => {
+    const {normalizeEvents, LS_BODIES} = await import('/js/program-store.js')
+    const pg = await import('/js/program-activate.js')
+    const old = localStorage.getItem(LS_BODIES)
+    localStorage.setItem(LS_BODIES, JSON.stringify({legacy:'旧正文'}))
+    const [event] = normalizeEvents([{id:'legacy', items:[
+      {id:'a',type:'image',path:'data:image/png;base64,AA=='}, {id:'b',type:'image',path:'data:image/png;base64,AQ=='},
+      {id:'c',type:'blank',_bodyRef:'legacy'}
+    ]}])
+    if (old == null) localStorage.removeItem(LS_BODIES)
+    else localStorage.setItem(LS_BODIES, old)
+    const committed: (ProgramItem['id'] | null)[] = []
+    const releases: (()=>void)[] = []
+    const decode = HTMLImageElement.prototype.decode
+    HTMLImageElement.prototype.decode = function () {
+      if (!event.items.some(item => item.path === this.src)) return decode.call(this)
+      return new Promise<void>(resolve => releases.push(resolve))
+    }
+    try {
+      pg.bindActivateHost({
+        curEvent: () => event, getActiveItemId: () => null,
+        setActiveItemId: id => committed.push(id), getSplitAvMode: () => false,
+      })
+      const first = pg.activate(event.items[0])
+      pg.programStep(1)
+      const cursor = pg.programTransition()?.id
+      pg.programStep(1)
+      releases.reverse().forEach(done => done())
+      const stale = await first
+      await new Promise(requestAnimationFrame)
+      return [event.items[2].body, cursor, releases.length, stale, committed]
+    } finally {
+      HTMLImageElement.prototype.decode = decode
+    }
+  })
+  assert.deepEqual(switches, ['旧正文','b',2,false,['c']])
+  assert.deepEqual(errors,[])
+  // 桌面端 stage_apply 异步确认。拒绝时不得提前更新当前节目和走台计时。
+  await page.addInitScript(() => {
+    window.__TAURI_INTERNALS__ = {}
+    document.addEventListener('readystatechange', () => {
+      const original = window.__TAURI__.core.invoke
+      window.__TAURI__.core.invoke = (cmd,args) => cmd === 'stage_read'
+        ? {revision:0,selection_revision:0,preview_revision:0,frame:0,manual:false,
+           pending:false,frozen:false,black:false,preview:{kind:'clear'},program:{kind:'clear'}}
+        : original(cmd,args)
+    }, {once:true})
+  })
+  await page.reload()
+  await ready()
+  const activation = await page.evaluate(async () => {
+    const stage = await import('/js/stage-bus.js')
+    const program = await import('/js/program-activate.js')
+    const item = {id:'deferred', type:'blank', title:'待确认'} as ProgramItem
+    const event = {id:'test',items:[item]} as ProgramEvent
+    const activated: (ProgramItem['id'] | null)[] = []
+    program.bindActivateHost({curEvent:()=>event,setActiveItemId:id=>activated.push(id)})
+    let respond!: (ok: boolean) => void
+    const original = window.__TAURI__.core.invoke
+    window.__TAURI__.core.invoke = (cmd,args) => {
+      if (cmd !== 'stage_apply') return original(cmd,args)
+      const {id,change} = (args as {request: Request}).request
+      return new Promise(resolve => {
+        respond = ok => {
+          const revision = stage.mixer.revision+1
+          resolve(ok ? {id,state:{...stage.mixer,revision,selection_revision:revision,
+            preview_revision:revision,preview:change.preview}} : {id,state:stage.mixer,error:'指令过期'})
+        }
+      })
+    }
+    const run = async (ok: boolean) => {
+      const pending = program.activate(item)
+      await new Promise(resolve=>setTimeout(resolve,0))
+      const before = activated.length
+      respond(ok)
+      return [before,await pending,activated.length]
+    }
+    return [await run(false),await run(true)]
+  })
+  assert.deepEqual(activation,[[0,false,0],[0,true,1]])
+  await page.evaluate(async () => {
+    const stage = await import('/js/stage-bus.js')
+    window.readings = 0
+    document.addEventListener('sp:temporary-reading',()=>window.readings++)
+    const original = window.__TAURI__.core.invoke
+    window.__TAURI__.core.invoke = (cmd,args) => {
+      if (cmd !== 'stage_apply') return original(cmd,args)
+      const {id,change} = (args as {request: Request}).request
+      return new Promise(resolve => {
+        window.replyReading = ok => {
+          window.replyReading = null
+          const revision = stage.mixer.revision+1
+          resolve(ok ? {id,state:{...stage.mixer,revision,selection_revision:revision,
+            pending:true,preview_revision:revision,preview:change.preview}} : {id,state:stage.mixer,error:'指令过期'})
+        }
+      })
+    }
+    const quick = await import('/js/bible-quick.js')
+    quick.openBibleQuick()
+  })
+  const input = page.locator('#bible-quick-input')
+  await input.fill('诗23:1-2')
+  await page.waitForFunction(()=>document.querySelector<HTMLElement>('#bible-quick-preview')!.textContent.includes('23:'))
+  await input.dispatchEvent('keydown',{key:'Enter',isComposing:true})
+  await input.dispatchEvent('keydown',{key:'Enter',repeat:true})
+  await page.waitForTimeout(100)
+  assert.equal(await page.evaluate(()=>!!window.replyReading),false)
+  for (const ok of [false,true]) {
+    await input.press('Enter')
+    await page.waitForFunction(()=>!!window.replyReading)
+    assert.equal(await page.evaluate(()=>window.readings),0)
+    assert.ok(await input.isVisible())
+    await page.evaluate(ok=>window.replyReading!(ok),ok)
+    await page.waitForFunction(ok=>document.querySelector<HTMLElement>('#sp-toast-box')!.textContent.includes(ok?'预监待切出':'指令过期'),ok)
+    assert.equal(await input.isVisible(),!ok)
+    assert.equal(await page.evaluate(()=>window.readings),Number(ok))
+  }
+  assert.deepEqual(errors,[])
+  const returns = await page.evaluate(async () => {
+    const room = await import('/js/stage-room.js')
+    const {emitBus} = await import('/js/sp-bus.js')
+    const original = (await import('/js/output-main.js')).getCurrentOutput()
+    if (!original.selectionId || original.kind !== 'bible') throw Error('缺少经文画面标识')
+    document.querySelector('#panel-program')!.classList.add('active')
+    document.dispatchEvent(new CustomEvent('sp:program-activated',{detail:{type:'bible'}}))
+    document.dispatchEvent(new CustomEvent('sp:temporary-reading'))
+    emitBus('sp:output-changed',{...original,selectionId:'another'})
+    const stillTemporary = !!room.interruptionInfo()
+    emitBus('sp:output-changed',structuredClone(original))
+    return [stillTemporary,!!room.interruptionInfo()]
+  })
+  assert.deepEqual(returns,[true,false])
+  assert.deepEqual(errors,[])
+  // 首次切歌回执延迟时接连前进两首、后退两首。
+  await page.addInitScript(()=>{
+    localStorage.setItem('sp.audio.library',JSON.stringify(['A','B','C','D'].map(name=>({name,path:name+'.mp3'}))))
+  })
+  await page.route(/\/[A-D]\.mp3$/,route=>route.abort())
+  await page.reload()
+  await ready()
+  for (const keys of [['ArrowRight','ArrowRight','ArrowLeft','ArrowLeft'],[']',']','[','[']]) {
+    const music = await page.evaluate(async (keys: string[])=>{
+      const audio = await import('/js/audio.js')
+      const stage = await import('/js/stage-bus.js')
+      const original=window.__TAURI__.core.invoke
+      const played: string[] = [], rejected: string[] = []
+      let engine: {session: number; exists: boolean; path?: string | null; playing?: boolean; position?: number} =
+        stage.mixer.audio_live || {session:0,exists:false}
+      let release!: () => void
+      const gate=new Promise<void>(resolve=>{release=resolve})
+      window.__TAURI__.core.invoke=async(cmd,args)=>{
+        if(cmd==='audio_state') return engine
+        if(cmd!=='stage_apply') return original(cmd,args)
+        const {id,change,expectedRevision,issuedAt}=(args as {request: Request}).request
+        const a=change.audio, revision=expectedRevision+1
+        if(a?.action==='play') {
+          // Rust 在执行前检查 3 秒时限。第一首已受理，但打开设备和回执可能很慢。
+          if(Date.now()-issuedAt>3000) {
+            rejected.push('过期:'+a.path)
+            return {id,state:stage.mixer,error:'画面指令已过期'}
+          }
+          if(played.length===1) await gate
+          if(a.session!==engine.session) {
+            rejected.push(a.path!)
+            return {id,state:stage.mixer,error:'音频已切换'}
+          }
+          played.push(a.path!)
+          engine={session:revision,path:a.path,playing:true,exists:true,position:0}
+        }
+        return {id,state:{...stage.mixer,revision,audio_live:engine}}
+      }
+      await audio.playByPath('B.mp3',{pushOutput:false})
+      await new Promise(requestAnimationFrame)
+      for(const key of keys){
+        document.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}))
+        await new Promise(requestAnimationFrame)
+      }
+      if(keys[0]==='ArrowRight') await new Promise(resolve=>setTimeout(resolve,3200))
+      release()
+      await stage.applyStage({sync:true})
+      await new Promise(requestAnimationFrame)
+      const {path,playing}=audio.getAudioSnapshot()
+      window.__TAURI__.core.invoke=original
+      return {played,rejected,path,playing,engine:engine.path}
+    },keys)
+    assert.deepEqual(music,{played:['B.mp3','C.mp3','B.mp3'],rejected:[],path:'B.mp3',playing:true,engine:'B.mp3'})
+  }
+  assert.deepEqual(errors,[])
+  // 模拟慢声卡。检查实际下发的操作，不能只看 UI 图标。
+  const controls = await page.evaluate(async () => {
+    const audio = await import('/js/audio.js')
+    const stage = await import('/js/stage-bus.js')
+    const original = window.__TAURI__.core.invoke
+    let engine = stage.mixer.audio_live as {session: number; exists: boolean; path?: string; playing?: boolean; paused?: boolean; position?: number}
+    let gate: Promise<void> | null = null
+    let release!: () => void
+    let trace: [string, string | number | null][] = []
+    let rejectStop = false
+    const results: Record<string, {trace: [string, string | number | null][]; playing: boolean | undefined; ui: boolean; stopped: boolean}> = {}
+    const tick = () => new Promise(requestAnimationFrame)
+    window.__TAURI__.core.invoke = async (cmd,args) => {
+      if (cmd === 'audio_state') return engine
+      if (cmd !== 'stage_apply') return original(cmd,args)
+      const {id,change,expectedRevision} = (args as {request: Request}).request
+      const op = change.audio, revision = expectedRevision+1
+      if (op) {
+        if (op.session !== engine.session) throw Error('控制目标已变化')
+        trace.push([op.action,op.path ?? op.t ?? op.v ?? null])
+        if (op.action === 'play') {
+          await gate
+          engine = {session:revision,path:op.path,playing:true,exists:true,position:0}
+        }
+        if (op.action === 'stop') {
+          if (rejectStop) return {id,state:stage.mixer,error:'模拟停止失败'}
+          engine = {session:revision,exists:false,playing:false}
+        }
+        if (op.action === 'pause') engine = {...engine,playing:false,paused:true}
+        if (op.action === 'seek') {
+          await gate
+          engine = {...engine,position:op.t}
+        }
+      }
+      return {id,state:{...stage.mixer,revision,audio_live:engine}}
+    }
+    try {
+      for (const action of ['pause','volume','seek','drag','stopFail','stop'] as const) {
+        gate = null
+        trace = []
+        await audio.playByPath('A.mp3',{pushOutput:false})
+        trace = []
+        gate = new Promise<void>(resolve => {release=resolve})
+        rejectStop = action === 'stopFail'
+        if (action === 'drag') audio.seekAudio(10)
+        else audio.audioStep(1)
+        await tick()
+        let done: Promise<unknown> | undefined
+        if (action === 'pause') done = audio.toggleAudio()
+        if (action === 'volume') {
+          audio.setAudioVolume(0.6)
+          audio.setAudioVolume(0.33)
+          await new Promise(resolve => setTimeout(resolve,200))
+        }
+        if (action === 'seek' || action === 'drag') {
+          audio.seekAudio(20)
+          done = audio.seekAudio(42)
+        }
+        if (action === 'stop') {
+          audio.audioStep(1)
+          document.querySelector<HTMLElement>('#bg-audio-stop')!.click()
+        }
+        if (rejectStop) document.querySelector<HTMLElement>('#bg-audio-stop')!.click()
+        release()
+        await done
+        await tick()
+        await stage.applyStage({sync:true})
+        const status = document.querySelector('#sp-toast-box')!.textContent || ''
+        results[action] = {trace,playing:engine.playing,ui:audio.getAudioSnapshot().playing,
+          stopped:status.includes('已停止背景音乐')}
+      }
+    } finally {window.__TAURI__.core.invoke=original}
+    return results
+  })
+  const playB: [string, string | null] = ['play','B.mp3']
+  const live = {playing:true,ui:true,stopped:false}
+  assert.deepEqual(controls.pause,{trace:[playB,['pause',null]],playing:false,ui:false,stopped:false})
+  assert.deepEqual(controls.volume,{...live,trace:[playB,['set_volume',0.33]]})
+  assert.deepEqual(controls.seek,{...live,trace:[playB,['seek',42]]})
+  assert.deepEqual(controls.drag,{...live,trace:[['seek',10],['seek',42]]})
+  assert.deepEqual(controls.stopFail,{...live,trace:[playB,['stop',null]]})
+  assert.deepEqual(controls.stop,{trace:[playB,['stop',null]],playing:false,ui:false,stopped:true})
+  assert.deepEqual(errors,[])
+  console.log('Stage buses, reconnect, stale events, cache retry, rapid audio keys and controls PASS')
+} finally {await browser.close()}

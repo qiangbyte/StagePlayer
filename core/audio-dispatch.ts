@@ -80,10 +80,25 @@ export function audioCommand(command: `audio_${AudioAction}`, {playSource, selec
 }
 
 let endedSession: number | undefined;
-export function acceptAudioEnd(payload?: {session: number} | null) {
+type End = {session: number; path?: string | null};
+let deferred: End | undefined;
+
+// 预监期间控件显示的是另一条轨道，先按直播会话核对。撤回时引擎可能已清空 path。
+export function takeDeferredEnd() {
+  const end = deferred;
+  deferred = undefined;
+  return end && acceptAudioEnd(end) ? end : undefined;
+}
+
+export function acceptAudioEnd(payload?: End | null) {
   if (!window.__TAURI_INTERNALS__) return true;
-  if (!payload?.session || mixer.audio_preview || payload.session !== mixer.audio_live?.session ||
-      endedSession === payload.session) return false;
+  const live = mixer.audio_live;
+  if (!payload?.session || payload.session !== live?.session || endedSession === payload.session ||
+      (payload.path && live.path && payload.path !== live.path)) return false;
+  if (mixer.audio_preview) {
+    deferred = payload;
+    return false;
+  }
   endedSession = payload.session;
   return true;
 }
