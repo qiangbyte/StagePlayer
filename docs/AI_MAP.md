@@ -44,7 +44,7 @@ flowchart LR
 
 ## 前端 `src/js/`
 
-下表保留运行时路径。sp-bus、stage-bus、stage-rehearsal、audio-dispatch、notice-plugins、program-store 和 program-persistence 的源码已移到根目录 `core/*.ts`。修改后运行 `npm run core:build`，详见 [TS_MIGRATION_PROGRESS.md](TS_MIGRATION_PROGRESS.md)。
+下表保留运行时路径。已迁移模块以根目录 `core/` 下的同名 `.ts` 文件为源码，包括总线、节目单存储、util、store-sync、service-plan、service-prayer、native-video 和 screens 等。修改后运行 `npm run core:build`，详见 [TS_MIGRATION_PROGRESS.md](TS_MIGRATION_PROGRESS.md)。
 
 ### 启动 / 壳
 

@@ -5,6 +5,18 @@ export interface StoredItem {
   path?: string;
   name?: string;
   title?: string;
+  subtitle?: string;
+  accent?: string;
+  bgPreset?: string;
+  bgImage?: string;
+  bookName?: string;
+  bookShort?: string;
+  refFull?: string;
+  theme?: string;
+  page?: number;
+  pages?: number;
+  responseGroup?: string;
+  responseTitle?: string;
   note?: string;
   body?: string;
   _bodyRef?: string;
@@ -27,10 +39,19 @@ export interface ProgramItem extends StoredItem {
   path: string;
   name: string;
 }
-interface StoredEvent {
+export interface StoredEvent {
   id?: string;
   name?: string;
-  service?: {kind: string; prayerInitialized?: boolean; [key: string]: unknown};
+  service?: {
+    kind: string;
+    date?: string;
+    session?: string;
+    parts?: import('./service-plan.js').Part[];
+    noticeFrom?: string;
+    noticeReviewed?: boolean;
+    prayerInitialized?: boolean;
+    [key: string]: unknown;
+  };
   items?: StoredItem[];
   [key: string]: unknown;
 }

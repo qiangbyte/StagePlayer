@@ -26,3 +26,9 @@ data/score-library/
 /src/js/notice-plugins.js
 /src/js/program-store.js
 /src/js/program-persistence.js
+/src/js/util.js
+/src/js/store-sync.js
+/src/js/service-plan.js
+/src/js/service-prayer.js
+/src/js/native-video.js
+/src/js/screens.js

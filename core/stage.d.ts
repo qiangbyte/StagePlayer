@@ -2,19 +2,53 @@
 export type Bus = 'pvw' | 'pgm';
 export type Toggle = 'manual' | 'black' | 'frozen';
 export type Transition = 'none' | 'smooth';
-export interface Frame {
-  kind: 'clear' | 'black' | 'blank' | 'lyricshow' | 'image' | 'video' | 'bible'
-      | 'audio' | 'ppt' | 'pdf' | 'countdown' | 'lobby';
+// 提词窗在所有画面上按相同顺序取标题、正文或当前行。
+interface FrameBase {
   title?: string;
   name?: string;
   path?: string;
+  body?: string;
+  subtitle?: string;
+  sub?: string;
+  ref?: string;
+  lines?: (string | {text: string; t?: number})[];
+  active?: number;
+  [field: string]: unknown;
+}
+export interface VideoFrame extends FrameBase {
+  kind: 'video';
+  path: string;
+  src?: string;
+  duration?: number;
   volume?: number;
   loop?: boolean;
   startAt?: number;
   autoplay?: boolean;
   restart?: boolean;
-  [field: string]: unknown;
+  deviceName?: string | null;
+  nativeFrame?: number;
+  nativePreview?: boolean;
 }
+export interface NativeVideoFrame extends VideoFrame {
+  nativeFrame: number;
+}
+interface DocumentFrame extends FrameBase {
+  page?: number;
+  index?: number;
+  total?: number;
+}
+export type Frame =
+  | VideoFrame
+  | (FrameBase & {kind: 'clear' | 'black'})
+  | (FrameBase & {kind: 'blank'; blankKind?: 'title' | 'lyric' | 'prayer'; accent?: string; light?: boolean})
+  | (FrameBase & {kind: 'bible'; passageRef?: string; versionLabel?: string; fontPercent?: number})
+  | (FrameBase & {kind: 'audio'; mode?: 'lyrics'; timed?: boolean})
+  | (FrameBase & {kind: 'lyricshow'; songId?: string; cleared?: boolean; preview?: number; secOf?: number[]})
+  | (FrameBase & {kind: 'image'; src?: string; dataUrl?: string})
+  | (DocumentFrame & {kind: 'ppt'; slide: object})
+  | (DocumentFrame & {kind: 'pdf'; dataUrl: string})
+  | (FrameBase & {kind: 'countdown'; running: boolean; endAt: number; remainSec: number})
+  | (FrameBase & {kind: 'lobby'; startAt: number; startLabel?: string; note?: string; kicker?: string});
 export interface AudioState {
   session: number;
   path: string | null;

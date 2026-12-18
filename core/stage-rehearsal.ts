@@ -1,4 +1,4 @@
-import type { Mixer, Change, Rehearsal, Transition, Frame } from './stage.js';
+import type { Mixer, Change, Rehearsal, Transition, VideoFrame } from './stage.js';
 // 仅供没有 Tauri 的浏览器演练，桌面端不加载。
 export function rehearse(state: Mixer, change: Change): Rehearsal {
   const reject = () => ({state, error:'画面指令无效或预监已变化'});
@@ -40,7 +40,7 @@ export function rehearse(state: Mixer, change: Change): Rehearsal {
     if (video.bus !== (state.manual || state.pending ? 'pvw' : 'pgm') ||
         mixer.preview.kind !== 'video' || mixer.preview.path !== path ||
         (state.frozen && !state.manual && !state.pending)) return reject();
-    const patch: Partial<Frame> = {restart:false};
+    const patch: Partial<VideoFrame> = {restart:false};
     if (action === 'restart') Object.assign(patch, {startAt:0, autoplay:true});
     else if (action === 'stop') Object.assign(patch, {startAt:0, autoplay:false});
     else if (['play','pause'].includes(action)) patch.autoplay = action === 'play';
