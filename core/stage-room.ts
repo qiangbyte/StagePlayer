@@ -175,23 +175,26 @@ function pin(kind: string) {
   if (!temporary) pinned=current;
   temporary=kind;
 }
+function sameSelection(a: Output, b?: Output) {
+  return !!a?.selectionId && a.selectionId === b?.selectionId;
+}
 function record(out: Output) {
   syncEvent();
   const keepTemp = temporary === '背景'
     ? !!out?.emergencyBg
     : out?.kind === ({'经文':'bible','诗歌':'lyricshow'})[temporary];
-  if (temporary && out!==pinned?.out && !keepTemp) {
+  if (temporary && !sameSelection(out,pinned?.out) && !keepTemp) {
     temporary='';
     pinned=null;
   }
-  if (pinned && out===pinned.out) {
-    current=pinned;
+  if (pinned && sameSelection(out,pinned.out)) {
+    current={...pinned,out};
     pinned=null;
     temporary='';
   } else {
     const item=!temporary && current?.item?.type==='lyrics' && out?.kind==='lyricshow'
       && out.songId && current.out.songId===out.songId ? current.item : undefined;
-    if (current && current.out!==out && !temporary) previous=current;
+    if (current && !sameSelection(current.out,out) && !temporary) previous=current;
     current=out?.kind && (out.kind as string)!=='none' ? {out,item,lyric:captureLyricPosition(out)} : null;
   }
   queueMicrotask(paint);

@@ -570,5 +570,20 @@ try {
     assert.equal(await page.evaluate(()=>window.readings),Number(ok))
   }
   assert.deepEqual(errors,[])
+  const returns = await page.evaluate(async () => {
+    const room = await import('/js/stage-room.js')
+    const {emitBus} = await import('/js/sp-bus.js')
+    const original = (await import('/js/output-main.js')).getCurrentOutput()
+    if (!original.selectionId || original.kind !== 'bible') throw Error('缺少经文画面标识')
+    document.querySelector('#panel-program')!.classList.add('active')
+    document.dispatchEvent(new CustomEvent('sp:program-activated',{detail:{type:'bible'}}))
+    document.dispatchEvent(new CustomEvent('sp:temporary-reading'))
+    emitBus('sp:output-changed',{...original,selectionId:'another'})
+    const stillTemporary = !!room.interruptionInfo()
+    emitBus('sp:output-changed',structuredClone(original))
+    return [stillTemporary,!!room.interruptionInfo()]
+  })
+  assert.deepEqual(returns,[true,false])
+  assert.deepEqual(errors,[])
   console.log('Stage buses, reconnect, stale events, cache retry PASS')
 } finally {await browser.close()}

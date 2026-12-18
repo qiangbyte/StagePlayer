@@ -5,6 +5,7 @@ export type Toggle = 'manual' | 'black' | 'frozen';
 export type Transition = 'none' | 'smooth';
 // 提词窗在所有画面上按相同顺序取标题、正文或当前行。
 interface FrameBase {
+  selectionId?: string;
   title?: string;
   name?: string;
   path?: string;

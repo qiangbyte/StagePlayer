@@ -52,7 +52,7 @@ globalThis.window = {
   },
 };
 const stage = await import('#core/stage-bus.js');
-const {audioCommand,acceptAudioEnd} = await import('#core/audio-dispatch.js');
+const {audioCommand,acceptAudioEnd,takeDeferredEnd} = await import('#core/audio-dispatch.js');
 await stage.restoreStage();
 await audioCommand('audio_play',{path:'A'});
 assert.equal(calls[0].change.audio.session,7);
@@ -72,6 +72,24 @@ clearTimeout(elements.find(el=>el._dismissTimer)!._dismissTimer);
 assert.equal(calls.length,3);
 await audioCommand('audio_play',{path:'A'});
 assert.equal(calls[3].change.audio.session,0);
+const live = stage.mixer.audio_live!;
+stage.mixer.audio_preview = {...live,session:live.session+1,path:'B'};
+assert.equal(acceptAudioEnd(live),false);
+assert.equal(acceptAudioEnd({...live,path:'wrong'}),false);
+assert.equal(acceptAudioEnd(stage.mixer.audio_preview),false);
+stage.mixer.audio_preview = null;
+stage.mixer.audio_live = {...live,path:null,exists:false};
+assert.deepEqual(takeDeferredEnd(),live);
+assert.equal(takeDeferredEnd(),undefined);
+assert.equal(acceptAudioEnd(live),false);
+const next = {...live,session:live.session+2};
+stage.mixer.audio_live = next;
+stage.mixer.audio_preview = {...next,path:'B'};
+assert.equal(acceptAudioEnd(next),false);
+stage.mixer.audio_preview = null;
+stage.mixer.audio_live = {...next,session:next.session+1};
+assert.equal(takeDeferredEnd(),undefined);
+assert.equal(acceptAudioEnd(stage.mixer.audio_live),true);
 const {mountNativeVideo} = await import('#core/native-video.js');
 const report=await new Promise<NativeReport>(resolve=>mountNativeVideo({appendChild(){}} as {appendChild(node: Node): void} as HTMLElement,
   {nativeFrame:6,nativePreview:true,path:'A'} as import('#core/stage.js').NativeVideoFrame,resolve));

@@ -142,3 +142,7 @@ data/score-library/
 /src/js/initial-theme.js
 /src/js/boot-fallback.js
 /src/js/remote-page.js
+
+# npm run core:build (pdfjs-dist)
+/src/lib/pdfjs/pdf.min.mjs
+/src/lib/pdfjs/pdf.worker.min.mjs

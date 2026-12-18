@@ -25,7 +25,7 @@
     "ui:build": "npm run typecheck && npm run core:build && vite build",
     "ui:watch": "vite build --watch",
     "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs",
-    "core:build": "tsc -p tsconfig.core.json",
+    "core:build": "tsc -p tsconfig.core.json && node --import tsx/esm scripts/copy-pdfjs.mts",
     "core:watch": "npm run core:build -- --watch",
     "typecheck": "tsc --noEmit && npm run check:scripts && npm run check --workspace stage-vue-check",
     "prepare": "npm run core:build",

@@ -59,7 +59,8 @@ interface AudioElements {
   'bg-audio-duck': HTMLButtonElement;
   'audio-float-duck': HTMLButtonElement;
 }
-import { audioCommand, acceptAudioEnd, audioSource } from './audio-dispatch.js';
+import { mixer } from './stage-bus.js';
+import { audioCommand, acceptAudioEnd, takeDeferredEnd, audioSource } from './audio-dispatch.js';
 // 音频模块：波形 / 频谱 / LED 计时 + 活动目录绑定
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
@@ -1876,7 +1877,8 @@ export function initAudio() {
     ++ctlGen;
     playing = !!st?.playing;
     pos = st?.position || 0;
-    playPath = st?.path || null;
+    const ended = takeDeferredEnd();
+    playPath = st?.path || ended?.path || null;
     playSource = audioSource(st?.session!, playSource);
     currentPath = Object.keys(instrumentalBySource).find(path => instrumentalBySource[path] === playPath) || playPath;
     selectedSongPath = currentPath;
@@ -1896,6 +1898,7 @@ export function initAudio() {
     seekGuardUntil = 0;
     updatePlayBtn();
     paintSongActive();
+    if (ended) handleAudioEnd();
   });
   listen('sp-audio-error', e => {
     playing = false;
@@ -1905,8 +1908,11 @@ export function initAudio() {
   listen('sp-audio-ended', (e) => {
     // 迟到的结束事件：手动换了歌之后旧歌才报结束 → 不能再把新歌跳走
     const endedPath = e?.payload?.path;
-    if (endedPath && endedPath !== playPath) return;
+    if (!mixer.audio_preview && endedPath && endedPath !== playPath) return;
     if (!acceptAudioEnd(e.payload)) return;
+    handleAudioEnd();
+  });
+  function handleAudioEnd() {
     playing = false;
     playFalseStreak = 0;
     updatePlayBtn();
@@ -1953,7 +1959,7 @@ export function initAudio() {
       return;
     }
     autoAdvance(items, idx, 0);
-  });
+  }
 
   /** 播完续下一首；下一首丢失 / 打不开就提示并跳过，全都不行才停 */
   function autoAdvance(items: Track[], idx: number, tries: number) {
