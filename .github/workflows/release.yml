@@ -51,12 +51,16 @@ jobs:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      # 固定 Rust 1.99.0：Cargo 1.100 改变了 target/release/build/<pkg>/<hash>/out 目录层级，
+      # 会导致 ort-sys 2.0.0-rc.11 的 out_dir.ancestors().nth(3) 算错目录而 panic
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: win-x64
+          key: win-x64-1.99.0
 
       - name: 缓存 ONNX Runtime / DirectML 预编译二进制
         uses: actions/cache@v4
@@ -136,14 +140,16 @@ jobs:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      # 固定 Rust 1.99.0，与 ort-sys 2.0.0-rc.11 的 OUT_DIR 层级假设一致
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.99.0"
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: mac-arm64
+          key: mac-arm64-1.99.0
 
       - name: 缓存 ONNX Runtime 预编译二进制
         uses: actions/cache@v4
