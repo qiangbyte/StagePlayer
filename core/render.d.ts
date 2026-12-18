@@ -82,3 +82,4 @@ export interface OutputEvents {
   'output:ready': Record<string, never>;
   'output:video-time': OutputTime;
 }
+export interface Presentation { name: string; slides: Slide[]; slide_width: number; slide_height: number }

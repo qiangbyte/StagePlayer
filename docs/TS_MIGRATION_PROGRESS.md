@@ -1,10 +1,10 @@
 # StagePlayer 前端 TypeScript 迁移
 
-2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第五批子批（起点 `0571c60`）
+2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第六批子批（起点 `9d5fdcd`）
 
 ## 范围
 
-基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，第四批迁移 26 个，第五批本次迁移 31 个，累计 74/119（按文件数 62.2%），剩余 45 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
+基线的 `src/js/` 有 119 个 JS 模块，第一批迁移 7 个，第二批迁移 6 个，第三批迁移 4 个，第四批迁移 26 个，第五批迁移 31 个，第六批本次迁移 15 个，累计 89/119（按文件数 74.8%），剩余 30 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
 
 ### 第一批
 
@@ -81,6 +81,20 @@
 - 节目单子模块复用 `Host`、`ProgramEvent` 和 `ProgramItem`，覆盖音频栏、预选、搜索、走台、定时、缩略图和找回素材。未迁移模块仍由声明文件描述已使用的接口。
 - 严格检查未放宽，迁移源码无显式 `any`。DOM、旧存档和外部消息的类型断言不提供运行时校验。静音预监续播、插播返回画面识别维持原逻辑。
 
+### 第六批子批
+
+| 范围 | 新源码（core/ 下的 .ts 文件） |
+|---|---|
+| 文稿与空白页（5） | ppt、pdf、pdf-text、page-edit、blank-page |
+| 歌词导入、排版、渲染与伴奏（6） | ppt-lyrics-import、lyrics-io、lyrics-layout、lyrics-show-render、jianpu、karaoke |
+| 圣经（3） | bible-data、bible-page、bible-quick |
+| 媒体库与搜索（1） | score-lyrics-format |
+
+- 文稿模块共享 PPTX 解析结果、PDF.js 文档、页面与渲染任务类型，覆盖页图缓存、OCR 进度、编辑保存结果和输出序号。
+- 歌词模块共享分段、简谱、时间、原稿行号与读经分页类型。排版依赖的 `score-lyrics-format` 随本次迁移。歌词库主模块 `lyrics-show.js` 仍通过声明文件提供接口。
+- 圣经模块覆盖译本、书卷、经节、主题、分页与快插输出。补齐 Tauri 命令和伴奏导出进度事件。DOM、旧存档及外部数据仍沿用原有运行时处理，类型断言不提供额外校验。
+- 静音预监续播、插播返回画面识别维持原逻辑。版本仍为 0.2.0。
+
 ## 构建与开发
 
 - 根项目锁定 npm latest 的 TypeScript 7.1.2。Volar 2 依赖 TypeScript <7，vue-tsc 3.4.3 需要旧版 JS 编译器 API。仅把 Vue 模板检查放在 scripts/vue-check 工作区，使用 5.9.3。保留锁文件中的工作区依赖布局，升级后检查 `npm ls typescript`。
@@ -88,6 +102,13 @@
 - `npm run typecheck` 运行根目录 `tsc --noEmit` 和独立的 Vue 检查。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
 - `npm run ui:build` 依次检查、编译核心、执行 Vite。Tauri 已有开发与构建钩子继续使用该命令。核心编译为原路径的浏览器 ES 模块，Vue 仍输出到 src/generated/。不要编辑生成的 JS。
 - 后续逐个迁移时先确认同名 JS 没有独立变更，再将其移入 core、更新精确的 .gitignore 条目并停止跟踪旧 JS。保留 import 的 .js 后缀。每次重新生成后执行相应测试。
+
+## 第六批子批验证
+
+- TypeScript 7.1.2 严格模式 `tsc --noEmit` 零错误，独立 Vue 检查及 `npm run ui:build` 通过。编译期用例覆盖文稿输出序号、OCR 字节、读经布局、歌词顺序与简谱判别字段。15 个模块生成的类型声明均无 `any`。
+- 临时脚本解析 `9d5fdcd` 与本次生成的 15 个 JS，忽略注释、格式和冗余括号后语法树全部一致。
+- `cargo test --offline --manifest-path src-tauri/Cargo.toml` 通过 91 项，失败 0 项，按原配置忽略 4 项。
+- 16 个前端 JS 脚本和 3 个 Python UI 脚本全部通过。使用临时 Chrome 和模拟 Tauri，两个 recent 脚本连接临时 9223 端口的 stage.test 页面。未加载真实存档，未验证 Windows 实机多屏、声卡和双机联动。
 
 ## 第五批子批验证
 
@@ -128,12 +149,12 @@
 
 ## 后续清单
 
-剩余 45 个模块。接下来从文稿、空白页、歌词与圣经开始。最后核对启动入口、原生回退和 Windows 多屏。
+剩余 30 个模块。接下来从歌词库主模块 `lyrics-show` 继续。最后核对启动入口、原生回退和 Windows 多屏。
 
 | 剩余范围 | 模块 |
 |---|---|
-| 文稿、空白页、歌词与圣经（15） | ppt、pdf、pdf-text、page-edit、blank-page、ppt-lyrics-import、lyrics-io、lyrics-layout、lyrics-show、lyrics-show-render、jianpu、karaoke、bible-data、bible-page、bible-quick |
+| 歌词库（1） | lyrics-show |
 | 倒计时、聚会与现场（12） | countdown-render、timers、service-batch、service-flow、service-songlist、service-templates-ui、stage-notes、stage-room、stage-song、talk-notes、captions、notice |
 | 转写与 AI（7） | transcribe、transcribe-ai、transcribe-feedback、transcribe-jobs、ai-settings、markdown、prompt-templates |
-| 媒体库与搜索（4） | media-bg-picker、score-lyrics-format、score-search-ui、song-db-ui |
+| 媒体库与搜索（3） | media-bg-picker、score-search-ui、song-db-ui |
 | 其余界面与启动（7） | features、spl、ui-dialog、updater、workspace、main、boot |

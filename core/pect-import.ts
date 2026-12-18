@@ -38,7 +38,7 @@ export async function readPect(path: string) {
     const image = it.bgImg && files[it.bgImg];
     if (video) Object.assign(bg, { mode: 'video', video, image: image || '', dim: 0.25 });
     else if (image) Object.assign(bg, { mode: 'image', image, dim: 0.25 });
-    else if (/^#[0-9a-f]{6}$/i.test(it.bgColor || '')) bg.color = it.bgColor;
+    else if (/^#[0-9a-f]{6}$/i.test(it.bgColor || '')) bg.color = it.bgColor!;
     const title = String(it.name || '').trim() || '未命名';
     const body = pages.join('\n\n');
     const text = body ? `${buildCoverPage({ title })}\n\n${body}\n` : '';

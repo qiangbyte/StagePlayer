@@ -7,6 +7,11 @@ export interface SongDraft {
 }
 export interface LibrarySong extends SongDraft {
   id: string;
+  lyricist?: string; singer?: string; category?: string; hymnal?: string; updatedAt?: number;
+  layout?: {pageLines: number; subtitle: boolean} | null;
+  score?: {kind: string; path: string | null; url?: string} | null;
+  cues?: unknown[];
+
   fontScale?: number;
   coverScale?: number;
   order?: {sections: string[]; sequence: number[]} | null;
@@ -29,3 +34,8 @@ export function lyricsJumpLine(index: number): void;
 export function lyricsJumpSection(index: number): void;
 export function lyricsStep(delta: number): void;
 export function lyricsSelectSong(id: string): void;
+export function getCurrentLyricSong(): LibrarySong | null;
+export function readingStyle(percent?: number): NonNullable<import('./render.js').LyricShow['style']> & {scale: number};
+export function insertBibleLyricPages(options: {title: string; text: string; pagesOnly: string; project: boolean}): {
+  song: LibrarySong; mode: 'insert' | 'new'; fromLine: number;
+};

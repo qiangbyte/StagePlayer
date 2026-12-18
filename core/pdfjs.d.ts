@@ -1,0 +1,18 @@
+declare module '*/lib/pdfjs/pdf.min.mjs' {
+  export const GlobalWorkerOptions: {workerSrc: string};
+  export interface TextItem { str?: string; hasEOL?: boolean; transform?: number[] }
+  export interface RenderTask { promise: Promise<void>; cancel(): void }
+  interface Viewport { width: number; height: number }
+  export interface PdfPage {
+    cleanup(): boolean;
+    getViewport(options: {scale: number}): Viewport;
+    getTextContent(options: {includeMarkedContent: boolean}): Promise<{items: TextItem[]}>;
+    render(options: {canvasContext: CanvasRenderingContext2D; viewport: Viewport}): RenderTask;
+  }
+  export interface PdfDocument {
+    numPages: number;
+    getPage(page: number): Promise<PdfPage>;
+    destroy(): Promise<void>;
+  }
+  export function getDocument(options: {url: string; rangeChunkSize: number} | {data: Uint8Array}): {promise: Promise<PdfDocument>};
+}

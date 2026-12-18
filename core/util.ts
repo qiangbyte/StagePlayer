@@ -15,7 +15,8 @@ export interface StartupCommands {
 
 export interface Probes {
   existing_files: {args: {paths: string[]}; result: string[]};
-  parse_pptx: {args: {path: string}; result: {slides: import('./render.js').Slide[]}};
+  ensure_pptx: {args: {path: string}; result: string};
+  parse_pptx: {args: {path: string; lyricsOnly?: boolean}; result: import('./render.js').Presentation};
   list_monitors: {args: undefined; result: import('./venue.js').Monitor[]};
   list_audio_output_devices: {args: undefined; result: {index: number; name: string; is_default: boolean}[]};
   ffmpeg_available: {args: undefined; result: boolean};
@@ -25,6 +26,14 @@ export interface Probes {
 }
 interface Invoke {
   <K extends keyof Probes>(command: K, args: Probes[K]['args']): Promise<Probes[K]['result']>;
+  (command: 'karaoke_cancel'): Promise<void>;
+  (command: 'vocal_cancel_export', args: {path: string; savePath: string; duration: number}): Promise<void>;
+  (command: 'copy_file', args: {src: string; dst: string}): Promise<number>;
+  (command: 'bible_list_versions'): Promise<import('./bible-data.js').Version[]>;
+  (command: 'bible_load_version', args: {versionId: string}): Promise<import('./bible-data.js').BibleData>;
+  (command: 'bible_import_db_files', args: {paths: string[]}): Promise<number>;
+  (command: 'ocr_status'): Promise<{ready: boolean; message: string}>;
+  (command: 'ocr_image', args: {bytes: Uint8Array}): Promise<string>;
   (command: 'list_monitors'): Promise<Probes['list_monitors']['result']>;
   (command: 'set_output_always_on_top', args: {onTop: boolean}): Promise<void>;
   (command: 'remote_status' | 'remote_start'): Promise<RemoteStatus>;
@@ -86,6 +95,7 @@ export interface Incoming extends OutputEvents {
   'sp:program-changed': void;
   'lan-sync:clients': number;
   'lan-sync:caption': import('./lan-caption.js').CaptionEvent;
+  'karaoke-progress': number;
   'sp-stem-progress': Required<StemProgress>;
   'sp-audio-device-fallback': string;
   'sp-audio-error': string;

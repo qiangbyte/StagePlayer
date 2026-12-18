@@ -1,5 +1,6 @@
 // 旧版节目行可能缺少字段。保留其他模块存入的扩展数据。
 export type SongBackground = Partial<NonNullable<import('./render.js').LyricShow['bg']>> & {
+  _prevColor?: string;
   relinkedFrom?: string;
 };
 export interface StoredItem {
@@ -33,6 +34,10 @@ export interface StoredItem {
   accent?: string;
   bgPreset?: string;
   bgImage?: string;
+  readingLayout?: 'verse' | 'passage';
+  fontPercent?: number;
+  versionLabel?: string;
+  passageRef?: string;
   bookName?: string;
   bookShort?: string;
   refFull?: string;
@@ -45,7 +50,7 @@ export interface StoredItem {
   body?: string;
   _bodyRef?: string;
   blankKind?: string;
-  lyricIndex?: number;
+  lyricIndex?: number | null;
   ref?: string;
   sn?: number | string;
   chapter?: number | string;

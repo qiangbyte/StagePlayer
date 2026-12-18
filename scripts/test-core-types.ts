@@ -128,3 +128,29 @@ startVideo('clip.mp4', {signal: true});
 bindCardDrag(null, {cardSelector: '.card'});
 // @ts-expect-error 缩略图注册需要键和路径组成的二元组
 invoke('remote_register_thumb_files', {entries: ['a.png']});
+
+import {playPage as playDocumentPage} from '../core/ppt.js';
+import {extractPdfText} from '../core/pdf-text.js';
+import {buildBibleItems} from '../core/bible-page.js';
+import {groupPptSongs} from '../core/ppt-lyrics-import.js';
+import {songSheet} from '../core/lyrics-layout.js';
+import {parseJianpuTokens} from '../core/jianpu.js';
+
+playDocumentPage('demo.pptx', 0, {stay: true, outputSeq: 1});
+extractPdfText('demo.pdf', {onProgress: event => event.percent.toFixed()});
+invoke('ocr_image', {bytes: new Uint8Array(8)});
+buildBibleItems({sn: 19, chapter: 1, from: 1, to: 2, readingLayout: 'verse'});
+groupPptSongs([{lines: ['歌名'], slide: {index: 1}}], {onGroup: song => songSheet(song)});
+for (const token of parseJianpuTokens('1 2 | 3')) {
+  if (token.type === 'note') token.oct.toFixed();
+  // @ts-expect-error 小节线没有音高
+  if (token.type === 'bar') token.oct.toFixed();
+}
+// @ts-expect-error 输出序号不能是字符串
+playDocumentPage('demo.pdf', 0, {outputSeq: '1'});
+// @ts-expect-error OCR 命令接收 PNG 字节
+invoke('ocr_image', {bytes: 'image.png'});
+// @ts-expect-error 读经布局仅支持整段和分节
+buildBibleItems({sn: 19, chapter: 1, from: 1, to: 2, readingLayout: 'scroll'});
+// @ts-expect-error 自定义顺序使用数字段索引
+songSheet({order: {sections: ['主歌'], sequence: ['0']}});
