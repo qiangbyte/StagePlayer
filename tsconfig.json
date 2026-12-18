@@ -1,8 +1,8 @@
 {
   "compilerOptions": {
     "strict": true, "target": "ES2022", "module": "ESNext",
-    "moduleResolution": "Bundler", "skipLibCheck": true,
-    "noEmit": true, "isolatedModules": true
+    "moduleResolution": "Bundler", "skipLibCheck": false,
+    "noEmit": true, "isolatedModules": true, "verbatimModuleSyntax": true
   },
-  "include": ["ui/**/*.ts", "ui/**/*.vue"]
+  "include": ["core/**/*.ts", "ui/**/*.ts", "scripts/vue-shim.d.ts", "scripts/test-core-types.ts"]
 }

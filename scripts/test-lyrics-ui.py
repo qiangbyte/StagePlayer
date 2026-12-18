@@ -2212,6 +2212,6 @@ def check_video_controls(page):
 
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(channel='msedge', headless=True)
+    browser = pw.chromium.launch(channel=getenv("SP_BROWSER", "msedge"), headless=True)
     run(browser.new_page(viewport={'width':1366, 'height':768}))
     browser.close()

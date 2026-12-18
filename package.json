@@ -18,17 +18,20 @@
     "release:publish": "node scripts/publish-cnb-release.mjs",
     "version:bump": "node scripts/bump-version.mjs",
     "ffmpeg:fetch": "node scripts/fetch-ffmpeg.mjs",
-    "ui:build": "vue-tsc --noEmit && vite build",
+    "ui:build": "npm run typecheck && npm run core:build && vite build",
     "ui:watch": "vite build --watch",
-    "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs"
+    "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs",
+    "core:build": "tsc -p tsconfig.core.json",
+    "core:watch": "npm run core:build -- --watch",
+    "typecheck": "tsc --noEmit && npm run check --workspace stage-vue-check",
+    "prepare": "npm run core:build"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
     "@vitejs/plugin-vue": "^6.1.1",
     "playwright-core": "^1.66.0",
-    "typescript": "^5.9.3",
+    "typescript": "7.1.2",
     "vite": "^7.3.8",
-    "vue-tsc": "^3.4.2",
     "ws": "^8.23.3"
   },
   "dependencies": {
@@ -37,5 +40,8 @@
     "pinia": "^3.0.4",
     "reka-ui": "^2.12.0",
     "vue": "^3.5.47"
-  }
+  },
+  "workspaces": [
+    "scripts/vue-check"
+  ]
 }

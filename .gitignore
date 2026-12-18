@@ -17,3 +17,12 @@ data/score-library/
 .tmp-sample-*
 .zcode/
 /src/generated/
+
+# core/*.ts 由 npm run core:build 生成
+/src/js/sp-bus.js
+/src/js/stage-rehearsal.js
+/src/js/stage-bus.js
+/src/js/audio-dispatch.js
+/src/js/notice-plugins.js
+/src/js/program-store.js
+/src/js/program-persistence.js

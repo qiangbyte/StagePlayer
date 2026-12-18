@@ -1,0 +1,42 @@
+# StagePlayer 前端 TypeScript 迁移
+
+2026-12-18 · 基线 `6b47a7bc` · v0.2.0 · 第一批
+
+## 范围
+
+基线的 `src/js/` 有 119 个 JS 模块，本批迁移 7 个（按文件数 5.9%），剩余 112 个。这个比例不等于全仓语言占比或按行计算的类型覆盖率。原有 `ui/` 单独检查。没有启用全局 JS 检查。
+
+| 新源码 | 已覆盖接口 | 主要回归脚本（scripts/） |
+|---|---|---|
+| core/sp-bus.ts | 事件名、负载、监听、取消、一次性订阅 | test-stage-dispatch.mjs、test-stage-buses.mjs |
+| core/stage-rehearsal.ts | 浏览器 PVW/PGM、视频编辑和输出消息 | test-stage-dispatch.mjs |
+| core/stage-bus.ts | Mixer、版本队列、IPC 请求与回执、控制面板绑定 | test-stage-dispatch.mjs、test-stage-buses.mjs |
+| core/audio-dispatch.ts | 命令参数、总线、音频会话、来源和结束事件 | test-stage-media.mjs |
+| core/notice-plugins.ts | 插件列表、加载授权、应用草稿、卸载及控件 | test-stage-plugins.mjs |
+| core/program-store.ts | 旧条目、正文引用、场次和规范化结果 | test-service-plan.mjs |
+| core/program-persistence.ts | 场次缓存组与重试接口 | test-store-recovery.mjs、test-stage-buses.mjs |
+
+`core/stage.d.ts` 对应 Rust 的 stage.rs 和 audio.rs，`core/events.d.ts` 定义总线负载。其余声明只描述已使用的 JS 边界。严格模式、声明文件检查已开启，迁移源码无显式 any。扩展字段和模拟调用的未知返回值使用 unknown。声明不会在运行时验证外部数据，旧 JS 调用方仍可能传入错误值。静音预监续播和插播返回画面识别保留现状。
+
+## 构建与开发
+
+- 根项目锁定 npm latest 的 TypeScript 7.1.2。Volar 2 依赖 TypeScript <7，vue-tsc 3.4.3 需要旧版 JS 编译器 API。仅把 Vue 模板检查放在 scripts/vue-check 工作区，使用 5.9.3。保留锁文件中的工作区依赖布局，升级后检查 `npm ls typescript`。
+- `npm ci` 的 prepare 自动生成核心 JS。跳过安装脚本时先执行 `npm run core:build`。更改 core 后可运行 `npm run core:watch`，Vue 继续使用 `npm run ui:watch`。
+- `npm run typecheck` 运行根目录 `tsc --noEmit` 和独立的 Vue 检查。根检查通过 shim 识别 .vue 入口，Vue 检查使用真实组件类型。scripts/test-core-types.ts 只检查类型，包含错误参数应被拒绝的用例。
+- `npm run ui:build` 依次检查、编译核心、执行 Vite。Tauri 已有开发与构建钩子继续使用该命令。核心编译为原路径的浏览器 ES 模块，Vue 仍输出到 src/generated/。不要编辑生成的 JS。
+- 后续逐个迁移时先确认同名 JS 没有独立变更，再将其移入 core、更新精确的 .gitignore 条目并停止跟踪旧 JS。保留 import 的 .js 后缀。每次重新生成后执行相应测试。
+
+## 验证
+
+- 临时目录 `npm ci --offline`、`npm ls typescript`、`tsc --noEmit`（0 错误）、Vue 检查和 `npm run ui:build` 通过。
+- `cargo test --offline --manifest-path src-tauri/Cargo.toml` 通过 91 项，失败 0 项，按原配置忽略 4 项（在线摘要、跟词回放、本地敬拜样本、真实转写文件）。
+- scripts/test-*.mjs 共 16 个脚本全部通过。两个 recent 脚本连接临时 Chrome 的 9223 端口及模拟 Tauri 页面。它们会写入页面缓存，只能对隔离页面运行。
+- Python UI 三个脚本均通过。本机使用临时 Playwright 环境及 SP_BROWSER=chrome，默认仍使用 Edge。文稿测试曾在基线和迁移版发生首帧光标竞争，改为等待编辑框获得焦点，再填充并验证原断言，两版复测通过。
+- 未启动真实桌面存档，未验证 Windows 实机投影、声卡或制作发行安装包。
+
+## 后续清单
+
+1. 补全 util、store-sync 和节目单数据边界，逐步将声明替换为实现。继续覆盖缓存失败、恢复与重试。
+2. 迁移 output-main、output-core、output、native-video 和 screens，按画面类型细化 Frame 及原生回执，保持两项待定设计不变。
+3. 迁移节目单激活、音视频控制、遥控和 LAN 等调用方，收紧命令与事件的组合约束。
+4. 按模块推进 PPT/PDF、歌词、圣经、聚会、转写、媒体库及其余 UI。最后检查启动入口、原生回退和 Windows 多屏。

@@ -1,6 +1,7 @@
 """在隔离的 Edge 上测试文稿网格。真实 pdf.js，模拟 Tauri 和 PPT 解析结果。"""
 
 import re
+from os import getenv
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -107,6 +108,8 @@ def run(browser):
     page.locator("#ppt-edit-page").click()
     editor = page.locator("#page-edit-ta")
     assert "Demo page 2" in editor.input_value()
+    # 等待编辑器首帧初始化光标，避免它覆盖 Playwright 的全选。
+    page.wait_for_function("document.activeElement === document.querySelector('#page-edit-ta')")
     editor.fill("Updated text")
     editor.press("Control+Enter")
     page.wait_for_function("sent.at(-1)?.[2] === 'Updated text'")
@@ -202,5 +205,5 @@ def run(browser):
 
 if __name__ == "__main__":
     with sync_playwright() as pw:
-        with pw.chromium.launch(channel="msedge", headless=True) as edge:
+        with pw.chromium.launch(channel=getenv("SP_BROWSER", "msedge"), headless=True) as edge:
             run(edge)
