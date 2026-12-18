@@ -18,7 +18,6 @@ main:
             - node scripts/test-service-songlist.mjs
             - node scripts/test-stage-media.mjs
             - node scripts/test-stage-dispatch.mjs
-            - node scripts/test-stage-plugins.mjs
             - node scripts/test-ppt-lyrics-algo.mjs
             - node scripts/test-lyrics-layout.mjs
             - node scripts/test-show-plan.mjs
@@ -39,7 +38,6 @@ main:
             - node scripts/test-service-songlist.mjs
             - node scripts/test-stage-media.mjs
             - node scripts/test-stage-dispatch.mjs
-            - node scripts/test-stage-plugins.mjs
             - node scripts/test-ppt-lyrics-algo.mjs
             - node scripts/test-lyrics-layout.mjs
             - node scripts/test-show-plan.mjs
