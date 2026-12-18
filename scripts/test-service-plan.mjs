@@ -3,7 +3,7 @@ import {normalizeEvents} from '../src/js/program-store.js';
 import {classifyFile} from '../src/js/service-batch.js';
 import {
   serviceChecks, serviceProgress, serviceDateWarning, servicePreparation,
-  parts, previous, inherited, replacePart, availableDate, sermonBoundary, afterSermonIndex,
+  parts, previous, inherited, fixedPartSources, replacePart, availableDate, sermonBoundary, afterSermonIndex,
   saveCustomTemplate, deleteCustomTemplate, getServiceKinds, partsForKind, partLabel,
   formatServiceName, hasDuplicateService, suggestNextSession, mergeCreedDraft,
 } from '../src/js/service-plan.js';
@@ -44,6 +44,20 @@ assert.equal(availableDate(all,'sabbath',new Date(2026,11,14)),'2026-12-26');
 assert.equal(availableDate(all,'sunday',new Date(2026,11,31)),'2027-01-03');
 let seq = 20;
 const copy = inherited(first,()=>++seq);
+// 先筹备 20 日，再回填 19 日。只借用两份固定文稿，不能带入未来通知。
+const future = sunday('2026-12-20',items);
+const partial = sunday('2026-12-18',[{servicePart:'offering',path:'new.pdf'}]);
+const sabbath = {...saturday,items};
+const earlier = fixedPartSources([activity,future], 'sunday','2026-12-19');
+assert.deepEqual([...earlier.keys()],['creed','offering']);
+assert.equal(earlier.get('creed'),future);
+assert.equal(fixedPartSources([future],'sabbath','2026-12-19').get('offering'),future);
+const mixed = fixedPartSources([future,first,partial,sabbath],'sunday','2026-12-19',partial);
+assert.equal(mixed.get('creed'),first);
+assert.equal(mixed.get('offering'),partial);
+assert.equal(fixedPartSources([first,partial],'sunday','2026-12-21',first).get('offering'),first);
+assert.equal(fixedPartSources([first],'tpl_1','2026-12-19').size,0);
+assert.equal(fixedPartSources([activity,{service:{kind:'tpl_1'},items}],'sunday','2026-12-19').size,0);
 assert.deepEqual(copy.map(i=>i.servicePart),['creed','creed','offering','notice','prayer']);
 assert.equal(replacePart(copy,'creed',[{id:'combined'}]).filter(i=>i.servicePart==='creed').length,1);
 assert(copy.every(i=>i.id>20 && !i.cueTime && !i.cueDate && !i._startedAt && !i._walkSec));

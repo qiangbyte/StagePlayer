@@ -197,6 +197,27 @@ export function inherited(ev, genId, partList) {
   });
 }
 
+// 新建聚会可倒排日期。两份固定文稿分别找来源，不能连带复用未来的通知。
+export function fixedPartSources(events, kind, date, base) {
+  const sources = new Map();
+  if (!Object.hasOwn(kinds, kind)) return sources;
+  const candidates = events.filter(e => Object.hasOwn(kinds, e.service?.kind))
+    .reverse().sort((a, b) => {
+      const x = a.service, y = b.service;
+      const xd = x.date || '', yd = y.date || '';
+      // 同类型优先，其次同日或最近的过去场次，再找最近的后续场次。
+      return Number(y.kind === kind) - Number(x.kind === kind)
+        || Number(xd > date) - Number(yd > date)
+        || (xd > date ? xd.localeCompare(yd) : yd.localeCompare(xd));
+    });
+  if (base?.service?.kind === kind) candidates.unshift(base);
+  for (const key of ['creed', 'offering']) {
+    const source = candidates.find(e => e.items?.some(i => i.servicePart === key));
+    if (source) sources.set(key, source);
+  }
+  return sources;
+}
+
 // 旧版草稿可以只修改信经或欢迎。合并时保留另一半的原页和顺序。
 export function mergeCreedDraft(changes, baseItems) {
   const combined = new Map(changes);

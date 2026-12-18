@@ -1,6 +1,6 @@
 import {
   kinds, getServiceKinds, kindLabel, partsForKind, isWorshipPart, isSermonPart, mergeCreedDraft,
-  nextDate, availableDate, previous, inherited, replacePart, serviceProgress, serviceDateWarning, servicePreparation,
+  nextDate, availableDate, previous, inherited, fixedPartSources, replacePart, serviceProgress, serviceDateWarning, servicePreparation,
   normalizeSession, formatServiceName, sameDayServices, hasDuplicateService, suggestNextSession,
 } from './service-plan.js';
 import { invoke, esc, toast, fileName, pickFiles, detectMediaType } from './util.js';
@@ -364,6 +364,7 @@ function prepare(edit, focusKey) {
     return bs && base.service.date === date.value ? `${base.service.date} · ${bs}` : (base.service.date || '');
   }
   const info = $('svc-info');
+  let fixedSources = new Map();
   function busy(on) {
     for (const b of mask.querySelectorAll('button,select,input')) b.disabled = on || b.hasAttribute('data-empty');
     kind.disabled = date.disabled = !!edit || on;
@@ -375,10 +376,17 @@ function prepare(edit, focusKey) {
     const list = activeParts();
     const validKeys = new Set(list.map(([k]) => k));
     const hasDynamic = list.some(([k]) => isWorshipPart(k) || isSermonPart(k));
-    $('svc-source').textContent = edit ? edit.name : base
-      ? `沿用 ${base.name} 的固定环节${hasDynamic ? '，敬拜和证道需重新添加。' : '。'}`
+    fixedSources = edit ? new Map() : fixedPartSources(h.events(), kind.value, date.value, base);
+    $('svc-source').textContent = edit ? edit.name : Object.hasOwn(kinds,kind.value)
+      ? '信经与欢迎、乐意奉献保存后自动沿用，可随时替换。敬拜和证道每周单独添加。'
+      : base ? `沿用 ${base.name} 的固定环节${hasDynamic ? '，敬拜和证道需重新添加。' : '。'}`
       : '首次筹备可分次保存。下次会沿用固定环节和通知。';
     let items = edit ? edit.items : inherited(base,h.genId,list);
+    for (const [key, source] of fixedSources) {
+      if (source === base || changes.has(key) || !validKeys.has(key)) continue;
+      const pages = inherited(source, h.genId, list.filter(([k]) => k === key));
+      items = replacePart(items, key, pages, list);
+    }
     if (!edit && Object.hasOwn(kinds,kind.value) && !items.some(i=>i.servicePart==='prayer')) {
       items = replacePart(items,'prayer',[prayer],list);
     }
@@ -534,7 +542,10 @@ function prepare(edit, focusKey) {
       }
       const prayerRow = key==='prayer' && Object.hasOwn(kinds,kind.value);
       const builtin = prayerRow && count===1 && group[0].blankKind==='prayer';
+      const fixed = !changes.has(key) && fixedSources.get(key);
+      if (fixed) label += ' · 来自 ' + (fixed.name || fixed.service.date);
       const state = builtin ? '内置' : !count ? '已跳过' : changes.has(key) ? '已选' :
+        fixed ? '自动沿用' :
         key === 'notice' && source && reviewed ? '已确认' : edit ? '已添加' : '沿用';
       const combined = key==='creed' && Object.hasOwn(kinds,kind.value);
       return `<div class="svc-row ${focusKey===key?'focus':''}${combined?' svc-combined':''}" data-key="${esc(key)}" data-state="${state}">
