@@ -627,7 +627,7 @@ def run(page):
 
 if __name__ == "__main__":
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="msedge", headless=True)
+        browser = playwright.chromium.launch(channel=getenv("SP_BROWSER", "msedge"), headless=True)
         outline = browser.new_page(viewport={"width": 1366, "height": 768})
         check_outline(outline)
         check_pad_standby(outline)

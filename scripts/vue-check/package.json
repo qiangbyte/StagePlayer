@@ -1,0 +1,11 @@
+{
+  "name": "stage-vue-check",
+  "private": true,
+  "scripts": {
+    "check": "vue-tsc --noEmit -p ../../tsconfig.vue.json"
+  },
+  "dependencies": {
+    "typescript": "5.9.3",
+    "vue-tsc": "3.4.3"
+  }
+}

@@ -1,0 +1,2517 @@
+import type {Lookup, Revision, Summary, Span, Issue, Proof, Transcript, Legacy, Chapter, Column, Prompt} from './transcribe-types.js';
+// 录音转文字：本地 SenseVoice 离线转写（Rust 后端）+ DeepSeek / 千问总结（流式，可切换）
+// 记录经 localStorage 缓存，并由 store-sync 落盘到安装目录 data/store.json（升级保留）。
+// DeepSeek Key 只在 Rust 侧保存，前端拿不到明文。
+
+import { esc, lsGet, lsSet, toast, invoke, listen, pickFiles, convertFileSrc, fileExt } from './util.js';
+import { renderMarkdown } from './markdown.js';
+import { cancelPdfExtract } from './pdf-text.js';
+import { BUILTIN_PRESETS as PRESETS, BUILTIN_LABELS } from './prompt-templates.js';
+import { uiConfirm, uiPrompt } from './ui-dialog.js';
+import { createAiFeedback } from './transcribe-feedback.js';
+import { paintTranscribeList, createTranscribeSummaryUi } from './transcribe-ui.js';
+import {
+  loadAiSettings, getAiState, setAiProvider, onAiSettingsChange, openAiSettingsTab,
+} from './ai-settings.js';
+import {
+  bindJobsHost, startTranscribe, onTranscribeEvent,
+} from './transcribe-jobs.js';
+import { emitBus } from './sp-bus.js';
+import {
+  bindAiHost,
+  summarize,
+  refine,
+  undoRefine,
+  onSummaryEvent,
+  improvePrompt,
+  stopAi,
+  proofreadTranscript,
+  recommendProofIssue,
+  applyProofIssue,
+  getSummarizing,
+  getBusyKind,
+  isProofing,
+} from './transcribe-ai.js';
+
+const KEY = 'sp.transcribe.records';      // 旧版整包数组：只用于一次性迁移
+const KEY_INDEX = 'sp.transcribe.index';  // 新版：小索引（不含正文/总结/校对状态）
+const recKey = (id: string) => `sp.transcribe.rec.${id}`; // 新版：每条记录独立键
+const LS_LANG = 'sp.transcribe.lang';
+const LS_PRESET = 'sp.transcribe.preset';
+const LS_PROMPT = 'sp.transcribe.prompt';
+const LS_PROMPT_LIBRARY = 'sp.transcribe.promptLibrary';
+const AUDIO_PICK_EXT = [
+  'm4a', 'mp3', 'wav', 'flac', 'aac', 'ogg', 'opus', 'm4b', 'aiff', 'aif', 'caf',
+  'mp2', 'mp4', 'mka', 'webm', 'wma', 'amr',
+];
+const PDF_PICK_EXT = ['pdf'];
+const DOC_PICK_EXT = ['txt', 'text', 'md', 'markdown', 'epub', 'mobi', 'prc', 'azw'];
+const $ = ((id: string) => document.getElementById(id)!) as Lookup;
+
+function isPdfPath(path: string) {
+  return fileExt(path) === 'pdf';
+}
+
+function isDocPath(path: string) {
+  return DOC_PICK_EXT.includes(fileExt(path));
+}
+
+function isDocLikePath(path: string) {
+  return isPdfPath(path) || isDocPath(path);
+}
+
+let records: Transcript[] = []; // 瘦身记录（不含正文）：正文在 data\transcribe\<id>.txt + textCache
+let curId: string | null = null;
+/** 正文内存缓存：id → text。当前记录常驻，切换按需从文件读 */
+const textCache = new Map<string, string>();
+/** 编辑器正文是否已就位（异步读取期间为 false，防止空编辑框把缓存冲掉） */
+let editorTextLoaded = true;
+/** 全文搜索命中（后端扫描 txt 文件返回的 id 集合）；null = 没有搜索词 */
+let searchHits: Set<string> | null = null;
+let running = false;
+let queuedPaths: string[] = [];
+const HISTORY_MAX = 8; // 每条记录最多保留的可撤销版本数
+let saveTimer = 0;
+let proofIssues: Issue[] = [];
+let proofTextSnapshot = '';
+let proofScan: Span | null = null; // 正在检查的字符范围 {start,end}
+let proofNote = ''; // 校对完成后的小结（显示在问题列表顶部）
+let proofFollow = true; // 文本框是否跟着检查进度自动滚动
+let proofCancel = false;
+let proofChunks: Span[] = []; // 校对中尚未处理 / 正在处理的区块（随用户编辑实时平移）
+let proofSeq = 0;
+let proofResume = 0; // 已检查到的位置（校对被中断时，下次可从这里继续）
+let proofComplete = true; // 最近一次校对是否跑完
+const proofDrafts = new Map<number, string>(); // 疑点 id → 用户在“听后自己填”框里写了一半的内容
+let proofPlay: (Span & {id: number | string; label: string; ended: boolean}) | null = null; // 正在试听的疑点 {id,start,end,label,ended}
+let proofAudio: HTMLAudioElement | null = null;
+let proofRate = 1;
+let ppDragging = false;
+
+function genId() {
+  return 'tr' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function pad2(n: number) {
+  return String(n).padStart(2, '0');
+}
+
+function fmtPage(n: number) {
+  return `第${Math.max(1, Math.floor(n || 1))}页`;
+}
+
+function fmtTs(sec: number) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}:${pad2(m)}:${pad2(s % 60)}` : `${pad2(m)}:${pad2(s % 60)}`;
+}
+
+function fmtDur(sec: number) {
+  const s = Math.round(sec || 0);
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${s % 60} 秒`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+function baseName(p: string) {
+  const n = String(p || '').split(/[\\/]/).pop() || '';
+  return n.replace(/\.[^.]+$/, '');
+}
+
+function dateStr(ts: number) {
+  const d = new Date(ts || Date.now());
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+// ───────────────────────── 多份总结（可用不同模型生成后对比） ─────────────────────────
+// 记录里的 sums：[{ id, vendor, model, label, text, history[], at }]，active 是当前在编辑的那份。
+// 旧版本的单份 summary / history 在读取时迁移成 sums[0]。
+
+const VENDOR_LABEL: Record<string,string> = { deepseek: 'DeepSeek', qwen: '千问', chatgpt: 'ChatGPT' };
+const SUMS_MAX = 3;
+const LETTERS = 'ABC';
+
+function cleanHistory(h: Revision[] | undefined) {
+  return Array.isArray(h)
+    ? h
+        .filter((x) => x && typeof x.text === 'string' && x.text)
+        .map((x) => ({ text: x.text, note: String(x.note || ''), at: Number(x.at) || 0 }))
+        .slice(-HISTORY_MAX)
+    : [];
+}
+
+function loadSums(r: Legacy) {
+  let sums: Summary[] = [];
+  if (Array.isArray(r.sums)) {
+    sums = r.sums
+      .filter((s) => s && typeof s === 'object')
+      .slice(0, SUMS_MAX)
+      .map((s) => ({
+        id: String(s.id || genId()),
+        vendor: String(s.vendor || ''),
+        model: String(s.model || ''),
+        label: String(s.label || ''),
+        text: String(s.text || ''),
+        history: cleanHistory(s.history),
+        at: Number(s.at) || 0,
+      }));
+  } else if (String(r.summary || '').trim()) {
+    sums = [{ id: genId(), vendor: '', model: '', label: '', text: String(r.summary), history: cleanHistory(r.history), at: 0 }];
+  }
+  const active = Math.min(Math.max(0, Number(r.active) || 0), Math.max(0, sums.length - 1));
+  return { sums, active };
+}
+
+function newSum(vendor: string): Summary {
+  const st = vendor ? aiState?.[vendor as import('./ai-settings.js').Vendor] : null;
+  return {
+    id: genId(),
+    vendor: vendor || '',
+    model: st ? st.model || st.defaultModel || '' : '',
+    label: vendor ? VENDOR_LABEL[vendor] || st?.label || vendor : '',
+    text: '',
+    history: [],
+    at: Date.now(),
+  };
+}
+
+function curSum(r = cur()) {
+  return r?.sums?.[r.active] || null;
+}
+
+function hasSummary(r: {sums: {text: string}[]}) {
+  return !!r?.sums?.some((s) => s.text.trim());
+}
+
+function sumName(s: Summary, i: number) {
+  const who = s.label || VENDOR_LABEL[s.vendor] || '';
+  return `${LETTERS[i] || i + 1}${who ? ' · ' + who : ''}`;
+}
+
+/** 读回保存的 AI 校对状态：位置对不上当前文稿的疑点丢弃 */
+function cleanProof(p: Proof | null | undefined, text: string) {
+  if (!p || typeof p !== 'object') return null;
+  const issues = (Array.isArray(p.issues) ? p.issues : [])
+    .filter((x) => x && Number.isInteger(x.start) && Number.isInteger(x.end) && typeof x.text === 'string'
+      && x.start >= 0 && x.end > x.start && text.slice(x.start, x.end) === x.text)
+    .map((x) => ({
+      id: Number(x.id) || ++proofSeq,
+      start: x.start,
+      end: x.end,
+      text: x.text,
+      suggestion: String(x.suggestion || ''),
+      reason: String(x.reason || ''),
+      cands: (Array.isArray(x.cands) ? x.cands : [])
+        .filter((c) => c && typeof c.text === 'string' && c.text)
+        .slice(0, 3)
+        .map((c) => ({ text: c.text, reason: String(c.reason || '') })),
+      ok: x.ok === true,
+    }));
+  for (const x of issues) proofSeq = Math.max(proofSeq, x.id);
+  const drafts: Record<string,string> = {};
+  for (const [k, v] of Object.entries(p.drafts && typeof p.drafts === 'object' ? p.drafts : {})) {
+    if (issues.some((x) => x.id === Number(k)) && typeof v === 'string' && v) drafts[k] = v.slice(0, 200);
+  }
+  const resumeAt = Number.isInteger(p.resumeAt) && p.resumeAt > 0 && p.resumeAt < text.length ? p.resumeAt : 0;
+  if (!issues.length && !resumeAt && !p.note) return null;
+  return { issues, drafts, note: String(p.note || ''), complete: p.complete !== false, resumeAt, at: Number(p.at) || 0 };
+}
+
+/** 列表预览摘要（与旧 paintList 的展示逻辑一致） */
+function previewOf(text: string | undefined) {
+  return String(text || '').replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 42);
+}
+
+function normalizeRecord(r: Legacy, i = 0) {
+  // 正文不进记录对象：旧格式里的 text 由迁移流程转入 textCache/文件
+  return {
+    id: String(r.id || `tr-${i}`),
+    title: String(r.title || ''),
+    path: String(r.path || ''),
+    language: String(r.language || 'auto'),
+    textLen: Number(r.textLen ?? String(r.text || '').length) || 0,
+    preview: String(r.preview || previewOf(r.text)),
+    proof: r.proof ?? null, // 未清洗：正文读进编辑器后才做偏移校验
+    ...loadSums(r),
+    durationSec: Number(r.durationSec) || 0,
+    createdAt: Number(r.createdAt) || Date.now(),
+    updatedAt: Number(r.updatedAt) || Date.now(),
+  };
+}
+
+/** 写正文到记录（内存缓存 + textLen/preview 元数据）；落盘由 persist 统一处理 */
+function recordSetText(rec: Transcript, text: string) {
+  if (!rec) return;
+  textCache.set(rec.id, String(text ?? ''));
+  rec.textLen = String(text ?? '').length;
+  rec.preview = previewOf(text);
+}
+
+/** 索引只存小字段（含 textLen/preview）；正文在文件里 */
+function indexOf(r: Transcript) {
+  return {
+    id: r.id,
+    title: r.title,
+    path: r.path,
+    language: r.language,
+    textLen: r.textLen || 0,
+    preview: r.preview || '',
+    durationSec: r.durationSec,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function loadRecords() {
+  // 旧格式迁移：整包数组 → 索引 + 每条独立键。正文先进 textCache，
+  // 随后 ensureRecords 的 migrateTextsToFiles 写入文件（幂等，失败重跑）
+  const legacy = lsGet(KEY, null) as Legacy[] | null;
+  if (Array.isArray(legacy)) {
+    const migrated = legacy
+      .filter((r) => r && typeof r === 'object')
+      .map((r, i) => {
+        const norm = normalizeRecord(r, i);
+        if (typeof r.text === 'string') textCache.set(norm.id, r.text);
+        return norm;
+      })
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const r of migrated) lsSet(recKey(r.id), r);
+    lsSet(KEY_INDEX, migrated.map(indexOf));
+    localStorage.removeItem(KEY);
+    return migrated;
+  }
+  const index = lsGet(KEY_INDEX, []) as Legacy[];
+  if (!Array.isArray(index)) return [];
+  const out = [];
+  for (const meta of index) {
+    if (!meta?.id) continue;
+    const r = lsGet(recKey(meta.id), null) as Legacy | null;
+    if (!r || typeof r !== 'object') continue;
+    // 记录键里还挂着正文的旧格式：进缓存待迁移，内存里保持瘦身
+    if (typeof r.text === 'string') textCache.set(String(r.id), r.text);
+    out.push(normalizeRecord(r));
+  }
+  return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+/** 把 textCache / 记录键里残留的正文写入 data\transcribe\<id>.txt 并瘦身记录键。
+ *  幂等：写文件失败（磁盘满等）下次启动重跑；成功才改键 */
+async function migrateTextsToFiles() {
+  let indexDirty = false;
+  for (const r of records) {
+    const cached = textCache.get(r.id);
+    const raw = lsGet(recKey(r.id), null) as Legacy | null;
+    const legacyInKey = raw && typeof raw.text === 'string';
+    if (cached == null && !legacyInKey) continue;
+    const text = cached != null ? cached : raw!.text!;
+    try {
+      await invoke('transcribe_write_text', { id: r.id, text: text || '' });
+    } catch (err) {
+      console.warn('[transcribe] 正文写文件失败，下次重试', err);
+      continue;
+    }
+    r.textLen = (text || '').length;
+    r.preview = previewOf(text);
+    if (legacyInKey) {
+      const slim = { ...raw, textLen: r.textLen, preview: r.preview };
+      delete slim.text;
+      lsSet(recKey(r.id), slim);
+    } else {
+      lsSet(recKey(r.id), r);
+    }
+    indexDirty = true;
+  }
+  if (indexDirty) lsSet(KEY_INDEX, records.map(indexOf));
+}
+
+let persistWarned = false;
+async function persist() {
+  // 懒加载守卫：记录还没从存储读进内存时（启动后没进过转写页）绝不能落盘，
+  // 否则空索引会把整库覆盖掉
+  if (!recordsLoaded) return;
+  // 三段写：索引 + 瘦身记录键 + 正文文件。各调用点都在操作当前记录
+  const idx = records.map(indexOf);
+  let ok = lsSet(KEY_INDEX, idx);
+  const r = cur();
+  if (ok && r) ok = lsSet(recKey(r.id), r);
+  if (ok && r) {
+    const text = textCache.get(r.id);
+    if (text != null) {
+      ok = await invoke('transcribe_write_text', { id: r.id, text }).then(() => true).catch(() => false);
+    }
+  }
+  // 写入失败（磁盘满 / 存储被禁用）时记录只在内存里，退出就没了，必须让用户知道
+  if (!ok) {
+    if (!persistWarned) {
+      persistWarned = true;
+      toast('转写记录写不进磁盘（空间可能已满）：退出程序后这次的记录会丢失，请导出保存', 9000);
+    }
+  } else {
+    persistWarned = false;
+    emitBus('sp:transcribe-records-changed', { reason: 'persist', id: cur()?.id ?? null });
+  }
+}
+
+function schedulePersist() {
+  clearTimeout(saveTimer);
+  // 校对进行中每查完一块都会触发：降到 3s 一档（正文 stringify 不便宜）；
+  // 关窗 / 切后台有 flushTranscribe 兜底，不丢数据
+  saveTimer = setTimeout(() => {
+    saveTimer = 0;
+    const r = cur();
+    if (r) readEditorInto(r);
+    persist();
+    paintList();
+  }, isProofing() ? 3000 : 600);
+}
+
+/** 立刻将当前转写与校对草稿落盘（主窗退出及切后台时调用，等待正文文件写入完成） */
+export async function flushTranscribe() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+  if (!recordsLoaded) return;
+  const r = cur();
+  if (r) readEditorInto(r);
+  await persist();
+}
+
+let recordsLoaded = false;
+/** 首次进入转写页才从存储解析记录（含旧格式迁移 + 正文落盘）：启动链路不背这口大数据 */
+async function ensureRecords() {
+  if (recordsLoaded) return;
+  recordsLoaded = true;
+  records = loadRecords();
+  curId = records[0]?.id || null;
+  await migrateTextsToFiles(); // 正文转文件（幂等，通常零条要迁）
+  await paintEditor();
+  paintList();
+}
+
+function cur() {
+  return records.find((r) => r.id === curId) || null;
+}
+
+function setStatus(text: string, on = false) {
+  const el = $('tr-status');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('is-on', on);
+}
+
+function setProgress(pct: number, text: string, state = '', wait = false) {
+  const box = $('tr-progress');
+  const fill = $('tr-fill');
+  const t = $('tr-progress-text');
+  if (!box || !fill || !t) return;
+  box.classList.toggle('is-done', state === 'done');
+  box.classList.toggle('is-error', state === 'error');
+  box.classList.toggle('is-wait', !!wait);
+  fill.style.width = `${Math.max(0, Math.min(100, Number(pct) || 0))}%`;
+  t.textContent = text || '';
+}
+
+// ───────── AI 流式反馈（已拆分至 transcribe-feedback.js）─────────
+const aiFeedback = createAiFeedback({ fmtTs, setProgress });
+const { fbBegin, fbSet, fbDelta, fbChars, fbEnd, fbIsActive, fbPeek } = aiFeedback;
+
+function paintButtons() {
+  const summarizing = getSummarizing();
+  const busyKind = getBusyKind();
+  const busy = running || getSummarizing();
+  ($('tr-start') as HTMLButtonElement).disabled = busy;
+  ($('tr-pick') as HTMLButtonElement).disabled = busy;
+  if ($('tr-pick-pdf')) ($('tr-pick-pdf') as HTMLButtonElement).disabled = busy;
+  if ($('tr-pick-doc')) ($('tr-pick-doc') as HTMLButtonElement).disabled = busy;
+  $('tr-cancel').classList.toggle('hidden', !running);
+  ($('tr-sum') as HTMLButtonElement).disabled = busy;
+  $('tr-sum-stop').classList.toggle('hidden', !summarizing);
+  $('tr-progress-stop')?.classList.toggle('hidden', !summarizing);
+  $('tr-progress')?.classList.toggle('has-stop', summarizing);
+  if ($('tr-proofread')) ($('tr-proofread') as HTMLButtonElement).disabled = busy;
+  $('tr-text').readOnly = running; // 校对期间也可以边查边改：区块和疑点位置会跟着编辑实时平移
+  $('tr-summary').readOnly = summarizing;
+  const n = curSum()?.history?.length || 0;
+  const go = $('tr-refine-go') as HTMLButtonElement;
+  if (go) go.disabled = busy;
+  const undo = $('tr-undo') as HTMLButtonElement;
+  if (undo) undo.disabled = busy || !n;
+  const ver = $('tr-ver');
+  if (ver) ver.textContent = n ? `可撤销 ${n} 步` : '';
+  const doing = { refine: '精修中…', proofread: '校对中…', aux: 'AI 处理中…' }[busyKind] || '总结中…';
+  setStatus(running ? '转写中…' : summarizing ? doing : '就绪', busy);
+  paintTabs();
+}
+
+function paintList() {
+  paintTranscribeList({ $, records, curId, searchHits, esc, dateStr, fmtDur, hasSummary });
+}
+
+/** 全文搜索：正文在文件里，交后端扫描（200ms 防抖后调用） */
+async function runSearch() {
+  const q = (($('tr-search') as HTMLInputElement)?.value || '').trim();
+  if (!q) {
+    searchHits = null;
+  } else {
+    try {
+      const hits = await invoke('transcribe_search_text', { ids: records.map((r) => r.id), query: q });
+      // 搜索期间记录可能被删：只保留仍存在的 id
+      searchHits = new Set(hits.filter((id) => records.some((r) => r.id === id)));
+    } catch {
+      searchHits = null;
+    }
+  }
+  paintList();
+}
+
+// ───────────────────────── 总结的格式化显示 + 放大查看 ─────────────────────────
+
+let summaryMode = lsGet('sp.transcribe.sumMode', 'view') as string; // view（渲染）| source（编辑 Markdown 源码）
+let sumRaf = 0;
+let viewerOpen = false;
+let viewerShow = new Set<string>(); // 放大查看里当前显示的列（'text' 或总结 id）
+let viewerFont = Number(lsGet('sp.transcribe.viewerFont', 20) as string) || 20;
+
+const summaryUi = createTranscribeSummaryUi({
+  $, renderMarkdown, summarizing: () => getSummarizing(), getViewerOpen: () => viewerOpen,
+  refreshViewer, getActiveSumKey: activeSumKey,
+});
+const { setSummary, appendSummary, scheduleRenderSummary, renderSummary, applySummaryMode } = summaryUi;
+
+/** 从原文识别章节，返回 { id, title, level, start }[]（start 为字符偏移） */
+function detectChapters(text: string) {
+  const src = String(text || '');
+  if (!src.trim()) return [];
+  const lines = src.split('\n');
+  const out = [];
+  let pos = 0;
+  const md = /^(#{1,3})\s+(.+?)\s*$/;
+  const cn = /^(第[一二三四五六七八九十百千零〇两\d]+[章节回卷篇部][^\n]{0,48})$/;
+  const en = /^(chapter\s+\d+(?:[:.\s—-].{0,60})?)$/i;
+  const page = /^\[(?:第\s*)?(\d+)\s*页\]/;
+  const stampOnly = /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = raw.trim();
+    const start = pos;
+    pos += raw.length + 1; // + \n
+    if (!line) continue;
+
+    let m = line.match(md);
+    if (m) {
+      out.push({ id: `ch-${out.length}`, title: m[2].trim(), level: m[1].length, start });
+      continue;
+    }
+    if (cn.test(line) || en.test(line)) {
+      out.push({ id: `ch-${out.length}`, title: line.slice(0, 48), level: 1, start });
+      continue;
+    }
+    const pm = line.match(page);
+    if (pm && (line.length <= 24 || /^\[.+\]\s*$/.test(line))) {
+      out.push({ id: `ch-${out.length}`, title: `第 ${pm[1]} 页`, level: 2, start });
+      continue;
+    }
+    // 短标题行：前后空行、无句号结尾、不太像正文
+    const prevBlank = i === 0 || !lines[i - 1].trim();
+    const nextBlank = i === lines.length - 1 || !lines[i + 1]?.trim();
+    if (
+      prevBlank &&
+      nextBlank &&
+      line.length >= 2 &&
+      line.length <= 36 &&
+      !/[。！？；…]/.test(line) &&
+      !stampOnly.test(line) &&
+      !/^\[\d/.test(line)
+    ) {
+      out.push({ id: `ch-${out.length}`, title: line, level: 2, start });
+    }
+  }
+
+  // 没有章节时：按时间戳大段做目录（约每 5 分钟一条，或至少每隔若干段）
+  if (!out.length) {
+    const re = /\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]/g;
+    let lastMin = -999;
+    let m;
+    while ((m = re.exec(src))) {
+      const h = m[3] != null ? Number(m[1]) : 0;
+      const min = m[3] != null ? h * 60 + Number(m[2]) : Number(m[1]);
+      const sec = m[3] != null ? Number(m[3]) : Number(m[2]);
+      const totalMin = min + sec / 60;
+      if (totalMin - lastMin >= 5 || lastMin < 0) {
+        lastMin = totalMin;
+        const title = m[0];
+        const snippet = src.slice(m.index, Math.min(src.length, m.index + 48)).replace(/\s+/g, ' ').trim();
+        out.push({
+          id: `ch-${out.length}`,
+          title: snippet.length > 4 ? snippet : title,
+          level: 2,
+          start: m.index,
+        });
+      }
+    }
+  }
+
+  // 过多时抽稀
+  if (out.length > 80) {
+    const step = Math.ceil(out.length / 60);
+    return out.filter((_, i) => i % step === 0);
+  }
+  return out;
+}
+
+function formatParaHtml(p: string) {
+  return esc(p).replace(
+    /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]/,
+    '<span class="tr-ts">[$1]</span>',
+  );
+}
+
+/** 带章节锚点的格式化 HTML；chapters 可选，不传则现场识别 */
+function textToStructuredHtml(t: string, chapters?: Chapter[]) {
+  const src = String(t || '');
+  if (!src.trim()) return '';
+  const chs = chapters || detectChapters(src);
+  const cuts = chs
+    .map((c, i) => ({ ...c, i }))
+    .sort((a, b) => a.start - b.start);
+  const parts = [];
+  let cursor = 0;
+  const pushBody = (chunk: string) => {
+    const paras = chunk
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const p of paras) parts.push(`<p>${formatParaHtml(p)}</p>`);
+  };
+  for (const c of cuts) {
+    if (c.start < cursor) continue;
+    if (c.start > cursor) pushBody(src.slice(cursor, c.start));
+    const lv = Math.min(3, Math.max(1, c.level || 1));
+    parts.push(`<h${lv + 1} class="tr-ch lv${lv}" id="${esc(c.id)}" data-start="${c.start}">${esc(c.title)}</h${lv + 1}>`);
+    // 跳过标题行本身（到行尾）
+    let end = src.indexOf('\n', c.start);
+    if (end < 0) end = src.length;
+    else end += 1;
+    // 若该行就是标题，从下一行开始；否则从 start 起保留正文（时间戳目录项）
+    const line = src.slice(c.start, end).trim();
+    const isHeadingLine =
+      /^(#{1,3})\s+/.test(line) ||
+      /^第[一二三四五六七八九十百千零〇两\d]+[章节回卷篇部]/.test(line) ||
+      /^chapter\s+\d+/i.test(line) ||
+      /^\[(?:第\s*)?\d+\s*页\]/.test(line);
+    cursor = isHeadingLine ? end : c.start;
+  }
+  if (cursor < src.length) pushBody(src.slice(cursor));
+  return parts.join('') || `<p>${formatParaHtml(src.trim())}</p>`;
+}
+
+function textToHtml(t: string) {
+  return textToStructuredHtml(t);
+}
+
+function tocHtml(chapters: Chapter[]) {
+  if (!chapters?.length) {
+    return '<div class="tr-toc-empty">暂无识别到章节。<br/>可用 Markdown 标题或「第一章」等写法。</div>';
+  }
+  return (
+    '<div class="tr-toc-head">目录</div>' +
+    chapters
+      .map(
+        (c) =>
+          `<button type="button" class="tr-toc-item lv${Math.min(3, c.level || 1)}" data-id="${esc(c.id)}" data-start="${c.start}" title="${esc(c.title)}">${esc(c.title)}</button>`,
+      )
+      .join('')
+  );
+}
+
+let textMode = lsGet('sp.transcribe.textMode', 'edit') as string; // edit | read
+let findState = { q: '', hits: [] as HTMLElement[] | Span[], i: -1, scope: 'panel' }; // panel | viewer
+
+function applyTextMode() {
+  const read = textMode === 'read';
+  $('tr-text-mode').textContent = read ? '编辑' : '阅读';
+  $('tr-text-mode').title = read ? '切回编辑原文' : '阅读：章节目录 + 格式展示';
+  $('tr-text-edit')?.classList.toggle('hidden', read);
+  $('tr-read-view')?.classList.toggle('hidden', !read);
+  $('tr-toc')?.classList.toggle('hidden', !read);
+  if (read) {
+    renderReadView();
+    $('tr-read-view')?.focus({ preventScroll: true });
+  }
+}
+
+function renderReadView() {
+  const text = ($('tr-text') as HTMLTextAreaElement)?.value || '';
+  const chapters = detectChapters(text);
+  const body = $('tr-read-body');
+  const toc = $('tr-toc');
+  if (toc) toc.innerHTML = tocHtml(chapters);
+  if (body) {
+    body.innerHTML = text.trim()
+      ? textToStructuredHtml(text, chapters)
+      : '<div class="tr-md-empty">还没有转写文字</div>';
+  }
+  // 阅读模式下若有搜索词，重新高亮
+  if (findState.scope === 'panel' && findState.q) applyFindHighlight('panel');
+}
+
+function scrollToChapter(start: string | number | undefined, id: string | undefined, scope = 'panel') {
+  if (scope === 'panel' && textMode === 'edit') {
+    const ta = $('tr-text') as HTMLTextAreaElement;
+    if (!ta) return;
+    ta.focus();
+    const pos = Math.max(0, Number(start) || 0);
+    ta.setSelectionRange(pos, pos);
+    // 估算滚动
+    const ratio = ta.value.length ? pos / ta.value.length : 0;
+    ta.scrollTop = Math.max(0, ta.scrollHeight * ratio - 40);
+    return;
+  }
+  const root = scope === 'viewer'
+    ? $('tr-viewer-cols')?.querySelector<HTMLElement>('.tr-vcol[data-key="text"] .tr-viewer-content')
+    : $('tr-read-body');
+  const safeId = id && (window.CSS?.escape?.(id) || String(id).replace(/"/g, ''));
+  const el = (safeId && root?.querySelector<HTMLElement>(`#${safeId}`)) || root?.querySelector<HTMLElement>(`[data-start="${start}"]`);
+  el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  const tocRoot = scope === 'viewer'
+    ? $('tr-viewer-cols')?.querySelector<HTMLElement>('.tr-vcol[data-key="text"] .tr-toc')
+    : $('tr-toc');
+  tocRoot?.querySelectorAll<HTMLElement>('.tr-toc-item').forEach((b) => {
+    b.classList.toggle('on', b.dataset.id === id || String(b.dataset.start) === String(start));
+  });
+}
+
+function collectFindHits(root: HTMLElement) {
+  return root ? [...root.querySelectorAll<HTMLElement>('mark.tr-hit')] : [];
+}
+
+function clearFindMarks(root: HTMLElement) {
+  if (!root) return;
+  root.querySelectorAll<HTMLElement>('mark.tr-hit').forEach((m) => {
+    const t = document.createTextNode(m.textContent || '');
+    m.replaceWith(t);
+  });
+  root.normalize();
+}
+
+function escapeRegExp(s: string) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function highlightQueryInElement(root: HTMLElement, q: string) {
+  clearFindMarks(root);
+  const query = String(q || '').trim();
+  if (!query || !root) return [];
+  const re = new RegExp(escapeRegExp(query), 'gi');
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      if (node.parentElement?.closest<HTMLElement>('mark.tr-hit, .tr-toc, script, style')) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const text = node.nodeValue!;
+    re.lastIndex = 0;
+    if (!re.test(text)) continue;
+    re.lastIndex = 0;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const mark = document.createElement('mark');
+      mark.className = 'tr-hit';
+      mark.textContent = m[0];
+      frag.appendChild(mark);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    node.parentNode?.replaceChild(frag, node);
+  }
+  return collectFindHits(root);
+}
+
+function findRoot(scope: string) {
+  if (scope === 'viewer') {
+    return $('tr-viewer-cols')?.querySelector<HTMLElement>('.tr-vcol[data-key="text"] .tr-viewer-content');
+  }
+  if (textMode === 'read') return $('tr-read-body');
+  return null;
+}
+
+function updateFindCount(scope: string) {
+  const el = $(scope === 'viewer' ? 'tr-viewer-find-count' : 'tr-find-count');
+  if (!el) return;
+  const n = findState.hits.length;
+  if (!findState.q.trim()) {
+    el.textContent = '';
+    return;
+  }
+  el.textContent = n ? `${findState.i + 1}/${n}` : '无结果';
+}
+
+function focusFindHit(delta = 0) {
+  const hits = findState.hits as HTMLElement[];
+  if (!hits.length) {
+    updateFindCount(findState.scope);
+    return;
+  }
+  if (delta) findState.i = (findState.i + delta + hits.length) % hits.length;
+  if (findState.i < 0) findState.i = 0;
+  hits.forEach((h, i) => h.classList.toggle('on', i === findState.i));
+  hits[findState.i]?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  updateFindCount(findState.scope);
+}
+
+function applyFindHighlight(scope: string, { keepIndex = false } = {}) {
+  findState.scope = scope;
+  const input = $(scope === 'viewer' ? 'tr-viewer-find' : 'tr-find');
+  const q = (input?.value || '').trim();
+  findState.q = q;
+
+  // 编辑模式：用 textarea 选区跳转
+  if (scope === 'panel' && textMode === 'edit') {
+    findState.hits = [];
+    findState.i = -1;
+    const ta = $('tr-text') as HTMLTextAreaElement;
+    const countEl = $('tr-find-count');
+    if (!q || !ta) {
+      if (countEl) countEl.textContent = '';
+      return;
+    }
+    const lower = ta.value.toLowerCase();
+    const needle = q.toLowerCase();
+    const idxs = [];
+    let from = 0;
+    while (from < lower.length) {
+      const at = lower.indexOf(needle, from);
+      if (at < 0) break;
+      idxs.push(at);
+      from = at + Math.max(1, needle.length);
+    }
+    if (!idxs.length) {
+      if (countEl) countEl.textContent = '无结果';
+      return;
+    }
+    const cur = ta.selectionStart || 0;
+    let i = idxs.findIndex((p) => p >= cur);
+    if (i < 0) i = 0;
+    findState.hits = idxs.map((p) => ({ start: p, end: p + q.length }));
+    findState.i = i;
+    const hit = findState.hits[i];
+    ta.focus();
+    ta.setSelectionRange(hit.start, hit.end);
+    const ratio = ta.value.length ? hit.start / ta.value.length : 0;
+    ta.scrollTop = Math.max(0, ta.scrollHeight * ratio - 60);
+    if (countEl) countEl.textContent = `${i + 1}/${idxs.length}`;
+    return;
+  }
+
+  const root = findRoot(scope);
+  const prev = keepIndex ? findState.i : -1;
+  findState.hits = highlightQueryInElement(root!, q);
+  findState.i = prev >= 0 && prev < findState.hits.length ? prev : findState.hits.length ? 0 : -1;
+  if (findState.i >= 0) focusFindHit(0);
+  else updateFindCount(scope);
+}
+
+function findStep(scope: string, delta: number) {
+  findState.scope = scope;
+  if (scope === 'panel' && textMode === 'edit') {
+    const ta = $('tr-text') as HTMLTextAreaElement;
+    const q = (($('tr-find') as HTMLInputElement)?.value || '').trim();
+    if (!q || !ta) return;
+    const lower = ta.value.toLowerCase();
+    const needle = q.toLowerCase();
+    const idxs = [];
+    let from = 0;
+    while (from < lower.length) {
+      const at = lower.indexOf(needle, from);
+      if (at < 0) break;
+      idxs.push(at);
+      from = at + Math.max(1, needle.length);
+    }
+    if (!idxs.length) {
+      $('tr-find-count').textContent = '无结果';
+      return;
+    }
+    const cur = ta.selectionStart || 0;
+    let i = idxs.findIndex((p) => (delta > 0 ? p > cur : p >= cur));
+    if (delta > 0) {
+      if (i < 0) i = 0;
+      else if (idxs[i] === cur && ta.selectionEnd - ta.selectionStart === q.length) i = (i + 1) % idxs.length;
+    } else {
+      // 上一个
+      i = -1;
+      for (let k = idxs.length - 1; k >= 0; k--) {
+        if (idxs[k] < cur) {
+          i = k;
+          break;
+        }
+      }
+      if (i < 0) i = idxs.length - 1;
+    }
+    const pos = idxs[i];
+    ta.focus();
+    ta.setSelectionRange(pos, pos + q.length);
+    const ratio = ta.value.length ? pos / ta.value.length : 0;
+    ta.scrollTop = Math.max(0, ta.scrollHeight * ratio - 60);
+    $('tr-find-count').textContent = `${i + 1}/${idxs.length}`;
+    return;
+  }
+  if (!findState.hits.length || findState.scope !== scope) applyFindHighlight(scope);
+  else focusFindHit(delta);
+}
+
+// 放大查看可以并排显示：原文 + 每份总结（一份总结就只显示那一份）
+function viewerColumns() {
+  const r = cur();
+  const cols: Column[] = [{ key: 'text', title: '原文', md: false }];
+  (r?.sums || []).forEach((s, i) => cols.push({ key: s.id, title: `总结 ${sumName(s, i)}`, md: true, sum: s }));
+  return cols;
+}
+
+function colSource(col: Column) {
+  if (col.key === 'text') return ($('tr-text') as HTMLTextAreaElement).value;
+  // 当前这份的最新内容在编辑框里（流式输出、手动修改都先落在这里）
+  return col.sum === curSum() ? ($('tr-summary') as HTMLTextAreaElement).value : col.sum!.text;
+}
+
+function colIsLive(col: Column) {
+  return col.key === 'text' ? running : getSummarizing() && col.sum === curSum();
+}
+
+function paintPane(pane: HTMLElement, col: Column) {
+  const scroller = pane.querySelector<HTMLElement>('.tr-vscroll');
+  const box = pane.querySelector<HTMLElement>('.tr-viewer-content');
+  if (!scroller || !box) return;
+  const keepBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  const src = colSource(col);
+  if (col.md) {
+    box.innerHTML = src.trim() ? renderMarkdown(src) : '<div class="tr-md-empty">还没有总结内容</div>';
+  } else {
+    const chapters = detectChapters(src);
+    const toc = pane.querySelector<HTMLElement>('.tr-toc');
+    if (toc) toc.innerHTML = tocHtml(chapters);
+    box.innerHTML = src.trim()
+      ? textToStructuredHtml(src, chapters)
+      : '<div class="tr-md-empty">还没有转写文字</div>';
+    if (findState.scope === 'viewer' && (($('tr-viewer-find') as HTMLInputElement)?.value || '').trim()) {
+      applyFindHighlight('viewer', { keepIndex: true });
+    }
+  }
+  if (colIsLive(col) && keepBottom) scroller.scrollTop = scroller.scrollHeight;
+}
+
+// key 为空 = 刷新所有可见列；否则只刷新那一列（流式输出时避免整屏重绘）
+function refreshViewer(key?: string) {
+  if (!viewerOpen) return;
+  const cols = viewerColumns();
+  $('tr-viewer-cols')
+    .querySelectorAll<HTMLElement>('.tr-vcol')
+    .forEach((pane) => {
+      if (key && pane.dataset.key !== key) return;
+      const col = cols.find((c) => c.key === pane.dataset.key);
+      if (col) paintPane(pane, col);
+    });
+}
+
+function activeSumKey() {
+  return curSum()?.id || '';
+}
+
+// 按当前勾选的列重建布局
+function buildViewer() {
+  const cols = viewerColumns();
+  viewerShow = new Set([...viewerShow].filter((k) => cols.some((c) => c.key === k)));
+  if (!viewerShow.size) viewerShow.add(cols[cols.length > 1 ? 1 : 0].key);
+
+  $('tr-viewer-tabs').innerHTML = cols
+    .map(
+      (c) =>
+        `<button type="button" class="tr-vtab ${viewerShow.has(c.key) ? 'on' : ''}" data-key="${esc(c.key)}" title="显示 / 隐藏这一列">${esc(c.title)}</button>`
+    )
+    .join('');
+
+  const wrap = $('tr-viewer-cols');
+  const old = new Map([...wrap.querySelectorAll<HTMLElement>('.tr-vcol')].map((p) => [p.dataset.key, p]));
+  wrap.innerHTML = '';
+  cols
+    .filter((c) => viewerShow.has(c.key))
+    .forEach((c) => {
+      const pane = old.get(c.key) || document.createElement('section');
+      const needShell = !pane.firstChild || (c.key === 'text' && !pane.querySelector<HTMLElement>('.tr-toc'));
+      if (needShell) {
+        pane.className = 'tr-vcol';
+        pane.dataset.key = c.key;
+        pane.innerHTML = `<header class="tr-vcol-head"><span class="tr-vcol-title"></span><span class="tr-vcol-btns"><button type="button" class="mini-btn" data-copy="1">复制</button><button type="button" class="mini-btn" data-export="1" title="导出这一列">导出</button></span></header>
+          <div class="tr-vcol-body">${c.key === 'text' ? '<aside class="tr-toc" data-scope="viewer" aria-label="章节目录"></aside>' : ''}
+          <div class="tr-vscroll" tabindex="0"><div class="tr-viewer-content"></div></div></div>`;
+      }
+      pane.querySelector<HTMLElement>('.tr-vcol-title')!.textContent = c.title;
+      const content = pane.querySelector<HTMLElement>('.tr-viewer-content');
+      if (content) content.className = `tr-viewer-content${c.md ? ' tr-md' : ''}`;
+      wrap.appendChild(pane);
+    });
+  wrap.dataset.n = String(wrap.children.length);
+  // 只显示一列时列头是隐藏的，复制 / 导出放到顶栏
+  const single = wrap.children.length === 1;
+  $('tr-viewer-copy').classList.toggle('hidden', !single);
+  $('tr-viewer-export').classList.toggle('hidden', !single);
+  refreshViewer();
+}
+
+function viewerCol(key?: string) {
+  return viewerColumns().find((c) => c.key === key) || null;
+}
+
+function copyViewerCol(col: Column | null) {
+  if (!col) return;
+  if (col.md) copyText(colSource(col), '已复制总结');
+  else copyText(stripStamps(colSource(col)), '已复制转写文字（不含时间点）');
+}
+
+function exportViewerCol(col: Column | null) {
+  if (!col) return;
+  const r = cur();
+  const base = safeName(r?.title || '转写');
+  if (col.md) {
+    const idx = (r?.sums || []).findIndex((s) => s === col.sum);
+    const tag = r?.sums?.length! > 1 ? `_总结${LETTERS[idx]}${col.sum?.label ? '_' + col.sum.label : ''}` : '_总结';
+    exportTo(colSource(col), `${base}${tag}.md`, 'md');
+  } else {
+    exportTo(colSource(col), `${base}_转写.txt`, 'txt');
+  }
+}
+
+function setViewerFont(n: number) {
+  viewerFont = Math.max(14, Math.min(44, Math.round(n / 2) * 2));
+  $('tr-viewer').style.setProperty('--tr-vfs', `${viewerFont}px`);
+  $('tr-viewer-size').textContent = `${viewerFont}px`;
+  lsSet('sp.transcribe.viewerFont', viewerFont);
+}
+
+// 放大查看打开期间：Esc 只关闭本层（不触发「关闭输出」）；其余按键不再冒泡成演出快捷键，
+// 但不阻止默认行为，所以方向键 / PageUp / PageDown / 空格仍可滚动阅读
+function viewerKeys(e: KeyboardEvent) {
+  if (!viewerOpen) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeViewer();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey) return;
+  e.stopPropagation();
+}
+
+// kind: 'text' = 只看原文；'summary' = 总结（有多份时和原文并排对比，只有一份就只看这一份）
+function openViewer(kind: string) {
+  const r = cur();
+  const cols = viewerColumns();
+  if (kind === 'text') viewerShow = new Set(['text']);
+  else if (cols.length > 2) viewerShow = new Set(cols.map((c) => c.key));
+  else viewerShow = new Set([cols[cols.length - 1].key]);
+  viewerOpen = true;
+  $('tr-viewer-title').textContent = r?.title || '未命名';
+  $('tr-viewer').classList.remove('hidden');
+  setViewerFont(viewerFont);
+  buildViewer();
+  $('tr-viewer-cols').querySelectorAll<HTMLElement>('.tr-vscroll').forEach((s) => (s.scrollTop = 0));
+  $('tr-viewer-cols').querySelector<HTMLElement>('.tr-vscroll')?.focus();
+  document.addEventListener('keydown', viewerKeys, true);
+}
+
+function closeViewer() {
+  viewerOpen = false;
+  $('tr-viewer').classList.add('hidden');
+  document.removeEventListener('keydown', viewerKeys, true);
+}
+
+function paintEditor() {
+  const r = cur();
+  ($('tr-path') as HTMLInputElement).value = r?.path || '';
+  // 正文按需异步读文件：读取期间编辑框先清空（editorTextLoaded 守卫住缓存不被冲掉）
+  ($('tr-text') as HTMLTextAreaElement).value = '';
+  editorTextLoaded = false;
+  proofIssues = [];
+  proofDrafts.clear();
+  proofScan = null;
+  proofChunks = [];
+  proofTextSnapshot = '';
+  stopProofAudio();
+  setSummary(curSum(r)?.text || '');
+  paintTabs();
+  if (r?.language) ($('tr-lang') as HTMLSelectElement).value = r.language;
+  setProgress(0, '');
+  paintButtons();
+  loadEditorText(r);
+}
+
+/** 异步读正文进编辑器，就位后再装载校对状态（偏移校验依赖全文） */
+async function loadEditorText(r: Transcript | null) {
+  try {
+    const text = r ? await loadText(r.id) : '';
+    if ((cur()?.id || null) !== (r?.id || null)) return; // 期间已切走
+    ($('tr-text') as HTMLTextAreaElement).value = text;
+    editorTextLoaded = true;
+    loadProofFrom(r, text);
+    if (textMode === 'read') renderReadView();
+    else if ((($('tr-find') as HTMLInputElement)?.value || '').trim()) applyFindHighlight('panel');
+  } catch (err) {
+    editorTextLoaded = true;
+    toast('正文读取失败：' + ((err as Error)?.message || err), 6000);
+  }
+}
+
+/** 正文读取（带缓存）：当前记录常驻内存，其余按需 */
+async function loadText(id: string) {
+  if (textCache.has(id)) return textCache.get(id)!;
+  const text = await invoke('transcribe_read_text', { id });
+  textCache.set(id, text);
+  return text;
+}
+
+function readEditorInto(r: Transcript) {
+  if (!r) return;
+  // 正文还在异步加载中：别用空编辑框把缓存里的正文冲掉
+  if (!(r.id === curId && !editorTextLoaded)) {
+    const text = ($('tr-text') as HTMLTextAreaElement).value;
+    textCache.set(r.id, text);
+    r.textLen = text.length;
+    r.preview = previewOf(text);
+  }
+  const s = curSum(r);
+  if (s) s.text = ($('tr-summary') as HTMLTextAreaElement).value;
+  else if (($('tr-summary') as HTMLTextAreaElement).value.trim()) {
+    // 用户在没有总结的情况下直接粘贴了内容：当作一份手写总结
+    r.sums.push({ ...newSum(''), text: ($('tr-summary') as HTMLTextAreaElement).value });
+    r.active = r.sums.length - 1;
+    paintTabs();
+  }
+  const p = ($('tr-path') as HTMLInputElement).value.trim();
+  if (p) r.path = p;
+  r.language = ($('tr-lang') as HTMLSelectElement).value || 'auto';
+  if (r.id === curId && editorTextLoaded) r.proof = proofSnapshot(); // AI 校对的结果、进度、没填完的内容一并存本地
+  r.updatedAt = Date.now();
+}
+
+/** 当前这条记录的 AI 校对状态（存进记录，关掉程序再打开还在） */
+function proofSnapshot() {
+  if (!proofIssues.length && !proofNote && !proofResume) return null;
+  return {
+    issues: proofIssues.map((p) => ({
+      id: p.id, start: p.start, end: p.end, text: p.text, suggestion: p.suggestion, reason: p.reason,
+      cands: p.cands || [], ok: p.ok === true,
+    })),
+    drafts: Object.fromEntries([...proofDrafts].filter(([, v]) => v)),
+    note: proofNote,
+    complete: proofComplete && !isProofing(),
+    resumeAt: proofResume,
+    at: Date.now(),
+  };
+}
+
+/** 切换 / 打开记录时，把它保存的校对状态读回来 */
+/** 校对状态装载：偏移校验依赖全文，正文读进编辑器后才调用 */
+function loadProofFrom(r: Transcript | null, text: string) {
+  const p = cleanProof(r?.proof, String(text || ''));
+  proofIssues = p ? p.issues.map((x) => ({ ...x })) : [];
+  proofDrafts.clear();
+  for (const [k, v] of Object.entries(p?.drafts || {})) proofDrafts.set(Number(k), v);
+  proofComplete = p ? p.complete !== false : true;
+  proofResume = p?.resumeAt || 0;
+  const len = Math.max(1, String(text || '').length);
+  proofNote = !p ? '' : proofComplete ? p.note : `上次校对没跑完（已检查约 ${Math.round((proofResume / len) * 100)}%），可点「AI 校对」选择从中断处继续`;
+  proofScan = null;
+  proofChunks = [];
+  proofTextSnapshot = String(text || '');
+  renderProofread();
+}
+
+function newRecord(path = '') {
+  const r = {
+    id: genId(),
+    title: path ? baseName(path) : '新转写',
+    path,
+    language: ($('tr-lang') as HTMLSelectElement)?.value || 'auto',
+    textLen: 0,
+    preview: '',
+    sums: [],
+    active: 0,
+    durationSec: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  textCache.set(r.id, '');
+  records.unshift(r);
+  curId = r.id;
+  persist();
+  paintList();
+  paintEditor();
+  return r;
+}
+
+function selectRecord(id: string) {
+  if (running || getSummarizing()) return toast('正在处理中，请先等待或取消');
+  const r = cur();
+  if (r) {
+    readEditorInto(r);
+    persist();
+  }
+  curId = id;
+  paintList();
+  paintEditor();
+}
+
+async function deleteCurrent() {
+  const r = cur();
+  if (!r) return toast('没有可删的记录');
+  if (running || getSummarizing()) return toast('正在处理中，请先取消');
+  if (!(await uiConfirm(`删除「${r.title || '这条记录'}」？（不会删除原音频文件）`, { title: '删除转写记录', okText: '删除', danger: true }))) return;
+  records = records.filter((x) => x.id !== r.id);
+  curId = records[0]?.id || null;
+  localStorage.removeItem(recKey(r.id)); // 索引已不含它，别留下孤儿键占配额
+  textCache.delete(r.id);
+  invoke('transcribe_delete_text', { id: r.id }).catch(() => {}); // 正文文件一并删（幂等）
+  persist();
+  emitBus('sp:transcribe-records-changed', { reason: 'delete', id: r.id });
+  paintList();
+  paintEditor();
+  toast('已删除');
+}
+
+async function copyText(text: string, okMsg: string) {
+  const t = String(text || '');
+  if (!t.trim()) return toast('没有可复制的内容');
+  try {
+    await navigator.clipboard.writeText(t);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = t;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  toast(okMsg);
+}
+
+async function exportTo(text: string, defName: string, ext: string) {
+  if (!String(text || '').trim()) return toast('没有可导出的内容');
+  try {
+    const dest = await invoke('pick_save_path', { defaultName: defName, extensions: [ext] });
+    if (!dest) return;
+    await invoke('write_text_file', { path: dest, text });
+    toast('已导出：' + dest);
+  } catch (err) {
+    toast('导出失败：' + ((err as Error)?.message || err));
+  }
+}
+
+function safeName(s: string) {
+  return String(s || '').replace(/[\\/:*?"<>|]+/g, '_').trim() || '转写';
+}
+
+// ───────────────────────── 转写 ─────────────────────────
+
+function cleanPath(p: string) {
+  // 资源管理器「复制为路径」会带双引号
+  return String(p || '').trim().replace(/^["']+|["']+$/g, '');
+}
+
+function assignPickedFiles(files: string[], kindLabel: string) {
+  if (!files?.length) return;
+  if (files.length > 1) {
+    if (running || getSummarizing()) return toast('正在处理中，请完成或取消后再选择文件');
+    const r = cur();
+    if (r) { readEditorInto(r); persist(); }
+    queuedPaths = [...files];
+    ($('tr-path') as HTMLInputElement).value = `已选 ${files.length} 个${kindLabel}，点击「开始转写」依次处理`;
+    toast(`已加入 ${files.length} 个${kindLabel}，将按顺序逐个处理`);
+    return;
+  }
+  queuedPaths = [];
+  ($('tr-path') as HTMLInputElement).value = files[0];
+  const r = cur();
+  if (r && !($('tr-text') as HTMLTextAreaElement).value.trim()) {
+    r.path = files[0];
+    if (!r.title || r.title === '新转写') r.title = baseName(files[0]);
+    persist();
+    paintList();
+  }
+}
+
+async function pickAudio() {
+  const files = await pickFiles(AUDIO_PICK_EXT, '选择要转写的录音');
+  assignPickedFiles(files, '音频');
+}
+
+async function pickPdf() {
+  const files = await pickFiles(PDF_PICK_EXT, '选择要转成文字的 PDF');
+  assignPickedFiles(files, 'PDF');
+}
+
+async function pickDoc() {
+  const files = await pickFiles(DOC_PICK_EXT, '选择 TXT / EPUB / MOBI 文稿');
+  assignPickedFiles(files, '文稿');
+}
+
+// ───────────────────────── DeepSeek 总结 ─────────────────────────
+
+// AI 服务：Key/模型在「设置 → AI」统一配置；这里只切换本次总结用的服务商
+let aiState: import('./ai-settings.js').AiState | null = null;
+
+function curVendor() {
+  return ($('tr-provider') as HTMLSelectElement)?.value || aiState?.provider || 'deepseek';
+}
+
+function paintAiLabels() {
+  aiState = getAiState() || aiState;
+  if (!aiState) return;
+  const p = aiState.provider || 'deepseek';
+  const sum = aiState[p];
+  const loc = aiState.local;
+  if ($('tr-sum') && sum) {
+    $('tr-sum').title = loc && loc.mode !== 'off'
+      ? `长文先本地「${loc.model}」蒸馏，再用 ${sum.label} 出终稿（短文仍直接云端）`
+      : `把左侧文字发给 ${sum.label} 总结（仅发送文字，不发送音频）`;
+  }
+  const el = $('tr-key-state');
+  if (el && sum) {
+    const localBit = loc && loc.mode !== 'off' ? ` · 本地${loc.modeLabel || loc.mode}` : '';
+    el.textContent = `${sum.label}：${sum.hasKey ? '已保存 ' + sum.keyHint : '未设置 Key'}${localBit}`;
+    el.classList.toggle('is-ok', !!sum.hasKey);
+  }
+  if ($('tr-provider')) ($('tr-provider') as HTMLSelectElement).value = p;
+  if ($('tr-hint')) {
+    $('tr-hint').textContent =
+      'API Key / 模型请到「设置 → AI」配置（DeepSeek / 千问 / ChatGPT）。转写始终本机离线；总结只发文字。';
+  }
+}
+
+function paintVendorFields() {
+  /* Key/模型已迁到系统设置 */
+}
+
+async function loadKeyState() {
+  aiState = await loadAiSettings();
+  paintAiLabels();
+}
+
+async function onProviderChange() {
+  const p = ($('tr-provider') as HTMLSelectElement)?.value || 'deepseek';
+  try {
+    aiState = await setAiProvider(p);
+  } catch (err) {
+    toast('保存失败：' + ((err as Error)?.message || err));
+  }
+  paintAiLabels();
+}
+
+// ───────────── 总结标签（A / B / C）─────────────
+
+function paintTabs() {
+  const box = $('tr-sum-tabs');
+  if (!box) return;
+  const r = cur();
+  const sums = r?.sums || [];
+  const busy = running || getSummarizing();
+  const tabs = sums
+    .map((s, i) => {
+      const tip = [s.label || '手动输入', s.model].filter(Boolean).join(' · ');
+      return `<button type="button" class="tr-stab ${i === r!.active ? 'active' : ''}" data-i="${i}" title="${esc(tip)}">
+        <b>${LETTERS[i] || i + 1}</b><span>${esc(s.label || '总结')}</span>${
+          busy ? '' : `<i class="tr-stab-x" data-del="${i}" title="删除这份总结">×</i>`
+        }</button>`;
+    })
+    .join('');
+  const canAdd = !!r && sums.length < SUMS_MAX;
+  box.innerHTML =
+    tabs +
+    (canAdd
+      ? `<button type="button" class="tr-stab add" id="tr-sum-add" ${busy ? 'disabled' : ''} title="再用另一个模型生成一份总结，放在一起对比">＋ ${sums.length ? '对比' : '新总结'}</button>`
+      : '');
+  box.classList.toggle('is-empty', !sums.length);
+  box.classList.toggle('hidden', !r);
+}
+
+function selectSum(i: number) {
+  if (running || getSummarizing()) return;
+  const r = cur();
+  if (!r || !r.sums[i] || i === r!.active) return;
+  readEditorInto(r);
+  r.active = i;
+  persist();
+  setSummary(r.sums[i].text);
+  paintTabs();
+  paintButtons();
+}
+
+async function deleteSum(i: number) {
+  if (running || getSummarizing()) return;
+  const r = cur();
+  const s = r?.sums[i];
+  if (!s) return;
+  readEditorInto(r);
+  if (s.text.trim() && !(await uiConfirm(`删除总结 ${sumName(s, i)}？`, { title: '删除总结', okText: '删除', danger: true }))) return;
+  r.sums.splice(i, 1);
+  r.active = Math.min(r.active > i ? r.active - 1 : r.active, Math.max(0, r.sums.length - 1));
+  persist();
+  setSummary(curSum(r)?.text || '');
+  paintTabs();
+  paintButtons();
+  paintList();
+}
+
+// 「＋ 对比」弹出的小菜单：选一个模型再生成一份
+function showAddMenu() {
+  closeAddMenu();
+  const anchor = $('tr-sum-add');
+  if (!anchor) return;
+  const menu = document.createElement('div');
+  menu.className = 'tr-menu';
+  menu.id = 'tr-add-menu';
+  menu.innerHTML = ['deepseek', 'qwen', 'chatgpt']
+    .map((v) => {
+      const st = aiState?.[v as import('./ai-settings.js').Vendor];
+      const model = st?.model || st?.defaultModel || '';
+      return `<button type="button" data-v="${v}"><b>${esc(VENDOR_LABEL[v])}</b><small>${esc(model)}${
+        st?.hasKey ? '' : ' · 未设置 Key'
+      }</small></button>`;
+    })
+    .join('');
+  anchor.parentElement!.appendChild(menu);
+  setTimeout(() => document.addEventListener('click', closeAddMenu, { once: true }), 0);
+}
+
+function closeAddMenu() {
+  $('tr-add-menu')?.remove();
+}
+
+function stripStamps(text: string) {
+  return String(text || '').replace(/^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/gm, '').trim();
+}
+
+function srtTime(sec: number) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')},000`;
+}
+
+/** 带 [mm:ss] 标记的正文 → SRT 字幕。段终点 = 下一时间点，末段用音频时长（缺省 +30s）。
+ *  无时间戳的行并入上一段；没有任何时间戳时返回空串（调用方提示） */
+function buildSrt(text: string, durationSec: number) {
+  const segs = [];
+  let cur = null;
+  for (const line of String(text || '').split('\n')) {
+    const s = parseStamp(line);
+    const body = stripStamps(line);
+    if (s !== null) {
+      if (cur) segs.push(cur);
+      cur = { start: s, text: body };
+    } else if (cur && body) {
+      cur.text = cur.text ? `${cur.text}\n${body}` : body;
+    }
+  }
+  if (cur) segs.push(cur);
+  const out = [];
+  let n = 0;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const body = seg.text.trim();
+    if (!body) continue;
+    const end = i + 1 < segs.length
+      ? Math.max(segs[i + 1].start, seg.start + 1)
+      : (Number(durationSec) > seg.start ? Math.floor(Number(durationSec)) : seg.start + 30);
+    n++;
+    out.push(`${n}\n${srtTime(seg.start)} --> ${srtTime(end)}\n${body}\n`);
+  }
+  return out.join('\n');
+}
+
+async function ensureKey(vendor: string) {
+  await loadKeyState();
+  aiState = getAiState() || aiState;
+  const st = aiState?.[vendor as import('./ai-settings.js').Vendor];
+  if (st?.hasKey) return true;
+  const label = st?.label || VENDOR_LABEL[vendor] || 'AI';
+  if ($('tr-provider')) {
+    ($('tr-provider') as HTMLSelectElement).value = vendor;
+    try { await onProviderChange(); } catch { /* ignore */ }
+  }
+  openAiSettingsTab();
+  toast(`请先在「设置 → AI」填写并保存 ${label} API Key`);
+  return false;
+}
+
+function applyPreset(name: string) {
+  const sel = $('tr-preset') as HTMLSelectElement;
+  if (sel) sel.value = name;
+  lsSet(LS_PRESET, name);
+  const saved = name.startsWith('saved:') ? promptLibrary().find((p) => p.id === name.slice(6)) : null;
+  if (saved) {
+    ($('tr-prompt') as HTMLTextAreaElement).value = saved.text;
+  } else if (name === 'custom') {
+    ($('tr-prompt') as HTMLTextAreaElement).value = lsGet(LS_PROMPT, '') as string || PRESETS.deep || PRESETS.sermon;
+  } else {
+    ($('tr-prompt') as HTMLTextAreaElement).value = PRESETS[name] || PRESETS.deep || PRESETS.sermon;
+  }
+  ($('tr-prompt-delete') as HTMLButtonElement).disabled = !saved;
+  lsSet(LS_PROMPT, ($('tr-prompt') as HTMLTextAreaElement).value);
+}
+
+function promptLibrary() {
+  const a = lsGet(LS_PROMPT_LIBRARY, []) as Prompt[];
+  return Array.isArray(a) ? a.filter((p) => p && typeof p.text === 'string').map((p) => ({ id: String(p.id), name: String(p.name || '自定义提示词'), text: p.text })) : [];
+}
+
+function renderPromptOptions() {
+  const sel = $('tr-preset') as HTMLSelectElement;
+  if (!sel) return;
+  const selected = lsGet(LS_PRESET, 'deep') as string;
+  sel.querySelectorAll<HTMLElement>('option[data-saved]').forEach((o) => o.remove());
+  const before = sel.querySelector<HTMLElement>('option[value="custom"]');
+  for (const p of promptLibrary()) {
+    const o = document.createElement('option');
+    o.value = `saved:${p.id}`;
+    o.textContent = p.name;
+    o.dataset.saved = '1';
+    sel.insertBefore(o, before);
+  }
+  if ([...sel.options].some((o) => o.value === selected)) sel.value = selected;
+}
+
+/** 模板维护弹窗当前选中：builtin:deep | saved:id | custom:draft */
+let pmKey = 'builtin:deep';
+let pmDirty = false;
+
+function pmIsBuiltin() {
+  return pmKey.startsWith('builtin:');
+}
+function pmIsSaved() {
+  return pmKey.startsWith('saved:');
+}
+function pmBuiltinId() {
+  return pmKey.slice('builtin:'.length);
+}
+function pmSavedId() {
+  return pmKey.slice('saved:'.length);
+}
+
+function openPromptModal(focusKey?: string) {
+  const modal = $('tr-prompt-modal');
+  if (!modal) return;
+  document.body.appendChild(modal);
+  const cur = ($('tr-preset') as HTMLSelectElement)?.value || lsGet(LS_PRESET, 'deep') as string;
+  if (focusKey) pmKey = focusKey;
+  else if (cur.startsWith('saved:')) pmKey = cur;
+  else if (cur === 'custom') pmKey = 'custom:draft';
+  else pmKey = `builtin:${PRESETS[cur] ? cur : 'deep'}`;
+  pmDirty = false;
+  paintPromptModal();
+  modal.classList.remove('hidden');
+  $('tr-pm-text')?.focus();
+}
+
+async function closePromptModal() {
+  if (pmDirty && !(await uiConfirm('有未保存的修改，确定关闭？', { title: '放弃未保存修改', okText: '放弃并关闭', danger: true }))) return;
+  $('tr-prompt-modal')?.classList.add('hidden');
+  pmDirty = false;
+}
+
+function paintPromptModalList() {
+  const box = $('tr-pm-list');
+  if (!box) return;
+  const rows = [];
+  for (const id of Object.keys(PRESETS)) {
+    rows.push({
+      key: `builtin:${id}`,
+      title: BUILTIN_LABELS[id] || id,
+      sub: '内置',
+    });
+  }
+  for (const p of promptLibrary()) {
+    rows.push({
+      key: `saved:${p.id}`,
+      title: p.name,
+      sub: '自定义',
+    });
+  }
+  if (pmKey === 'custom:draft' || pmKey.startsWith('draft:')) {
+    rows.push({ key: pmKey, title: ($('tr-pm-name') as HTMLInputElement)?.value?.trim() || '未命名草稿', sub: '草稿' });
+  }
+  box.innerHTML = rows.map((r) => `
+    <button type="button" class="tr-pm-item${r.key === pmKey ? ' active' : ''}" data-key="${esc(r.key)}">
+      ${esc(r.title)}<small>${esc(r.sub)}</small>
+    </button>`).join('');
+}
+
+function loadPromptModalEntry(key: string) {
+  pmKey = key;
+  const nameEl = $('tr-pm-name') as HTMLInputElement;
+  const textEl = $('tr-pm-text') as HTMLTextAreaElement;
+  const badge = $('tr-pm-badge');
+  const del = $('tr-pm-delete') as HTMLButtonElement;
+  if (key.startsWith('builtin:')) {
+    const id = key.slice('builtin:'.length);
+    nameEl.value = BUILTIN_LABELS[id] || id;
+    nameEl.readOnly = true;
+    textEl.value = PRESETS[id] || '';
+    badge.textContent = '内置';
+    badge.classList.remove('is-custom');
+    del.disabled = true;
+  } else if (key.startsWith('saved:')) {
+    const p = promptLibrary().find((x) => x.id === key.slice(6));
+    nameEl.value = p?.name || '';
+    nameEl.readOnly = false;
+    textEl.value = p?.text || '';
+    badge.textContent = '自定义';
+    badge.classList.add('is-custom');
+    del.disabled = !p;
+  } else {
+    nameEl.readOnly = false;
+    if (!nameEl.value) nameEl.value = '我的模板';
+    badge.textContent = '草稿';
+    badge.classList.add('is-custom');
+    del.disabled = true;
+  }
+  pmDirty = false;
+  paintPromptModalList();
+}
+
+function paintPromptModal() {
+  loadPromptModalEntry(pmKey);
+}
+
+function savePromptLibrary(list: Prompt[]) {
+  lsSet(LS_PROMPT_LIBRARY, list);
+  renderPromptOptions();
+}
+
+async function pmSaveCurrent({ asNew }: {asNew?: boolean} = {}) {
+  const text = ($('tr-pm-text') as HTMLTextAreaElement).value.trim();
+  if (!text) return toast('提示词不能为空');
+  let name = ($('tr-pm-name') as HTMLInputElement).value.trim() || '自定义模板';
+  name = name.slice(0, 40);
+  const list = promptLibrary();
+  if (!asNew && pmIsSaved()) {
+    const id = pmSavedId();
+    const i = list.findIndex((p) => p.id === id);
+    if (i < 0) return toast('找不到要保存的模板');
+    list[i] = { ...list[i], name, text };
+    savePromptLibrary(list);
+    pmDirty = false;
+    paintPromptModal();
+    toast('已保存');
+    return list[i];
+  }
+  // 内置 / 草稿 / 另存为 → 新建自定义
+  if (asNew || pmIsBuiltin() || !pmIsSaved()) {
+    const asked = await uiPrompt('给这套模板起个名字', name, { title: '保存提示词模板' });
+    if (!asked?.trim()) return null;
+    name = asked.trim().slice(0, 40);
+  }
+  const id = genId();
+  const item = { id, name, text };
+  list.push(item);
+  savePromptLibrary(list);
+  pmKey = `saved:${id}`;
+  pmDirty = false;
+  paintPromptModal();
+  toast('已保存为自定义模板');
+  return item;
+}
+
+function pmApplyAndClose() {
+  const text = ($('tr-pm-text') as HTMLTextAreaElement).value.trim();
+  if (!text) return toast('提示词不能为空');
+  ($('tr-prompt') as HTMLTextAreaElement).value = text;
+  lsSet(LS_PROMPT, text);
+  if (pmIsSaved()) {
+    applyPreset(`saved:${pmSavedId()}`);
+  } else if (pmIsBuiltin()) {
+    applyPreset(pmBuiltinId());
+    // 若用户改过内置正文，落到 custom，避免下次切回内置丢改动
+    if (text !== (PRESETS[pmBuiltinId()] || '')) {
+      ($('tr-preset') as HTMLSelectElement).value = 'custom';
+      lsSet(LS_PRESET, 'custom');
+      ($('tr-prompt-delete') as HTMLButtonElement).disabled = true;
+    }
+  } else {
+    applyPreset('custom');
+  }
+  pmDirty = false;
+  closePromptModal();
+  toast('已应用当前模板');
+}
+
+function initPromptModal() {
+  const modal = $('tr-prompt-modal');
+  if (!modal) return;
+  document.body.appendChild(modal);
+  $('tr-prompt-manage')?.addEventListener('click', () => openPromptModal());
+  $('tr-prompt-open')?.addEventListener('click', () => openPromptModal());
+  $('tr-pm-close')?.addEventListener('click', () => closePromptModal());
+  $('tr-pm-list')?.addEventListener('click', async (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-key]');
+    if (!btn) return;
+    if (pmDirty && !(await uiConfirm('有未保存的修改，切换将丢弃，继续？', { title: '放弃修改', okText: '继续切换', danger: true }))) return;
+    loadPromptModalEntry(btn.dataset.key!);
+  });
+  $('tr-pm-new')?.addEventListener('click', async () => {
+    if (pmDirty && !(await uiConfirm('有未保存的修改，新建将丢弃，继续？', { title: '放弃修改', okText: '继续新建', danger: true }))) return;
+    pmKey = `draft:${Date.now().toString(36)}`;
+    ($('tr-pm-name') as HTMLInputElement).value = '我的模板';
+    $('tr-pm-name').readOnly = false;
+    ($('tr-pm-text') as HTMLTextAreaElement).value = '';
+    $('tr-pm-badge').textContent = '草稿';
+    $('tr-pm-badge').classList.add('is-custom');
+    ($('tr-pm-delete') as HTMLButtonElement).disabled = true;
+    pmDirty = false;
+    paintPromptModalList();
+    $('tr-pm-text').focus();
+  });
+  $('tr-pm-save')?.addEventListener('click', () => pmSaveCurrent({ asNew: false }));
+  $('tr-pm-saveas')?.addEventListener('click', () => pmSaveCurrent({ asNew: true }));
+  $('tr-pm-apply')?.addEventListener('click', () => pmApplyAndClose());
+  $('tr-pm-delete')?.addEventListener('click', async () => {
+    if (!pmIsSaved()) return;
+    if (!(await uiConfirm('删除这套自定义模板？', { title: '删除模板', okText: '删除', danger: true }))) return;
+    const id = pmSavedId();
+    savePromptLibrary(promptLibrary().filter((p) => p.id !== id));
+    if ((($('tr-preset') as HTMLSelectElement)?.value || '') === `saved:${id}`) {
+      lsSet(LS_PRESET, 'deep');
+      applyPreset('deep');
+    }
+    pmKey = 'builtin:deep';
+    pmDirty = false;
+    paintPromptModal();
+    toast('已删除');
+  });
+  $('tr-pm-improve')?.addEventListener('click', async () => {
+    const original = ($('tr-pm-text') as HTMLTextAreaElement).value.trim();
+    if (!original) return toast('先填写提示词');
+    // 临时同步到主框，复用 improvePrompt
+    const prev = ($('tr-prompt') as HTMLTextAreaElement).value;
+    ($('tr-prompt') as HTMLTextAreaElement).value = original;
+    try {
+      await improvePrompt();
+      if (($('tr-prompt') as HTMLTextAreaElement).value !== original) {
+        ($('tr-pm-text') as HTMLTextAreaElement).value = ($('tr-prompt') as HTMLTextAreaElement).value;
+        pmDirty = true;
+      }
+    } finally {
+      // improvePrompt 已写入 tr-prompt；保持与弹窗一致
+      ($('tr-prompt') as HTMLTextAreaElement).value = ($('tr-pm-text') as HTMLTextAreaElement).value;
+      void prev;
+    }
+  });
+  $('tr-pm-name')?.addEventListener('input', () => { pmDirty = true; });
+  $('tr-pm-text')?.addEventListener('input', () => { pmDirty = true; });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('tr-prompt-modal') || $('tr-prompt-modal').classList.contains('hidden')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closePromptModal();
+  }, true);
+}
+
+/**
+ * 渲染校对标记：文本框背后的镜像层画“正在检查的区块”（scan）和疑点波浪线（mark），
+ * 下方是逐条问题列表。follow=true 时让文本框滚到正在检查的位置。
+ */
+function renderProofread(follow = false) {
+  const ta = $('tr-text') as HTMLTextAreaElement;
+  const text = ta.value;
+  const overlay = $('tr-text-highlight');
+  const panel = $('tr-proofread-issues');
+  if (!overlay || !panel) return;
+  const live = isProofing();
+  const spans = proofIssues
+    .filter((p) => Number.isInteger(p.start) && Number.isInteger(p.end) && text.slice(p.start, p.end) === p.text)
+    .map((p) => ({ start: p.start, end: p.end }))
+    .sort((a, b) => a.start - b.start);
+  const scan = proofScan && proofScan.end <= text.length ? proofScan : null;
+
+  // 镜像层要和文本框同宽换行：补上滚动条占的宽度
+  overlay.style.paddingRight = `${14 + Math.max(0, ta.offsetWidth - ta.clientWidth)}px`;
+
+  const cuts = new Set([0, text.length]);
+  if (scan) { cuts.add(scan.start); cuts.add(scan.end); }
+  for (const s of spans) { cuts.add(s.start); cuts.add(s.end); }
+  const pts = [...cuts].sort((a, b) => a - b);
+  let html = '';
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    let seg = esc(text.slice(a, b));
+    const hit = spans.find((s) => s.start <= a && s.end >= b);
+    if (hit) seg = `<mark${hit.start === a ? ` data-s="${a}"` : ''}>${seg}</mark>`;
+    if (scan && a >= scan.start && b <= scan.end) seg = `<span class="scan">${seg}</span>`;
+    html += seg;
+  }
+  overlay.innerHTML = html + (text.endsWith('\n') ? ' ' : '');
+  overlay.scrollTop = ta.scrollTop;
+
+  if (follow && proofFollow && scan) {
+    const el = overlay.querySelector<HTMLElement>('.scan');
+    if (el) ta.scrollTo({ top: Math.max(0, el.offsetTop - ta.clientHeight * 0.2), behavior: 'smooth' });
+  }
+
+  if (!proofIssues.length && !proofNote && !live) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
+  const keep = panel.scrollTop;
+  // 重绘前记住“自己填”框的焦点和光标，重绘后还原（校对进行中每查完一块都会重绘）
+  const act = document.activeElement as HTMLInputElement;
+  const focusId = act?.classList?.contains('tr-manual') && panel.contains(act) ? act.dataset.id : null;
+  const caret = focusId ? [act.selectionStart, act.selectionEnd] : null;
+  panel.classList.remove('hidden');
+  const head = live
+    ? `<span class="tr-proofread-status is-live">${esc(proofNote || '正在逐段检查…')}</span><span class="tr-proofread-count">待处理 ${proofIssues.length} 处</span>`
+    : `<span class="tr-proofread-status">${proofIssues.length ? `${proofIssues.length} 处待确认` : '没有待确认的疑点'}${proofNote ? ' · ' + esc(proofNote) : ''}</span>
+       ${proofIssues.length ? '<button class="mini-btn" type="button" data-head="export" title="把待确认的疑点（含时间点）导出成 Markdown 清单，方便对着音频慢慢核">导出清单</button>' : ''}
+       <button class="mini-btn" type="button" data-head="clear">清除标记</button>`;
+  const hasAudio = !!(cur()?.path || cleanPath(($('tr-path') as HTMLInputElement).value));
+  const recOff = getSummarizing() ? ' disabled' : '';
+  panel.innerHTML = `<div class="tr-proofread-head">${head}</div>` + proofIssues.map((p, i) => {
+    const before = text.slice(Math.max(0, p.start - 24), p.start);
+    const after = text.slice(p.end, Math.min(text.length, p.end + 24));
+    const needCheck = !p.suggestion || p.suggestion === '请听原音核实';
+    const seg = proofSegmentOf(text, p.start);
+    const playing = proofPlay?.id === p.id && proofAudio && !proofAudio.paused;
+    let extra = '';
+    if (p.loading) {
+      extra = '<div class="tr-proofread-cands"><span class="tr-proofread-wait">AI 正在重新推荐…</span></div>';
+    } else if (p.ok) {
+      extra = '<div class="tr-proofread-cands"><span class="tr-proofread-wait">AI 重新判断后认为这里没有问题，可以直接忽略。</span></div>';
+    } else if (p.cands?.length) {
+      extra = '<div class="tr-proofread-cands"><span class="tr-proofread-arrow">AI 推荐，点一个直接替换：</span>'
+        + p.cands.map((c, k) => `<button class="tr-cand" type="button" data-action="cand" data-k="${k}" title="${esc(c.reason || '')}"><b>${esc(c.text)}</b>${c.reason ? `<small>${esc(c.reason)}</small>` : ''}</button>`).join('')
+        + '</div>';
+    }
+    const listen = `<button class="mini-btn tr-listen${playing ? ' is-on' : ''}" type="button" data-action="listen"${hasAudio && seg ? '' : ' disabled'} title="${hasAudio ? (seg ? '播放这一段原音（可拖动、调速），听完再决定怎么改' : '这一段前面没有时间点，无法定位') : '这条记录没有关联的音频文件'}">${playing ? '⏸ 暂停' : '▶ 听这段'}${seg ? ` ${esc(seg.label)}` : ''}</button>`;
+    return `<div class="tr-proofread-issue" data-i="${i}">
+      <div class="tr-proofread-context" title="点击定位到原文">…${esc(before)}<b>${esc(p.text)}</b>${esc(after)}…</div>
+      <div class="tr-proofread-choice"><span class="tr-proofread-arrow">${needCheck ? '建议' : '建议改为'}</span><strong>${esc(p.suggestion || '待核对')}</strong>
+        <span class="tr-proofread-reason">${esc(p.reason || '')}</span>
+      </div>
+      <div class="tr-proofread-choice">
+        ${listen}
+        ${needCheck ? '' : '<button class="mini-btn primary" type="button" data-action="apply">采纳</button>'}
+        <button class="mini-btn" type="button" data-action="recommend"${recOff} title="觉得这个建议不对？让 AI 结合上下文再推荐几种改法">${p.cands?.length || p.ok ? '再推荐' : 'AI 推荐'}</button>
+        <button class="mini-btn" type="button" data-action="ignore">忽略</button>
+        <input class="tr-manual" type="text" data-id="${p.id}" spellcheck="false" placeholder="听后自己填正确写法" value="${esc(proofDrafts.get(p.id) || '')}" />
+        <button class="mini-btn" type="button" data-action="manual">替换</button>
+      </div>${extra}
+    </div>`;
+  }).join('');
+  panel.scrollTop = keep;
+  if (focusId) {
+    const el = panel.querySelector<HTMLInputElement>(`.tr-manual[data-id="${focusId}"]`);
+    if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(caret![0], caret![1]); } catch { /* ignore */ } }
+  }
+}
+
+function scrollEditorTo(pos: number) {
+  const el = $('tr-text-highlight')?.querySelector<HTMLElement>(`[data-s="${pos}"]`);
+  const ta = $('tr-text') as HTMLTextAreaElement;
+  if (el) ta.scrollTo({ top: Math.max(0, el.offsetTop - ta.clientHeight * 0.35), behavior: 'smooth' });
+}
+
+function clearProofread() {
+  proofIssues = [];
+  proofNote = '';
+  proofScan = null;
+  proofResume = 0;
+  proofComplete = true;
+  proofDrafts.clear();
+  proofTextSnapshot = ($('tr-text') as HTMLTextAreaElement)?.value || '';
+  renderProofread();
+  schedulePersist();
+}
+
+// ───────── 校对中边查边改：文稿被改动后，把待检查区块、疑点位置一起平移 ─────────
+
+function shiftPos(pos: number, prefix: number, oldEnd: number, delta: number, isEnd: boolean) {
+  if (pos <= prefix) return pos;
+  if (pos >= oldEnd) return pos + delta;
+  return isEnd ? oldEnd + delta : prefix; // 落在被改写区域内：区块起点退到改动前、终点推到改动后（这块会被重新检查）
+}
+
+/** 文稿里 [prefix, oldEnd) 被替换成了长度差为 delta 的内容 */
+function shiftProofState(prefix: number, oldEnd: number, delta: number) {
+  for (const c of proofChunks) {
+    c.start = shiftPos(c.start, prefix, oldEnd, delta, false);
+    c.end = shiftPos(c.end, prefix, oldEnd, delta, true);
+  }
+  if (proofResume > 0) proofResume = Math.min(shiftPos(proofResume, prefix, oldEnd, delta, false), ($('tr-text') as HTMLTextAreaElement).value.length);
+  proofIssues = proofIssues
+    .filter((x) => x.end <= prefix || x.start >= oldEnd)
+    .map((x) => (x.start >= oldEnd ? { ...x, start: x.start + delta, end: x.end + delta } : x));
+}
+
+function reconcileProofreadAfterEdit() {
+  const next = ($('tr-text') as HTMLTextAreaElement).value;
+  const prev = proofTextSnapshot;
+  if (prev !== next) {
+    let prefix = 0;
+    while (prefix < prev.length && prefix < next.length && prev[prefix] === next[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < prev.length - prefix && suffix < next.length - prefix && prev[prev.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+    const oldEnd = prev.length - suffix;
+    const delta = next.length - suffix - oldEnd;
+    shiftProofState(prefix, oldEnd, delta);
+  }
+  proofTextSnapshot = next;
+  // 镜像层是整篇 innerHTML 重建（几 MB 文稿每键几十到几百 ms）：输入时防抖 150ms，
+  // 期间镜像文字透明、只有标记底色短暂错位，比每键冻结划算得多
+  if (proofIssues.length || proofScan) scheduleProofRender();
+  schedulePersist();
+}
+
+let proofRenderTimer = 0;
+function scheduleProofRender() {
+  clearTimeout(proofRenderTimer);
+  proofRenderTimer = setTimeout(renderProofread, 150);
+}
+
+
+// ───────── 听原音：定位疑点所在的那一段并试听 ─────────
+
+function parseStamp(line: string) {
+  const m = String(line).match(/^\s*\[(?:(\d+):)?(\d{1,2}):(\d{2})\]/);
+  return m ? (m[1] ? Number(m[1]) * 3600 : 0) + Number(m[2]) * 60 + Number(m[3]) : null;
+}
+
+function lineStartAt(text: string, i: number) {
+  return i <= 0 ? 0 : text.lastIndexOf('\n', i - 1) + 1;
+}
+
+/** 疑点所在段落的起止秒数：起点 = 本行（或往上最近一行）的 [mm:ss]，终点 = 下一行时间点（没有就按 +30 秒） */
+function proofSegmentOf(text: string, pos: number) {
+  let cursor = lineStartAt(text, pos);
+  let stamp = null;
+  for (;;) {
+    const le = text.indexOf('\n', cursor);
+    stamp = parseStamp(text.slice(cursor, le < 0 ? text.length : le));
+    if (stamp !== null || cursor === 0) break;
+    cursor = lineStartAt(text, cursor - 1);
+  }
+  if (stamp === null) return null;
+  let end = stamp + 30;
+  let next = text.indexOf('\n', lineStartAt(text, pos));
+  while (next >= 0 && next < text.length) {
+    const from = next + 1;
+    const le = text.indexOf('\n', from);
+    const s = parseStamp(text.slice(from, le < 0 ? text.length : le));
+    if (s !== null && s > stamp) { end = s; break; }
+    next = le;
+    if (le < 0) break;
+  }
+  return { start: stamp, end: Math.max(end, stamp + 2), label: fmtTs(stamp) };
+}
+
+function ppPaint() {
+  const box = $('tr-proof-player');
+  if (!box) return;
+  if (!proofPlay || !proofAudio) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const a = proofAudio;
+  $('tr-pp-label').textContent = `${proofPlay.label} 这一段`;
+  const seek = $('tr-pp-seek') as HTMLInputElement;
+  seek.min = String(proofPlay.start);
+  seek.max = String(proofPlay.end);
+  if (!ppDragging) seek.value = String(Math.min(proofPlay.end, Math.max(proofPlay.start, a.currentTime)));
+  const pos = Math.max(0, a.currentTime - proofPlay.start);
+  $('tr-pp-time').textContent = `${fmtTs(Math.min(pos, proofPlay.end - proofPlay.start))} / ${fmtTs(proofPlay.end - proofPlay.start)}`;
+  $('tr-pp-toggle').textContent = proofPlay.ended ? '↺' : a.paused ? '▶' : '⏸';
+  $('tr-pp-rate').textContent = `${proofRate}×`;
+}
+
+function ensureProofAudio() {
+  if (proofAudio) return proofAudio;
+  const a = new Audio();
+  a.preload = 'auto';
+  a.addEventListener('timeupdate', () => {
+    if (proofPlay && !proofPlay.ended && a.currentTime >= proofPlay.end) {
+      a.pause();
+      proofPlay.ended = true;
+      renderProofread();
+    }
+    ppPaint();
+  });
+  a.addEventListener('pause', () => { ppPaint(); });
+  a.addEventListener('play', () => { if (proofPlay) proofPlay.ended = false; ppPaint(); });
+  a.addEventListener('error', () => {
+    if (!proofPlay) return;
+    toast('无法播放这个音频：文件可能已被移动、删除，或格式不支持', 6000);
+    stopProofAudio();
+  });
+  proofAudio = a;
+  return a;
+}
+
+function stopProofAudio() {
+  if (proofAudio) proofAudio.pause();
+  proofPlay = null;
+  ppPaint();
+  if (!$('tr-proofread-issues')?.classList.contains('hidden')) renderProofread();
+}
+
+/** 播放（再点一次暂停）疑点所在的整段原音；播到这一段结束自动停下 */
+function listenProofIssue(issue: Issue) {
+  if (proofPlay?.id === issue.id && proofAudio) {
+    if (proofAudio.paused) proofAudio.play().catch(() => {});
+    else proofAudio.pause();
+    renderProofread();
+    return;
+  }
+  const path = cur()?.path || cleanPath(($('tr-path') as HTMLInputElement).value);
+  if (!path) return toast('这条记录没有关联的音频文件');
+  const seg = proofSegmentOf(($('tr-text') as HTMLTextAreaElement).value, issue.start);
+  if (!seg) return toast('这一段前面没有时间点，无法定位音频位置');
+  const a = ensureProofAudio();
+  const src = convertFileSrc(path);
+  if (a.dataset.src !== src) { a.src = src; a.dataset.src = src; }
+  a.playbackRate = proofRate;
+  proofPlay = { id: issue.id, start: seg.start, end: seg.end, label: seg.label, ended: false };
+  const begin = Math.max(0, seg.start - 0.3);
+  const go = () => {
+    a.currentTime = begin;
+    a.play().catch((err) => { toast('播放失败：' + ((err as Error)?.message || err)); stopProofAudio(); });
+  };
+  if (a.readyState >= 1) go();
+  else a.addEventListener('loadedmetadata', go, { once: true });
+  ppPaint();
+  renderProofread();
+}
+
+/** 从光标所在行的时间点播原音（与校对试听共用音频单例）；播放中再调一次即暂停 */
+function playFromCaret() {
+  const ta = $('tr-text') as HTMLTextAreaElement;
+  if (!ta) return;
+  if (proofPlay?.id === '__caret' && proofAudio && !proofAudio.paused) {
+    proofAudio.pause();
+    return;
+  }
+  const path = cur()?.path || cleanPath(($('tr-path') as HTMLInputElement).value);
+  if (!path) return toast('这条记录没有关联的音频文件');
+  const seg = proofSegmentOf(ta.value, ta.selectionStart ?? 0);
+  if (!seg) return toast('光标前面没有时间标记，无法定位音频位置');
+  const a = ensureProofAudio();
+  const src = convertFileSrc(path);
+  if (a.dataset.src !== src) { a.src = src; a.dataset.src = src; }
+  a.playbackRate = proofRate;
+  proofPlay = { id: '__caret', start: seg.start, end: seg.end, label: seg.label, ended: false };
+  const begin = Math.max(0, seg.start - 0.3);
+  const go = () => {
+    a.currentTime = begin;
+    a.play().catch((err) => { toast('播放失败：' + ((err as Error)?.message || err)); stopProofAudio(); });
+  };
+  if (a.readyState >= 1) go();
+  else a.addEventListener('loadedmetadata', go, { once: true });
+  toast(`从 ${seg.label} 开始播放，到下一段时间点自动停`, 3500);
+}
+
+function initProofPlayer() {
+  $('tr-pp-toggle').addEventListener('click', () => {
+    if (!proofPlay || !proofAudio) return;
+    if (proofPlay.ended) {
+      proofPlay.ended = false;
+      proofAudio.currentTime = Math.max(0, proofPlay.start - 0.3);
+      proofAudio.play().catch(() => {});
+    } else if (proofAudio.paused) proofAudio.play().catch(() => {});
+    else proofAudio.pause();
+    renderProofread();
+  });
+  $('tr-pp-rate').addEventListener('click', () => {
+    proofRate = proofRate === 1 ? 0.75 : proofRate === 0.75 ? 0.5 : 1;
+    if (proofAudio) proofAudio.playbackRate = proofRate;
+    ppPaint();
+  });
+  $('tr-pp-close').addEventListener('click', stopProofAudio);
+  const seek = $('tr-pp-seek') as HTMLInputElement;
+  seek.addEventListener('pointerdown', () => { ppDragging = true; });
+  seek.addEventListener('pointerup', () => { ppDragging = false; });
+  seek.addEventListener('input', () => {
+    if (!proofAudio || !proofPlay) return;
+    proofPlay.ended = false;
+    proofAudio.currentTime = Number(seek.value);
+  });
+}
+
+/** 把待确认的疑点（含时间点）导出成 Markdown 清单 */
+function exportProofList() {
+  if (!proofIssues.length) return toast('没有待确认的疑点');
+  const text = ($('tr-text') as HTMLTextAreaElement).value;
+  const r = cur();
+  const lines = [`# ${r?.title || '转写'} · 校对清单`, '', `共 ${proofIssues.length} 处待确认（时间点对应音频位置，可对着原音核对）`, ''];
+  proofIssues.forEach((p, i) => {
+    const seg = proofSegmentOf(text, p.start);
+    const before = text.slice(Math.max(0, p.start - 20), p.start).replace(/\s+/g, ' ');
+    const after = text.slice(p.end, p.end + 20).replace(/\s+/g, ' ');
+    lines.push(`## ${i + 1}. ${seg ? `[${seg.label}] ` : ''}${p.text}`);
+    lines.push(`- 原文：…${before}**${p.text}**${after}…`);
+    lines.push(`- 建议：${p.suggestion || '请听原音核实'}${p.reason ? `（${p.reason}）` : ''}`);
+    if (p.cands?.length) lines.push(`- AI 另外推荐：${p.cands.map((c) => c.text).join(' / ')}`);
+    lines.push('- 处理：☐ 采纳　☐ 另改为＿＿＿＿　☐ 忽略', '');
+  });
+  exportTo(lines.join('\n'), `${safeName(r?.title || '转写')}_校对清单.md`, 'md');
+}
+
+function handleProofreadChoice(e: MouseEvent) {
+  const head = (e.target as HTMLElement).closest<HTMLElement>('[data-head]')?.dataset.head;
+  if (head === 'clear') {
+    clearProofread();
+    return;
+  }
+  if (head === 'export') {
+    exportProofList();
+    return;
+  }
+  const card = (e.target as HTMLElement).closest<HTMLElement>('.tr-proofread-issue');
+  if (!card) return;
+  const index = Number(card.dataset.i);
+  const issue = proofIssues[index];
+  if (!issue) return;
+  const actionEl = (e.target as HTMLElement).closest<HTMLElement>('[data-action]');
+  const action = actionEl?.dataset.action;
+  if (action === 'ignore') {
+    proofDrafts.delete(issue.id);
+    proofIssues.splice(index, 1);
+    renderProofread();
+    schedulePersist();
+    return;
+  }
+  if (action === 'apply') {
+    if (!issue.suggestion || issue.suggestion === '请听原音核实') return toast('这条需要先听原音核实，未自动替换');
+    applyProofIssue(index, issue.suggestion);
+    return;
+  }
+  if (action === 'cand') {
+    const c = issue.cands?.[Number(actionEl!.dataset.k)];
+    if (c?.text) applyProofIssue(index, c.text);
+    return;
+  }
+  if (action === 'manual') {
+    const v = (card.querySelector<HTMLInputElement>('.tr-manual')?.value || '').trim();
+    if (!v) return toast('先在框里填上你听到的正确写法');
+    if (v === issue.text) return toast('和原文一样，无需替换；没问题就点「忽略」');
+    applyProofIssue(index, v);
+    return;
+  }
+  if (action === 'listen') {
+    listenProofIssue(issue);
+    return;
+  }
+  if (action === 'recommend') {
+    recommendProofIssue(issue);
+    return;
+  }
+  // 点击上下文：定位到原文
+  proofFollow = false;
+  scrollEditorTo(issue.start);
+  if (!isProofing()) {
+    $('tr-text').focus({ preventScroll: true });
+    $('tr-text').setSelectionRange(issue.start, issue.end);
+  }
+}
+
+// ───────────────────────── 初始化 ─────────────────────────
+
+export function initTranscribe() {
+  if (!$('panel-transcribe')) return;
+
+  bindAiHost({
+    $,
+    toast,
+    invoke,
+    uiConfirm,
+    getRunning: () => running,
+    getRecords: () => records,
+    cur,
+    newRecord,
+    readEditorInto,
+    persist,
+    paintTabs,
+    paintButtons,
+    paintList,
+    setSummary,
+    appendSummary,
+    stripStamps,
+    loadKeyState,
+    getAiState: () => aiState,
+    ensureKey,
+    curVendor,
+    curSum,
+    newSum,
+    dateStr,
+    pad2,
+    fmtTs,
+    VENDOR_LABEL,
+    SUMS_MAX,
+    HISTORY_MAX,
+    lsSet,
+    LS_PRESET,
+    LS_PROMPT,
+    fbBegin,
+    fbSet,
+    fbDelta,
+    fbChars,
+    fbEnd,
+    fbIsActive,
+    fbPeek,
+    setProofCancel: (v) => { proofCancel = !!v; },
+    getProofCancel: () => proofCancel,
+    setProofFollow: (v) => { proofFollow = !!v; },
+    getProofIssues: () => proofIssues,
+    setProofIssues: (v) => { proofIssues = v; },
+    getProofDrafts: () => proofDrafts,
+    setProofNote: (v) => { proofNote = v; },
+    setProofComplete: (v) => { proofComplete = !!v; },
+    getProofResume: () => proofResume,
+    setProofResume: (v) => { proofResume = v; },
+    setProofChunks: (v) => { proofChunks = v; },
+    setProofScan: (v) => { proofScan = v; },
+    getProofTextSnapshot: () => proofTextSnapshot,
+    setProofTextSnapshot: (v) => { proofTextSnapshot = v; },
+    incProofSeq: () => ++proofSeq,
+    shiftProofState,
+    renderProofread,
+    schedulePersist,
+  });
+
+  bindJobsHost({
+    $,
+    isPdfPath,
+    isDocPath,
+    getRunning: () => running,
+    setRunning: (v) => { running = !!v; },
+    getSummarizing,
+    getQueuedPaths: () => queuedPaths,
+    setQueuedPaths: (v) => { queuedPaths = Array.isArray(v) ? v : []; },
+    cur,
+    newRecord,
+    hasSummary,
+    readEditorInto,
+    persist,
+    recordSetText,
+    setSummary,
+    paintTabs,
+    paintList,
+    paintButtons,
+    paintEditor,
+    setProgress,
+    getRecords: () => records,
+    baseName,
+    fmtTs,
+    fmtDur,
+    fmtPage,
+    getViewerOpen: () => viewerOpen,
+    refreshViewer,
+    getTextMode: () => textMode,
+    renderReadView,
+  });
+
+  ($('tr-lang') as HTMLSelectElement).value = lsGet(LS_LANG, 'auto') as string || 'auto';
+  renderPromptOptions();
+  initPromptModal();
+  const preset = lsGet(LS_PRESET, 'deep') as string;
+  const okPreset = PRESETS[preset] || preset === 'custom' || String(preset).startsWith('saved:')
+    || [...(($('tr-preset') as HTMLSelectElement)?.options || [])].some((o) => o.value === preset);
+  applyPreset(okPreset ? preset : 'deep');
+
+  // 转写是全应用最大的 localStorage 数据（几十 MB 级）：懒加载，首次进本页才解析，
+  // 启动链路不再背这口锅
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail === 'transcribe') ensureRecords();
+    // 离开转写页时停掉校对/跳播音频，别在别的页面继续出声
+    else if (proofAudio && !proofAudio.paused) stopProofAudio();
+  });
+
+  $('tr-pick').addEventListener('click', () => pickAudio());
+  $('tr-pick-pdf')?.addEventListener('click', () => pickPdf());
+  $('tr-pick-doc')?.addEventListener('click', () => pickDoc());
+  $('tr-start').addEventListener('click', () => startTranscribe());
+  $('tr-cancel').addEventListener('click', () => {
+    cancelPdfExtract();
+    invoke('transcribe_cancel').catch(() => {});
+    setProgress(0, '正在取消…', 'error');
+  });
+  $('tr-path').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') startTranscribe();
+  });
+  $('tr-copy').addEventListener('click', () => copyText(stripStamps(($('tr-text') as HTMLTextAreaElement).value), '已复制转写文字（不含时间点）'));
+  $('tr-export').addEventListener('click', () => {
+    const r = cur();
+    const name = `${safeName(r?.title || '转写')}_转写.txt`;
+    exportTo(($('tr-text') as HTMLTextAreaElement).value, name, 'txt');
+  });
+  $('tr-export-md').addEventListener('click', () => {
+    const r = cur();
+    const body = ($('tr-text') as HTMLTextAreaElement).value.trim();
+    if (!body) return toast('没有转写正文可导出');
+    const title = r?.title || '转写';
+    const audio = String(r?.path || '').split(/[\\/]/).pop() || '未记录';
+    const md = `# ${title}\n\n- 音频：${audio}\n- 转写时间：${new Date().toLocaleString('zh-CN')}\n\n## 转写正文\n\n${body}`;
+    exportTo(md, `${safeName(title)}_转写.md`, 'md');
+  });
+  $('tr-export-srt')?.addEventListener('click', () => {
+    const r = cur();
+    const srt = buildSrt(($('tr-text') as HTMLTextAreaElement).value, r?.durationSec || 0);
+    if (!srt.trim()) return toast('正文里没有 [时:分:秒] 时间标记，无法生成 SRT（需先用带时间戳的音频转写）', 6000);
+    exportTo(srt, `${safeName(r?.title || '转写')}_字幕.srt`, 'srt');
+  });
+  $('tr-play-here')?.addEventListener('click', playFromCaret);
+  $('tr-del').addEventListener('click', () => deleteCurrent());
+  $('tr-new').addEventListener('click', () => {
+    if (running || getSummarizing()) return toast('正在处理中，请先等待或取消');
+    const r = cur();
+    if (r) {
+      readEditorInto(r);
+      persist();
+    }
+    newRecord('');
+    $('tr-path').focus();
+  });
+  let searchTimer = 0;
+  $('tr-search').addEventListener('input', () => {
+    // 搜索要 lowercase 全部记录正文（单条可达几 MB），停顿 200ms 后再查
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 200);
+  });
+  $('tr-list').addEventListener('click', (e) => {
+    const item = (e.target as HTMLElement).closest<HTMLElement>('.talk-item');
+    if (item?.dataset.id) selectRecord(item.dataset.id);
+  });
+
+  $('tr-text').addEventListener('input', reconcileProofreadAfterEdit);
+  $('tr-text').addEventListener('keydown', (e) => {
+    // Ctrl+P：从光标所在行的时间点播原音（textarea 输入态全局快捷键会让路，这里自己接）
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
+      e.preventDefault();
+      playFromCaret();
+    }
+  });
+  $('tr-text').addEventListener('scroll', () => { $('tr-text-highlight').scrollTop = $('tr-text').scrollTop; });
+  // 用户自己滚动 / 点击文本时，不再强行跟随检查进度
+  for (const ev of ['wheel', 'mousedown', 'touchstart', 'keydown']) {
+    $('tr-text').addEventListener(ev, () => { if (isProofing()) proofFollow = false; }, { passive: true });
+  }
+  $('tr-proofread').addEventListener('click', proofreadTranscript);
+  $('tr-proofread-issues').addEventListener('click', handleProofreadChoice);
+  // “听后自己填”：记住写了一半的内容（校对进行中面板会重绘），回车直接替换
+  $('tr-proofread-issues').addEventListener('input', (e) => {
+    const el = (e.target as HTMLElement).closest?.<HTMLInputElement>('.tr-manual');
+    if (el) { proofDrafts.set(Number(el.dataset.id), el.value); schedulePersist(); }
+  });
+  // 关闭/切后台前把还没落盘的改动（含校对状态与正文文件）立刻存下。
+  // 不往 localStorage 回写整段正文，避免长文稿触发存储配额溢出；主窗关闭会 await flushTranscribe()。
+  const flush = () => {
+    if (!saveTimer) return;
+    flushTranscribe().catch(() => {});
+  };
+  window.addEventListener('beforeunload', flush);
+  window.addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+  $('tr-proofread-issues').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !(e.target as HTMLElement).classList?.contains('tr-manual')) return;
+    e.preventDefault();
+    (e.target as HTMLElement).closest<HTMLElement>('.tr-proofread-issue')?.querySelector<HTMLElement>('[data-action="manual"]')?.click();
+  });
+  initProofPlayer();
+  $('tr-text-export').addEventListener('click', () => $('tr-export').click());
+  // 阅读 / 编辑 + 章节目录 + 全文搜索
+  applyTextMode();
+  $('tr-text-mode')?.addEventListener('click', () => {
+    textMode = textMode === 'read' ? 'edit' : 'read';
+    lsSet('sp.transcribe.textMode', textMode);
+    applyTextMode();
+  });
+  $('tr-toc')?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('.tr-toc-item');
+    if (!btn) return;
+    scrollToChapter(btn.dataset.start, btn.dataset.id, 'panel');
+  });
+  const onFindInput: ((scope: string) => void) & {_t?: number} = (scope: string) => {
+    clearTimeout(onFindInput._t);
+    onFindInput._t = setTimeout(() => applyFindHighlight(scope), 160);
+  };
+  $('tr-find')?.addEventListener('input', () => onFindInput('panel'));
+  $('tr-find')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      findStep('panel', e.shiftKey ? -1 : 1);
+    }
+  });
+  $('tr-find-next')?.addEventListener('click', () => findStep('panel', 1));
+  $('tr-find-prev')?.addEventListener('click', () => findStep('panel', -1));
+  $('tr-viewer-find')?.addEventListener('input', () => onFindInput('viewer'));
+  $('tr-viewer-find')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      findStep('viewer', e.shiftKey ? -1 : 1);
+    }
+  });
+  $('tr-viewer-find-next')?.addEventListener('click', () => findStep('viewer', 1));
+  $('tr-viewer-find-prev')?.addEventListener('click', () => findStep('viewer', -1));
+  $('tr-viewer-cols')?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('.tr-toc-item');
+    if (!btn) return;
+    scrollToChapter(btn.dataset.start, btn.dataset.id, 'viewer');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || (e.key !== 'f' && e.key !== 'F')) return;
+    const viewerOn = viewerOpen && !$('tr-viewer')?.classList.contains('hidden');
+    const panelOn = $('panel-transcribe')?.classList.contains('active');
+    if (!viewerOn && !panelOn) return;
+    e.preventDefault();
+    const input = viewerOn ? $('tr-viewer-find') : $('tr-find');
+    input?.focus();
+    input?.select();
+  });
+  $('tr-preset').addEventListener('change', () => applyPreset(($('tr-preset') as HTMLSelectElement).value));
+  $('tr-prompt-save').addEventListener('click', async () => {
+    const text = ($('tr-prompt') as HTMLTextAreaElement).value.trim(); if (!text) return toast('先填写提示词');
+    const name = await uiPrompt('给这套模板起个名字', '我的模板', { title: '保存提示词模板' });
+    if (!name?.trim()) return;
+    const list = promptLibrary();
+    const id = genId();
+    list.push({ id, name: name.trim().slice(0, 40), text });
+    savePromptLibrary(list);
+    applyPreset(`saved:${id}`);
+    toast('已保存为自定义模板');
+  });
+  $('tr-prompt-delete').addEventListener('click', () => {
+    const val = ($('tr-preset') as HTMLSelectElement).value; if (!val.startsWith('saved:')) return;
+    lsSet(LS_PROMPT_LIBRARY, promptLibrary().filter(p => `saved:${p.id}` !== val));
+    lsSet(LS_PRESET, 'deep'); renderPromptOptions(); applyPreset('deep'); toast('已删除这套提示词');
+  });
+  $('tr-prompt-improve').addEventListener('click', improvePrompt);
+  $('tr-summary').addEventListener('input', () => {
+    renderSummary();
+    schedulePersist();
+  });
+  // 阅读渲染后的总结时，方向键 / 空格等只用于滚动，不触发演出快捷键
+  $('tr-summary-view').addEventListener('keydown', (e) => {
+    if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+  });
+  $('tr-sum-mode').addEventListener('click', () => {
+    summaryMode = summaryMode === 'source' ? 'view' : 'source';
+    lsSet('sp.transcribe.sumMode', summaryMode);
+    applySummaryMode();
+  });
+
+  // 放大查看（挂到 body，避免被面板的布局裁剪）
+  document.body.appendChild($('tr-viewer'));
+  $('tr-text-zoom').addEventListener('click', () => openViewer('text'));
+  $('tr-sum-zoom').addEventListener('click', () => openViewer('summary'));
+  $('tr-viewer-close').addEventListener('click', () => closeViewer());
+  $('tr-viewer-bigger').addEventListener('click', () => setViewerFont(viewerFont + 2));
+  $('tr-viewer-smaller').addEventListener('click', () => setViewerFont(viewerFont - 2));
+  // 顶部标签：显示 / 隐藏某一列（至少保留一列）
+  $('tr-viewer-tabs').addEventListener('click', (e) => {
+    const key = (e.target as HTMLElement).closest<HTMLElement>('[data-key]')?.dataset.key;
+    if (!key) return;
+    if (viewerShow.has(key)) {
+      if (viewerShow.size <= 1) return toast('至少要显示一列');
+      viewerShow.delete(key);
+    } else {
+      viewerShow.add(key);
+    }
+    buildViewer();
+  });
+  // 每一列自己的「复制」
+  $('tr-viewer-cols').addEventListener('click', (e) => {
+    const key = (e.target as HTMLElement).closest<HTMLElement>('.tr-vcol')?.dataset.key;
+    if ((e.target as HTMLElement).closest<HTMLElement>('[data-copy]')) copyViewerCol(viewerCol(key));
+    else if ((e.target as HTMLElement).closest<HTMLElement>('[data-export]')) exportViewerCol(viewerCol(key));
+  });
+  const soleKey = () => $('tr-viewer-cols').querySelector<HTMLElement>('.tr-vcol')?.dataset.key;
+  $('tr-viewer-copy').addEventListener('click', () => copyViewerCol(viewerCol(soleKey())));
+  $('tr-viewer-export').addEventListener('click', () => exportViewerCol(viewerCol(soleKey())));
+
+  // 总结标签：切换 / 删除 / 加一份对比
+  $('tr-sum-tabs').addEventListener('click', (e) => {
+    const del = (e.target as HTMLElement).closest<HTMLElement>('[data-del]');
+    if (del) return deleteSum(Number(del.dataset.del));
+    if ((e.target as HTMLElement).closest<HTMLElement>('#tr-sum-add')) {
+      e.stopPropagation();
+      if ($('tr-add-menu')) return closeAddMenu();
+      return showAddMenu();
+    }
+    const v = (e.target as HTMLElement).closest<HTMLElement>('#tr-add-menu [data-v]')?.dataset.v;
+    if (v) {
+      closeAddMenu();
+      return summarize(v);
+    }
+    const tab = (e.target as HTMLElement).closest<HTMLElement>('.tr-stab[data-i]');
+    if (tab) selectSum(Number(tab.dataset.i));
+  });
+  setViewerFont(viewerFont);
+  applySummaryMode();
+
+  $('tr-refine-go').addEventListener('click', () => refine());
+  $('tr-undo').addEventListener('click', () => undoRefine());
+  $('tr-refine-input').addEventListener('keydown', (e) => {
+    // 输入修改意见时，按键不触发演出快捷键；Ctrl+Enter 直接提交
+    if (!e.ctrlKey && !e.metaKey) return e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      refine();
+    }
+  });
+  $('tr-refine-quick').addEventListener('click', (e) => {
+    const q = (e.target as HTMLElement).closest<HTMLElement>('[data-q]')?.dataset.q;
+    if (!q) return;
+    const inp = $('tr-refine-input') as HTMLTextAreaElement;
+    const old = inp.value.trim();
+    if (!old.includes(q)) inp.value = old ? `${old}\n${q}` : q;
+    inp.focus();
+  });
+
+  $('tr-sum').addEventListener('click', () => summarize());
+  $('tr-sum-stop').addEventListener('click', stopAi);
+  $('tr-progress-stop').addEventListener('click', stopAi);
+  $('tr-sum-copy').addEventListener('click', () => copyText(($('tr-summary') as HTMLTextAreaElement).value, '已复制总结'));
+  $('tr-sum-export').addEventListener('click', () => {
+    const r = cur();
+    const s = curSum(r);
+    const tag = r?.sums?.length! > 1 ? `_总结${LETTERS[r!.active]}${s?.label ? '_' + s.label : ''}` : '_总结';
+    exportTo(($('tr-summary') as HTMLTextAreaElement).value, `${safeName(r?.title || '转写')}${tag}.md`, 'md');
+  });
+
+  $('tr-provider')?.addEventListener('change', () => onProviderChange());
+  $('tr-open-ai-settings')?.addEventListener('click', () => openAiSettingsTab());
+  onAiSettingsChange(() => paintAiLabels());
+  $('tr-prompt')?.addEventListener('input', () => {
+    // 改了提示词就视为自定义，下次打开仍是这份
+    lsSet(LS_PROMPT, ($('tr-prompt') as HTMLTextAreaElement).value);
+    lsSet(LS_PRESET, 'custom');
+    ($('tr-preset') as HTMLSelectElement).value = 'custom';
+    ($('tr-prompt-delete') as HTMLButtonElement).disabled = true;
+  });
+
+  listen('sp-transcribe', (e) => onTranscribeEvent(e?.payload || e));
+  listen('sp-summary', (e) => onSummaryEvent(e?.payload || e));
+  // 首次使用时下载 SenseVoice 的进度走讲话记录频道
+  listen('sp-dictation', (e) => {
+    const p = e?.payload || e;
+    if (running && p?.kind === 'download') setProgress(p.percent || 0, p.message || '下载模型…');
+  });
+
+  document.addEventListener('sp:module-change', (e) => {
+    if (e.detail === 'transcribe') {
+      paintList();
+      loadKeyState();
+    }
+  });
+  loadKeyState();
+}
