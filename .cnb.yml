@@ -14,7 +14,7 @@ main:
           script: npm run ui:build
         - name: 运行纯 Node 单元测试
           script: |
-            set -euo pipefail
+            set -eu
             for script in \
               scripts/test-service-plan.mjs \
               scripts/test-service-songlist.mjs \
@@ -40,7 +40,7 @@ main:
           script: npm run ui:build
         - name: 运行纯 Node 单元测试
           script: |
-            set -euo pipefail
+            set -eu
             for script in \
               scripts/test-service-plan.mjs \
               scripts/test-service-songlist.mjs \
