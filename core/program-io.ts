@@ -69,7 +69,7 @@ function safeFileName(s: string | undefined) {
   return String(s || '演出').replace(/[\/:*?"<>|]+/g, '_').trim().slice(0, 80) || '演出';
 }
 
-export async function exportEvent(ev: StoredEvent | null) {
+export async function exportEvent(ev: StoredEvent | null | undefined) {
   if (!ev) return toast('没有可导出的演出');
   await flushStore();
   const path = await invoke('pick_save_path', {
@@ -126,7 +126,7 @@ export async function exportShowPackToPath(ev: StoredEvent | null, destPath: str
   return invoke('show_pack_export', { dest: destPath, event: cleaned });
 }
 
-export async function exportShowPack(ev: StoredEvent | null) {
+export async function exportShowPack(ev: StoredEvent | null | undefined) {
   if (!ev) return toast('没有可打包的演出');
   await flushStore();
   const path = await invoke('pick_save_path', {

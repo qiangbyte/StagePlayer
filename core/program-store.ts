@@ -3,6 +3,18 @@ export type SongBackground = Partial<NonNullable<import('./render.js').LyricShow
   relinkedFrom?: string;
 };
 export interface StoredItem {
+  startAt?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+  loop?: string | boolean;
+  vocalCancel?: boolean;
+  sectionIndex?: number;
+  sectionLabel?: string;
+  totalSections?: number;
+  cue?: Record<string, unknown>;
+  cueTime?: string;
+  cueDate?: string;
+  cueFired?: boolean;
   songId?: string;
   text?: string;
   bg?: SongBackground;

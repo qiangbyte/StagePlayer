@@ -1,4 +1,5 @@
 interface Window {
+  webkitAudioContext: typeof AudioContext;
   __TAURI_INTERNALS__?: unknown;
   __TAURI__?: {
     window: {

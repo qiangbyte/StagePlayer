@@ -9,6 +9,11 @@ import type { NativeReport } from '../core/native-video.js';
 
 import { pushToOutput, sendVideoControl } from '../core/output-main.js';
 import { importShowPackFromPath } from '../core/program-io.js';
+import { activate, bindActivateHost } from '../core/program-activate.js';
+import { addFilesToProgram, programInsertItems } from '../core/program.js';
+import { fadeTo } from '../core/audio-transport.js';
+import { startScreen } from '../core/screen-runtime.js';
+import { setOverride } from '../core/page-overrides.js';
 import type { ProgramEvent } from '../core/program-store.js';
 
 audioCommand('audio_seek', {t: 5});
@@ -72,3 +77,27 @@ emit('stage:applied', {revision: 2});
 emit('output:set', {kind: 'video', __stage: {revision: 2, frame: 1, black: false, frozen: false}});
 // @ts-expect-error 解包后仍是外部数据，需要重新生成 ID 和规范化条目
 const raw: Promise<ProgramEvent | null> = invoke('show_pack_import', {path: 'demo'}).then(result => result.event);
+
+// 节目单宿主、输出确认、导入和播放边界。
+const inserted = programInsertItems([{name: '测试', path: '', type: 'blank'}]);
+if (!inserted.ok && inserted.reason === 'cache') {
+  const retained: true = inserted.inMemory;
+}
+activate({name: '测试', path: '', type: 'blank'}, seq => seq > 0);
+bindActivateHost({setActivateSeq(seq) { seq.toFixed(); }});
+invoke('audio_wave', {path: 'test.wav'}).then(buffer => new DataView(buffer));
+invoke('remote_publish_preview', {revision: 1, frame: 'data:image/jpeg;base64,'});
+// @ts-expect-error 恢复回调必须同步返回是否成功
+activate(null, async () => true);
+// @ts-expect-error 背景音频播放需要返回异步结果
+bindActivateHost({playBgAudioItem: () => true});
+// @ts-expect-error 经文不能作为拖入的文件类型
+addFilesToProgram([], 'bible');
+// @ts-expect-error 渐变时长以秒数表示
+fadeTo(1, '2');
+// @ts-expect-error 输出窗角色必须匹配 ScreenStats
+startScreen('main', () => {});
+// @ts-expect-error 叠字背景枚举
+setOverride('test', {bgStyle: 'full'});
+// @ts-expect-error Pad 画面需要版本号
+invoke('remote_publish_preview', {frame: 'test'});

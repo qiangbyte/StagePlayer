@@ -1,5 +1,10 @@
+export type LyricSheet = Required<Pick<import('./render.js').LyricShow, 'lines' | 'sections'>>;
 import type { Picture } from './stage.js';
 import type { RenderOptions } from './render.js';
 export function updateLyricShowInPlace(stage: HTMLElement, payload: Picture<'lyricshow'>): boolean;
 export function rebuildLyricShowKeepChroma(stage: HTMLElement, payload: Picture<'lyricshow'>): boolean;
 export function renderLyricShowInto(stage: HTMLElement, payload: Picture<'lyricshow'>, opts?: RenderOptions): void;
+export function lyricPreviewSnippet(text: string, options: {maxLines: number; maxChars: number}): string;
+export function parseLyricSheet(text: string): LyricSheet;
+export function buildCoverPage(song: {title: string}): string;
+export function defaultLshowBg(): import('./program-store.js').SongBackground;

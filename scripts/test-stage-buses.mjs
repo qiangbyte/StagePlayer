@@ -439,6 +439,44 @@ try {
   })
   assert.deepEqual(cache,{restoredLength:0,insertReportedOk:false,flushed:false,inMemory:true,saved:false,cancelSafe:true,retry:true,restored:true})
   assert.deepEqual(errors,[])
+  // 旧场次外置正文仍可恢复。首条图片未解码时连续前进，迟到的结果不能覆盖最后一条。
+  const switches = await page.evaluate(async () => {
+    const {normalizeEvents, LS_BODIES} = await import('/js/program-store.js')
+    const pg = await import('/js/program-activate.js')
+    const old = localStorage.getItem(LS_BODIES)
+    localStorage.setItem(LS_BODIES, JSON.stringify({legacy:'旧正文'}))
+    const [event] = normalizeEvents([{id:'legacy', items:[
+      {id:'a',type:'image',path:'data:image/png;base64,AA=='}, {id:'b',type:'image',path:'data:image/png;base64,AQ=='},
+      {id:'c',type:'blank',_bodyRef:'legacy'}
+    ]}])
+    if (old == null) localStorage.removeItem(LS_BODIES)
+    else localStorage.setItem(LS_BODIES, old)
+    const committed = []
+    const releases = []
+    const decode = HTMLImageElement.prototype.decode
+    HTMLImageElement.prototype.decode = function () {
+      if (!event.items.some(item => item.path === this.src)) return decode.call(this)
+      return new Promise(resolve => releases.push(resolve))
+    }
+    try {
+      pg.bindActivateHost({
+        curEvent: () => event, getActiveItemId: () => null,
+        setActiveItemId: id => committed.push(id), getSplitAvMode: () => false,
+      })
+      const first = pg.activate(event.items[0])
+      pg.programStep(1)
+      const cursor = pg.programTransition()?.id
+      pg.programStep(1)
+      releases.reverse().forEach(done => done())
+      const stale = await first
+      await new Promise(requestAnimationFrame)
+      return [event.items[2].body, cursor, releases.length, stale, committed]
+    } finally {
+      HTMLImageElement.prototype.decode = decode
+    }
+  })
+  assert.deepEqual(switches, ['旧正文','b',2,false,['c']])
+  assert.deepEqual(errors,[])
   // 桌面端 stage_apply 异步确认。拒绝时不得提前更新当前节目和走台计时。
   await page.addInitScript(() => {
     window.__TAURI_INTERNALS__ = {}

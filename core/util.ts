@@ -11,6 +11,14 @@ export interface StartupCommands {
 }
 
 interface Invoke {
+  (command: 'media_library_stats', args: {keepPaths: string[]}): Promise<{
+    dir: string; fileCount: number; totalBytes: number; orphanCount: number; orphanBytes: number;
+  }>;
+  (command: 'media_library_cleanup', args: {keepPaths: string[]}): Promise<{removedCount: number; freedBytes: number}>;
+  (command: 'remote_publish_preview', args: {revision: number; frame: string}): Promise<void>;
+  (command: 'import_pect', args: {path: string}): Promise<{index: string; files: Record<string, string>}>;
+  (command: 'import_media', args: {path: string; kind: string}): Promise<string>;
+  (command: 'audio_wave', args: {path: string}): Promise<ArrayBuffer>;
   (command: 'pick_save_path', args: {defaultName: string; extensions: string[]}): Promise<string | null>;
   (command: 'write_text_file', args: {path: string; text: string}): Promise<void>;
   (command: 'read_show_file', args: {path: string}): Promise<string>;
@@ -34,15 +42,22 @@ interface Invoke {
 }
 
 export interface Incoming extends OutputEvents {
+  'tauri://drag-drop': {paths: string[]};
+  'tauri://drag-enter': {paths: string[]};
+  'tauri://drag-over': {position: {x: number; y: number}};
+  'tauri://drag-leave': void;
   'output:set': Message;
   'stage:state': Receipt;
   'stage:applied': Applied;
   'screen:stats': ScreenStats;
   'prompt:ready': void;
+  'prompt:set': import('./screens.js').PromptPayload;
+  'prompt:probe': Record<string, never>;
   'prompt:closed': void;
   'output:closed': void;
 }
 interface Outgoing extends OutputEvents {
+  'prompt:ready': Record<string, never>;
   'stage:applied': Applied;
   'screen:stats': ScreenStats;
   'output:set': Message;
