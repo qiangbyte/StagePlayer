@@ -152,13 +152,17 @@ impl Player {
                     } else {
                         s.ended = true;
                         s.paused = true;
-                        s.duration = s.t;
+                        // 仅在未知时长或实际播到更长位置时更新，避免帧率估算偏差把准确容器时长改短。
+                        if s.t > 0. && (s.duration <= 0. || s.t > s.duration) {
+                            s.duration = s.t;
+                        }
                     }
                 }
             })
             .ok()?;
         Some(Self { frame, inner })
     }
+    #[cfg(test)]
     pub fn control(&self, source: &Value, action: &str, revision: u64) {
         drop(self.control_defer(source, action, revision));
     }
@@ -294,12 +298,13 @@ fn decode(
     audible: bool,
     device: Option<String>,
 ) -> Result<(), String> {
-    let video = spawn(
-        bin,
-        path,
-        offset,
-        &["-an", "-vf", "fps=30", "-q:v", "3", "-f", "mpjpeg"],
-    )?;
+    // 预监通道限宽降帧降画质，大幅降低 4K 视频软解 CPU 占用；直播通道保持原分辨率 30fps。
+    let video_args: &[&str] = if audible {
+        &["-an", "-vf", "fps=30", "-q:v", "3", "-f", "mpjpeg"]
+    } else {
+        &["-an", "-vf", "fps=15,scale='min(960,iw)':-2", "-q:v", "5", "-f", "mpjpeg"]
+    };
+    let video = spawn(bin, path, offset, video_args)?;
     let mut reader = BufReader::new(video.0.lock().stdout.take().ok_or("视频管道不可用")?);
     // 独立管道让无音轨素材也可播放。PCM 预读有上限，暂停时由管道背压阻塞。
     let (tx, rx) = std::sync::mpsc::sync_channel(5);

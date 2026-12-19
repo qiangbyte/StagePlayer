@@ -457,25 +457,30 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
 
   const idx = docs.findIndex((d) => d.path === oldPath);
   const oldFolder = folderOfPath('ppt', oldPath);
-  const keepName = idx >= 0
-    ? (docs[idx].name || defaultDocName(oldPath))
-    : defaultDocName(oldPath);
+  const nextName = fileName(source).replace(/\.(pptx|pdf)$/i, '').replace(/^[0-9a-f]{12,24}_/i, '')
+    || defaultDocName(source)
+    || defaultDocName(oldPath);
 
   if (oldFolder) assignPath('ppt', newPath, oldFolder);
-  if (keepName) setDisplayName(newPath, keepName);
+  if (nextName) setDisplayName(newPath, nextName);
 
   if (idx >= 0) {
     docs[idx] = {
-      name: keepName,
+      name: nextName,
       path: newPath,
       doc: newType === 'ppt' ? parsedDoc : null,
       numPages: newType === 'pdf' ? newPages : undefined,
     };
+    // 若新路径此前已存在另一条记录，移除重复项避免文稿库出现两份
+    for (let k = docs.length - 1; k >= 0; k--) {
+      if (k !== idx && docs[k].path === newPath) docs.splice(k, 1);
+    }
     persistPaths();
     renderDocs();
-    if (currentDoc === idx) {
+    const nextIdx = docs.findIndex((d) => d.path === newPath);
+    if (currentDoc === idx && nextIdx >= 0) {
       currentSlide = -1;
-      await selectDoc(idx);
+      await selectDoc(nextIdx);
     }
   }
 
@@ -485,7 +490,7 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     newPath,
     newType,
     newPages,
-    newName: keepName,
+    newName: nextName,
     updatedEvents: 0,
     updatedBlocks: 0,
     shortened: false,
@@ -495,7 +500,7 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     ? `，已同步更新 ${detail.updatedEvents} 个节目单`
     : '';
   const pageTip = detail.shortened ? '，页数减少，请核对穿插位置' : '';
-  toast(`已覆盖替换「${keepName}」（共 ${newPages} 页）${evTip}${pageTip}`, 5000);
+  toast(`已覆盖替换「${nextName}」（共 ${newPages} 页）${evTip}${pageTip}`, 5000);
   return true;
 }
 

@@ -12,7 +12,7 @@ export interface StandbyCommand {
 export type PeerStatus = Pick<RemoteStatus, 'running' | 'clientConnected' | 'clientCount'>;
 export type RemoteCommand = {clientId: number} & (
   | StandbyCommand
-  | {name: 'toggleBlack' | 'toggleFreeze' | 'clearOutput' | 'prev' | 'next' | 'play'}
+  | {name: 'toggleBlack' | 'toggleFreeze' | 'toggleEmergency' | 'clearOutput' | 'prev' | 'next' | 'play'}
   | {name: 'switchModule'; module: 'program' | 'lyrics' | 'audio' | 'video' | 'ppt' | 'pdf'}
   | {name: 'jumpProgram'; id: string; index?: never}
   | {name: 'jumpProgram'; index: number; id?: never}
@@ -26,7 +26,7 @@ export type RemoteCommand = {clientId: number} & (
 export type RemoteState = ReturnType<typeof buildState>['state'];
 import { enableRemotePreview, refreshRemotePreview, previewRevision } from './remote-preview.js';
 import { sharedStandby, applyRemoteStandby } from './program-standby.js';
-import { interruptionInfo } from './stage-room.js';
+import { interruptionInfo, toggleEmergencyBg } from './stage-room.js';
 import { showTiming } from './show-plan.js';
 // 手机 & Pad 远程控制主控侧：
 // 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
@@ -121,7 +121,17 @@ function requestPdfThumbAsync(path: string, page = 0, priority = false) {
   if (!path || !remoteRunning) return;
   const p = Math.max(0, Number(page) || 0);
   const key = `${path}#${p}`;
-  if (pdfThumbCache.has(key) || pdfThumbQueued.has(key)) return;
+  if (pdfThumbCache.has(key)) return;
+  if (pdfThumbQueued.has(key)) {
+    if (priority) {
+      const idx = pdfThumbQueue.findIndex((j) => j.key === key);
+      if (idx > 0) {
+        const [job] = pdfThumbQueue.splice(idx, 1);
+        pdfThumbQueue.unshift(job);
+      }
+    }
+    return;
+  }
   pdfThumbQueued.add(key);
   const job = { path, page: p, key };
   if (priority) pdfThumbQueue.unshift(job);
@@ -145,8 +155,14 @@ async function runPdfThumbWorker() {
         schedulePdfThumbPush();
         continue;
       }
+      let timer: number | undefined;
       try {
-        const canvas = await renderPdfThumbnail(job.path, job.page);
+        const canvas = await Promise.race([
+          renderPdfThumbnail(job.path, job.page),
+          new Promise<null>((resolve) => {
+            timer = window.setTimeout(() => resolve(null), 12000);
+          }),
+        ]);
         if (canvas) {
           rememberPdfThumb(job.key, canvas.toDataURL('image/jpeg', 0.68));
           schedulePdfThumbPush();
@@ -156,12 +172,31 @@ async function runPdfThumbWorker() {
       } catch {
         rememberPdfThumb(job.key, '');
       } finally {
+        clearTimeout(timer);
         pdfThumbQueued.delete(job.key);
       }
       await new Promise((r) => setTimeout(r, 30));
     }
   } finally {
     pdfThumbWorkerRunning = false;
+  }
+}
+
+function clearPadPdfThumbsForPath(path: string) {
+  if (!path) return;
+  const prefix = `${path}#`;
+  for (const key of [...pdfThumbCache.keys()]) {
+    if (key.startsWith(prefix)) {
+      const page = key.slice(prefix.length);
+      regData.delete(shortKey('d', `pdf|${path}|${page}`));
+      pdfThumbCache.delete(key);
+    }
+  }
+  for (const key of [...pdfThumbQueued]) {
+    if (key.startsWith(prefix)) pdfThumbQueued.delete(key);
+  }
+  for (let i = pdfThumbQueue.length - 1; i >= 0; i--) {
+    if (pdfThumbQueue[i].path === path) pdfThumbQueue.splice(i, 1);
   }
 }
 
@@ -252,6 +287,9 @@ function setRemotePolling(running: boolean) {
     regFiles.clear();
     regData.clear();
     videoThumbCache.clear();
+    pdfThumbCache.clear();
+    pdfThumbQueued.clear();
+    pdfThumbQueue.length = 0;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -371,9 +409,11 @@ function buildState() {
   let programPad = null;
   if (mod === 'program') {
     const rawPg = getProgramRemoteList();
+    const rawItems = rawPg.items || [];
+    const activePgIdx = rawItems.findIndex((x) => x.active);
     programPad = {
       ...rawPg,
-      items: (rawPg.items || []).map((it) => {
+      items: rawItems.map((it, idx) => {
         let thumbKey = '';
         if (it.type === 'image' && it.path) {
           thumbKey = queueThumbSource(it.path, `img|${it.path}`, pendingFiles, pendingData);
@@ -381,7 +421,8 @@ function buildState() {
           const hit = getPptSlideRaster(it.path, it.page);
           if (hit?.raster) thumbKey = queueThumbSource(hit.raster, `ppt|${it.path}|${it.page}`, pendingFiles, pendingData);
         } else if (it.type === 'pdf' && it.path) {
-          const u = resolvePdfThumbForPad(it.path, it.page, !!it.active);
+          const near = activePgIdx >= 0 && Math.abs(idx - activePgIdx) <= 10;
+          const u = resolvePdfThumbForPad(it.path, it.page, !!it.active || near);
           if (u) thumbKey = queueThumbSource(u, `pdf|${it.path}|${it.page}`, pendingFiles, pendingData);
         } else if (it.type === 'video' && it.path) {
           const vt = videoThumbCache.get(it.path);
@@ -438,7 +479,8 @@ function buildState() {
       total: rawPdf.total,
       docs: rawPdf.docs,
       pages: (rawPdf.thumbs || []).map((t) => {
-        const u = t.dataUrl || (rawPdf.path ? resolvePdfThumbForPad(rawPdf.path, t.index, t.index === rawPdf.page) : '');
+        const near = Number.isInteger(rawPdf.page) && Math.abs(t.index - rawPdf.page) <= 10;
+        const u = t.dataUrl || (rawPdf.path ? resolvePdfThumbForPad(rawPdf.path, t.index, near) : '');
         return {
           index: t.index,
           thumbKey: u ? queueThumbSource(u, `pdf|${rawPdf.path}|${t.index}`, pendingFiles, pendingData) : '',
@@ -593,6 +635,7 @@ function buildState() {
       previewRevision: previewRevision(),
       black: isOutputBlack(),
       frozen,
+      emergency: !!cur?.emergencyBg,
       outKind: kind,
       module: mod,
       moduleLabel: MODULE_LABEL[mod] || mod,
@@ -836,6 +879,7 @@ export function initRemote() {
       }
       case 'toggleBlack': toggleBlack(); break;
       case 'toggleFreeze': toggleFreezeFromRemote(); break;
+      case 'toggleEmergency': toggleEmergencyBg(); break;
       case 'clearOutput': clearOutput(true); break;
       case 'switchModule':
         switchToModule(p.module);
@@ -926,6 +970,15 @@ export function initRemote() {
       if (remoteRunning && peerCount) pushState();
     });
   }
+  document.addEventListener('sp:replace-media-doc', (e) => {
+    const d = e.detail;
+    if (d?.oldPath) clearPadPdfThumbsForPath(d.oldPath);
+    if (d?.newPath && d.newPath !== d.oldPath) clearPadPdfThumbsForPath(d.newPath);
+    if (remoteRunning) {
+      lastState = '';
+      void pushState();
+    }
+  });
   listen('sp:program-changed', () => pushState()).catch(() => {});
   document.addEventListener('sp:module-change', () => {
     lastState = '';

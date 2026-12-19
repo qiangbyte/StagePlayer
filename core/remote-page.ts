@@ -111,7 +111,13 @@
       wakeLock = null;
     }
   }
-  document.addEventListener('visibilitychange', syncWakeLock);
+  document.addEventListener('visibilitychange', () => {
+    void syncWakeLock();
+    // iPad 息屏/切后台回来后 Safari 常断开 WebSocket，立刻触发重连无需干等
+    if (document.visibilityState === 'visible' && savedCode && (!ws || ws.readyState >= 2) && !$('app')?.classList.contains('hidden')) {
+      connect(savedCode);
+    }
+  });
 
   function updatePrompterClock() {
     const el = $('pr-clock');
@@ -385,6 +391,15 @@
     runWithSafetyLock($('btn-black'), '黑屏', () => sendAction('toggleBlack'));
   });
   $('btn-freeze').addEventListener('click', () => { vibrate(14); sendAction('toggleFreeze'); });
+  $('btn-emergency')?.addEventListener('click', () => {
+    const btn = $('btn-emergency')!;
+    if (state?.emergency) {
+      vibrate(14);
+      sendAction('toggleEmergency');
+      return;
+    }
+    runWithSafetyLock(btn, '应急', () => sendAction('toggleEmergency'));
+  });
   $('btn-clear').addEventListener('click', () => {
     runWithSafetyLock($('btn-clear'), '清屏', () => sendAction('clearOutput'));
   });
@@ -900,6 +915,11 @@
     $('btn-black').textContent = st.black ? '恢复画面' : '黑屏';
     $('btn-freeze').classList.toggle('is-frozen', !!st.frozen);
     $('btn-freeze').textContent = st.frozen ? '解冻' : '冻结';
+    const emBtn = $('btn-emergency');
+    if (emBtn) {
+      emBtn.classList.toggle('is-emergency', !!st.emergency);
+      emBtn.textContent = st.emergency ? '恢复' : '应急';
+    }
 
     const card = $('now-card');
     const mon = $('pad-monitor');

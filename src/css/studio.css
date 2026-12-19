@@ -21,9 +21,7 @@ html:is([data-theme=light],[data-theme=sepia]) { --shell: var(--canvas); }
 #app .split-handle { width: var(--panel-gap); margin: 0; }
 #app #topbar { min-height: 62px; padding-inline: 17px; gap: 7px; }
 #app #topbar .logo { align-items: center; }
-.console-brand { font-size: 18px; letter-spacing: -.6px; }
-#topbar .console-brand svg { color: var(--primary); width: 30px; height: 30px; }
-#topbar-mod-badge { gap: 14px; padding-left: 12px; }
+#topbar-mod-badge { gap: 14px; }
 #topbar .layout-trigger { background: transparent; color: var(--soft-ink); padding-inline: 2px; }
 #topbar .layout-trigger:hover { color: var(--link); }
 .find-trigger, .find-field, .find-box footer, #find-list [role=option] {
@@ -154,7 +152,6 @@ body:not(.room-live) #panel-program .program-keys { order: 3; }
   #app #topbar .logo { gap: 7px; }
 }
 @media(max-width: 1080px) {
-  .console-brand span { display: none; }
   #app #nav-rail { width: 62px; }
   #app #nav-rail .tabs[data-v-app] .tab { font-size: 11px; }
   #app #body { padding: 0 4px 4px 0; }

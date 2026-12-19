@@ -1255,12 +1255,11 @@ export function initProgram() {
     const item = ev?.items.find((i) => i.id === row.dataset.id);
     if (!item) return;
 
-    // 多选模式 / Ctrl / Shift：点选而不播放
-    if (selectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+    // 仅在已开启多选模式时才拦截为勾选（避免走台误按 Ctrl/Shift 或粘滞键误进多选）
+    if (selectMode && !btn) {
       e.stopPropagation();
       e.preventDefault();
-      if (!selectMode) setSelectMode(true);
-      if (selectMode) toggleSelectItem(item.id, e.shiftKey);
+      toggleSelectItem(item.id, e.shiftKey);
       return;
     }
 
@@ -1700,6 +1699,7 @@ function setSelectMode(on: boolean) {
     toast('请先解除现场锁再多选');
     return;
   }
+  const entering = !!on && !selectMode;
   selectMode = !!on;
   if (selectMode) cancelStandby();
   if (!selectMode) {
@@ -1712,6 +1712,7 @@ function setSelectMode(on: boolean) {
   $('pg-toolbar')?.classList.toggle('is-selecting', selectMode);
   $('pg-items')?.classList.toggle('select-mode', selectMode);
   syncSelectionUi();
+  if (entering) toast('已进入多选 · 可 Shift 连选，按 Esc 或点「完成」退出', 2200);
 }
 
 /** 供主键盘 Esc 等入口退出多选 */
@@ -1990,6 +1991,12 @@ async function relinkMediaAtItem(item: Item) {
     try { path = await ensureLocalMedia(source, type as 'audio' | 'video' | 'image'); }
     catch (err) { toast('替换失败，原文件已保留：' + err); return; }
   }
+  const oldSnapshot = {
+    path: oldPath,
+    name: item.name,
+    duration: item.duration,
+    startAt: item.startAt,
+  };
   const cleanName = fileName(source).replace(/\.[^.]+$/, '').replace(/^[0-9a-f]{12,24}_/i, '') || fileName(source).replace(/\.[^.]+$/, '');
   const changedPath = path !== oldPath;
   item.path = path;
@@ -2004,6 +2011,17 @@ async function relinkMediaAtItem(item: Item) {
   save();
   renderItems({ soft: false });
   updateNowBar();
+  pushUndo(`替换${label}「${oldName} → ${item.name}」`, () => {
+    item.path = oldSnapshot.path;
+    item.name = oldSnapshot.name;
+    if (oldSnapshot.duration !== undefined) item.duration = oldSnapshot.duration;
+    else delete item.duration;
+    if (oldSnapshot.startAt !== undefined) item.startAt = oldSnapshot.startAt;
+    else delete item.startAt;
+    save();
+    renderItems({ soft: false });
+    updateNowBar();
+  });
   toast(`已替换${label}：${item.name}`, 2400);
 }
 

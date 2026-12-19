@@ -43,6 +43,14 @@ for (const type of ['ppt', 'pdf'] as const) {
   assert.equal(repeat.groups.length, 2);
   assert.equal(repeat.items.filter(it => it.page === 4).length, 2);
   assert.equal(new Set(repeat.items.map(it => it.id)).size, repeat.items.length);
+  // 同组内重复页码去重，防止替换后出现重复节目
+  const dup = replace(5, [pages[0], { ...pages[0], id: 'dup0' }, pages[1], pages[2], pages[3]]);
+  assert.equal(dup.groups.length, 1);
+  assert.deepEqual(dup.items.map(it => it.page), [0, 1, 2, 3, 4]);
+  // 旧条目缺少 pages 字段时，重复的 page 0 不会误拆成两组并重复追加新页
+  const stale = replace(5, [{ ...pages[0], pages: undefined }, { ...pages[0], id: 'dup0b', pages: undefined }, { ...pages[1], pages: undefined }]);
+  assert.equal(stale.groups.length, 1);
+  assert.deepEqual(stale.items.map(it => it.page), [0, 1, 2, 3, 4]);
   assert.deepEqual(order, snapshot);
 }
 console.log('PPT/PDF in-place replacement with interleaved videos PASS');

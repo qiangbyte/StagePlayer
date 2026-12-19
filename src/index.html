@@ -35,14 +35,6 @@
         <button type="button" id="btn-rail-toggle" class="btn-icon-top rail-toggle-btn" title="收起/展开左侧模块导航（Alt+N）" aria-label="收起或展开左侧模块导航">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
         </button>
-        <span class="console-brand">
-          <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <rect width="32" height="32" rx="9" fill="currentColor"/>
-            <path d="M7 13v6m5-11v16" stroke="white" stroke-width="2.6" stroke-linecap="round"/>
-            <path d="M17 9.5a1 1 0 0 1 1.55-.83l8.1 6.5a1.05 1.05 0 0 1 0 1.66l-8.1 6.5A1 1 0 0 1 17 22.5z" fill="white"/>
-          </svg>
-          <span>StagePlayer</span>
-        </span>
         <span class="logo-sub" id="topbar-mod-badge">节目单</span>
       </div>
 
@@ -1148,7 +1140,7 @@
               <button type="button" class="pg-view-btn" id="pg-view-list" title="列表模式" aria-label="列表模式"><svg class="ui-icon" aria-hidden="true"><use href="#ic-list"/></svg><span>列表</span></button>
               <button type="button" class="pg-view-btn" id="pg-view-grid" title="缩略图模式" aria-label="缩略图模式"><svg class="ui-icon" aria-hidden="true"><use href="#ic-grid"/></svg><span>缩略图</span></button>
             </div>
-            <button type="button" class="mini-btn" id="pg-select-mode" aria-pressed="false" title="点选节目，Shift 连选，Ctrl+A 全选当前结果">多选</button>
+            <button type="button" class="mini-btn" id="pg-select-mode" aria-pressed="false" title="进入多选后可点选、Shift 连选；防止走台时误按 Ctrl/Shift 触发多选">多选</button>
             <div class="pg-sel-inline hidden" id="pg-sel-bar">
               <span id="pg-sel-count" class="pg-sel-count" role="status">已选 0</span>
               <button type="button" class="mini-btn" id="pg-select-all" title="全选本场节目">全选</button>

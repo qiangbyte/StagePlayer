@@ -42,6 +42,26 @@ function rememberPdfThumbData(path: string, pageIndex: number, url: string) {
 export function getCachedPdfThumb(path: string, pageIndex = 0): string {
   return pdfThumbDataCache.get(`${path}#${pageIndex || 0}`) || '';
 }
+
+export function clearPdfThumbCache(path: string) {
+  if (!path) return;
+  const prefix = `${path}#`;
+  for (const key of [...pdfThumbDataCache.keys()]) {
+    if (key.startsWith(prefix)) pdfThumbDataCache.delete(key);
+  }
+  const thumbPrefix = `pdf|${path}|`;
+  for (const key of [...thumbCache.keys()]) {
+    if (key.startsWith(thumbPrefix)) thumbCache.delete(key);
+  }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('sp:replace-media-doc', (e) => {
+    const d = e.detail;
+    if (d?.oldPath) clearPdfThumbCache(d.oldPath);
+    if (d?.newPath && d.newPath !== d.oldPath) clearPdfThumbCache(d.newPath);
+  });
+}
 on('sp:ppt-rasters-ready', path => {
   const prefix = `ppt|${path}|`;
   for (const key of thumbCache.keys()) if (key.startsWith(prefix)) thumbCache.delete(key);

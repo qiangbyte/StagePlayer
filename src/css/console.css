@@ -76,14 +76,9 @@ html[data-theme="sepia"] {
   flex-wrap: wrap; gap: 6px; background: var(--chrome); border-color: var(--line); box-shadow: none;
 }
 #topbar .logo { gap: 12px; }
-.console-brand {
-  display: inline-flex; align-items: center; gap: 9px; color: var(--ink);
-  font: 700 17px/1 "Segoe UI", sans-serif; letter-spacing: -.45px;
-}
-.console-brand svg { color: var(--primary); }
 #topbar-mod-badge {
   display: inline-flex; align-items: center; border: 0; background: none; border-radius: 0;
-  border-left: 1px solid var(--line); padding: 0 0 0 14px; color: var(--muted); font-size: 13px;
+  padding: 0; color: var(--muted); font-size: 13px;
 }
 #topbar .btn-ghost-top:not(.is-on,.is-locked,.active,.is-live-notice,.is-paused,.is-master,.is-slave,.is-warn,.primary) {
   color: var(--muted); background: transparent; border: 1px solid transparent;

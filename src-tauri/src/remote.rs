@@ -33,6 +33,7 @@ const BLOCKED_KEYS: &[&str] = &["escape", "x", "X", "f5"];
 const ALLOWED_ACTIONS: &[&str] = &[
     "toggleBlack",
     "toggleFreeze",
+    "toggleEmergency",
     "clearOutput",
     "prev",
     "next",
