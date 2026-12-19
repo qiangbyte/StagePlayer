@@ -3,6 +3,7 @@
 //! 安全：仅局域网、配对码防误连（错 5 次锁 30s）、单客户端、指令白名单、屏蔽会弹对话框的键。
 
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path as AxumPath, Query, State as WsState,
@@ -18,7 +19,7 @@ use fast_qr::QRBuilder;
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -71,6 +72,44 @@ pub struct RemoteStatus {
     pub ip_candidates: Vec<String>,
 }
 
+struct BoundedCache<V> {
+    cap: usize,
+    order: VecDeque<String>,
+    map: HashMap<String, V>,
+}
+
+impl<V> BoundedCache<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+    fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key)
+    }
+    fn insert(&mut self, key: String, val: V) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, val);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+    fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+    }
+}
+
 struct Shared {
     id: u64,
     code: String,
@@ -80,12 +119,12 @@ struct Shared {
     next_client_id: AtomicU64,
     /// 多设备状态广播通道（iPad + 手机可同时连，最多 MAX_CLIENTS 台）
     clients: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>>,
-    /// Pad 缩略图白名单：key → 磁盘图片路径（PPT 原稿位图 / 图片文件）
-    thumb_files: Mutex<HashMap<String, PathBuf>>,
+    /// Pad 缩略图白名单：key → 磁盘图片路径（PPT 原稿位图 / 图片文件，FIFO 淘汰）
+    thumb_files: Mutex<BoundedCache<PathBuf>>,
     // 慢连接只读取最新帧，避免在控制消息队列中积压图片。
     preview: tokio::sync::watch::Sender<String>,
-    /// Pad 缩略图内存缓存：key → (mime, bytes)（PDF / 视频截帧）
-    thumb_data: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    /// Pad 缩略图内存缓存：key → (mime, Bytes)（PDF / 视频截帧，FIFO 淘汰 + 零拷贝响应）
+    thumb_data: Mutex<BoundedCache<(String, Bytes)>>,
 }
 
 impl Shared {
@@ -373,9 +412,9 @@ pub async fn remote_start(app: AppHandle, st: State<'_, RemoteState>) -> Result<
         locked_until: AtomicI64::new(0),
         next_client_id: AtomicU64::new(1),
         clients: Mutex::new(HashMap::new()),
-        thumb_files: Mutex::new(HashMap::new()),
+        thumb_files: Mutex::new(BoundedCache::new(2000)),
         preview: tokio::sync::watch::channel(String::new()).0,
-        thumb_data: Mutex::new(HashMap::new()),
+        thumb_data: Mutex::new(BoundedCache::new(400)),
     });
 
     let server_app = app.clone();
@@ -476,9 +515,6 @@ pub fn remote_register_thumb_files(
         if key.is_empty() || path.is_empty() {
             continue;
         }
-        if map.len() > 2000 && !map.contains_key(&key) {
-            map.clear();
-        }
         map.insert(key, PathBuf::from(path));
     }
     Ok(())
@@ -507,11 +543,7 @@ pub async fn remote_register_thumb_data(
             if bytes.len() > 2 * 1024 * 1024 {
                 continue;
             }
-            if map.len() >= 400 && !map.contains_key(&key) {
-                // 超出内存上限时清空一批旧缩略图，避免长演出涨内存
-                map.clear();
-            }
-            map.insert(key, (mime.to_string(), bytes));
+            map.insert(key, (mime.to_string(), Bytes::from(bytes)));
         }
         Ok(())
     })

@@ -69,7 +69,7 @@ let feedbackSeq = 0;
 function updatePeerCount(st: PeerStatus | null) {
   const previous = peerCount;
   peerCount = Number(st?.clientCount) || (st?.clientConnected ? 1 : 0);
-  enableRemotePreview(remoteRunning && peerCount > 0);
+  syncRemotePolling();
   if (previous > 0 && peerCount > previous) refreshRemotePreview();
   const el = document.getElementById('show-peers');
   if (el) el.textContent = peerCount ? '远控在线 ' + peerCount + ' 台' : '';
@@ -89,6 +89,23 @@ const MODULE_LABEL: Record<string, string> = {
 
 const regFiles = new Set<string>();
 const regData = new Set<string>();
+const MAX_REG_FILES = 2000;
+const MAX_REG_DATA = 400;
+
+function rememberRegKey(set: Set<string>, key: string, max: number): boolean {
+  if (set.has(key)) {
+    set.delete(key);
+    set.add(key);
+    return false;
+  }
+  while (set.size >= max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+  set.add(key);
+  return true;
+}
 const videoThumbCache = new Map<string, string>();
 const videoThumbInflight = new Set<string>();
 const pdfThumbCache = new Map<string, string>();
@@ -118,7 +135,7 @@ function schedulePdfThumbPush() {
 }
 
 function requestPdfThumbAsync(path: string, page = 0, priority = false) {
-  if (!path || !remoteRunning) return;
+  if (!path || !remoteRunning || !peerCount) return;
   const p = Math.max(0, Number(page) || 0);
   const key = `${path}#${p}`;
   if (pdfThumbCache.has(key)) return;
@@ -142,7 +159,7 @@ function requestPdfThumbAsync(path: string, page = 0, priority = false) {
 async function runPdfThumbWorker() {
   pdfThumbWorkerRunning = true;
   try {
-    while (remoteRunning && pdfThumbQueue.length) {
+    while (remoteRunning && peerCount > 0 && pdfThumbQueue.length) {
       const job = pdfThumbQueue.shift()!;
       if (pdfThumbCache.has(job.key)) {
         pdfThumbQueued.delete(job.key);
@@ -221,8 +238,7 @@ function shortKey(prefix: string, raw: string) {
 function queueThumbFile(path: string, pendingFiles: ThumbEntries) {
   if (!path || !remoteRunning) return '';
   const key = shortKey('f', path);
-  if (!regFiles.has(key)) {
-    regFiles.add(key);
+  if (rememberRegKey(regFiles, key, MAX_REG_FILES)) {
     pendingFiles.push([key, path]);
   }
   return key;
@@ -231,8 +247,7 @@ function queueThumbFile(path: string, pendingFiles: ThumbEntries) {
 function queueThumbData(idSeed: string, dataUrl: string, pendingData: ThumbEntries) {
   if (!dataUrl || !dataUrl.startsWith('data:image/') || !remoteRunning) return '';
   const key = shortKey('d', idSeed);
-  if (!regData.has(key)) {
-    regData.add(key);
+  if (rememberRegKey(regData, key, MAX_REG_DATA)) {
     pendingData.push([key, dataUrl]);
   }
   return key;
@@ -276,25 +291,37 @@ function requestVideoThumbAsync(path: string) {
     .finally(() => videoThumbInflight.delete(path));
 }
 
-function setRemotePolling(running: boolean) {
-  remoteRunning = !!running;
-  enableRemotePreview(remoteRunning && peerCount > 0);
-  if (remoteRunning) {
+function syncRemotePolling() {
+  const active = remoteRunning && peerCount > 0;
+  enableRemotePreview(active);
+  if (active) {
     if (!pollTimer) pollTimer = setInterval(pushState, 500);
     lastState = '';
-    pushState();
+    void pushState();
   } else {
-    regFiles.clear();
-    regData.clear();
-    videoThumbCache.clear();
-    pdfThumbCache.clear();
-    pdfThumbQueued.clear();
+    if (pdfThumbPushTimer) {
+      clearTimeout(pdfThumbPushTimer);
+      pdfThumbPushTimer = 0;
+    }
     pdfThumbQueue.length = 0;
+    pdfThumbQueued.clear();
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (!remoteRunning) {
+      regFiles.clear();
+      regData.clear();
+      videoThumbCache.clear();
+      pdfThumbCache.clear();
+      lastState = '';
+    }
   }
+}
+
+function setRemotePolling(running: boolean) {
+  remoteRunning = !!running;
+  syncRemotePolling();
 }
 
 function currentModule() {
