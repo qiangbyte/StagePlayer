@@ -32,6 +32,7 @@ declare global {
     'sp:add-to-program': CustomEvent<Partial<import('./program-bridge.js').AddRequest> & {ok?: boolean; count?: number; error?: unknown}>;
     'sp:replace-media-doc': CustomEvent<Replacement & {newType: 'ppt' | 'pdf'; newPages: number; updatedBlocks?: number; shortened?: boolean}>;
     'sp:replace-audio-path': CustomEvent<Replacement>;
+    'sp:request-replace-media': CustomEvent<{itemId: Id}>;
     'sp:program-mutate': CustomEvent<{
       fn?(event: Show, index: number): void; insertedAfterSermon?: boolean; eventName?: string;
       pickEvent?: boolean; targetCurrent?: boolean; promise?: Promise<boolean>; ok?: boolean;
@@ -908,6 +909,13 @@ export function initProgram() {
       renderItems({ soft: false });
       updateNowBar();
     });
+  });
+
+  // 左侧目录菜单触发视频 / 音乐 / 图片替换
+  document.addEventListener('sp:request-replace-media', (e) => {
+    const itemId = e.detail?.itemId;
+    const item = itemId ? curEvent()?.items.find((it) => it.id === itemId) : null;
+    if (item) void relinkMediaAtItem(item);
   });
 
   // 音频库「右键替换音频文件」后，同步更新所有节目单中引用该音频的条目
@@ -1946,8 +1954,9 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
   if (item.servicePart && original.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
     return toast('请先切离正在播放或加载的环节');
   }
+  const base = fileName(source).replace(/\.[^.]+$/, '').replace(/^[0-9a-f]{12,24}_/i, '') || fileName(source).replace(/\.[^.]+$/, '');
   const result = replaceDocumentPages(ev.items, matches,
-    {path, type, pages: added.length, name: p => added[p].name}, genId);
+    {path, type, pages: added.length, name: p => added.length > 1 ? `${base} · ${p + 1}/${added.length}` : base}, genId);
   applyDocumentReplacement(ev, result);
   save();
   renderItems({ soft: false });
@@ -1957,7 +1966,7 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
   toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${added.length} 页）${tip}`, 5000);
 }
 
-/** 音视频/图片：只换路径，保留条目位置与备注（用于 U 盘路径变更等） */
+/** 音视频/图片：替换文件，同步更新路径与文件名，保留条目位置、备注与倒计时 */
 async function relinkMediaAtItem(item: Item) {
   const ev = curEvent();
   if (!ev || !item?.path) return;
@@ -1970,14 +1979,24 @@ async function relinkMediaAtItem(item: Item) {
         ? [{ name: '图片', extensions: IMAGE_EXT }]
         : null;
   if (!filters) return;
-  const oldName = item.name || fileName(item.path);
-  const oldBase = fileName(item.path);
-  const files = await pickFiles(filters, `重选「${oldName}」`);
+  const label = type === 'video' ? '视频' : type === 'audio' ? '音乐' : '图片';
+  const oldPath = item.path;
+  const oldName = item.name || fileName(oldPath);
+  const files = await pickFiles(filters, `替换${label}「${oldName}」`);
   if (!files.length) return;
-  const path = files[0];
+  const source = files[0];
+  let path = source;
+  if (item.servicePart) {
+    try { path = await ensureLocalMedia(source, type as 'audio' | 'video' | 'image'); }
+    catch (err) { toast('替换失败，原文件已保留：' + err); return; }
+  }
+  const cleanName = fileName(source).replace(/\.[^.]+$/, '').replace(/^[0-9a-f]{12,24}_/i, '') || fileName(source).replace(/\.[^.]+$/, '');
+  const changedPath = path !== oldPath;
   item.path = path;
-  if (!item.name || item.name === oldBase || /缺失|丢失/.test(item.name)) {
-    item.name = fileName(path);
+  item.name = cleanName || fileName(source);
+  if (changedPath && (type === 'audio' || type === 'video')) {
+    delete item.duration;
+    delete item.startAt;
   }
   try {
     await refreshMediaExists([path]);
@@ -1985,7 +2004,7 @@ async function relinkMediaAtItem(item: Item) {
   save();
   renderItems({ soft: false });
   updateNowBar();
-  toast(`已重选文件：${fileName(path)}`, 2200);
+  toast(`已替换${label}：${item.name}`, 2400);
 }
 
 let missingPaintToken = 0;

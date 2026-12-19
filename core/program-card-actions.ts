@@ -36,11 +36,16 @@ export function openCardActions(anchor: HTMLElement, item: Item, index: number, 
   const editable = item.blankKind !== 'prayer' && (doc || ['bible', 'blank', 'lyrics'].includes(item.type!));
   const relink = item.path && (doc || ['audio', 'video', 'image'].includes(item.type!));
   const button = actionButton;
+  const replaceLabel = doc ? '替换整份文稿'
+    : item.type === 'video' ? '替换视频'
+      : item.type === 'audio' ? '替换音乐'
+        : item.type === 'image' ? '替换图片'
+          : '重选文件';
   openProgramActions(anchor, `#${index+1}　${item.name || item.title || '未命名节目'}`, `
     <div class="pg-card-options">
       ${button('note','编辑备注')}${button('cue','定时开播')}
       ${editable ? button('edit','编辑内容') : ''}
-      ${relink ? button('replace',doc ? '替换整份文稿' : '重选文件',locked) : ''}
+      ${relink ? button('replace',replaceLabel,locked) : ''}
     </div>
     ${locked ? '<p>现场已锁定，不能调序或移除</p>' :
       `<div class="pg-card-options order">

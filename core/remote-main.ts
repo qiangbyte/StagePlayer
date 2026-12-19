@@ -626,24 +626,41 @@ function buildState() {
   };
 }
 
-let pushSeq = 0;
+let pushInFlight = false;
+let pushDirty = false;
 async function pushState() {
   if (!remoteRunning) return;
-  const seq = ++pushSeq;
-  const { state, pendingFiles, pendingData } = buildState();
-  const encoded = JSON.stringify(state);
-  if (encoded === lastState && !pendingFiles.length && !pendingData.length) return;
-  // 必须先等 Rust 侧把新缩略图写进 /thumb 缓存，再把状态发给 Pad，彻底消除首帧 404 问号
-  if (pendingFiles.length || pendingData.length) {
-    const jobs = [];
-    if (pendingFiles.length) jobs.push(invoke('remote_register_thumb_files', { entries: pendingFiles }).catch(() => {}));
-    if (pendingData.length) jobs.push(invoke('remote_register_thumb_data', { entries: pendingData }).catch(() => {}));
-    await Promise.all(jobs);
-    if (!remoteRunning || seq !== pushSeq) return;
+  if (pushInFlight) {
+    pushDirty = true;
+    return;
   }
-  if (encoded === lastState) return;
-  lastState = encoded;
-  emit('sp-remote-state', state).catch(() => {});
+  pushInFlight = true;
+  try {
+    do {
+      pushDirty = false;
+      const { state, pendingFiles, pendingData } = buildState();
+      const encoded = JSON.stringify(state);
+      if (encoded === lastState && !pendingFiles.length && !pendingData.length) break;
+      // 必须先等 Rust 侧把新缩略图写进 /thumb 缓存，再把状态发给 Pad，彻底消除首帧 404 问号；
+      // 大批量 PDF 缩略图分片注册，避免单次 IPC 过大阻塞主线程或饿死状态推送。
+      if (pendingFiles.length) {
+        await invoke('remote_register_thumb_files', { entries: pendingFiles }).catch(() => {});
+      }
+      if (pendingData.length) {
+        for (let i = 0; i < pendingData.length; i += 6) {
+          if (!remoteRunning) return;
+          await invoke('remote_register_thumb_data', { entries: pendingData.slice(i, i + 6) }).catch(() => {});
+        }
+      }
+      if (!remoteRunning) return;
+      if (encoded !== lastState) {
+        lastState = encoded;
+        emit('sp-remote-state', state).catch(() => {});
+      }
+    } while (pushDirty && remoteRunning);
+  } finally {
+    pushInFlight = false;
+  }
 }
 
 function switchToModule(m: string) {

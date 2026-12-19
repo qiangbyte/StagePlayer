@@ -174,7 +174,13 @@ function first(g: Group, play: boolean) {
 function menu(g: Group) {
   if (!valid(g)) return;
   const i = groups.indexOf(g), last = groups.length - 1;
-  const path = ['ppt','pdf'].includes(g.type!) && host.curEvent()!.items[g.start]?.path;
+  const firstItem = host.curEvent()!.items[g.start];
+  const docPath = ['ppt','pdf'].includes(g.type!) && firstItem?.path;
+  const mediaPath = ['video','audio','image'].includes(g.type!) && firstItem?.path;
+  const replaceBtnLabel = docPath ? '替换整份文稿…'
+    : g.type === 'video' ? '替换视频…'
+      : g.type === 'audio' ? '替换音乐…'
+        : g.type === 'image' ? '替换图片…' : '';
   const options = `<div class="pg-card-options">
     ${button('locate','定位第一页')}${button('preview','预选第一页',host.selecting())}
     ${button('play','立即播放第一页',host.selecting())}
@@ -183,7 +189,7 @@ function menu(g: Group) {
     ${button('top','移到最前',i === 0)}${button('bottom','移到最后',i === last)}
   </div><div class="pg-card-options">
     ${button('move','移动到其他场…')}${button('copy','复制到其他场…')}
-    ${path ? button('replace','替换整份文稿…') : ''}
+    ${(docPath || mediaPath) ? button('replace',replaceBtnLabel) : ''}
   </div>${button('del',`移除整组（${g.count} 项）…`)}` :
     `<p>${locked() ? '现场已锁定' : '多选中'}，不能调整整组节目</p>`);
   openProgramActions(g.row!.querySelector<HTMLElement>('[data-op="more"]')!, `第 ${i+1} 组　${g.title}`, options, op => {
@@ -199,7 +205,8 @@ function menu(g: Group) {
       case 'move': case 'copy': return host.transfer(g, op === 'copy', () => valid(g) && canEdit());
       case 'del': return host.remove(g, () => valid(g) && canEdit());
       case 'replace':
-        if (path) document.dispatchEvent(new CustomEvent('sp:request-replace-doc', {detail:{oldPath:path}}));
+        if (docPath) document.dispatchEvent(new CustomEvent('sp:request-replace-doc', {detail:{oldPath:docPath}}));
+        else if (mediaPath && firstItem?.id) document.dispatchEvent(new CustomEvent('sp:request-replace-media', {detail:{itemId:firstItem.id}}));
     }
   });
 }

@@ -484,33 +484,38 @@ pub fn remote_register_thumb_files(
 }
 
 #[tauri::command]
-pub fn remote_register_thumb_data(
-    st: State<'_, RemoteState>,
+pub async fn remote_register_thumb_data(
+    app: AppHandle,
     entries: Vec<(String, String)>,
 ) -> Result<(), String> {
-    let guard = st.shared.lock();
-    let Some(shared) = guard.as_ref() else { return Ok(()) };
-    let mut map = shared.thumb_data.lock();
-    for (key, data_url) in entries {
-        if key.is_empty() || !data_url.starts_with("data:") {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<RemoteState>();
+        let guard = st.shared.lock();
+        let Some(shared) = guard.as_ref() else { return Ok(()) };
+        let mut map = shared.thumb_data.lock();
+        for (key, data_url) in entries {
+            if key.is_empty() || !data_url.starts_with("data:") {
+                continue;
+            }
+            let Some((head, b64)) = data_url.split_once(";base64,") else { continue };
+            let mime = head.trim_start_matches("data:").trim();
+            if !mime.starts_with("image/") {
+                continue;
+            }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
+            if bytes.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            if map.len() >= 400 && !map.contains_key(&key) {
+                // 超出内存上限时清空一批旧缩略图，避免长演出涨内存
+                map.clear();
+            }
+            map.insert(key, (mime.to_string(), bytes));
         }
-        let Some((head, b64)) = data_url.split_once(";base64,") else { continue };
-        let mime = head.trim_start_matches("data:").trim();
-        if !mime.starts_with("image/") {
-            continue;
-        }
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
-        if bytes.len() > 2 * 1024 * 1024 {
-            continue;
-        }
-        if map.len() >= 400 && !map.contains_key(&key) {
-            // 超出内存上限时清空一批旧缩略图，避免长演出涨内存
-            map.clear();
-        }
-        map.insert(key, (mime.to_string(), bytes));
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn mime_from_path(p: &std::path::Path) -> &'static str {
