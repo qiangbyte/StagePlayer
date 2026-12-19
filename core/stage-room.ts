@@ -280,6 +280,19 @@ function pushEmergencyBg(cfg = loadEmergencyBg()) {
   pushToOutput(emergencyBgPayload(cfg), claimOutputSeq(), () => pin('背景'), { direct: true });
 }
 
+/** 快捷键 Shift+E：一键切出应急画面；若已在应急画面中且有原画面则恢复原画面 */
+export function toggleEmergencyBg() {
+  if (temporary === '背景') {
+    if (pinned) {
+      void restore();
+      return;
+    }
+    toast('当前已在应急背景中，请选择要播放的节目');
+    return;
+  }
+  pushEmergencyBg();
+}
+
 function openEmergencyBgEditor() {
   if ($('room-bg-dialog')) return;
   const draft = loadEmergencyBg();
@@ -653,7 +666,7 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
   $('show-clock').insertAdjacentHTML('afterend',
     '<div id="room-prep"><strong id="room-prep-summary"></strong><button id="room-plan"></button><button id="room-check">检查并预加载</button><button id="room-go">进入现场</button></div>'+
     '<div id="room-controls"><strong id="room-context"></strong><button id="room-prev">上一页</button><button id="room-next">下一页</button>'+
-    '<button id="room-reading">临时经文</button><button id="room-song-open">临时诗歌</button><button id="room-clear-sub">清除字幕</button><button id="room-bg" title="一键切出应急背景（右键可自定义）">应急背景</button><button id="room-bg-cfg" title="自定义应急背景（图片 / 视频 / 渐变 / 文字）">⚙</button></div>'+
+    '<button id="room-reading">临时经文</button><button id="room-song-open">临时诗歌</button><button id="room-clear-sub">清除字幕</button><button id="room-bg" title="一键切出/恢复应急背景（快捷键 Shift+E，右键可自定义）">应急背景</button><button id="room-bg-cfg" title="自定义应急背景（图片 / 视频 / 渐变 / 文字）">⚙</button></div>'+
     '<div id="room-interrupt" role="status" hidden><strong></strong><b></b><span></span></div>'+
     '<div id="room-review" hidden><strong>浏览预选 · 点卡片仅预选</strong><span>Ctrl+Enter 播放预选 · 翻页键仍控制当前画面</span><button class="mini-btn">回到当前</button></div>'+
     '<div id="room-board"></div>');

@@ -30,7 +30,7 @@ import { getMediaLibraryStats, cleanupMediaLibrary } from './media-vault.js';
 import { initCaptions } from './captions.js';
 import { initRemote } from './remote-main.js';
 import { initLanSync } from './lan-sync.js';
-import { initStageRoom, stageInterruptionStep } from './stage-room.js';
+import { initStageRoom, stageInterruptionStep, toggleEmergencyBg } from './stage-room.js';
 import { initNotice, openNoticeModal, isNoticeActive, clearNotice } from './notice.js';
 import { initPreShowCheck } from './preshow-check.js';
 import { sermonLoading } from './program-activate.js';
@@ -1535,6 +1535,14 @@ function initKeyboard() {
         }
         break;
       }
+      case 'e':
+      case 'E':
+        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          if (e.repeat) break;
+          toggleEmergencyBg();
+        }
+        break;
       case 'f':
       case 'F':
         if (e.shiftKey) {
