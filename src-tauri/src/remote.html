@@ -241,8 +241,8 @@
   }
   .vcard:active { transform: scale(.985); }
   .vcard.active {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent), 0 8px 22px rgba(58, 111, 232, .28);
+    border: 2px solid #3b82f6;
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, .45), 0 8px 22px rgba(58, 111, 232, .38);
   }
   .vcard.armed {
     border-color: var(--amber);
@@ -613,6 +613,7 @@
           <select id="pad-doc-select" class="pad-select hidden" title="切换场次 / 曲目 / 文稿"></select>
           <span class="pane-count" id="list-head-count">0</span>
           <input id="pad-search" class="search-inp" type="search" placeholder="筛选条目 / 备注…" />
+          <button id="btn-locate-now" class="tap-mode-btn" title="定位到当前正在播放的条目">定位</button>
           <button id="btn-view-mode" class="tap-mode-btn on" title="切换 16:9 缩略图 / 列表">16:9</button>
           <button id="btn-tap-mode" class="tap-mode-btn on" title="开启后点一下即上屏；关闭则需点两下确认">单击即播</button>
         </div>

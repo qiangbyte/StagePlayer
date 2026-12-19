@@ -54,7 +54,8 @@ import {
   getLyricsRemoteState, lyricsJumpLine, lyricsJumpSection, lyricsStep, lyricsSelectSong,
 } from './lyrics-show.js';
 import { getPptRemoteState, pptNavigate, pptJumpPage, pptSelectDoc, getPptSlideRaster } from './ppt.js';
-import { getPdfRemoteState, pdfNavigate, pdfJumpPage, pdfSelectDoc, getPdfThumbDataUrl } from './pdf.js';
+import { getPdfRemoteState, pdfNavigate, pdfJumpPage, pdfSelectDoc, getPdfThumbDataUrl, renderPdfThumbnail } from './pdf.js';
+import { getCachedPdfThumb } from './program-thumbs.js';
 import { getStageNotesSnapshot, addStageNoteFromRemote } from './stage-notes.js';
 
 const $ = (id: string) => document.getElementById(id);
@@ -90,6 +91,87 @@ const regFiles = new Set<string>();
 const regData = new Set<string>();
 const videoThumbCache = new Map<string, string>();
 const videoThumbInflight = new Set<string>();
+const pdfThumbCache = new Map<string, string>();
+const pdfThumbQueued = new Set<string>();
+const pdfThumbQueue: {path: string; page: number; key: string}[] = [];
+let pdfThumbWorkerRunning = false;
+let pdfThumbPushTimer = 0;
+const MAX_PDF_THUMB_CACHE = 260;
+
+function rememberPdfThumb(key: string, val: string) {
+  if (pdfThumbCache.has(key)) pdfThumbCache.delete(key);
+  pdfThumbCache.set(key, val);
+  while (pdfThumbCache.size > MAX_PDF_THUMB_CACHE) {
+    const oldest = pdfThumbCache.keys().next().value;
+    if (oldest !== undefined) pdfThumbCache.delete(oldest);
+  }
+}
+
+function schedulePdfThumbPush() {
+  if (pdfThumbPushTimer) return;
+  pdfThumbPushTimer = window.setTimeout(() => {
+    pdfThumbPushTimer = 0;
+    if (!remoteRunning) return;
+    lastState = '';
+    void pushState();
+  }, 350);
+}
+
+function requestPdfThumbAsync(path: string, page = 0, priority = false) {
+  if (!path || !remoteRunning) return;
+  const p = Math.max(0, Number(page) || 0);
+  const key = `${path}#${p}`;
+  if (pdfThumbCache.has(key) || pdfThumbQueued.has(key)) return;
+  pdfThumbQueued.add(key);
+  const job = { path, page: p, key };
+  if (priority) pdfThumbQueue.unshift(job);
+  else pdfThumbQueue.push(job);
+  if (!pdfThumbWorkerRunning) void runPdfThumbWorker();
+}
+
+async function runPdfThumbWorker() {
+  pdfThumbWorkerRunning = true;
+  try {
+    while (remoteRunning && pdfThumbQueue.length) {
+      const job = pdfThumbQueue.shift()!;
+      if (pdfThumbCache.has(job.key)) {
+        pdfThumbQueued.delete(job.key);
+        continue;
+      }
+      const existing = getCachedPdfThumb(job.path, job.page) || getPdfThumbDataUrl(job.path, job.page);
+      if (existing) {
+        rememberPdfThumb(job.key, existing);
+        pdfThumbQueued.delete(job.key);
+        schedulePdfThumbPush();
+        continue;
+      }
+      try {
+        const canvas = await renderPdfThumbnail(job.path, job.page);
+        if (canvas) {
+          rememberPdfThumb(job.key, canvas.toDataURL('image/jpeg', 0.68));
+          schedulePdfThumbPush();
+        } else {
+          rememberPdfThumb(job.key, '');
+        }
+      } catch {
+        rememberPdfThumb(job.key, '');
+      } finally {
+        pdfThumbQueued.delete(job.key);
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  } finally {
+    pdfThumbWorkerRunning = false;
+  }
+}
+
+function resolvePdfThumbForPad(path: string, page = 0, priority = false): string {
+  const p = Math.max(0, Number(page) || 0);
+  const hit = getCachedPdfThumb(path, p) || getPdfThumbDataUrl(path, p) || pdfThumbCache.get(`${path}#${p}`) || '';
+  if (hit) return hit;
+  requestPdfThumbAsync(path, p, priority);
+  return '';
+}
 
 function shortKey(prefix: string, raw: string) {
   let h = 2166136261;
@@ -299,7 +381,7 @@ function buildState() {
           const hit = getPptSlideRaster(it.path, it.page);
           if (hit?.raster) thumbKey = queueThumbSource(hit.raster, `ppt|${it.path}|${it.page}`, pendingFiles, pendingData);
         } else if (it.type === 'pdf' && it.path) {
-          const u = getPdfThumbDataUrl(it.path, it.page);
+          const u = resolvePdfThumbForPad(it.path, it.page, !!it.active);
           if (u) thumbKey = queueThumbSource(u, `pdf|${it.path}|${it.page}`, pendingFiles, pendingData);
         } else if (it.type === 'video' && it.path) {
           const vt = videoThumbCache.get(it.path);
@@ -355,10 +437,13 @@ function buildState() {
       page: rawPdf.page,
       total: rawPdf.total,
       docs: rawPdf.docs,
-      pages: (rawPdf.thumbs || []).map((t) => ({
-        index: t.index,
-        thumbKey: t.dataUrl ? queueThumbSource(t.dataUrl, `pdf|${rawPdf.path}|${t.index}`, pendingFiles, pendingData) : '',
-      })),
+      pages: (rawPdf.thumbs || []).map((t) => {
+        const u = t.dataUrl || (rawPdf.path ? resolvePdfThumbForPad(rawPdf.path, t.index, t.index === rawPdf.page) : '');
+        return {
+          index: t.index,
+          thumbKey: u ? queueThumbSource(u, `pdf|${rawPdf.path}|${t.index}`, pendingFiles, pendingData) : '',
+        };
+      }),
     };
   }
 

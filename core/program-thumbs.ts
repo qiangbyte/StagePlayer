@@ -25,7 +25,23 @@ if (typeof document !== 'undefined') {
 }
 /** 节目缩略图缓存（LRU），避免切换/重绘时重复解码 */
 const thumbCache = new Map<string, Node | string>();
+/** 轻量 PDF 缩略图 JPEG dataURL 缓存（供 Pad 远控复用，不随 64 条 DOM 缓存淘汰） */
+const pdfThumbDataCache = new Map<string, string>();
+const PDF_THUMB_DATA_MAX = 260;
 const THUMB_CONCURRENCY = 2; // 2 路并发：兼顾速度与内存
+
+function rememberPdfThumbData(path: string, pageIndex: number, url: string) {
+  const key = `${path}#${pageIndex}`;
+  if (pdfThumbDataCache.has(key)) pdfThumbDataCache.delete(key);
+  pdfThumbDataCache.set(key, url);
+  while (pdfThumbDataCache.size > PDF_THUMB_DATA_MAX) {
+    pdfThumbDataCache.delete(pdfThumbDataCache.keys().next().value!);
+  }
+}
+
+export function getCachedPdfThumb(path: string, pageIndex = 0): string {
+  return pdfThumbDataCache.get(`${path}#${pageIndex || 0}`) || '';
+}
 on('sp:ppt-rasters-ready', path => {
   const prefix = `ppt|${path}|`;
   for (const key of thumbCache.keys()) if (key.startsWith(prefix)) thumbCache.delete(key);
@@ -444,6 +460,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
       if (!canvas) return restoreThumbFallback(el, item);
       url = canvas.toDataURL('image/jpeg', 0.72);
       rememberThumb(key, url);
+      rememberPdfThumbData(item.path, item.page ?? 0, url);
     }
     if (!isCurrent()) return;
     preserveThumbChrome(el, () => {

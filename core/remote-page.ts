@@ -59,8 +59,11 @@
   let draggingVol = false;
   let lastNonZeroVol = 1;
   let lastListSig = '';
+  let lastListStructSig = '';
+  let lastActiveScrollKey = '';
   let lastNotesSig = '';
   let lastMonSig = '';
+  let monImgSeq = 0;
   let pendingFrame: Frame | null = null;
   let frameSeq = 0;
   let frameRevision: number | null = null;
@@ -454,6 +457,17 @@
     }
   });
 
+  function scrollActiveIntoView(instant = false) {
+    const box = $('pad-list');
+    const active = box?.querySelector<HTMLElement>('.vcard.active, .trow.active');
+    if (!active) return;
+    active.scrollIntoView({ block: 'center', behavior: instant ? 'auto' : 'smooth' });
+  }
+
+  $('btn-locate-now')?.addEventListener('click', () => {
+    scrollActiveIntoView(false);
+  });
+
   function renderList() {
     if (!state) return;
     const mod = state.module || 'program';
@@ -477,11 +491,166 @@
     if (listSig === lastListSig) return;
     lastListSig = listSig;
 
+    const structSig = JSON.stringify([
+      mod, searchQ, oneTapPlay, padGridView,
+      mod === 'program' ? (pad.program?.items || []).map((it) => [it.id, it.name, it.type, it.thumbKey, it.note, it.missing, it.page, it.pages])
+        : mod === 'lyrics' ? (pad.lyrics?.lines || []).map((l) => [l.index, l.text, l.secLabel])
+          : mod === 'ppt' ? [pad.ppt?.docIndex, pad.ppt?.total, (pad.ppt?.slides || []).map((s) => s.thumbKey)]
+            : mod === 'pdf' ? [pad.pdf?.docIndex, pad.pdf?.total, (pad.pdf?.pages || []).map((p) => p.thumbKey)]
+              : mod === 'audio' ? (pad.audio?.items || []).map((it) => [it.path, it.name, it.note])
+                : (pad.video?.items || []).map((it) => [it.path, it.name, it.note, it.thumbKey]),
+    ]);
+
+    const prevScrollTop = box.scrollTop;
+    const prevMod = box.dataset.mod || '';
+    box.dataset.mod = mod;
+    const modChanged = prevMod !== mod;
+    let activeKey = '';
+    if (mod === 'program') {
+      const act = (pad.program?.items || []).find((it) => it.active);
+      activeKey = act ? `program:${act.id}` : '';
+    } else if (mod === 'ppt' || mod === 'pdf') {
+      const doc = mod === 'ppt' ? pad.ppt : pad.pdf;
+      activeKey = doc && Number.isInteger(doc.page) ? `${mod}:${doc.docIndex}:${doc.page}` : '';
+    } else if (mod === 'lyrics') {
+      const ly = pad.lyrics;
+      const act = (ly?.lines || []).find((l) => l.active);
+      activeKey = act ? `lyrics:${ly?.songId}:${act.index}` : '';
+    } else if (mod === 'audio' || mod === 'video') {
+      const data = mod === 'audio' ? pad.audio : pad.video;
+      const act = (data?.items || []).find((it) => it.active);
+      activeKey = act ? `${mod}:${act.path}` : '';
+    }
+    const shouldScrollActive = !searchQ && !!activeKey && (activeKey !== lastActiveScrollKey || modChanged);
+    const firstScroll = !lastActiveScrollKey || modChanged;
+    const finalizeScroll = () => {
+      if (shouldScrollActive) {
+        lastActiveScrollKey = activeKey;
+        requestAnimationFrame(() => scrollActiveIntoView(firstScroll));
+      } else if (!modChanged && prevScrollTop > 0) {
+        box.scrollTop = prevScrollTop;
+      }
+    };
+
+    // 列表结构未变（仅翻页切换高亮）：原地更新 .active 与徽章，绝不重建 <img>，彻底消除 Pad 闪烁
+    if (!modChanged && structSig === lastListStructSig && box.children.length > 0) {
+      if (mod === 'program') {
+        const itemsById = new Map((pad.program?.items || []).map((it) => [String(it.id), it]));
+        box.querySelectorAll<HTMLElement>('[data-pg-id]').forEach((el) => {
+          const id = el.dataset.pgId || '';
+          const it = itemsById.get(id);
+          if (!it) return;
+          const badgeTxt = cueBadge(it.id);
+          el.classList.toggle('active', !!it.active);
+          el.classList.toggle('done', !!it.done);
+          el.classList.toggle('armed', !!badgeTxt);
+          if (padGridView) {
+            const stageEl = el.querySelector('.vstage');
+            const old = stageEl?.querySelector('.vlive');
+            if (it.active) {
+              if (!old || old.classList.contains('arm')) {
+                old?.remove();
+                const sp = document.createElement('span');
+                sp.className = 'vlive';
+                sp.textContent = '播放中';
+                stageEl?.appendChild(sp);
+              }
+            } else if (badgeTxt) {
+              if (old) { old.className = 'vlive arm'; old.textContent = badgeTxt; }
+              else {
+                const sp = document.createElement('span');
+                sp.className = 'vlive arm';
+                sp.textContent = badgeTxt;
+                stageEl?.appendChild(sp);
+              }
+            } else {
+              old?.remove();
+            }
+          } else {
+            const old = el.querySelector('.trow-badge');
+            if (it.active) {
+              if (old) { old.textContent = '播放中'; (old as HTMLElement).style.cssText = ''; }
+              else {
+                const sp = document.createElement('span');
+                sp.className = 'trow-badge';
+                sp.textContent = '播放中';
+                el.appendChild(sp);
+              }
+            } else if (badgeTxt) {
+              if (old) { old.textContent = badgeTxt; (old as HTMLElement).style.cssText = 'background:rgba(245,158,11,.22);color:#fbbf24'; }
+              else {
+                const sp = document.createElement('span');
+                sp.className = 'trow-badge';
+                sp.style.cssText = 'background:rgba(245,158,11,.22);color:#fbbf24';
+                sp.textContent = badgeTxt;
+                el.appendChild(sp);
+              }
+            } else {
+              old?.remove();
+            }
+          }
+        });
+      } else if (mod === 'ppt' || mod === 'pdf') {
+        const curPage = mod === 'ppt' ? pad.ppt?.page : pad.pdf?.page;
+        if (Number.isInteger(curPage)) {
+          $('list-head-count').textContent = `第 ${(curPage ?? 0) + 1} / ${(mod === 'ppt' ? pad.ppt?.total : pad.pdf?.total) || 0} 页`;
+        }
+        box.querySelectorAll<HTMLElement>('[data-page]').forEach((el) => {
+          const on = Number(el.dataset.page) === curPage;
+          el.classList.toggle('active', on);
+          const old = el.querySelector('.vlive');
+          if (on && !old) {
+            const sp = document.createElement('span');
+            sp.className = 'vlive';
+            sp.textContent = '当前页';
+            el.querySelector('.vstage')?.appendChild(sp);
+          } else if (!on && old) {
+            old.remove();
+          }
+        });
+      } else if (mod === 'lyrics') {
+        const actIdx = (pad.lyrics?.lines || []).find((l) => l.active)?.index;
+        box.querySelectorAll<HTMLElement>('[data-line]').forEach((el) => {
+          const on = Number(el.dataset.line) === actIdx;
+          el.classList.toggle('active', on);
+          const old = el.querySelector('.vlive');
+          if (on && !old) {
+            const sp = document.createElement('span');
+            sp.className = 'vlive';
+            sp.textContent = '大屏中';
+            el.querySelector('.vstage')?.appendChild(sp);
+          } else if (!on && old) {
+            old.remove();
+          }
+        });
+      } else if (mod === 'audio' || mod === 'video') {
+        const actPath = ((mod === 'audio' ? pad.audio : pad.video)?.items || []).find((it) => it.active)?.path;
+        box.querySelectorAll<HTMLElement>('[data-media-path]').forEach((el) => {
+          const on = el.dataset.mediaPath === actPath;
+          el.classList.toggle('active', on);
+          const badgeCls = mod === 'video' ? '.vlive' : '.trow-badge';
+          const old = el.querySelector(badgeCls);
+          if (on && !old) {
+            const sp = document.createElement('span');
+            sp.className = mod === 'video' ? 'vlive' : 'trow-badge';
+            sp.textContent = mod === 'video' ? '播放中' : '当前';
+            (mod === 'video' ? el.querySelector('.vstage') : el)?.appendChild(sp);
+          } else if (!on && old) {
+            old.remove();
+          }
+        });
+      }
+      finalizeScroll();
+      return;
+    }
+    lastListStructSig = structSig;
+
     secBar.classList.add('hidden');
     docSel.classList.add('hidden');
     searchEl.classList.toggle('hidden', mod === 'ppt' || mod === 'pdf' || mod === 'lyrics');
     tapBtn.classList.toggle('hidden', mod !== 'program');
     viewBtn.classList.toggle('hidden', mod !== 'program');
+    $('btn-locate-now')?.classList.toggle('hidden', mod !== 'program' && mod !== 'ppt' && mod !== 'pdf' && mod !== 'lyrics');
 
     const fillSelect = (opts: {v: string | number | undefined; t: string}[], curVal: unknown) => {
       if (!opts?.length) return;
@@ -522,6 +691,7 @@
             ${it.active ? '<span class="trow-badge">播放中</span>' : (cueBadge(it.id) ? `<span class="trow-badge" style="background:rgba(245,158,11,.22);color:#fbbf24">${cueBadge(it.id)}</span>` : '')}
           </button>`;
         }).join('');
+        finalizeScroll();
         return;
       }
       box.innerHTML = '<div class="grid-16x9">' + filtered.map((it) => {
@@ -552,6 +722,7 @@
           </div>
         </button>`;
       }).join('') + '</div>';
+      finalizeScroll();
       return;
     }
 
@@ -583,6 +754,7 @@
           </div>
         </button>`
       ).join('') + '</div>';
+      finalizeScroll();
       return;
     }
 
@@ -615,6 +787,7 @@
       }
       html += '</div>';
       box.innerHTML = html;
+      finalizeScroll();
       return;
     }
 
@@ -705,7 +878,7 @@
   function renderAll(st: State) {
     state = st;
     synced = true;
-    if (st.black || (frameRevision != null && frameRevision !== st.previewRevision)) resetFrame();
+    if (st.black) resetFrame();
     if (pendingFrame && pendingFrame.revision <= st.previewRevision) {
       const frame = pendingFrame;
       pendingFrame = null;
@@ -756,15 +929,33 @@
       monBadge.style.color = '#4ade80';
     }
 
-    // 刷新 Pad 右侧 16:9 实时监看画面（带签名防闪烁）
+    // 刷新 Pad 右侧 16:9 实时监看画面（双缓冲预加载防闪烁）
     const monSig = JSON.stringify([!!st.black, st.now?.thumbKey || '', st.now?.kind || '', st.now?.title || '', st.now?.detail || '']);
     if (monSig !== lastMonSig) {
       lastMonSig = monSig;
       const body = $('pad-mon-body');
+      const seq = ++monImgSeq;
       if (st.black) {
         body.innerHTML = '<span style="color:#666;font-size:13px">大屏黑屏中</span>';
       } else if (st.now?.thumbKey) {
-        body.innerHTML = thumbImgHtml(st.now.thumbKey, st.now?.title || st.now?.name || '');
+        const nextUrl = thumbUrl(st.now.thumbKey);
+        const fb = st.now?.title || st.now?.name || '';
+        const pre = new Image();
+        pre.alt = '';
+        pre.dataset.fb = fb;
+        pre.decoding = 'async';
+        pre.onload = () => {
+          if (seq !== monImgSeq) return;
+          body.replaceChildren(pre);
+        };
+        pre.onerror = () => {
+          if (seq !== monImgSeq) return;
+          const d = document.createElement('div');
+          d.className = 'pad-mon-text';
+          d.textContent = fb;
+          body.replaceChildren(d);
+        };
+        pre.src = nextUrl;
       } else if (st.now?.kind === 'lyricshow' || st.now?.kind === 'bible' || st.now?.kind === 'blank') {
         body.innerHTML = `<div class="pad-mon-text">${esc(st.now?.detail || st.now?.title || '')}</div>`;
       } else {
