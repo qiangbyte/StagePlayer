@@ -288,7 +288,7 @@ impl Mixer {
 }
 
 #[tauri::command]
-pub fn stage_read(
+pub async fn stage_read(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Stage>,
 ) -> Result<Mixer, String> {
@@ -439,6 +439,8 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
         return Ok(receipt);
     }
 
+    let mut deferred_kill = Vec::new();
+    let mut dropped_players = Vec::new();
     {
         if let Some(p) = mixer.audio_preview.as_mut() {
             if before.audio_preview.is_none() || action.as_deref() == Some("play") {
@@ -476,33 +478,42 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
         use crate::native_video::Player;
         let rev = mixer.revision;
         if mixer.frame != before.frame {
-            players.live = if mixer.program["kind"] == "video" {
+            let next = if mixer.program["kind"] == "video" {
                 Player::start(&mixer.program, mixer.frame, rev, true)
             } else {
                 None
             };
+            if let Some(old) = std::mem::replace(&mut players.live, next) {
+                dropped_players.push(old);
+            }
         } else if let (Some(action), Some(p)) = (&video, &players.live) {
             if !mixer.pending {
                 if action == "device" {
                     p.stamp(&mut mixer.program);
-                    players.live = Player::start(&mixer.program, mixer.frame, rev, true);
+                    let next = Player::start(&mixer.program, mixer.frame, rev, true);
+                    if let Some(old) = std::mem::replace(&mut players.live, next) {
+                        dropped_players.push(old);
+                    }
                 } else {
-                    p.control(&mixer.program, action, rev);
+                    deferred_kill.push(p.control_defer(&mixer.program, action, rev));
                 }
             }
         }
         if mixer.pending {
             if mixer.selection_revision != before.selection_revision || !before.pending {
-                players.preview = if mixer.preview["kind"] == "video" {
+                let next = if mixer.preview["kind"] == "video" {
                     Player::start(&mixer.preview, mixer.selection_revision, rev, false)
                 } else {
                     None
                 };
+                if let Some(old) = std::mem::replace(&mut players.preview, next) {
+                    dropped_players.push(old);
+                }
             } else if let (Some(action), Some(p)) = (&video, &players.preview) {
-                p.control(&mixer.preview, action, rev);
+                deferred_kill.push(p.control_defer(&mixer.preview, action, rev));
             }
-        } else {
-            players.preview = None;
+        } else if let Some(old) = players.preview.take() {
+            dropped_players.push(old);
         }
         if mixer.program["kind"] == "video" {
             mixer.program["nativePreview"] = json!(false);
@@ -540,6 +551,11 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
         }
         receipt.state = mixer.clone();
     }
+    // 先释放 Stage.0 / Stage.1 锁，再终止旧解码子进程与派发跨窗事件，
+    // 彻底避免与主线程 WebView2 IPC 形成锁等待或假死。
+    drop(mixer);
+    drop(deferred_kill);
+    drop(dropped_players);
     if let (Some(mut message), Some(output)) = (message, window.get_webview_window("output")) {
         message["__stage"]["issuedAt"] = json!(issued_at);
         match output.emit_to("output", "output:set", message) {

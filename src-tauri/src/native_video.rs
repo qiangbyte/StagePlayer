@@ -36,21 +36,34 @@ struct Transport {
     jpeg: Vec<u8>,
 }
 
+pub struct CancelledDecoders(Vec<Weak<Mutex<Child>>>);
+
+impl Drop for CancelledDecoders {
+    fn drop(&mut self) {
+        kill_decoders(std::mem::take(&mut self.0));
+    }
+}
+
+fn kill_decoders(decoders: Vec<Weak<Mutex<Child>>>) {
+    for child in decoders.into_iter().filter_map(|weak| weak.upgrade()) {
+        let _ = child.lock().kill();
+    }
+}
+
 impl Drop for Transport {
     fn drop(&mut self) {
-        self.cancel_decoders();
+        kill_decoders(self.take_decoders());
     }
 }
 
 impl Transport {
     // 解码线程可能阻塞在 stdout 或 PCM，不能等它读到下一帧才响应换源。
-    fn cancel_decoders(&mut self) {
-        for child in self.decoders.drain(..).filter_map(|weak| weak.upgrade()) {
-            let _ = child.lock().kill();
-        }
+    // 只在锁内取出句柄，真正 kill 放到锁外执行，避免阻塞 video_frame 或 stage_apply。
+    fn take_decoders(&mut self) -> Vec<Weak<Mutex<Child>>> {
+        self.decoders.drain(..).collect()
     }
 
-    fn control(&mut self, source: &Value, action: &str, revision: u64) {
+    fn control(&mut self, source: &Value, action: &str, revision: u64) -> Vec<Weak<Mutex<Child>>> {
         self.revision = revision;
         self.volume = source["volume"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
         self.looping = source["loop"] == true;
@@ -60,7 +73,7 @@ impl Transport {
         }
         let retry = action == "play" && self.error.is_some();
         if retry || replay || matches!(action, "load" | "seek" | "restart" | "stop") {
-            self.cancel_decoders();
+            let decoders = self.take_decoders();
             self.epoch += 1;
             self.ended = false;
             self.error = None;
@@ -72,6 +85,9 @@ impl Transport {
             } else {
                 source["startAt"].as_f64().unwrap_or_default().max(0.)
             };
+            decoders
+        } else {
+            Vec::new()
         }
     }
 }
@@ -144,7 +160,10 @@ impl Player {
         Some(Self { frame, inner })
     }
     pub fn control(&self, source: &Value, action: &str, revision: u64) {
-        self.inner.lock().control(source, action, revision);
+        drop(self.control_defer(source, action, revision));
+    }
+    pub fn control_defer(&self, source: &Value, action: &str, revision: u64) -> CancelledDecoders {
+        CancelledDecoders(self.inner.lock().control(source, action, revision))
     }
     pub fn stamp(&self, p: &mut Value) {
         let s = self.inner.lock();
@@ -289,6 +308,25 @@ fn decode(
     } else {
         None
     };
+    struct AudioDropGuard {
+        rx: Option<std::sync::mpsc::Receiver<Vec<i16>>>,
+        output: Option<(rodio::OutputStream, rodio::Sink)>,
+    }
+    impl Drop for AudioDropGuard {
+        fn drop(&mut self) {
+            // 先停 Sink 再拆 OutputStream，避免暂停态下销毁 WASAPI 流卡顿；
+            // 先丢 rx 让 audio_pipe 线程立刻从 tx.send 退出并关闭管道读端。
+            if let Some((_, sink)) = self.output.as_ref() {
+                sink.stop();
+            }
+            self.output.take();
+            self.rx.take();
+        }
+    }
+    let mut audio_guard = AudioDropGuard {
+        rx: Some(rx),
+        output: None,
+    };
     {
         let Some(shared) = weak.upgrade() else {
             return Ok(());
@@ -303,7 +341,6 @@ fn decode(
             s.decoders.push(Arc::downgrade(&pipe.0));
         }
     }
-    let mut output = None;
     let mut count = 0;
     let mut next = Instant::now();
     let mut high_water_since: Option<Instant> = None;
@@ -317,7 +354,7 @@ fn decode(
             if s.epoch != epoch {
                 return Ok(());
             }
-            if let Some((_, sink)) = &output {
+            if let Some((_, sink)) = &audio_guard.output {
                 let sink: &rodio::Sink = sink;
                 sink.set_volume(s.volume);
                 if s.paused {
@@ -365,12 +402,36 @@ fn decode(
             thread::sleep(Duration::from_millis(4));
         }
         if audible {
-            if let Ok(samples) = rx.recv() {
-                if output.is_none() {
-                    output = Some(crate::audio::video_sink(device.clone())?);
+            let samples = loop {
+                let Some(rx) = audio_guard.rx.as_ref() else {
+                    break None;
+                };
+                match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(samples) => break Some(samples),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let Some(shared) = weak.upgrade() else {
+                            return Ok(());
+                        };
+                        if shared.lock().epoch != epoch {
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            if let Some(samples) = samples {
+                let Some(shared) = weak.upgrade() else {
+                    return Ok(());
+                };
+                if shared.lock().epoch != epoch {
+                    return Ok(());
+                }
+                drop(shared);
+                if audio_guard.output.is_none() {
+                    audio_guard.output = Some(crate::audio::video_sink(device.clone())?);
                     next = Instant::now() + Duration::from_secs_f64(1. / 30.);
                 }
-                let (_, sink) = output.as_ref().ok_or("视频声卡不可用")?;
+                let (_, sink) = audio_guard.output.as_ref().ok_or("视频声卡不可用")?;
                 let Some(shared) = weak.upgrade() else {
                     return Ok(());
                 };
@@ -403,7 +464,7 @@ fn decode(
 }
 
 #[tauri::command]
-pub fn video_frame(
+pub async fn video_frame(
     window: tauri::WebviewWindow,
     stage: tauri::State<'_, crate::stage::Stage>,
     frame: u64,
@@ -476,7 +537,7 @@ mod tests {
             let mut state = Transport::default();
             state.decoders.push(Arc::downgrade(&process.0));
             if seek {
-                state.control(&json!({"startAt":3}), "seek", 1);
+                kill_decoders(state.control(&json!({"startAt":3}), "seek", 1));
             } else {
                 drop(state);
             }
@@ -602,5 +663,81 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn audible_video_restart_pause_double_g_restart_does_not_hang() {
+        let Some(bin) = crate::video_compat::ffmpeg_bin() else {
+            eprintln!("未安装 FFmpeg，跳过解码测试");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "stage-video-repro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("av.mp4");
+        assert!(Command::new(&bin)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:size=160x90:rate=30:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+
+        let mut source = json!({"path": path, "autoplay": true, "loop": false, "volume": 0.0, "startAt": 0});
+        let live = Player::start(&source, 1, 1, true).unwrap();
+        wait_for(&live, |s| s.serial > 8);
+
+        for (i, gap_ms) in [120u64, 50, 10, 0, 180].into_iter().enumerate() {
+            let base = (i as u64) * 10 + 10;
+            // 重新播放
+            source["startAt"] = json!(0);
+            source["autoplay"] = json!(true);
+            let before_restart = live.inner.lock().serial;
+            live.control(&source, "restart", base + 1);
+            wait_for(&live, |s| s.serial > before_restart + 5);
+
+            // 暂停
+            source["autoplay"] = json!(false);
+            live.control(&source, "pause", base + 2);
+            thread::sleep(Duration::from_millis(250));
+
+            // gg 重新播放：第一下 G -> play，紧接着第二下 G -> restart
+            source["autoplay"] = json!(true);
+            live.control(&source, "play", base + 3);
+            if gap_ms > 0 {
+                thread::sleep(Duration::from_millis(gap_ms));
+            }
+            source["startAt"] = json!(0);
+            source["autoplay"] = json!(true);
+            let before_gg = live.inner.lock().serial;
+            live.control(&source, "restart", base + 4);
+            wait_for(&live, |s| s.serial > before_gg + 8 && !s.paused && s.t > 0.1);
+        }
+
+        drop(live);
+        thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
