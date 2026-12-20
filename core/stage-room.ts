@@ -8,7 +8,7 @@ import {showCardFeedback} from './program-card-actions.js';
 import {toast,esc,lsGet,lsSet,convertFileSrc,fileName} from './util.js';
 import {openStageSong} from './stage-song.js';
 import {getCurrentProgramEvent as eventNow, programActiveItem as active, clearProgramFilter, programStep} from './program.js';
-import {activate,programTransition,isItemPlayed} from './program-activate.js';
+import {activate,programTransition,isItemPlayed,isReplayGuardOn,setReplayGuard,toggleReplayGuard} from './program-activate.js';
 import {previewProgram,standbyOnClick,sharedStandby,paintMode} from './program-standby.js';
 import {mountStandbyThumb} from './program-thumbs.js';
 import {getCurrentOutput,claimOutputSeq,pushToOutput,outputConfirmation,isOutputBlack,isOutputFrozen} from './output-main.js';
@@ -158,7 +158,7 @@ function emergencyBgPayload(cfg = loadEmergencyBg()): Frame {
 }
 
 const $=(id: string)=>document.getElementById(id)!;
-let current: Snapshot | null,previous: Snapshot | null,pinned: Snapshot | null,temporary='',eventId: string | undefined,mode='manage',lockOwned=false;
+let current: Snapshot | null,previous: Snapshot | null,pinned: Snapshot | null,temporary='',eventId: string | undefined,mode='manage',lockOwned=false,guardOwned=false;
 let viewKey='', observer: IntersectionObserver, warningTimer: number, lastWarning='';
 let reviewId = '';
 /** null = 跟随当前在播环节；'__all__' = 全部节目；其他 = 指定环节 key 或 response:group */
@@ -621,6 +621,13 @@ function paint() {
     $('room-plan').textContent=service?'调整本场':'筹备聚会';
   }
   if (!live()) return;
+  const guardBtn = $('room-guard') as HTMLButtonElement | null;
+  if (guardBtn) {
+    const gOn = isReplayGuardOn();
+    guardBtn.textContent = gOn ? '防重放中' : '防重放关';
+    guardBtn.setAttribute('aria-pressed', String(gOn));
+    guardBtn.classList.toggle('is-on', gOn);
+  }
   const ev=eventNow(), item=active(), board=$('room-board');
   const allItems = ev?.items || [];
   const staged=sharedStandby().id;
@@ -777,7 +784,7 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
     '<span class="room-ctrl-sep" aria-hidden="true"></span>'+
     '<div class="room-ctrl-group"><button id="room-reading" type="button">临时经文</button><button id="room-song-open" type="button">临时诗歌</button></div>'+
     '<span class="room-ctrl-sep" aria-hidden="true"></span>'+
-    '<div class="room-ctrl-group"><button id="room-clear-sub" type="button">清除字幕</button><button id="room-bg" type="button" title="一键切出/恢复应急背景（快捷键 Shift+E，右键可自定义）">应急背景</button><button id="room-bg-cfg" type="button" title="自定义应急背景（图片 / 视频 / 渐变 / 文字）">⚙</button></div></div>'+
+    '<div class="room-ctrl-group"><button id="room-guard" type="button" aria-pressed="false" title="开启后已播条目需间隔半秒再点一次才能重播，防止现场误放">防重放关</button><button id="room-clear-sub" type="button">清除字幕</button><button id="room-bg" type="button" title="一键切出/恢复应急背景（快捷键 Shift+E，右键可自定义）">应急背景</button><button id="room-bg-cfg" type="button" title="自定义应急背景（图片 / 视频 / 渐变 / 文字）">⚙</button></div></div>'+
     '<div id="room-parts" role="tablist" aria-label="环节切换" hidden></div>'+
     '<div id="room-interrupt" role="status" hidden><strong></strong><b></b><span></span></div>'+
     '<div id="room-review" hidden><strong>浏览预选 · 点卡片仅预选</strong><span>Ctrl+Enter 播放预选 · 翻页键仍控制当前画面</span><button class="mini-btn">回到当前</button></div>'+
@@ -821,13 +828,17 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
     if (live()) {
       lockOwned=!document.body.classList.contains('live-locked');
       if (lockOwned) setLock(true,true);
+      guardOwned=!isReplayGuardOn();
+      if (guardOwned) setReplayGuard(true,true);
       browsePart=null;
       partsSig='';
       clearProgramFilter();
-      toast('现场模式 · 已上锁，顶部可切换环节，底部可调卡片大小');
+      toast('现场模式 · 已上锁并开启防重放（已播条目需间隔半秒再点一次重播）', 3600);
     } else {
       if (lockOwned && document.body.classList.contains('live-locked')) setLock(false,true);
       lockOwned=false;
+      if (guardOwned && isReplayGuardOn()) setReplayGuard(false,true);
+      guardOwned=false;
       observer?.disconnect();
       viewKey=reviewId=partsSig='';
       browsePart=null;
@@ -862,6 +873,13 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
   $('room-resend').onclick=resendStage;
   $('room-reading').onclick=()=>$('btn-bible-quick').click();
   $('room-song-open').onclick=pickSong;
+  $('room-guard').onclick=e=>{
+    (e.currentTarget as HTMLElement).blur();
+    guardOwned=false;
+    toggleReplayGuard();
+    paint();
+  };
+  document.addEventListener('sp:replay-guard-changed',()=>{if (live()) paint();});
   $('room-clear-sub').onclick=e=>{(e.target as HTMLElement).blur();triggerClearSub();};
   $('room-clear-sub-top').onclick=e=>{(e.target as HTMLElement).blur();triggerClearSub();};
   $('room-bg').onclick=e=>{

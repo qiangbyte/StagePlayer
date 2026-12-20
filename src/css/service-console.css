@@ -194,6 +194,13 @@
 #room-controls button:disabled {opacity:.4;cursor:default}
 #room-controls .room-ctrl-nav button {padding:7px 15px;font-size:14px;font-weight:600;background:var(--tint);color:var(--link);border-color:color-mix(in srgb,var(--link) 30%,var(--line))}
 #room-controls .room-ctrl-nav button:enabled:hover {background:color-mix(in srgb,var(--primary) 22%,var(--tint));border-color:var(--link)}
+#room-controls #room-guard.is-on {color:#86efac;background:#14532d66;border-color:#22c55e88;font-weight:600}
+#room-board button.is-replay-warn {border-color:#f59e0b;box-shadow:0 0 0 2px #f59e0b66;animation:room-shake .36s ease-in-out}
+@keyframes room-shake {
+  0%,100% {transform:translateX(0)}
+  25% {transform:translateX(-5px)}
+  75% {transform:translateX(5px)}
+}
 #room-context {margin-right:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:14px;font-weight:600}
 .room-live #room-parts:not([hidden]) {
   display:flex;align-items:center;gap:6px;flex:none;overflow-x:auto;padding:6px var(--pad);

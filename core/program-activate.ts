@@ -100,8 +100,9 @@ export function isItemPlayed(itemId: string | number | null | undefined) {
   return !!playedIdsByEvent.get(eventId)?.has(String(itemId));
 }
 
-export function toggleReplayGuard() {
-  replayGuardOn = !replayGuardOn;
+export function setReplayGuard(next: boolean, silent = false) {
+  if (replayGuardOn === next) return replayGuardOn;
+  replayGuardOn = next;
   pendingReplayId = null;
   pendingReplayReadyAt = 0;
   pendingReplayUntil = 0;
@@ -109,15 +110,20 @@ export function toggleReplayGuard() {
     const eventId = h.curEvent()?.id;
     const set = new Set<string>();
     const activeId = h.getActiveItemId();
-    // 若点击「开始活动」时某条节目已在播/选中，直接记入已播，切走后手滑点回立刻被拦截。
+    // 若开启时某条节目已在播/选中，直接记入已播，切走后手滑点回立刻被拦截。
     if (activeId != null) set.add(String(activeId));
     if (eventId) playedIdsByEvent.set(eventId, set);
-    toast('已开始活动 · 开启防重放（未播条目单击即播，已播条目需间隔半秒再点一次重播）', 3600);
-  } else {
+    if (!silent) toast('已开启防重放（未播条目单击即播，已播条目需间隔半秒再点一次重播）', 3600);
+  } else if (!silent) {
     toast('已切回彩排模式 · 可自由重播所有节目', 2200);
   }
   h.paintActiveState();
+  document.dispatchEvent(new CustomEvent('sp:replay-guard-changed', { detail: { on: replayGuardOn } }));
   return replayGuardOn;
+}
+
+export function toggleReplayGuard() {
+  return setReplayGuard(!replayGuardOn, false);
 }
 
 function guardReplayClick(item: ProgramItem): boolean {
@@ -144,8 +150,11 @@ function guardReplayClick(item: ProgramItem): boolean {
   pendingReplayId = id;
   pendingReplayReadyAt = now + 500;
   pendingReplayUntil = now + 3500;
-  const card = document.querySelector<HTMLElement>(`#pg-items .pg-item[data-id="${CSS.escape(id)}"]`);
-  if (card) {
+  const escaped = CSS.escape(id);
+  const cards = document.querySelectorAll<HTMLElement>(
+    `#pg-items .pg-item[data-id="${escaped}"], #room-board button[data-id="${escaped}"]`,
+  );
+  for (const card of cards) {
     card.classList.remove('is-replay-warn');
     void card.offsetWidth;
     card.classList.add('is-replay-warn');
