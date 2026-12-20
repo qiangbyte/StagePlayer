@@ -8,7 +8,7 @@ import {showCardFeedback} from './program-card-actions.js';
 import {toast,esc,lsGet,lsSet,convertFileSrc,fileName} from './util.js';
 import {openStageSong} from './stage-song.js';
 import {getCurrentProgramEvent as eventNow, programActiveItem as active, clearProgramFilter, programStep} from './program.js';
-import {activate,programTransition} from './program-activate.js';
+import {activate,programTransition,isItemPlayed} from './program-activate.js';
 import {previewProgram,standbyOnClick,sharedStandby,paintMode} from './program-standby.js';
 import {mountStandbyThumb} from './program-thumbs.js';
 import {getCurrentOutput,claimOutputSeq,pushToOutput,outputConfirmation,isOutputBlack,isOutputFrozen} from './output-main.js';
@@ -161,14 +161,38 @@ const $=(id: string)=>document.getElementById(id)!;
 let current: Snapshot | null,previous: Snapshot | null,pinned: Snapshot | null,temporary='',eventId: string | undefined,mode='manage',lockOwned=false;
 let viewKey='', observer: IntersectionObserver, warningTimer: number, lastWarning='';
 let reviewId = '';
+/** null = 跟随当前在播环节；'__all__' = 全部节目；其他 = 指定环节 key 或 response:group */
+let browsePart: string | null = null;
+let partsSig = '';
 const live=()=>mode==='live';
+
+function roomTypeLabel(type: string) {
+  switch (type) {
+    case 'ppt': return 'PPT';
+    case 'pdf': return 'PDF';
+    case 'video': return '视频';
+    case 'audio': return '音频';
+    case 'lyrics': return '歌词';
+    case 'bible': return '经文';
+    case 'image': return '图片';
+    case 'blank': return '黑屏';
+    default: return type.toUpperCase();
+  }
+}
+
+function itemPartKey(it: ProgramItem): string {
+  if (it.responseGroup) return 'resp:' + it.responseGroup;
+  if (it.servicePart) return 'part:' + it.servicePart;
+  return '';
+}
 
 function syncEvent() {
   const id=eventNow()?.id;
   if (eventId===id) return;
   eventId=id;
   current=previous=pinned=null;
-  temporary=viewKey=reviewId='';
+  temporary=viewKey=reviewId=partsSig='';
+  browsePart=null;
 }
 function pin(kind: string) {
   syncEvent();
@@ -598,54 +622,136 @@ function paint() {
   }
   if (!live()) return;
   const ev=eventNow(), item=active(), board=$('room-board');
+  const allItems = ev?.items || [];
   const staged=sharedStandby().id;
-  const review = reviewId && staged && ev?.items.find(it=>it.id===staged);
+  const review = reviewId && staged && allItems.find(it=>it.id===staged);
   if (!review) reviewId='';
   const focus = review || item;
-  const key=focus?.servicePart, response=focus?.responseGroup;
-  const group=response ? ev!.items.filter(i=>i.responseGroup===response)
-    : key ? ev!.items.filter(i=>i.servicePart===key) : ev?.items || [];
-  const i=group.findIndex(it=>it.id===focus?.id);
-  const part=response?'回应诗歌':partLabel(key, ev?.service?.kind, ev?.service?.parts)||ev?.name||'节目单';
+
+  // 汇总本场环节列表（保持节目单出现顺序），用于现场模式快速切换浏览
+  const partsMap = new Map<string, {key: string; label: string; count: number; hasActive: boolean}>();
+  for (const it of allItems) {
+    const pk = itemPartKey(it);
+    if (!pk) continue;
+    let entry = partsMap.get(pk);
+    if (!entry) {
+      const label = pk.startsWith('resp:')
+        ? '回应诗歌'
+        : partLabel(pk.slice(5), ev?.service?.kind, ev?.service?.parts) || pk.slice(5);
+      entry = {key: pk, label, count: 0, hasActive: false};
+      partsMap.set(pk, entry);
+    }
+    entry.count++;
+    if (it.id === item?.id) entry.hasActive = true;
+  }
+  const hasParts = partsMap.size > 1 || (partsMap.size === 1 && allItems.some(it => !itemPartKey(it)));
+  const partsBar = $('room-parts');
+  if (browsePart && browsePart !== '__all__' && !partsMap.has(browsePart)) {
+    browsePart = null;
+  }
+  const activePartKey = focus ? itemPartKey(focus) : '';
+  const selectedPart = browsePart ?? (activePartKey || '__all__');
+
+  const pSig = JSON.stringify([ev?.id, allItems.length, [...partsMap.values()].map(p => [p.key, p.label, p.count, p.hasActive]), selectedPart, browsePart]);
+  if (partsSig !== pSig) {
+    partsSig = pSig;
+    partsBar.hidden = !hasParts;
+    if (hasParts) {
+      const pills: string[] = [];
+      const mkPill = (key: string, label: string, count: number, isActivePart: boolean) => {
+        const sel = selectedPart === key;
+        const cls = ['room-part-pill', sel ? 'is-selected' : '', isActivePart ? 'is-active-part' : ''].filter(Boolean).join(' ');
+        return `<button type="button" class="${cls}" data-part-key="${esc(key)}">${isActivePart ? '<i class="room-live-dot" aria-hidden="true"></i>' : ''}${esc(label)} <span>${count}</span></button>`;
+      };
+      pills.push(mkPill('__all__', '全部', allItems.length, false));
+      for (const p of partsMap.values()) pills.push(mkPill(p.key, p.label, p.count, p.hasActive));
+      if (browsePart !== null && activePartKey && browsePart !== activePartKey) {
+        pills.push('<button type="button" class="room-part-follow" data-part-follow="1">回到当前</button>');
+      }
+      partsBar.innerHTML = pills.join('');
+    } else {
+      partsBar.replaceChildren();
+    }
+  }
+
+  const group = selectedPart === '__all__'
+    ? allItems
+    : allItems.filter(i => itemPartKey(i) === selectedPart);
+  const key = selectedPart.startsWith('part:') ? selectedPart.slice(5) : focus?.servicePart;
+  const i = group.findIndex(it => it.id === focus?.id);
+  const activeIdxAll = item ? allItems.findIndex(it => it.id === item.id) : -1;
+  const part = selectedPart === '__all__'
+    ? (ev?.name || '全部节目')
+    : (partsMap.get(selectedPart)?.label || ev?.name || '节目单');
+
+  // 首尾自动禁用上下页按钮
+  const prevBtn = $('room-prev') as HTMLButtonElement;
+  const nextBtn = $('room-next') as HTMLButtonElement;
+  if (prevBtn) prevBtn.disabled = !allItems.length || activeIdxAll <= 0;
+  if (nextBtn) nextBtn.disabled = !allItems.length || (activeIdxAll >= 0 && activeIdxAll >= allItems.length - 1);
+
   board.classList.toggle('reviewing', !!review);
   $('room-review').hidden = !review;
-  $('room-context').textContent=(review?'预选 · ':temporary?'原节目 · ':'')+part+'  '+(i<0?'待开始':(i+1)+' / '+group.length)+
-    (!review && !temporary && isSermonPart(key) ? (i===group.length-1?' · 末页锁定':' · 翻页笔控制') : '');
-  const sig=JSON.stringify([ev?.id,key,response,group.map(it=>it.id)]);
-  if (viewKey!==sig) {
-    viewKey=sig;
+  const browsingOther = browsePart !== null && activePartKey && browsePart !== activePartKey;
+  $('room-context').textContent = (review ? '预选 · ' : browsingOther ? '浏览 · ' : temporary ? '原节目 · ' : '')
+    + part + '  ' + (i < 0 ? (group.length + ' 项') : (i + 1) + ' / ' + group.length)
+    + (!review && !browsingOther && !temporary && isSermonPart(key) ? (i === group.length - 1 ? ' · 末页锁定' : ' · 翻页笔控制') : '');
+
+  const sig = JSON.stringify([ev?.id, selectedPart, group.map(it => it.id)]);
+  if (viewKey !== sig) {
+    viewKey = sig;
     observer?.disconnect();
     board.replaceChildren();
-    board.dataset.part=key||'';
-    observer=new IntersectionObserver(entries=>{
+    board.dataset.part = key || '';
+    observer = new IntersectionObserver(entries => {
       for (const entry of entries) if (entry.isIntersecting) {
-        const el=entry.target as HTMLElement;
+        const el = entry.target as HTMLElement;
         observer.unobserve(el);
-        mountStandbyThumb(el,group[+el.dataset.index!]).catch(()=>{el.textContent='无法预览';});
+        mountStandbyThumb(el, group[+el.dataset.index!]).catch(() => { el.textContent = '无法预览'; });
       }
-    },{root:board,rootMargin:'150px'});
-    group.forEach((it,index)=>{
-      const btn=document.createElement('button');
-      btn.dataset.id=it.id as string;
-      const text=it.type==='lyrics' ? String(it.text||'').replace(/^\[[^\]]+\]\s*/,'') : '';
-      btn.innerHTML='<small>'+String(index+1).padStart(2,'0')+'　'+esc(it.name||it.title||it.type)+'</small>'+
-        (text?'<div class="room-words">'+esc(text)+'</div>':'<div class="pg-thumb" data-index="'+index+'"></div>');
-      btn.onclick=e=>{
+    }, { root: board, rootMargin: '150px' });
+    group.forEach((it, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.id = it.id as string;
+      const text = it.type === 'lyrics' ? String(it.text || '').replace(/^\[[^\]]+\]\s*/, '') : '';
+      const typeLbl = roomTypeLabel(it.type || '');
+      btn.innerHTML =
+        '<div class="room-card-head">'
+          + '<span class="room-card-num">' + String(index + 1).padStart(2, '0') + '</span>'
+          + '<span class="room-card-type" data-type="' + esc(it.type) + '">' + esc(typeLbl) + '</span>'
+          + '<span class="room-card-title">' + esc(it.name || it.title || typeLbl) + '</span>'
+          + '<span class="room-card-badge" aria-hidden="true"></span>'
+        + '</div>'
+        + (text ? '<div class="room-words">' + esc(text) + '</div>' : '<div class="pg-thumb" data-index="' + index + '"></div>');
+      btn.onclick = e => {
         btn.blur();
-        if (eventNow()?.id!==ev!.id) return;
-        const target=eventNow()!.items.find(t=>t.id===it.id);
-        if (target) reviewId||e.altKey||standbyOnClick() ? previewProgram(target.id) : activate(target);
+        if (eventNow()?.id !== ev!.id) return;
+        const target = eventNow()!.items.find(t => t.id === it.id);
+        if (!target) return;
+        if (reviewId || e.altKey || standbyOnClick()) previewProgram(target.id);
+        else activate(target);
       };
       board.append(btn);
       if (!text) observer.observe(btn.lastElementChild!);
     });
-    if (!group.length) board.textContent='暂无节目，请切到筹备模式添加';
+    if (!group.length) board.textContent = '暂无节目，请切到筹备模式添加';
   }
   for (const btn of board.children as HTMLCollectionOf<HTMLButtonElement>) {
-    const show=btn.dataset.id===item?.id;
-    if (review ? btn.dataset.id===staged && !btn.classList.contains('queued') : show && !btn.classList.contains('on')) btn.scrollIntoView({block:'nearest'});
-    btn.classList.toggle('on',show);
-    btn.classList.toggle('queued',btn.dataset.id===staged);
+    const id = btn.dataset.id || '';
+    const isOn = id === item?.id;
+    const isQueued = id === staged;
+    const isPlayed = !isOn && isItemPlayed(id);
+    if (review ? isQueued && !btn.classList.contains('queued') : isOn && !btn.classList.contains('on')) {
+      btn.scrollIntoView({ block: 'nearest' });
+    }
+    btn.classList.toggle('on', isOn);
+    btn.classList.toggle('queued', isQueued);
+    btn.classList.toggle('is-played', isPlayed);
+    const badge = btn.querySelector('.room-card-badge');
+    if (badge) {
+      badge.textContent = isOn && isQueued ? '在播/预选' : isOn ? '在播' : isQueued ? '预选' : isPlayed ? '已播' : '';
+    }
   }
 }
 
@@ -661,12 +767,18 @@ function locateOnBoard(id: string) {
 export function initStageRoom(setLock: (locked: boolean, silent: boolean) => void) {
   $('show-clock').insertAdjacentHTML('beforeend',
     '<div id="room-tools"><select aria-label="操作模式" id="room-mode"><option value="manage">管理模式</option><option value="prepare">筹备模式</option><option value="live">现场模式</option></select>'+
+    '<button id="room-exit" type="button" hidden title="退出现场模式回到管理模式">退出</button>'+
     '<button id="room-return" disabled>上一画面</button><button id="room-normal" hidden>恢复输出</button>'+
     '<button id="room-clear-sub-top" hidden>清从机字幕</button><button id="room-resend" hidden></button><button id="room-tools-more">应急</button></div>');
   $('show-clock').insertAdjacentHTML('afterend',
     '<div id="room-prep"><strong id="room-prep-summary"></strong><button id="room-plan"></button><button id="room-check">检查并预加载</button><button id="room-go">进入现场</button></div>'+
-    '<div id="room-controls"><strong id="room-context"></strong><button id="room-prev">上一页</button><button id="room-next">下一页</button>'+
-    '<button id="room-reading">临时经文</button><button id="room-song-open">临时诗歌</button><button id="room-clear-sub">清除字幕</button><button id="room-bg" title="一键切出/恢复应急背景（快捷键 Shift+E，右键可自定义）">应急背景</button><button id="room-bg-cfg" title="自定义应急背景（图片 / 视频 / 渐变 / 文字）">⚙</button></div>'+
+    '<div id="room-controls"><strong id="room-context"></strong>'+
+    '<div class="room-ctrl-group room-ctrl-nav"><button id="room-prev" type="button">‹ 上一页</button><button id="room-next" type="button">下一页 ›</button></div>'+
+    '<span class="room-ctrl-sep" aria-hidden="true"></span>'+
+    '<div class="room-ctrl-group"><button id="room-reading" type="button">临时经文</button><button id="room-song-open" type="button">临时诗歌</button></div>'+
+    '<span class="room-ctrl-sep" aria-hidden="true"></span>'+
+    '<div class="room-ctrl-group"><button id="room-clear-sub" type="button">清除字幕</button><button id="room-bg" type="button" title="一键切出/恢复应急背景（快捷键 Shift+E，右键可自定义）">应急背景</button><button id="room-bg-cfg" type="button" title="自定义应急背景（图片 / 视频 / 渐变 / 文字）">⚙</button></div></div>'+
+    '<div id="room-parts" role="tablist" aria-label="环节切换" hidden></div>'+
     '<div id="room-interrupt" role="status" hidden><strong></strong><b></b><span></span></div>'+
     '<div id="room-review" hidden><strong>浏览预选 · 点卡片仅预选</strong><span>Ctrl+Enter 播放预选 · 翻页键仍控制当前画面</span><button class="mini-btn">回到当前</button></div>'+
     '<div id="room-board"></div>');
@@ -676,9 +788,24 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
     stageInterruptionStep(request.delta);
   });
   on('sp:program-locate', ({id}) => locateOnBoard(id));
+  $('room-parts').addEventListener('click', e => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+    if (!btn) return;
+    btn.blur();
+    if (btn.dataset.partFollow) {
+      browsePart = null;
+      reviewId = '';
+    } else if (btn.dataset.partKey) {
+      browsePart = btn.dataset.partKey;
+    }
+    paint();
+    const row = $('room-board').querySelector<HTMLElement>('.on');
+    if (row && !browsePart) row.scrollIntoView({ block: 'nearest' });
+  });
   $('room-review').querySelector('button')!.onclick = e => {
     (e.currentTarget as HTMLElement).blur();
     reviewId='';
+    browsePart=null;
     paint();
     const row=$('room-board').querySelector<HTMLElement>('.on');
     row?.scrollIntoView({block:'nearest'});
@@ -687,19 +814,25 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
   function change(next: string) {
     mode=next;
     ($('room-mode') as HTMLInputElement).value=mode;
+    $('room-exit').hidden=!live();
     document.body.classList.toggle('room-live',live());
     document.body.classList.toggle('room-prepare',mode==='prepare');
     paintMode();
     if (live()) {
       lockOwned=!document.body.classList.contains('live-locked');
       if (lockOwned) setLock(true,true);
+      browsePart=null;
+      partsSig='';
       clearProgramFilter();
-      toast('现场模式 · 已上锁，单击操作遵循底栏播放设置');
+      toast('现场模式 · 已上锁，顶部可切换环节，底部可调卡片大小');
     } else {
       if (lockOwned && document.body.classList.contains('live-locked')) setLock(false,true);
       lockOwned=false;
       observer?.disconnect();
-      viewKey=reviewId='';
+      viewKey=reviewId=partsSig='';
+      browsePart=null;
+      $('room-parts').hidden=true;
+      $('room-parts').replaceChildren();
       $('room-review').hidden=true;
       $('room-board').classList.remove('reviewing');
       $('room-board').replaceChildren();
@@ -709,6 +842,7 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
     paintLink();
   }
   $('room-mode').onchange=e=>{(e.target as HTMLElement).blur();change((e.target as HTMLInputElement).value);};
+  $('room-exit').onclick=e=>{(e.currentTarget as HTMLElement).blur();change('manage');};
   $('room-plan').onclick=()=>$(eventNow()?.service?'service-edit':'service-new')?.click();
   $('room-check').onclick=async()=>{
     try { await (await import('./preshow-check.js')).runPreShowCheck(true); }

@@ -159,7 +159,9 @@
 .room-bg-foot-right {display:flex;gap:8px}
 #room-tools #room-return:enabled {color:var(--standby);background:var(--standby-bg)}
 #room-tools #room-mode {color:var(--link);background:var(--tint)}
-#room-controls,#room-board,#room-prep {display:none}
+#room-tools #room-exit {color:var(--muted);background:var(--sheet)}
+#room-tools #room-exit:hover {color:var(--ink);border-color:var(--link)}
+#room-controls,#room-board,#room-prep,#room-parts {display:none}
 #room-prep strong {font-size:13px;margin-right:auto}
 #room-prep button:hover {border-color:var(--link)}
 #room-prep #room-go {background:var(--primary);color:white}
@@ -174,8 +176,8 @@
 #room-review button {margin-left:auto}
 .room-live #panel-program:has(#room-board.reviewing) #pg-standby-mode,
 .room-interrupted #panel-program .program-keys > span:nth-of-type(-n+2) {display:none}
-.room-interrupted #room-board button.on:not(.queued) small::before {content:'原节目 · '}
-.room-interrupted #room-board button.on.queued small::before {content:'原节目 / 预选 · '}
+.room-interrupted #room-board button.on:not(.queued) .room-card-badge {background:var(--standby-bg);color:var(--standby)}
+.room-interrupted #room-board button.on:not(.queued) .room-card-badge::before {content:'原节目 · '}
 .room-interrupted :is(#pg-now-next,#pg-now-end,#pg-now-lastpage,#pg-now-lyrics-end,#service-continue),
 .room-interrupted:has(#panel-program.active) #preview-next {display:none!important}
 .room-interrupted :is(#pg-go,#pg-next,#pg-prev,#room-next,#room-prev):disabled {opacity:.42;cursor:default}
@@ -184,39 +186,82 @@
   #room-board button.pg-taken {animation:none;outline:2px solid var(--link)}
 }
 .room-prepare #room-prep,.room-expanded #room-controls,.room-live #room-controls {
-  display:flex;flex:none;padding:8px var(--pad);background:var(--chrome);border-bottom:1px solid var(--line);
+  display:flex;flex:none;align-items:center;gap:8px;padding:8px var(--pad);background:var(--chrome);border-bottom:1px solid var(--line);
 }
-#room-controls button {padding:7px 13px;font-size:14px}
-#room-context {margin-right:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:14px}
+#room-controls .room-ctrl-group {display:flex;align-items:center;gap:6px}
+#room-controls .room-ctrl-sep {width:1px;height:20px;background:var(--line);flex:none}
+#room-controls button {padding:6px 12px;font-size:13px;transition:border-color .15s,background .15s,opacity .15s}
+#room-controls button:disabled {opacity:.4;cursor:default}
+#room-controls .room-ctrl-nav button {padding:7px 15px;font-size:14px;font-weight:600;background:var(--tint);color:var(--link);border-color:color-mix(in srgb,var(--link) 30%,var(--line))}
+#room-controls .room-ctrl-nav button:enabled:hover {background:color-mix(in srgb,var(--primary) 22%,var(--tint));border-color:var(--link)}
+#room-context {margin-right:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:14px;font-weight:600}
+.room-live #room-parts:not([hidden]) {
+  display:flex;align-items:center;gap:6px;flex:none;overflow-x:auto;padding:6px var(--pad);
+  background:var(--canvas);border-bottom:1px solid var(--line);scrollbar-width:thin;
+}
+.room-part-pill {
+  display:inline-flex;align-items:center;gap:6px;flex:none;padding:4px 11px;border-radius:999px;
+  border:1px solid var(--line);background:var(--sheet);color:var(--muted);font:500 12.5px/1.4 "Microsoft YaHei",sans-serif;cursor:pointer;
+}
+.room-part-pill span {font-size:11px;opacity:.75;font-variant-numeric:tabular-nums}
+.room-part-pill:hover {color:var(--ink);border-color:var(--link)}
+.room-part-pill.is-selected {background:var(--tint);color:var(--link);border-color:color-mix(in srgb,var(--link) 45%,var(--line));font-weight:600}
+.room-part-pill.is-active-part {color:var(--ink)}
+.room-live-dot {width:6px;height:6px;border-radius:50%;background:#3dd55f;flex:none;box-shadow:0 0 6px #3dd55f88}
+.room-part-follow {
+  margin-left:auto;flex:none;padding:4px 10px;border-radius:999px;border:1px solid color-mix(in srgb,var(--standby) 45%,var(--line));
+  background:var(--standby-bg);color:var(--standby);font:500 12px/1.4 "Microsoft YaHei",sans-serif;cursor:pointer;
+}
 .room-live #room-tools-more,body:not(.room-live) #room-context {display:none}
 .room-live #room-mode {font-weight:bold}
 .room-live #app:has(#panel-program.active) :is(#sidebar,#nav-rail),
-.room-live #panel-program :is(#pg-toolbar,#pg-items,#pg-zoom-bar,#service-edit,#show-clock > button,#pg-now-note,#pg-now-lobby,#pg-now-cue),
+.room-live #panel-program :is(#pg-toolbar,#pg-items,#service-edit,#show-clock > button,#pg-now-note,#pg-now-lobby,#pg-now-cue),
 .room-prepare #panel-program :is(#show-clock > button,#show-clock > span,#show-peers,#room-tools-more) {display:none!important}
+.room-live #panel-program #pg-zoom-bar {display:flex}
+.room-live #panel-program #pg-zoom-bar .pg-zoom-label {font-size:0}
+.room-live #panel-program #pg-zoom-bar .pg-zoom-label::after {content:'卡片大小';font-size:12px}
 .room-prepare #show-clock::before {content:'单击卡片仅预选 · Ctrl+Enter 播放预选';color:var(--link);font-size:13px}
 .room-prepare #service-edit {background:var(--tint);color:var(--link)}
 .room-live #room-board {
   display:grid;flex:1;min-height:0;overflow:auto;align-content:start;align-items:start;
-  grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr));gap:12px;padding:14px;
+  grid-template-columns:repeat(auto-fill,minmax(min(var(--room-card-w,270px),100%),1fr));gap:12px;padding:14px;
 }
 .room-live #room-board:is([data-part=sermon],[data-part=notice]) {
-  grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));
+  grid-template-columns:repeat(auto-fill,minmax(min(var(--room-card-w,350px),100%),1fr));
 }
-.room-live #room-board[data-part=worship] {grid-template-columns:repeat(auto-fill,minmax(min(305px,100%),1fr))}
+.room-live #room-board[data-part=worship] {grid-template-columns:repeat(auto-fill,minmax(min(var(--room-card-w,305px),100%),1fr))}
 #room-board button {
-  display:flex;flex-direction:column;gap:9px;min-width:0;text-align:left;color:var(--ink);background:var(--sheet);
-  border:2px solid var(--line);border-radius:11px;padding:12px;cursor:pointer;scroll-margin:12px;white-space:normal;
+  display:flex;flex-direction:column;gap:8px;min-width:0;text-align:left;color:var(--ink);background:var(--sheet);
+  border:2px solid var(--line);border-radius:11px;padding:10px;cursor:pointer;scroll-margin:14px;white-space:normal;
+  transition:border-color .14s,background .14s,box-shadow .14s;
 }
 #room-board button:hover {border-color:var(--link)}
-#room-board small {width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:13px}
-#room-board button.on {background:var(--tint);border-color:var(--primary)}
-#room-board button.on small {color:var(--link)}
-#room-board button.on small::before {content:'当前 · '}
-#room-board button.queued {box-shadow:inset 0 -4px var(--standby)}
-#room-board button.queued small::before {content:'预选 · ';color:var(--standby)}
-#room-board button.on.queued small::before {content:'当前 / 预选 · '}
+#room-board .room-card-head {display:flex;align-items:center;gap:6px;width:100%;min-width:0}
+#room-board .room-card-num {font-size:11.5px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums;flex:none}
+#room-board .room-card-type {
+  font-size:10.5px;font-weight:600;line-height:1;padding:3px 5px;border-radius:4px;flex:none;
+  color:var(--muted);background:color-mix(in srgb,var(--line) 65%,transparent);
+}
+#room-board .room-card-type[data-type=video] {color:#93c5fd;background:#1e3a5f88}
+#room-board .room-card-type[data-type=lyrics] {color:#86efac;background:#14532d88}
+#room-board .room-card-type[data-type=bible] {color:#fde68a;background:#78350f88}
+#room-board .room-card-type[data-type=ppt],
+#room-board .room-card-type[data-type=pdf] {color:#d8b4fe;background:#4c1d9588}
+#room-board .room-card-title {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12.5px}
+#room-board .room-card-badge {flex:none;font-size:10.5px;font-weight:700;padding:2px 6px;border-radius:999px;line-height:1.3}
+#room-board .room-card-badge:empty {display:none}
+#room-board button.on {background:var(--tint);border-color:var(--primary);box-shadow:0 0 0 1px color-mix(in srgb,var(--primary) 45%,transparent)}
+#room-board button.on .room-card-title,#room-board button.on .room-card-num {color:var(--link)}
+#room-board button.on .room-card-badge {background:var(--primary);color:#fff}
+#room-board button.queued {border-color:var(--standby);box-shadow:inset 0 -3px var(--standby)}
+#room-board button.queued:not(.on) .room-card-badge {background:var(--standby-bg);color:var(--standby)}
+#room-board button.is-played {opacity:.78;border-style:dashed}
+#room-board button.is-played .room-card-badge {background:color-mix(in srgb,var(--line) 80%,transparent);color:var(--muted)}
 #room-board.reviewing button.queued {border-color:var(--standby);background:var(--standby-bg)}
-#room-board .room-words {white-space:pre-line;font-size:clamp(17px,2cqw,24px);line-height:1.6;overflow-wrap:anywhere;width:100%}
+#room-board .room-words {
+  white-space:pre-line;font-size:clamp(13px,calc(var(--room-card-w,290px) * 0.068),26px);
+  line-height:1.58;overflow-wrap:anywhere;width:100%;
+}
 #room-board .pg-thumb {position:relative;display:block;aspect-ratio:16/9;width:100%;background:black;overflow:hidden;border-radius:6px}
 #room-board .pg-thumb img {width:100%;height:100%;object-fit:contain}
 @container program (max-width:650px) {

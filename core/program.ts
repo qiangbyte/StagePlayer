@@ -2697,6 +2697,11 @@ function applyCardZoom() {
   if (!box) return;
   box.classList.toggle('auto-size', !cardZoom);
   box.style.setProperty('--pg-card-w', `${cardZoom || 260}px`);
+  const panel = $('panel-program');
+  if (panel) {
+    if (cardZoom) panel.style.setProperty('--room-card-w', `${cardZoom}px`);
+    else panel.style.removeProperty('--room-card-w');
+  }
   const zoom = $('pg-zoom');
   if (zoom) {
     zoom.value = String(cardZoom || 260);
