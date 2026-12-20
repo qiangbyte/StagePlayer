@@ -991,15 +991,26 @@ export function checkProgramLyric(item: ProgramItem) {
   if (lines.some(l=>Array.from(l).length>24)) return '含长行，请核对大屏和字幕换行';
 }
 
-/** 节目单播放歌词条目：优先用歌词库里的最新版本，否则用条目里的快照 */
+/** 节目单播放歌词条目：若在节目单内直接编辑过正文则优先用条目正文，否则用歌词库里的最新版本 */
 export function playLyricsItem(item: StoredItem, seq: number) {
   const lib = libSong(item.songId);
-  const s = lib || {
-    id: item.songId || item.id as string, title: item.name || '', text: item.text || '', bg: item.bg,
-    fontScale: item.fontScale, coverScale: item.coverScale,
-  };
+  const useEdited = !!item.customText && !!String(item.text || '').trim();
+  const s = useEdited
+    ? {
+        ...(lib || {}),
+        id: lib?.id || item.songId || item.id as string,
+        title: item.name || lib?.title || '',
+        text: item.text || '',
+        bg: item.bg || lib?.bg,
+        fontScale: item.fontScale ?? lib?.fontScale,
+        coverScale: item.coverScale ?? lib?.coverScale,
+      }
+    : (lib || {
+        id: item.songId || item.id as string, title: item.name || '', text: item.text || '', bg: item.bg,
+        fontScale: item.fontScale, coverScale: item.coverScale,
+      });
   let startLine = 0;
-  if (Number.isInteger(item.sectionIndex) && lib) {
+  if (!useEdited && Number.isInteger(item.sectionIndex) && lib) {
     const sh = songSheet(lib);
     const sec = sh.sections?.[item.sectionIndex!];
     if (!sec) throw new Error('歌词页已不存在，请重新加入歌曲');
@@ -2184,6 +2195,39 @@ async function deleteSongsByIds(ids: string[]) {
   } else renderList();
   // 注意：不删 score-cache，搜歌谱仍可找回
   return removed.length;
+}
+
+/** 整体删除聚会/演出时，同步移除仅属于该场次的歌词（保留其他场次仍在引用的歌曲） */
+export async function removeSongsForDeletedEvent(
+  songIds: string[],
+  categoryName: string,
+  keepSongIds: Set<string>,
+): Promise<LibrarySong[]> {
+  const idSet = new Set(songIds.filter(Boolean));
+  const cat = String(categoryName || '').trim();
+  if (!idSet.size && !cat) return [];
+  const targets = songs.filter((s) => {
+    if (keepSongIds.has(s.id)) return false;
+    return idSet.has(s.id) || (!!cat && songCategory(s) === cat);
+  });
+  if (!targets.length) return [];
+  await deleteSongsByIds(targets.map((s) => s.id));
+  return targets;
+}
+
+/** 撤销删除聚会时，恢复此前一并移除的歌词 */
+export function restoreSongs(list: LibrarySong[]) {
+  if (!Array.isArray(list) || !list.length) return;
+  let changed = false;
+  for (const s of [...list].reverse()) {
+    if (!s?.id || libSong(s.id)) continue;
+    songs.unshift(s);
+    changed = true;
+  }
+  if (changed) {
+    saveSongs();
+    renderList();
+  }
 }
 
 /** 文本文件解码：UTF-8 优先，失败按 GBK（国内常见的 .txt / .lrc） */

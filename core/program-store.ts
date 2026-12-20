@@ -23,6 +23,7 @@ export interface StoredItem {
   _cueRetryAt?: number;
   songId?: string;
   text?: string;
+  customText?: boolean;
   bg?: SongBackground;
   fontScale?: number | null;
   coverScale?: number | null;

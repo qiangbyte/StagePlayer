@@ -180,6 +180,7 @@ async function choose(key: string, assigned?: string[], progress?: import('./imp
   }
   const out = [];
   const seen = new Set<string>();
+  const seenMedia = new Set<string>();
   const warnings = [];
   const proof = [];
   for (const [index,file] of files.entries()) {
@@ -201,6 +202,12 @@ async function choose(key: string, assigned?: string[], progress?: import('./imp
       proof.push(...inspectLyrics(path,deck as Required<typeof deck>,deck.groups!));
       for (const song of songs) out.push({id:h.genId(), type:'lyrics' as const, name:song.title, draftSong:song});
     } else {
+      const mediaKey = path.replace(/\\/g, '/').toLowerCase();
+      if (seenMedia.has(mediaKey)) {
+        warnings.push(fileName(file) + ' 重复，已跳过');
+        continue;
+      }
+      seenMedia.add(mediaKey);
       const items = await h.buildMediaItems(path, type);
       if (!items.length) throw new Error(fileName(file)+' 无法读取，原环节已保留');
       out.push(...items);

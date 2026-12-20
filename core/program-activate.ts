@@ -72,6 +72,76 @@ export function bindActivateHost(host: Partial<ActivateHost>) {
   h = { ...h, ...host };
 }
 
+/** 正式活动防重放保护（默认关闭，彩排时可自由重播；开启时自动清空已播标记） */
+let replayGuardOn = false;
+const playedIdsByEvent = new Map<string, Set<string>>();
+let pendingReplayId: string | null = null;
+let pendingReplayUntil = 0;
+
+function eventPlayedSet(eventId = h.curEvent()?.id): Set<string> | null {
+  if (!eventId) return null;
+  let set = playedIdsByEvent.get(eventId);
+  if (!set) {
+    set = new Set();
+    playedIdsByEvent.set(eventId, set);
+  }
+  return set;
+}
+
+export function isReplayGuardOn() {
+  return replayGuardOn;
+}
+
+export function isItemPlayed(itemId: string | number | null | undefined) {
+  if (!replayGuardOn || itemId == null) return false;
+  const eventId = h.curEvent()?.id;
+  if (!eventId) return false;
+  return !!playedIdsByEvent.get(eventId)?.has(String(itemId));
+}
+
+export function toggleReplayGuard() {
+  replayGuardOn = !replayGuardOn;
+  pendingReplayId = null;
+  pendingReplayUntil = 0;
+  if (replayGuardOn) {
+    const eventId = h.curEvent()?.id;
+    if (eventId) playedIdsByEvent.set(eventId, new Set());
+    toast('已开始活动 · 开启防重放（已播标记已清空，未播条目单击即播，已播条目 2.5 秒内再点一次重播）', 3600);
+  } else {
+    toast('已切回彩排模式 · 可自由重播所有节目', 2200);
+  }
+  h.paintActiveState();
+  return replayGuardOn;
+}
+
+function guardReplayClick(item: ProgramItem): boolean {
+  if (!replayGuardOn || !item.id) return false;
+  const id = String(item.id);
+  if (id === String(h.getActiveItemId() ?? '')) return false;
+  if (!isItemPlayed(id)) {
+    pendingReplayId = null;
+    pendingReplayUntil = 0;
+    return false;
+  }
+  const now = performance.now();
+  if (pendingReplayId === id && now < pendingReplayUntil) {
+    pendingReplayId = null;
+    pendingReplayUntil = 0;
+    return false;
+  }
+  pendingReplayId = id;
+  pendingReplayUntil = now + 2500;
+  const card = document.querySelector<HTMLElement>(`#pg-items .pg-item[data-id="${CSS.escape(id)}"]`);
+  if (card) {
+    card.classList.remove('is-replay-warn');
+    void card.offsetWidth;
+    card.classList.add('is-replay-warn');
+    setTimeout(() => card.classList.remove('is-replay-warn'), 700);
+  }
+  toast(`「${item.name || item.title || '该节目'}」已播过 · 2.5 秒内再点一次重播`, 2500);
+  return true;
+}
+
 export function syncPlayGoBtn() {
   const go = h.$('pg-go');
   if (!go) return;
@@ -161,6 +231,8 @@ async function decodeImage(src: string) {
 
 export async function activate(item: ProgramItem | null | undefined, restoreFrame: ((seq: number) => boolean) | null = null) {
   if (!item) return false;
+  // 活动防重放：已播过的条目需 2.5 秒内再点一次（或再按一次上一条）才重播；未播过的临场跳播不受影响。
+  if (typeof restoreFrame !== 'function' && guardReplayClick(item)) return false;
   // 音画分离模式：点击音乐只切背景声，绝不抢走当前大屏 PPT/PDF/经文/歌词的焦点
   if (h.getSplitAvMode() && item.type === 'audio') {
     const snap = getAudioSnapshot();
@@ -218,6 +290,9 @@ export async function activate(item: ProgramItem | null | undefined, restoreFram
     transition = null;
     warnOutputGates(item);
     const committed = h.curEvent()!.items.find(it => it.id === request.id)!;
+    if (replayGuardOn && committed.id != null) {
+      eventPlayedSet(request.eventId)?.add(String(committed.id));
+    }
     walkStart(committed);
     h.setActiveItemId(committed.id);
     document.dispatchEvent(new CustomEvent('sp:program-activated', { detail: { id: item.id, type: item.type } }));

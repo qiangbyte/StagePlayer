@@ -159,7 +159,7 @@ import {
 import { bindLivePreviewHost, syncCardLivePreview } from './program-live-preview.js';
 import {
   bindActivateHost, activate, programTransition, clearTransition, programGo as activateProgramGo, programStep as activateProgramStep,
-  syncPlayGoBtn, programStepIndex,
+  syncPlayGoBtn, programStepIndex, isReplayGuardOn, isItemPlayed, toggleReplayGuard,
 } from './program-activate.js';
 
 export { stepBgAudio, toggleBgAudio } from './program-audio-dock.js';
@@ -400,6 +400,7 @@ export function getProgramRemoteList() {
       missing: !!it.path && getMediaMeta(it.path)?.exists === false,
       active: it.id === activeItemId,
       done: aidx >= 0 && i < aidx,
+      played: isReplayGuardOn() && isItemPlayed(it.id),
     };
   });
   return {
@@ -1021,6 +1022,19 @@ export function initProgram() {
     });
   }
   $('pg-select-mode')?.addEventListener('click', () => setSelectMode(!selectMode));
+  const syncReplayGuardBtn = () => {
+    const btn = $('pg-replay-guard');
+    if (!btn) return;
+    const on = isReplayGuardOn();
+    btn.classList.toggle('is-on', on);
+    btn.setAttribute('aria-pressed', String(on));
+    btn.textContent = on ? '防重放中' : '开始活动';
+  };
+  $('pg-replay-guard')?.addEventListener('click', () => {
+    toggleReplayGuard();
+    syncReplayGuardBtn();
+  });
+  syncReplayGuardBtn();
   $('pg-sel-done')?.addEventListener('click', () => setSelectMode(false));
   $('pg-select-all')?.addEventListener('click', () => selectVisiblePrograms(true));
   $('pg-move-sel')?.addEventListener('click', () => moveSelectedItems());
@@ -1185,6 +1199,23 @@ export function initProgram() {
       selectedIds.clear();
       lastSelectAnchorId = null;
     }
+    const evSongIds = (removed.items || [])
+      .filter((it) => it.type === 'lyrics' && it.songId)
+      .map((it) => String(it.songId));
+    const keepSongIds = new Set<string>();
+    for (const evItem of events) {
+      for (const it of evItem.items || []) {
+        if (it.type === 'lyrics' && it.songId) keepSongIds.add(String(it.songId));
+      }
+    }
+    let removedSongs: Awaited<ReturnType<typeof import('./lyrics-show.js').removeSongsForDeletedEvent>> = [];
+    const catName = removed.service ? String(removed.name || '').trim() : '';
+    if (evSongIds.length || catName) {
+      try {
+        const lyricsMod = await import('./lyrics-show.js');
+        removedSongs = await lyricsMod.removeSongsForDeletedEvent(evSongIds, catName, keepSongIds);
+      } catch { /* ignore */ }
+    }
     save();
     renderEvents();
     renderItems();
@@ -1193,11 +1224,17 @@ export function initProgram() {
     syncSelectionUi();
     fillLobbyForm();
     syncLobbyRemain();
+    if (removedSongs.length) {
+      toast(`已删除演出「${removed.name || '未命名演出'}」，并同步删除 ${removedSongs.length} 首对应歌词`);
+    }
     pushUndo(`删除演出「${removed.name || '未命名演出'}」`, () => {
       if (events.some((x) => x.id === removed.id)) return;
       events.splice(Math.min(Math.max(0, at), events.length), 0, removed);
       currentId = removed.id!;
       activeItemId = oldActive;
+      if (removedSongs.length) {
+        import('./lyrics-show.js').then((m) => m.restoreSongs(removedSongs)).catch(() => {});
+      }
       save();
       renderEvents();
       renderItems();
@@ -2245,10 +2282,24 @@ function paintActiveState() {
     return;
   }
   const aidx = activeIndex();
+  const guardOn = isReplayGuardOn();
   rows.forEach((el, i) => {
     const on = el.dataset.id === activeItemId;
+    const played = guardOn && !on && isItemPlayed(el.dataset.id);
     el.classList.toggle('active', on);
     el.classList.toggle('done', aidx >= 0 && i < aidx);
+    el.classList.toggle('is-played', played);
+    let badge = el.querySelector('.pg-played-badge');
+    if (played) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'pg-played-badge';
+        badge.textContent = '✓ 已播';
+        (el.querySelector('.pg-thumb') || el).appendChild(badge);
+      }
+    } else if (badge) {
+      badge.remove();
+    }
   });
 }
 

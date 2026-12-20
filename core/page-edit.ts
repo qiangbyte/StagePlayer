@@ -203,6 +203,7 @@ async function openItemEditor(kind: ItemKind, item: ProgramItem, opts: EditorOpt
   if (!result) return null;
   item.name = result.name.trim() || item.name;
   item.text = result.text;
+  item.customText = true;
   opts.onSaved?.({ item, kind });
   toast('歌词条目已更新');
   return { item, kind };
