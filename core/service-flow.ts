@@ -185,7 +185,14 @@ async function choose(key: string, assigned?: string[], progress?: import('./imp
   const proof = [];
   for (const [index,file] of files.entries()) {
     progress.file(offset+index,'正在复制到素材库…');
-    const type = detectMediaType(file)!;
+    const ext = fileName(file).split('.').pop()?.toLowerCase() || '';
+    const detected = detectMediaType(file);
+    const type = detected || (worship && ext === 'ppt' ? 'ppt' : null);
+    if (!type) {
+      throw new Error(ext === 'ppt'
+        ? `${fileName(file)} 是旧版 .ppt 格式，当前环节仅支持 .pptx / .pdf，请先另存为 .pptx`
+        : `暂不支持该文件格式：${fileName(file)}`);
+    }
     const path = await ensureLocalMedia(file, type);
     progress.stage(worship ? '正在识别诗歌与经文…' : documentPhase(type));
     if (worship) {

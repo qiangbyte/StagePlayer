@@ -7,10 +7,11 @@ import { runImport } from './import-progress.js';
  * 确保文件在应用素材库里；已在库中则原样返回。
  * kind: audio | video | ppt | pdf | image | lyrics | other
  */
-export async function ensureLocalMedia(path: string, kind = 'other') {
+export async function ensureLocalMedia(path: string, kind: string | null | undefined = 'other') {
   const p = String(path || '').trim();
   if (!p) return p;
-  return invoke('import_media', { path: p, kind });
+  const safeKind = String(kind || 'other').trim() || 'other';
+  return invoke('import_media', { path: p, kind: safeKind });
 }
 
 /** 批量复制；失败的跳过并提示，返回成功后的本地路径列表 */
