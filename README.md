@@ -6,7 +6,7 @@
 
 - 技术栈：Tauri 2 + Rust 后端，主控导航与输出按钮使用 Vue 3 + TypeScript + Pinia + Reka UI，其余业务面板和输出窗保留原生 HTML / CSS / JavaScript
 - 平台：Windows 10 / 11（主要测试平台）；macOS 为实验性支持，见文末
-- 当前版本：0.2.11
+- 当前版本：0.2.12
 
 ## 目录
 
