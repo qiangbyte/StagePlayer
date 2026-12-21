@@ -24,6 +24,7 @@ declare global {
     'sp:program-activated': CustomEvent<{id: Id; type: Item['type']}>;
     'sp:program-changed': CustomEvent<Soft & {source: string}>;
     'sp:program-audio-ended': CustomEvent<{path?: string}>;
+    'sp:countdown-auto-play-first': CustomEvent<void>;
     'sp:lyrics-songs-updated': CustomEvent<{songs: LibrarySong[]}>;
     'sp:module-change': CustomEvent<string>;
     'sp:offline-fire': CustomEvent<{label?: string}>;
@@ -102,7 +103,7 @@ import {
   invoke, fmtTime, AUDIO_EXT, VIDEO_EXT, IMAGE_EXT, PPT_EXT, PDF_EXT, detectMediaType,
 } from './util.js';
 import { emitBus } from './sp-bus.js';
-import { isOutputWindowOpen } from './output-main.js';
+import { isOutputWindowOpen, isOutputFrozen } from './output-main.js';
 import {
   bindSeekHost, bindMediaSeek, bindProgramCardSeek, syncItemSeek,
   getActiveMediaProgress, isSeekingMedia, getScrubTargetSec, fmtClock,
@@ -685,6 +686,27 @@ export function initProgram() {
     if (!ev) return toast('暂无演出');
     pushLobbyPage(true);
     toast('已推送开场页 · 到点可 Enter 播第一条', 2800);
+  });
+
+  // 聚会倒计时结束自动播放当前演出/节目单第 1 条（精确到秒）
+  document.addEventListener('sp:countdown-auto-play-first', () => {
+    const ev = curEvent();
+    if (!ev?.items?.length) {
+      toast('⏰ 倒计时已结束，但当前演出/节目单为空', 4500);
+      return;
+    }
+    if (isOutputFrozen()) {
+      toast('⏰ 倒计时已结束，但输出画面已冻结 · 请解冻后手动播放第 1 条', 5000);
+      return;
+    }
+    const first = ev.items[0];
+    toast(`⏰ 倒计时结束 · 自动播放「${first.name || first.title || '第 1 条'}」`, 3200);
+    activate(first);
+    if (!isOutputWindowOpen()) {
+      document.dispatchEvent(new CustomEvent('sp:offline-fire', {
+        detail: { label: '倒计时已触发 · 未投屏 · 按 F' },
+      }));
+    }
   });
 
   // 歌词翻行时刷新末句 / 剩行 chip

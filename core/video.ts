@@ -605,7 +605,13 @@ export function videoStep(delta: number) {
     ? items.findIndex((it) => videos.indexOf(it.path) === outIdx)
     : items.findIndex((it) => videos.indexOf(it.path) === current);
   if (pos < 0) pos = delta > 0 ? -1 : 0;
-  const next = items[(pos + delta + items.length) % items.length];
+  const raw = pos + delta;
+  if (isReplayGuardOn() && (raw < 0 || raw >= items.length)) {
+    toast(delta > 0 ? '已到最后一条视频（防重放中）' : '已到第一条视频', 1800);
+    return false;
+  }
+  const next = items[((raw % items.length) + items.length) % items.length];
+  if (guardVideoManualReplay(next.path)) return false;
   const i = videos.indexOf(next.path);
   if (i < 0) return false;
   loadInPreview(i, false);
@@ -710,7 +716,17 @@ function paintVideoActive() {
     card.classList.toggle('current', isOut || (outIdx < 0 && isSel));
     card.classList.toggle('playing', isOut ? playing : (outIdx < 0 && isSel && playing));
     const path = card.dataset.path || videos[idx] || '';
-    card.classList.toggle('is-played', !isOut && isReplayPlayed('video', path));
+    const played = !isOut && isReplayPlayed('video', path);
+    card.classList.toggle('is-played', played);
+    let playedBadge = card.querySelector<HTMLElement>('.media-played-badge');
+    if (played && !playedBadge) {
+      playedBadge = document.createElement('span');
+      playedBadge.className = 'media-played-badge';
+      playedBadge.textContent = '已播';
+      (card.querySelector('.audio-card-meta, .audio-card-foot, .audio-card-top') || card).appendChild(playedBadge);
+    } else if (!played && playedBadge) {
+      playedBadge.remove();
+    }
     syncVideoCardBadge(card, isOut || (outIdx < 0 && isSel), isOut ? playing : (outIdx < 0 && isSel && playing));
     const volEl = card.querySelector<HTMLElement>('.audio-card-vol');
     if (volEl) volEl.textContent = `🔊 ${vol}`;

@@ -195,12 +195,7 @@
 #room-controls .room-ctrl-nav button {padding:7px 15px;font-size:14px;font-weight:600;background:var(--tint);color:var(--link);border-color:color-mix(in srgb,var(--link) 30%,var(--line))}
 #room-controls .room-ctrl-nav button:enabled:hover {background:color-mix(in srgb,var(--primary) 22%,var(--tint));border-color:var(--link)}
 #room-controls #room-guard.is-on {color:#86efac;background:#14532d66;border-color:#22c55e88;font-weight:600}
-#room-board button.is-replay-warn {border-color:#f59e0b;box-shadow:0 0 0 2px #f59e0b66;animation:room-shake .36s ease-in-out}
-@keyframes room-shake {
-  0%,100% {transform:translateX(0)}
-  25% {transform:translateX(-5px)}
-  75% {transform:translateX(5px)}
-}
+#room-board button.is-replay-warn {animation:pg-confirm .7s ease-out;--pg-ring:#f59e0b}
 #room-context {margin-right:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:14px;font-weight:600}
 .room-live #room-parts:not([hidden]) {
   display:flex;align-items:center;gap:6px;flex:none;overflow-x:auto;padding:6px var(--pad);
@@ -262,8 +257,8 @@
 #room-board button.on .room-card-badge {background:var(--primary);color:#fff}
 #room-board button.queued {border-color:var(--standby);box-shadow:inset 0 -3px var(--standby)}
 #room-board button.queued:not(.on) .room-card-badge {background:var(--standby-bg);color:var(--standby)}
-#room-board button.is-played {opacity:.78;border-style:dashed}
-#room-board button.is-played .room-card-badge {background:color-mix(in srgb,var(--line) 80%,transparent);color:var(--muted)}
+#room-board button.is-played {opacity:.68}
+#room-board button.is-played .room-card-badge {background:rgba(15,23,42,.78);color:#86efac;border:1px solid rgba(74,222,128,.45)}
 #room-board.reviewing button.queued {border-color:var(--standby);background:var(--standby-bg)}
 #room-board .room-words {
   white-space:pre-line;font-size:clamp(13px,calc(var(--room-card-w,290px) * 0.068),26px);

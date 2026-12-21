@@ -29,6 +29,7 @@ const DEFAULT_CFG = {
   bgAnim: 'waves',
   digitAnim: 'pulse',
   bgImage: '',
+  autoPlayFirst: false,
 };
 
 function loadCfg() {
@@ -314,7 +315,13 @@ export function initTimers() {
         stopTick();
         syncTopbarAndStatus();
         syncPreviewAndLiveOutput(false);
-        toast('⏰ 聚会倒计时时间到！点顶栏「到点 · 点开场」可推开场页', 6000);
+        if (cfg.autoPlayFirst) {
+          cdEndAtEpoch = 0;
+          syncTopbarAndStatus();
+          document.dispatchEvent(new CustomEvent('sp:countdown-auto-play-first'));
+        } else {
+          toast('⏰ 聚会倒计时时间到！点顶栏「到点 · 点开场」可推开场页', 6000);
+        }
       }
     }, 200);
     return true;
@@ -446,6 +453,8 @@ export function initTimers() {
     if (endInput && endInput.value !== cfg.endText) endInput.value = cfg.endText || '';
     if (bgAnimSel) bgAnimSel.value = cfg.bgAnim || 'waves';
     if (digitAnimSel) digitAnimSel.value = cfg.digitAnim || 'pulse';
+    const autoChk = $('cd-autostart-program') as HTMLInputElement | null;
+    if (autoChk) autoChk.checked = !!cfg.autoPlayFirst;
 
     if (clearBgBtn) clearBgBtn.classList.toggle('hidden', !cfg.bgImage);
     if (bgNameEl) bgNameEl.textContent = cfg.bgImage ? `已选图片：${fileName(cfg.bgImage)}` : '';
@@ -672,57 +681,30 @@ export function initTimers() {
   });
   modalResetBtn?.addEventListener('click', () => resetCountdown());
 
-  function pad2(n: number) {
-    return String(n).padStart(2, '0');
-  }
-
-  /** 把倒计时目标同步到节目单开场页，复用到点自动开演 */
-  function syncProgramLobbyAutostart() {
-    const chk = $('cd-autostart-program') as HTMLInputElement;
-    if (!chk?.checked) return;
-    const dateEl = $('pg-lobby-date') as HTMLInputElement;
-    const timeEl = $('pg-lobby-time') as HTMLInputElement;
-    const autoEl = $('pg-lobby-autostart') as HTMLInputElement;
-    let end;
-    if (cfg.mode === 'target') {
-      const [hh, mm] = String(cfg.targetTime || '09:00').split(':').map((x) => parseInt(x, 10) || 0);
-      end = new Date();
-      end.setHours(hh, mm, 0, 0);
-      if (end.getTime() <= Date.now()) end.setDate(end.getDate() + 1);
-    } else {
-      end = new Date(Date.now() + Math.max(1, Number(cfg.minutes) || 10) * 60 * 1000);
-    }
-    if (dateEl) {
-      dateEl.value = `${end.getFullYear()}-${pad2(end.getMonth() + 1)}-${pad2(end.getDate())}`;
-      dateEl.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    if (timeEl) {
-      timeEl.value = `${pad2(end.getHours())}:${pad2(end.getMinutes())}`;
-      timeEl.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    if (autoEl) {
-      autoEl.checked = true;
-      autoEl.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    toast('已同步到节目单「开场页」· 到点将自动开演', 2800);
-  }
-
   $('cd-autostart-program')?.addEventListener('change', () => {
-    if (($('cd-autostart-program') as HTMLInputElement)?.checked) syncProgramLobbyAutostart();
+    const chk = $('cd-autostart-program') as HTMLInputElement | null;
+    cfg.autoPlayFirst = !!chk?.checked;
+    saveCfg(cfg);
+    if (cfg.autoPlayFirst) {
+      toast('已开启 · 倒计时结束将自动播放当前演出/节目单第 1 条', 2800);
+    }
   });
 
   $('cd-modal-only-start')?.addEventListener('click', () => {
-    syncProgramLobbyAutostart();
     if (startCountdown({ pushScreen: false, fresh: true })) {
-      toast('已开启顶部倒计时');
+      toast(cfg.autoPlayFirst ? '已开启顶部倒计时（结束自动播第 1 条）' : '已开启顶部倒计时');
       closeModal();
     }
   });
 
   $('cd-modal-go')?.addEventListener('click', () => {
-    syncProgramLobbyAutostart();
     if (startCountdown({ pushScreen: true, fresh: true })) {
-      toast('已开启聚会倒计时并投屏（点击任意 PPT/歌词即可直接换页）', 4000);
+      toast(
+        cfg.autoPlayFirst
+          ? '已开启倒计时并投屏 · 结束将自动播放当前演出第 1 条'
+          : '已开启聚会倒计时并投屏（点击任意 PPT/歌词即可直接换页）',
+        4000,
+      );
       closeModal();
     }
   });

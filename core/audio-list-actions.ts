@@ -33,7 +33,17 @@ export function paintAudioSongActive(host: CardHost & {folderTitle: string | (()
     row.classList.toggle('keyboard-selected', kb);
     row.classList.toggle('current', on);
     row.classList.toggle('playing', isPlaying);
-    row.classList.toggle('is-played', !on && !!isPlayed?.(path));
+    const played = !on && !!isPlayed?.(path);
+    row.classList.toggle('is-played', played);
+    let playedBadge = row.querySelector<HTMLElement>('.media-played-badge');
+    if (played && !playedBadge) {
+      playedBadge = document.createElement('span');
+      playedBadge.className = 'media-played-badge';
+      playedBadge.textContent = '已播';
+      (row.querySelector('.audio-card-meta, .audio-card-foot, .audio-card-top') || row).appendChild(playedBadge);
+    } else if (!played && playedBadge) {
+      playedBadge.remove();
+    }
     const volInfo = cardVolLabel(path);
     row.classList.toggle('has-vol-preset', volInfo.preset);
     const stateBadge = row.querySelector<HTMLElement>('.audio-card-paused-badge, .audio-card-playing-badge');

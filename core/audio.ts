@@ -3050,7 +3050,7 @@ function paintLoopMode() {
   const btnLoop = $('audio-loop')!;
   if (btnLoop) btnLoop.textContent = label;
   const pgLoop = $('pg-audio-loop');
-  if (pgLoop) {
+  if (pgLoop && !['stop', 'next-audio', 'next-all'].includes(pgLoop.dataset.mode || '')) {
     pgLoop.textContent = label;
     pgLoop.dataset.mode = loopMode;
   }
