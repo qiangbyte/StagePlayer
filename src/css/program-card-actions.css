@@ -64,10 +64,24 @@ body.live-locked #pg-items :is(.pg-num,.pg-corner-num)::before,
   pointer-events: none;
 }
 #pg-items.view-list .pg-item .pg-played-badge { position: static; margin-left: 6px; flex: none; }
-#pg-replay-guard.is-on {
+#pg-replay-guard.is-on,
+#audio-replay-guard.is-on,
+#video-replay-guard.is-on {
   background: rgba(245, 158, 11, .18);
   border-color: rgba(245, 158, 11, .65);
   color: #fbbf24;
+}
+.audio-card.is-played,
+.video-card.is-played {
+  opacity: .72;
+  border-style: dashed;
+}
+.audio-card.is-replay-warn,
+.video-card.is-replay-warn {
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, .55) !important;
+  animation: pg-confirm .7s ease-out;
+  --pg-ring: #f59e0b;
 }
 @keyframes pg-confirm {
   0%, 45% { outline: 3px solid var(--pg-ring); outline-offset: -3px; }

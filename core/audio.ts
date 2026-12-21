@@ -53,6 +53,7 @@ interface AudioElements {
   'audio-vol-unity': HTMLButtonElement;
   'sys-volume': HTMLInputElement;
   'audio-loop': HTMLButtonElement;
+  'audio-replay-guard': HTMLButtonElement;
   'audio-push-card': HTMLButtonElement;
   'audio-bg-only': HTMLButtonElement;
   'audio-auto-push': HTMLInputElement;
@@ -68,6 +69,10 @@ import {
 // 音频模块：波形 / 频谱 / LED 计时 + 活动目录绑定
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsGetCached, lsSet, invoke, listen, toast, AUDIO_EXT } from './util.js';
+import {
+  guardReplayClick, isReplayGuardOn, isReplayPlayed, markReplayPlayed,
+  resetReplayBucket, toggleReplayGuardState, syncReplayGuardButton,
+} from './replay-guard.js';
 import { renderAudioList } from './audio-list-ui.js';
 import { paintAudioSongActive, bindAudioListInteractions } from './audio-list-actions.js';
 import { emitBus, on as onBus } from './sp-bus.js';
@@ -121,8 +126,15 @@ function deviceArgs() {
   return { deviceName: null, deviceIndex: idx == null ? null : +idx };
 }
 const LS_LOOP = 'sp.audio.loopMode';
+const LS_LOOP_DEFAULT_MIGRATED = 'sp.audio.loopDefaultNoneV1';
 const LS_AUDIO_BG_ONLY = 'sp.audio.bgOnly';
-let loopMode = ['all', 'one', 'none'].includes(lsGet(LS_LOOP, 'all') as string) ? lsGet(LS_LOOP, 'all') as string : 'all';
+// 默认「顺序播放」（播到最后一首即停，不再从头放第一首）；老版本默认保存过 'all'，一次性迁移为 'none'
+if (!lsGet(LS_LOOP_DEFAULT_MIGRATED, false)) {
+  lsSet(LS_LOOP, 'none');
+  lsSet(LS_LOOP_DEFAULT_MIGRATED, true);
+}
+const savedLoop = lsGet(LS_LOOP, 'none') as string;
+let loopMode = ['all', 'one', 'none'].includes(savedLoop) ? savedLoop : 'none';
 let audioBgOnly = !!lsGet(LS_AUDIO_BG_ONLY, false);
 
 export function isAudioBgOnly() {
@@ -1423,6 +1435,7 @@ function loadFile(path: string, autoplay = true, opts: LoadOptions = {}) {
     return playP
       .then(() => {
         if (myGen !== loadGen) return;
+        markReplayPlayed('audio', path);
         if (pushOutput) pushCard(outSeq).catch(() => {});
         paintSongActive();
       })
@@ -1580,12 +1593,33 @@ function scheduleBuildWave(path: string) {
   }, 0);
 }
 
+function audioCardSelector(path: string) {
+  return `.audio-card[data-path="${CSS.escape(path)}"]`;
+}
+
+function guardAudioManualReplay(path: string) {
+  if (!isReplayGuardOn() || path === currentPath) return false;
+  return guardReplayClick({
+    scope: 'audio',
+    key: path,
+    currentKey: currentPath,
+    label: cardLabel(findItem(path) || { path }),
+    selectors: [audioCardSelector(path)],
+  });
+}
+
 function step(d: number) {
   const items = visibleAudioItems();
   if (!items.length) return false;
   const idx = items.findIndex((i) => i.path === currentPath);
-  const next = items[(((idx < 0 ? 0 : idx) + d) % items.length + items.length) % items.length];
-  loadFile(next.path, true, { stepTrack:true }).catch(() => {});
+  const raw = (idx < 0 ? 0 : idx) + d;
+  if (loopMode === 'none' && (raw < 0 || raw >= items.length)) {
+    toast(d > 0 ? '已到最后一首（顺序播放）' : '已到第一首', 1800);
+    return false;
+  }
+  const next = items[((raw % items.length) + items.length) % items.length];
+  if (guardAudioManualReplay(next.path)) return false;
+  loadFile(next.path, true, { stepTrack: true }).catch(() => {});
   return true;
 }
 
@@ -1624,6 +1658,7 @@ export async function playSelectedAudio() {
   if (path === currentPath) {
     if (!playing) await play();
   } else {
+    if (guardAudioManualReplay(path!)) return false;
     await loadFile(path!, true, { skipList: true });
   }
   return true;
@@ -1789,6 +1824,7 @@ function paintSongActive() {
   paintAudioSongActive({
     $, currentPath, selectedSongPath, playing, cardVolLabel, getItemLoopMode, loopBtnMeta,
     getItemVocalCancel, vocalBtnMeta, folderTitle: () => folderTitle('audio'), visibleAudioItems,
+    isPlayed: (path) => isReplayPlayed('audio', path),
   });
 }
 
@@ -2224,6 +2260,7 @@ export function initAudio() {
     onLoop: toggleItemLoopMode,
     onVocal: toggleItemVocalCancel,
     onCardActivate: (path) => {
+      if (path !== currentPath && guardAudioManualReplay(path!)) return;
       selectedSongPath = path;
       fillCueBar(path);
       if (path === currentPath) {
@@ -2527,8 +2564,22 @@ export function initAudio() {
     cycleLoopMode();
     btnLoop.blur();
   });
-  // 记住上次的循环方式（重启后不再默默回到列表循环）
+  // 记住上次的循环方式（默认顺序播放：放到最后一首即停）
   paintLoopMode();
+
+  const btnGuard = $('audio-replay-guard');
+  btnGuard?.addEventListener('click', () => {
+    toggleReplayGuardState();
+    btnGuard.blur();
+  });
+  syncReplayGuardButton(btnGuard);
+  document.addEventListener('sp:replay-guard-changed', (e) => {
+    if ((e as CustomEvent<{on?: boolean}>)?.detail?.on) {
+      resetReplayBucket('audio', 'lib', playing && currentPath ? currentPath : null);
+    }
+    syncReplayGuardButton(btnGuard);
+    paintSongActive();
+  });
 
   btnPush.addEventListener('click', () => {
     if (currentPath) pushCard().catch(() => {});

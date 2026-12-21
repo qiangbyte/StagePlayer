@@ -419,7 +419,7 @@ function initSettings() {
   const verEl = $('app-version');
   if (verEl) {
     window.__TAURI__?.app?.getVersion?.()
-      .then((v) => { if (v) verEl.textContent = `StagePlayer v${v}`; })
+      .then((v) => { if (v) verEl.textContent = `毅步到位 v${v}`; })
       .catch(() => {});
   }
 }
@@ -898,7 +898,7 @@ function initOutputControls() {
   // 关闭主窗口前先落盘；存盘失败时让用户重试或明确选择仍然退出。
   listen('main:close-requested', async (event) => {
     try { await invoke('close_request_handled', { active: true }); } catch { /* ignore */ }
-    if (event.payload && !(await uiConfirm('大屏正在投屏，确定退出演出播放器吗？\n退出后大屏会一起关闭。', { title: '确认退出', okText: '仍然退出', danger: true }))) {
+    if (event.payload && !(await uiConfirm('大屏正在投屏，确定退出「毅步到位」吗？\n退出后大屏会一起关闭。', { title: '确认退出', okText: '仍然退出', danger: true }))) {
       try { await invoke('close_request_handled', { active: false }); } catch { /* ignore */ }
       return;
     }

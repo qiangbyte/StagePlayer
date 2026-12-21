@@ -1,4 +1,4 @@
-# StagePlayer 演出播放器
+# 毅步到位（StagePlayer）
 
 一个软件搞定演出 / 晚会现场的 **音频、视频、PPT、PDF、圣经经文、歌词投屏** 播放与输出。主控窗口在电脑上操作，输出窗口拖到投影仪或副屏全屏显示，观众只看到画面。
 
@@ -235,7 +235,7 @@ AI / Agent 改代码入口见 [AGENTS.md](AGENTS.md)（地图：[docs/AI_MAP.md]
 
 ### 直接使用安装包（Windows）
 
-1. 到 Release 页面下载最新的 `演出播放器_x.y.z_x64-setup.exe`。
+1. 到 Release 页面下载最新的 `毅步到位_x.y.z_x64-setup.exe`。
 2. 双击安装。Windows 可能弹出 SmartScreen 提示（安装包没有代码签名），点「更多信息」→「仍要运行」。
 3. 首次启动如果提示缺少 WebView2，安装包会自动下载安装。
 
@@ -473,7 +473,7 @@ npm run build      # 编译 release 版 sidecar，并打包 NSIS 安装包
 
 仓库里已经包含 macOS 的打包配置（`scripts/build-mac.sh`、`.github/workflows/release.yml`、`src-tauri/tauri.macos.conf.json`），用于生成 Apple 芯片（arm64）的 `.dmg`。目前 **尚未在 macOS 上完整验证**，以下情况需要注意：
 
-- 安装包没有 Apple 开发者签名。若提示“已损坏”，在终端执行 `xattr -cr /Applications/演出播放器.app`，或右键 → 打开。
+- 安装包没有 Apple 开发者签名。若提示“已损坏”，在终端执行 `xattr -cr /Applications/毅步到位.app`，或右键 → 打开。
 - 视频缩略图在 Mac 上不生成，显示占位图；系统音量联动不可用。
 - 语音跟词需要麦克风授权（已在 `Info.plist` 中声明用途）。
 

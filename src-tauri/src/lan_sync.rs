@@ -668,7 +668,7 @@ pub fn lan_sync_stage_pack(
 pub async fn lan_sync_discover() -> Result<Vec<LanPeer>, String> {
     tokio::task::spawn_blocking(|| {
         let sock = UdpSocket::bind(("0.0.0.0", UDP_DISCOVER_PORT))
-            .map_err(|e| format!("无法监听局域网发现端口 {UDP_DISCOVER_PORT}：{e}（请关掉本机另一份演出播放器，或检查防火墙 UDP {UDP_DISCOVER_PORT}）"))?;
+            .map_err(|e| format!("无法监听局域网发现端口 {UDP_DISCOVER_PORT}：{e}（请关掉本机另一份毅步到位，或检查防火墙 UDP {UDP_DISCOVER_PORT}）"))?;
         let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
         // 主控每秒广播；听 3.5 秒可至少吃到 2～3 帧，避免错过
         let deadline = Instant::now() + Duration::from_millis(3500);

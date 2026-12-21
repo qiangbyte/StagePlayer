@@ -171,7 +171,7 @@
     } else {
       stEl.textContent = 'ON AIR';
     }
-    $('pr-title').textContent = pr.title || st.now?.name || st.now?.title || 'StagePlayer 讲台提词';
+    $('pr-title').textContent = pr.title || st.now?.name || st.now?.title || '毅步到位 讲台提词';
     const timing = st.collaboration?.timing;
     const subBits = [
       st.now?.step ? `${st.moduleLabel} ${st.now.step}` : '',
@@ -979,7 +979,7 @@
       } else if (st.now?.kind === 'lyricshow' || st.now?.kind === 'bible' || st.now?.kind === 'blank') {
         body.innerHTML = `<div class="pad-mon-text">${esc(st.now?.detail || st.now?.title || '')}</div>`;
       } else {
-        body.innerHTML = `<div class="pad-mon-text">${esc(st.now?.title || st.now?.name || 'StagePlayer 待机')}</div>`;
+        body.innerHTML = `<div class="pad-mon-text">${esc(st.now?.title || st.now?.name || '毅步到位 待机')}</div>`;
       }
     }
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "演出播放器",
+  "productName": "毅步到位",
   "version": "0.2.11",
   "identifier": "com.stageplayer.app",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "StagePlayer 演出播放器",
+        "title": "毅步到位",
         "width": 1440,
         "height": 880,
         "minWidth": 960,

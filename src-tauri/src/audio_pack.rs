@@ -396,7 +396,7 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
   let manifest: Value =
     serde_json::from_str(&manifest_s).map_err(|e| format!("manifest 无效: {e}"))?;
   if manifest.get("format").and_then(|x| x.as_str()) != Some(FORMAT) {
-    return Err("不是演出播放器音频打包".into());
+    return Err("不是毅步到位音频打包".into());
   }
 
   let pack_id = format!("pack-{}", unix_now());

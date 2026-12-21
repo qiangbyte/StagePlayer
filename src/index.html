@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StagePlayer 演出播放器</title>
+  <title>毅步到位</title>
   <link rel="stylesheet" href="css/app.css?v=th1" />
   <link rel="stylesheet" href="css/themes.css?v=th1" />
   <link rel="stylesheet" href="css/console.css" />
@@ -488,7 +488,7 @@
                 </div>
               </div>
                 </div>
-                <div class="pop-ver" id="app-version">StagePlayer</div>
+                <div class="pop-ver" id="app-version">毅步到位</div>
               </div>
             </div>
           </div>
@@ -756,7 +756,8 @@
                     <input type="range" id="sys-volume" min="0" max="1" step="0.01" value="0" />
                     <span class="vol-pct mono" id="sys-vol-label">--</span>
                   </span>
-                  <button class="mini-btn" id="audio-loop" title="列表策略：列表循环 / 全局单曲 / 顺序停。卡片右上角循环只改本曲">列表循环</button>
+                  <button class="mini-btn" id="audio-loop" title="列表策略：顺序播放（播完最后即停）/ 列表循环 / 全局单曲。卡片右上角循环只改本曲">顺序播放</button>
+                  <button type="button" class="mini-btn" id="audio-replay-guard" aria-pressed="false" title="开启后已播音频需间隔半秒再点一次才能重播（不影响单曲循环/列表循环自动播）">防重放关</button>
                 </div>
                 <div class="audio-ctrl-row audio-ctrl-extra">
                   <button class="mini-btn hidden" id="audio-push-card" title="推到扩展屏：有同名 .lrc/.txt 则滚歌词，否则标题卡">推送歌词/标题</button>
@@ -831,6 +832,7 @@
                     <button class="btn primary" id="video-push">推送到输出</button>
                     <button class="btn" id="video-stop">停止输出</button>
                     <button class="btn" id="video-loop" title="切换当前视频单曲循环（同步大屏）">↻ 单曲循环</button>
+                    <button type="button" class="btn" id="video-replay-guard" aria-pressed="false" title="开启后已播视频需间隔半秒再点一次才能重播（不影响本片循环）">防重放关</button>
                     <button type="button" class="mini-btn" id="video-note-toggle" title="显示/隐藏本条视频备注栏">备注</button>
                     <span class="hint-inline">空格/G 播停 · ⇥ 推大屏 · GG 重头 · ↑↓音量</span>
                   </div>

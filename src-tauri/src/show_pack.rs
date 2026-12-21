@@ -339,7 +339,7 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<ShowPackImportResult, 
   let manifest: Value =
     serde_json::from_str(&manifest_s).map_err(|e| format!("show.json 无效: {e}"))?;
   if manifest.get("format").and_then(|x| x.as_str()) != Some(FORMAT) {
-    return Err("不是演出播放器导出的 .spshow 整场包".into());
+    return Err("不是毅步到位导出的 .spshow 整场包".into());
   }
   let mut event = manifest
     .get("event")

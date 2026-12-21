@@ -1034,6 +1034,10 @@ export function initProgram() {
     toggleReplayGuard();
     syncReplayGuardBtn();
   });
+  document.addEventListener('sp:replay-guard-changed', () => {
+    syncReplayGuardBtn();
+    paintActiveState();
+  });
   syncReplayGuardBtn();
   $('pg-sel-done')?.addEventListener('click', () => setSelectMode(false));
   $('pg-select-all')?.addEventListener('click', () => selectVisiblePrograms(true));

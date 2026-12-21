@@ -14,10 +14,10 @@ import { showCtxMenu } from './ctx-menu.js';
 import { bindCardDrag } from './list-drag.js';
 
 /** 只改高亮/状态，不重建整表（起播零卡顿关键） */
-export function paintAudioSongActive(host: CardHost & {folderTitle: string | (() => string)}) {
+export function paintAudioSongActive(host: CardHost & {folderTitle: string | (() => string); isPlayed?: (path: string) => boolean}) {
   const {
     $, currentPath, selectedSongPath, playing, cardVolLabel, getItemLoopMode, loopBtnMeta,
-    getItemVocalCancel, vocalBtnMeta, folderTitle, visibleAudioItems,
+    getItemVocalCancel, vocalBtnMeta, folderTitle, visibleAudioItems, isPlayed,
   } = host;
 
   const list = $('audio-song-list') || $('audio-list');
@@ -33,6 +33,7 @@ export function paintAudioSongActive(host: CardHost & {folderTitle: string | (()
     row.classList.toggle('keyboard-selected', kb);
     row.classList.toggle('current', on);
     row.classList.toggle('playing', isPlaying);
+    row.classList.toggle('is-played', !on && !!isPlayed?.(path));
     const volInfo = cardVolLabel(path);
     row.classList.toggle('has-vol-preset', volInfo.preset);
     const stateBadge = row.querySelector<HTMLElement>('.audio-card-paused-badge, .audio-card-playing-badge');

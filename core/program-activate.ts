@@ -34,6 +34,13 @@ import { sermonBoundary, isSermonPart } from './service-plan.js';
 
 import { toast, convertFileSrc } from './util.js';
 import {
+  isReplayGuardOn as isGuardOn,
+  isReplayPlayed,
+  markReplayPlayed,
+  setReplayGuardState,
+  guardReplayClick as checkReplayGuard,
+} from './replay-guard.js';
+import {
   pushToOutput, outputConfirmation, claimOutputSeq, currentOutputSeq, isOutputFrozen, isOutputWindowOpen, getCurrentOutput, getLiveVideoProgress,
 } from './output-main.js';
 import {
@@ -72,96 +79,47 @@ export function bindActivateHost(host: Partial<ActivateHost>) {
   h = { ...h, ...host };
 }
 
-/** 正式活动防重放保护（默认关闭，彩排时可自由重播；开启时自动清空已播标记） */
-let replayGuardOn = false;
-const playedIdsByEvent = new Map<string, Set<string>>();
-let pendingReplayId: string | null = null;
-let pendingReplayReadyAt = 0;
-let pendingReplayUntil = 0;
-
-function eventPlayedSet(eventId = h.curEvent()?.id): Set<string> | null {
-  if (!eventId) return null;
-  let set = playedIdsByEvent.get(eventId);
-  if (!set) {
-    set = new Set();
-    playedIdsByEvent.set(eventId, set);
-  }
-  return set;
-}
-
+/** 正式活动防重放保护（与音频库、视频库共用状态；默认关闭，进入现场模式自动开启） */
 export function isReplayGuardOn() {
-  return replayGuardOn;
+  return isGuardOn();
 }
 
 export function isItemPlayed(itemId: string | number | null | undefined) {
-  if (!replayGuardOn || itemId == null) return false;
   const eventId = h.curEvent()?.id;
   if (!eventId) return false;
-  return !!playedIdsByEvent.get(eventId)?.has(String(itemId));
+  return isReplayPlayed('program', itemId, eventId);
 }
 
 export function setReplayGuard(next: boolean, silent = false) {
-  if (replayGuardOn === next) return replayGuardOn;
-  replayGuardOn = next;
-  pendingReplayId = null;
-  pendingReplayReadyAt = 0;
-  pendingReplayUntil = 0;
-  if (replayGuardOn) {
-    const eventId = h.curEvent()?.id;
-    const set = new Set<string>();
-    const activeId = h.getActiveItemId();
-    // 若开启时某条节目已在播/选中，直接记入已播，切走后手滑点回立刻被拦截。
-    if (activeId != null) set.add(String(activeId));
-    if (eventId) playedIdsByEvent.set(eventId, set);
-    if (!silent) toast('已开启防重放（未播条目单击即播，已播条目需间隔半秒再点一次重播）', 3600);
-  } else if (!silent) {
-    toast('已切回彩排模式 · 可自由重播所有节目', 2200);
-  }
+  const out = setReplayGuardState(next, {
+    silent,
+    seedProgram: { eventId: h.curEvent()?.id, activeId: h.getActiveItemId() },
+  });
   h.paintActiveState();
-  document.dispatchEvent(new CustomEvent('sp:replay-guard-changed', { detail: { on: replayGuardOn } }));
-  return replayGuardOn;
+  return out;
 }
 
 export function toggleReplayGuard() {
-  return setReplayGuard(!replayGuardOn, false);
+  return setReplayGuard(!isGuardOn(), false);
 }
 
 function guardReplayClick(item: ProgramItem): boolean {
-  if (!replayGuardOn || !item.id) return false;
+  if (!item.id) return false;
+  const eventId = h.curEvent()?.id;
+  if (!eventId) return false;
   const id = String(item.id);
-  if (id === String(h.getActiveItemId() ?? '')) return false;
-  if (!isItemPlayed(id)) {
-    pendingReplayId = null;
-    pendingReplayReadyAt = 0;
-    pendingReplayUntil = 0;
-    return false;
-  }
-  const now = performance.now();
-  if (pendingReplayId === id && now >= pendingReplayReadyAt && now < pendingReplayUntil) {
-    pendingReplayId = null;
-    pendingReplayReadyAt = 0;
-    pendingReplayUntil = 0;
-    return false;
-  }
-  // 如果是在 500ms 内的快速双击，继续拦截，不误触发重播！
-  if (pendingReplayId === id && now < pendingReplayReadyAt) {
-    return true;
-  }
-  pendingReplayId = id;
-  pendingReplayReadyAt = now + 500;
-  pendingReplayUntil = now + 3500;
   const escaped = CSS.escape(id);
-  const cards = document.querySelectorAll<HTMLElement>(
-    `#pg-items .pg-item[data-id="${escaped}"], #room-board button[data-id="${escaped}"]`,
-  );
-  for (const card of cards) {
-    card.classList.remove('is-replay-warn');
-    void card.offsetWidth;
-    card.classList.add('is-replay-warn');
-    setTimeout(() => card.classList.remove('is-replay-warn'), 700);
-  }
-  toast(`「${item.name || item.title || '该节目'}」已播过 · 请间隔半秒再点一次重播`, 3000);
-  return true;
+  return checkReplayGuard({
+    scope: 'program',
+    group: eventId,
+    key: id,
+    currentKey: h.getActiveItemId(),
+    label: item.name || item.title || '该节目',
+    selectors: [
+      `#pg-items .pg-item[data-id="${escaped}"]`,
+      `#room-board button[data-id="${escaped}"]`,
+    ],
+  });
 }
 
 export function syncPlayGoBtn() {
@@ -312,8 +270,8 @@ export async function activate(item: ProgramItem | null | undefined, restoreFram
     transition = null;
     warnOutputGates(item);
     const committed = h.curEvent()!.items.find(it => it.id === request.id)!;
-    if (replayGuardOn && committed.id != null) {
-      eventPlayedSet(request.eventId)?.add(String(committed.id));
+    if (isGuardOn() && committed.id != null && request.eventId) {
+      markReplayPlayed('program', committed.id, request.eventId);
     }
     walkStart(committed);
     h.setActiveItemId(committed.id);

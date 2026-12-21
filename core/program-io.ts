@@ -227,7 +227,7 @@ async function readShowJson(path: string, genId: GenId): Promise<ImportedEvent |
   }
   const src = doc?.format === FORMAT ? doc.event : null;
   if (!src || !Array.isArray(src.items)) {
-    toast('不是演出播放器导出的节目单文件', 6000);
+    toast('不是毅步到位导出的节目单文件', 6000);
     return null;
   }
   const items = src.items

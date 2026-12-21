@@ -16,6 +16,7 @@ interface VideoElements {
   'video-push': HTMLButtonElement;
   'video-stop': HTMLButtonElement;
   'video-loop': HTMLButtonElement;
+  'video-replay-guard': HTMLButtonElement;
   'video-note-toggle': HTMLButtonElement;
   'monitor-mute': HTMLButtonElement;
   'monitor-volume': HTMLInputElement;
@@ -24,6 +25,10 @@ interface VideoElements {
 // 视频播放模块：目录 + 卡片网格 + 紧凑预览
 
 import { pickFiles, esc, fileName, fileExt, lsGet, lsSet, fmtTime, fmtTimeLong, toast, invoke, VIDEO_EXT } from './util.js';
+import {
+  guardReplayClick, isReplayGuardOn, isReplayPlayed, markReplayPlayed,
+  resetReplayBucket, toggleReplayGuardState, syncReplayGuardButton,
+} from './replay-guard.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { bindCardDrag } from './list-drag.js';
 import { requestAddToProgram } from './program-bridge.js';
@@ -704,6 +709,8 @@ function paintVideoActive() {
     card.classList.toggle('active', isSel && !isOut);
     card.classList.toggle('current', isOut || (outIdx < 0 && isSel));
     card.classList.toggle('playing', isOut ? playing : (outIdx < 0 && isSel && playing));
+    const path = card.dataset.path || videos[idx] || '';
+    card.classList.toggle('is-played', !isOut && isReplayPlayed('video', path));
     syncVideoCardBadge(card, isOut || (outIdx < 0 && isSel), isOut ? playing : (outIdx < 0 && isSel && playing));
     const volEl = card.querySelector<HTMLElement>('.audio-card-vol');
     if (volEl) volEl.textContent = `🔊 ${vol}`;
@@ -1137,6 +1144,7 @@ function pushCurrent(outputSeq?: number | null, src: string | null = null, opts:
   }, outputSeq) !== false;
   paintVideoLoopBtn();
   if (!ok) return false;
+  markReplayPlayed('video', path);
   warmNext(current);
   const btnPush = $('video-push')!;
   if (btnPush) {
@@ -1172,11 +1180,31 @@ function pushCurrent(outputSeq?: number | null, src: string | null = null, opts:
   return true;
 }
 
+function videoCardSelector(path: string) {
+  return `.video-card[data-path="${CSS.escape(path)}"]`;
+}
+
+function guardVideoManualReplay(path: string) {
+  if (!isReplayGuardOn() || !path) return false;
+  const outIdx = outputVideoIndex();
+  const outPath = outIdx >= 0 ? videos[outIdx] : null;
+  if (outPath === path) return false;
+  return guardReplayClick({
+    scope: 'video',
+    key: path,
+    currentKey: outPath,
+    label: getDisplayName(path),
+    selectors: [videoCardSelector(path)],
+  });
+}
+
 /** 切另一条并推大屏：先对齐预览 src，再推，避免带上旧片进度、减少闪一下 */
 async function pushByIndex(i: number) {
   if (i < 0 || i >= videos.length) return false;
+  const targetPath = videos[i];
+  if (guardVideoManualReplay(targetPath)) return false;
   current = i;
-  const path = videos[i];
+  const path = targetPath;
   setPreviewTitle(path);
   fillVideoNote(path);
   paintVideoActive();
@@ -1456,6 +1484,7 @@ export function initVideo() {
       resumeOutputIfCurrent();
       return;
     }
+    if (current >= 0 && !outputIsMine() && guardVideoManualReplay(videos[current])) return;
     const src = current >= 0 ? await mediaUrl(videos[current]).catch(() => null) : null;
     pushCurrent(null, src);
   });
@@ -1477,6 +1506,21 @@ export function initVideo() {
     const on = toggleVideoLoopByPath(path);
     toast(on ? '已开启本视频循环播放' : '已关闭本视频循环播放');
     $('video-loop')?.blur();
+  });
+
+  const btnVideoGuard = $('video-replay-guard');
+  btnVideoGuard?.addEventListener('click', () => {
+    toggleReplayGuardState();
+    btnVideoGuard.blur();
+  });
+  syncReplayGuardButton(btnVideoGuard);
+  document.addEventListener('sp:replay-guard-changed', (e) => {
+    if ((e as CustomEvent<{on?: boolean}>)?.detail?.on) {
+      const outIdx = outputVideoIndex();
+      resetReplayBucket('video', 'lib', outIdx >= 0 ? videos[outIdx] : null);
+    }
+    syncReplayGuardButton(btnVideoGuard);
+    paintVideoActive();
   });
 
   // 视频预览原生 ended 兜底（部分微信/MP4 编码在 WebView2 下 loop 偶发停在末帧）

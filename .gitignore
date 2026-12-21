@@ -39,6 +39,7 @@ data/score-library/
 /src/js/program.js
 /src/js/program-document.js
 /src/js/program-activate.js
+/src/js/replay-guard.js
 /src/js/program-start.js
 /src/js/program-bridge.js
 /src/js/import-progress.js
