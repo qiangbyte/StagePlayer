@@ -55,14 +55,19 @@ body.live-locked #pg-items :is(.pg-num,.pg-corner-num)::before,
 #pg-items .pg-item.pg-moved, #pg-outline .pg-moved { animation: pg-confirm .75s ease-out; --pg-ring: #eab658; }
 #pg-items .pg-item.is-replay-warn,
 .audio-card.is-replay-warn,
-.video-card.is-replay-warn {
+.video-card.is-replay-warn,
+.bg-audio-row.is-replay-warn {
   animation: pg-confirm .7s ease-out;
   --pg-ring: #f59e0b;
 }
 #pg-items .pg-item.is-played,
 .audio-card.is-played,
-.video-card.is-played {
+.video-card.is-played,
+.bg-audio-row.is-played {
   opacity: .68;
+}
+.bg-audio-row-state.is-played-tag {
+  color: #86efac;
 }
 #pg-items .pg-item .pg-played-badge,
 .audio-card .media-played-badge,

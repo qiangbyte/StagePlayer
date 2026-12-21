@@ -783,7 +783,12 @@ fn download_and_verify(
             let actual = format!("{:x}", hasher.finalize());
             if actual != expected {
                 let _ = fs::remove_file(target_new);
-                return Err("SHA-256 校验不匹配，已中止更新以保护现有程序".into());
+                let exp_short: String = expected.chars().take(8).collect();
+                let act_short: String = actual.chars().take(8).collect();
+                let mb = downloaded as f64 / (1024.0 * 1024.0);
+                return Err(format!(
+                    "SHA-256 校验不匹配（已下载 {mb:.2} MB，期望 {exp_short}… / 实际 {act_short}…），已中止更新以保护现有程序"
+                ));
             }
         }
     }
@@ -1353,6 +1358,85 @@ pub async fn updater_download_and_apply(
     });
     Ok(())
 }
+
+#[cfg(target_os = "windows")]
+pub fn migrate_legacy_shortcuts_async() {
+    std::thread::spawn(|| {
+        let Ok(cur_exe) = std::env::current_exe() else { return };
+        let Some(cur_str) = cur_exe.to_str().map(|s| s.to_string()) else { return };
+
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            dirs.push(profile.join("Desktop"));
+            dirs.push(profile.join("OneDrive").join("Desktop"));
+        }
+        if let Some(pub_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+            dirs.push(pub_dir.join("Desktop"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let p = appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+            dirs.push(p.join("演出播放器"));
+            dirs.push(p);
+        }
+        if let Some(progdata) = std::env::var_os("ProgramData").map(PathBuf::from) {
+            let p = progdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+            dirs.push(p.join("演出播放器"));
+            dirs.push(p);
+        }
+
+        let has_legacy = dirs.iter().any(|d| d.join("演出播放器.lnk").exists());
+        if !has_legacy {
+            return;
+        }
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$exe = [Environment]::GetEnvironmentVariable('SP_CURRENT_EXE')
+if (-not $exe) { exit 0 }
+$exeNorm = [IO.Path]::GetFullPath($exe).TrimEnd('\')
+$shell = New-Object -ComObject WScript.Shell
+$dirs = @(
+  [Environment]::GetFolderPath('Desktop'),
+  [Environment]::GetFolderPath('CommonDesktopDirectory'),
+  [Environment]::GetFolderPath('Programs'),
+  (Join-Path ([Environment]::GetFolderPath('Programs')) '演出播放器'),
+  [Environment]::GetFolderPath('CommonPrograms'),
+  (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '演出播放器')
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+$changed = $false
+foreach ($d in $dirs) {
+  $oldLnk = Join-Path $d '演出播放器.lnk'
+  if (-not (Test-Path $oldLnk)) { continue }
+  $sc = $shell.CreateShortcut($oldLnk)
+  if (-not $sc.TargetPath) { continue }
+  $targetNorm = [IO.Path]::GetFullPath($sc.TargetPath).TrimEnd('\')
+  if ($targetNorm -ine $exeNorm) { continue }
+  $newLnk = Join-Path $d '毅步到位.lnk'
+  if (Test-Path $newLnk) {
+    Remove-Item -LiteralPath $oldLnk -Force
+  } else {
+    Rename-Item -LiteralPath $oldLnk -NewName '毅步到位.lnk' -Force
+  }
+  $changed = $true
+}
+if ($changed) {
+  $code = '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);'
+  Add-Type -MemberDefinition $code -Name 'ShNotify' -Namespace 'SP' -ErrorAction SilentlyContinue
+  [SP.ShNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+"#;
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+            .env("SP_CURRENT_EXE", cur_str)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn migrate_legacy_shortcuts_async() {}
 
 #[cfg(test)]
 mod tests {

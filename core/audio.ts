@@ -2580,6 +2580,12 @@ export function initAudio() {
     syncReplayGuardButton(btnGuard);
     paintSongActive();
   });
+  document.addEventListener('sp:video-audible-started', () => {
+    if (playing && !fadingOut) {
+      void fadeOutPauseAudio(1.2);
+      toast('已自动淡出背景音乐，避免与视频声音冲突', 2800);
+    }
+  });
 
   btnPush.addEventListener('click', () => {
     if (currentPath) pushCard().catch(() => {});

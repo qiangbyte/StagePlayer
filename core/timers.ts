@@ -210,8 +210,9 @@ export function initTimers() {
       const showPill = cdRunning || paused || due;
       topPill.classList.toggle('hidden', !showPill);
       const clock = fmtCountdownClock(remain);
+      const autoTag = cfg.autoPlayFirst && cdRunning ? ' · ▶1' : '';
       topPill.textContent = cdRunning
-        ? (topOnly ? `顶栏 · ${clock}` : clock)
+        ? (topOnly ? `顶栏 · ${clock}${autoTag}` : `${clock}${autoTag}`)
         : due
           ? '到点 · 点开场'
           : (paused ? `已暂停 · ${clock}` : clock);
@@ -219,15 +220,16 @@ export function initTimers() {
       topPill.classList.toggle('is-top-only', topOnly);
       topPill.classList.toggle('is-paused', paused);
       topPill.classList.toggle('is-due', due);
+      const autoHint = cfg.autoPlayFirst ? '（结束自动播第 1 条）' : '';
       topPill.title = due
         ? '倒计时已到 · 单击推开场页 / 播第一条 · Shift+单击打开设置'
         : paused
-          ? '倒计时已暂停 · 单击继续 · Shift+单击打开设置'
+          ? `倒计时已暂停 · 单击继续 · Shift+单击打开设置${autoHint}`
           : topOnly
-            ? '仅顶栏倒数 · 单击暂停/继续 · Shift+单击打开设置投屏'
+            ? `仅顶栏倒数 · 单击暂停/继续 · Shift+单击打开设置投屏${autoHint}`
             : (onAir
-              ? '大屏倒计时中 · 单击暂停/继续 · Shift+单击打开设置'
-              : '聚会倒计时 · 单击暂停/继续 · Shift+单击打开设置');
+              ? `大屏倒计时中 · 单击暂停/继续 · Shift+单击打开设置${autoHint}`
+              : `聚会倒计时 · 单击暂停/继续 · Shift+单击打开设置${autoHint}`);
     }
     if (topBtn) {
       topBtn.classList.toggle('is-cd-running', cdRunning);
@@ -283,7 +285,7 @@ export function initTimers() {
         cdEndAtPerf = 0;
         cdRemain = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
       } else {
-        const mins = Math.max(1, Number(cfg.minutes) || 10);
+        const mins = Math.max(0.25, Number(cfg.minutes) || 10);
         cfg.minutes = mins;
         cdRemain = Math.round(mins * 60);
         cdEndAtEpoch = Date.now() + cdRemain * 1000;
@@ -565,13 +567,13 @@ export function initTimers() {
   modeDurBtn?.addEventListener('click', () => setMode('duration'));
   modeTgtBtn?.addEventListener('click', () => setMode('target'));
 
-  // 快捷分钟按钮
+  // 快捷分钟按钮（支持 0.5 分钟 = 30 秒彩排快测）
   modal?.querySelectorAll<HTMLElement>('[data-cd-min]').forEach((btn) => {
     btn.addEventListener('click', () => {
       cfg.mode = 'duration';
-      cfg.minutes = Math.max(1, parseInt(btn.dataset.cdMin!, 10) || 10);
+      cfg.minutes = Math.max(0.25, parseFloat(btn.dataset.cdMin!) || 10);
       saveCfg(cfg);
-      if (!cdRunning) cdRemain = cfg.minutes * 60;
+      if (!cdRunning) cdRemain = Math.round(cfg.minutes * 60);
       paintModalFields();
       syncTopbarAndStatus();
       syncPreviewAndLiveOutput(false);
@@ -579,12 +581,14 @@ export function initTimers() {
   });
 
   modalMinInput?.addEventListener('input', () => {
-    const v = Math.max(1, Math.min(600, parseInt(modalMinInput.value || '10', 10) || 10));
+    const raw = parseFloat(modalMinInput.value);
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    const v = Math.max(0.25, Math.min(600, raw));
     cfg.mode = 'duration';
     cfg.minutes = v;
     saveCfg(cfg);
     if (cdMin) cdMin.value = String(v);
-    if (!cdRunning) cdRemain = v * 60;
+    if (!cdRunning) cdRemain = Math.round(v * 60);
     modal?.querySelectorAll<HTMLElement>('[data-cd-min]').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.cdMin) === v);
     });

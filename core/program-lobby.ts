@@ -72,7 +72,7 @@ export function tickLobbyAutoStart() {
     return;
   }
   toast('到点 · 自动播放第一条');
-  activate(ev.items[0]);
+  activate(ev.items[0], null, { skipReplayGuard: true });
   if (!isOutputWindowOpen()) {
     document.dispatchEvent(new CustomEvent('sp:offline-fire', {
       detail: { label: '开场已触发 · 未投屏 · 按 F' },

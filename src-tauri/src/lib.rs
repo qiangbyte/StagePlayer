@@ -73,6 +73,7 @@ pub fn run() {
         .manage(karaoke::KaraokeState(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))))
         .setup(|app| {
             logger::init(app.handle());
+            updater::migrate_legacy_shortcuts_async();
             app.manage(audio::AudioHandle::new(app.handle().clone()));
             app.manage(spl::SplHandle::new(app.handle().clone()));
             stem::init_progress_bridge(app.handle().clone());

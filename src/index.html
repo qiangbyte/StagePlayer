@@ -1143,7 +1143,7 @@
               <button type="button" class="pg-view-btn" id="pg-view-grid" title="缩略图模式" aria-label="缩略图模式"><svg class="ui-icon" aria-hidden="true"><use href="#ic-grid"/></svg><span>缩略图</span></button>
             </div>
             <button type="button" class="mini-btn" id="pg-select-mode" aria-pressed="false" title="进入多选后可点选、Shift 连选；防止走台时误按 Ctrl/Shift 触发多选">多选</button>
-            <button type="button" class="mini-btn" id="pg-replay-guard" aria-pressed="false" title="彩排时关闭可自由重播；正式开始时点击：开启防重放（当前条直接计入已播，未播条目单击即播，已播条目需间隔半秒再点一次重播）">开始活动</button>
+            <button type="button" class="mini-btn" id="pg-replay-guard" aria-pressed="false" title="彩排时关闭可自由重播；正式开始时点击：开启防重放（与现场模式、音频库、视频库联动，已播条目需间隔半秒再点一次重播）">开始活动</button>
             <div class="pg-sel-inline hidden" id="pg-sel-bar">
               <span id="pg-sel-count" class="pg-sel-count" role="status">已选 0</span>
               <button type="button" class="mini-btn" id="pg-select-all" title="全选本场节目">全选</button>
@@ -2054,6 +2054,8 @@
               </div>
               <div id="cd-panel-duration" class="cd-mode-panel">
                 <div class="cue-chip-row">
+                  <button type="button" class="mini-btn" data-cd-min="0.5" title="30 秒快捷测试倒计时与自动开演">30秒</button>
+                  <button type="button" class="mini-btn" data-cd-min="1">1分</button>
                   <button type="button" class="mini-btn" data-cd-min="3">3分</button>
                   <button type="button" class="mini-btn" data-cd-min="5">5分</button>
                   <button type="button" class="mini-btn" data-cd-min="10">10分</button>
@@ -2063,8 +2065,8 @@
                 </div>
                 <div class="pop-row" style="margin-top:6px">
                   <label for="cd-modal-minutes">自定义分钟</label>
-                  <input type="number" id="cd-modal-minutes" min="1" max="600" value="10" class="cd-input" style="width:76px" />
-                  <span style="font-size:12px;color:var(--c-8a8a92)">分钟</span>
+                  <input type="number" id="cd-modal-minutes" min="0.5" max="600" step="0.5" value="10" class="cd-input" style="width:76px" />
+                  <span style="font-size:12px;color:var(--c-8a8a92)">分钟（支持 0.5 = 30 秒）</span>
                 </div>
               </div>
               <div id="cd-panel-target" class="cd-mode-panel hidden">

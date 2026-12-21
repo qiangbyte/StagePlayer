@@ -17,7 +17,7 @@ export async function warmShow(items: ProgramItem[], signal: AbortSignal, progre
       if (it.type==='ppt') {
         const {mountSlidePreview}=await import('./ppt.js');
         if (!await mountSlidePreview(stage,it.path,page)) throw new Error('页码超出文稿范围');
-        await Promise.all([...stage.querySelectorAll('img')].map(img=>img.decode()));
+        await Promise.all([...stage.querySelectorAll('img')].map(img=>img.decode())).catch(()=>{throw new Error('幻灯片内含无法解码的图片');});
         pages++;
       } else if (it.type==='pdf') {
         const {renderPdfThumbnail}=await import('./pdf.js');

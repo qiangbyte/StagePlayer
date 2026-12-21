@@ -701,7 +701,7 @@ export function initProgram() {
     }
     const first = ev.items[0];
     toast(`⏰ 倒计时结束 · 自动播放「${first.name || first.title || '第 1 条'}」`, 3200);
-    activate(first);
+    activate(first, null, { skipReplayGuard: true });
     if (!isOutputWindowOpen()) {
       document.dispatchEvent(new CustomEvent('sp:offline-fire', {
         detail: { label: '倒计时已触发 · 未投屏 · 按 F' },

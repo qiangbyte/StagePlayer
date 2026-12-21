@@ -1161,6 +1161,11 @@ function pushCurrent(outputSeq?: number | null, src: string | null = null, opts:
   paintVideoLoopBtn();
   if (!ok) return false;
   markReplayPlayed('video', path);
+  // 视频页或遥控直接推有声视频时，通知音频模块自动淡出正在播的背景音乐（节目单走 activate 确认后再淡出）
+  const outVol = vol ? +vol.value : 0.9;
+  if (outputSeq == null && !isOutputFrozen() && (!Number.isFinite(outVol) || outVol > 0.02)) {
+    document.dispatchEvent(new CustomEvent('sp:video-audible-started'));
+  }
   warmNext(current);
   const btnPush = $('video-push')!;
   if (btnPush) {

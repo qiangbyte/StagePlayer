@@ -19,7 +19,7 @@ export interface ActivateHost {
   getSplitAvMode(): boolean;
   getBgAudioItemId(): Id;
   setBgAudioItemId(id: Id): void;
-  playBgAudioItem(item: ProgramItem): Promise<boolean>;
+  playBgAudioItem(item: ProgramItem, opts?: { stepTrack?: boolean; skipGuard?: boolean }): Promise<boolean>;
   paintActiveState(): void;
   updateNowBar(): void;
   syncAudioBar(force?: boolean): void;
@@ -47,6 +47,7 @@ import {
   playByPath as audioPlay,
   getAudioSnapshot,
   toggleAudio,
+  fadeOutPauseAudio,
 } from './audio.js';
 import { playByPath as videoPlay, toggleVideo } from './video.js';
 import { playPage as pptPlayPage } from './ppt.js';
@@ -209,10 +210,14 @@ async function decodeImage(src: string) {
   catch { throw new Error('图片缺失或无法读取'); }
 }
 
-export async function activate(item: ProgramItem | null | undefined, restoreFrame: ((seq: number) => boolean) | null = null) {
+export async function activate(
+  item: ProgramItem | null | undefined,
+  restoreFrame: ((seq: number) => boolean) | null = null,
+  opts?: { skipReplayGuard?: boolean },
+) {
   if (!item) return false;
-  // 活动防重放：已播过的条目需间隔 500ms 后（3.5 秒内）再点一次或再按一次上一条才重播；未播过的临场跳播不受影响。
-  if (typeof restoreFrame !== 'function' && guardReplayClick(item)) return false;
+  // 活动防重放：已播过的条目需间隔 500ms 后（3.5 秒内）再点一次或再按一次上一条才重播；未播过的临场跳播与明确设定的定时/倒计时自动开播不受影响。
+  if (typeof restoreFrame !== 'function' && !opts?.skipReplayGuard && guardReplayClick(item)) return false;
   // 音画分离模式：点击音乐只切背景声，绝不抢走当前大屏 PPT/PDF/经文/歌词的焦点
   if (h.getSplitAvMode() && item.type === 'audio') {
     const snap = getAudioSnapshot();
@@ -222,7 +227,7 @@ export async function activate(item: ProgramItem | null | undefined, restoreFram
       h.paintBgAudioCards();
       return true;
     }
-    return h.playBgAudioItem(item);
+    return h.playBgAudioItem(item, opts?.skipReplayGuard ? { skipGuard: true } : undefined);
   }
   const seq = claimOutputSeq();
   h.setActivateSeq(seq);
@@ -274,6 +279,15 @@ export async function activate(item: ProgramItem | null | undefined, restoreFram
       markReplayPlayed('program', committed.id, request.eventId);
     }
     walkStart(committed);
+    // 有声视频开播时自动平滑淡出正在播的背景音乐，避免双音轨撞车；若视频本身已静音（如纯视觉背景）则保留音乐。
+    if (committed.type === 'video' && getAudioSnapshot().playing) {
+      const vVolEl = document.getElementById('video-volume') as HTMLInputElement | null;
+      const vVol = vVolEl ? Number(vVolEl.value) : 0.9;
+      if (!Number.isFinite(vVol) || vVol > 0.02) {
+        void fadeOutPauseAudio(1.2);
+        toast('已自动淡出背景音乐，避免与视频声音冲突', 2800);
+      }
+    }
     h.setActiveItemId(committed.id);
     document.dispatchEvent(new CustomEvent('sp:program-activated', { detail: { id: item.id, type: item.type } }));
     if (item.type === 'audio') h.setBgAudioItemId(item.id);

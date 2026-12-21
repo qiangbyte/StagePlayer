@@ -368,7 +368,7 @@ export async function tickCueAutoPlay() {
     cueFiring = true;
     toast(`⏰ 定时开播：${it.name}`);
     try {
-      const ok = await activate(it);
+      const ok = await activate(it, null, { skipReplayGuard: true });
       if (ok && !isOutputFrozen()) {
         it.cueFired = true;
         delete it._cueRetryAt;

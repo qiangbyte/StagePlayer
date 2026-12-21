@@ -28,6 +28,7 @@ import { enableRemotePreview, refreshRemotePreview, previewRevision } from './re
 import { sharedStandby, applyRemoteStandby } from './program-standby.js';
 import { interruptionInfo, toggleEmergencyBg } from './stage-room.js';
 import { showTiming } from './show-plan.js';
+import { isReplayGuardOn } from './replay-guard.js';
 // 手机 & Pad 远程控制主控侧：
 // 接收 remote.rs 转发的演出动作（remote:cmd），并把实时状态与当前模块列表回推给手机 / Pad。
 // 状态推送以事件驱动为主（预监、切出 / 走台变更），仅在远程服务运行时启用 500ms 兜底轮询。
@@ -474,6 +475,7 @@ function buildState() {
           thumbKey,
           active: it.active,
           done: it.done,
+          played: !!it.played,
         };
       }),
     };
@@ -663,6 +665,7 @@ function buildState() {
       black: isOutputBlack(),
       frozen,
       emergency: !!cur?.emergencyBg,
+      replayGuard: isReplayGuardOn(),
       outKind: kind,
       module: mod,
       moduleLabel: MODULE_LABEL[mod] || mod,
@@ -991,7 +994,7 @@ export function initRemote() {
     pushState();
   }).catch(() => {});
 
-  for (const type of ['sp:output-changed', 'sp:output-pushed', 'sp:output-black-change', 'sp:output-freeze-change']) {
+  for (const type of ['sp:output-changed', 'sp:output-pushed', 'sp:output-black-change', 'sp:output-freeze-change', 'sp:replay-guard-changed']) {
     document.addEventListener(type, () => {
       refreshRemotePreview();
       if (remoteRunning && peerCount) pushState();

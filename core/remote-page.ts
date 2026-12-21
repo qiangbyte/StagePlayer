@@ -508,7 +508,7 @@
 
     const structSig = JSON.stringify([
       mod, searchQ, oneTapPlay, padGridView,
-      mod === 'program' ? (pad.program?.items || []).map((it) => [it.id, it.name, it.type, it.thumbKey, it.note, it.missing, it.page, it.pages])
+      mod === 'program' ? (pad.program?.items || []).map((it) => [it.id, it.name, it.type, it.thumbKey, it.note, it.missing, it.page, it.pages, it.played])
         : mod === 'lyrics' ? (pad.lyrics?.lines || []).map((l) => [l.index, l.text, l.secLabel])
           : mod === 'ppt' ? [pad.ppt?.docIndex, pad.ppt?.total, (pad.ppt?.slides || []).map((s) => s.thumbKey)]
             : mod === 'pdf' ? [pad.pdf?.docIndex, pad.pdf?.total, (pad.pdf?.pages || []).map((p) => p.thumbKey)]
@@ -703,7 +703,7 @@
               <div class="trow-name">${missingTag(it)}${esc(it.name)}</div>
               ${it.note ? `<div class="trow-note">${esc(it.note)}</div>` : ''}
             </div>
-            ${it.active ? '<span class="trow-badge">播放中</span>' : (cueBadge(it.id) ? `<span class="trow-badge" style="background:rgba(245,158,11,.22);color:#fbbf24">${cueBadge(it.id)}</span>` : '')}
+            ${it.active ? '<span class="trow-badge">播放中</span>' : (cueBadge(it.id) ? `<span class="trow-badge" style="background:rgba(245,158,11,.22);color:#fbbf24">${cueBadge(it.id)}</span>` : (it.played ? '<span class="trow-badge" style="background:rgba(15,23,42,.78);color:#86efac;border:1px solid rgba(74,222,128,.45)">已播</span>' : ''))}
           </button>`;
         }).join('');
         finalizeScroll();
@@ -723,7 +723,7 @@
           const txt = it.previewText || it.name;
           stageHtml = `<div class="vstage-text" style="${it.accent ? 'color:' + esc(it.accent) : ''}">${esc(txt)}</div>`;
         }
-        const liveHtml = it.active ? '<span class="vlive">播放中</span>' : (cueBadge(it.id) ? `<span class="vlive arm">${cueBadge(it.id)}</span>` : '');
+        const liveHtml = it.active ? '<span class="vlive">播放中</span>' : (cueBadge(it.id) ? `<span class="vlive arm">${cueBadge(it.id)}</span>` : (it.played ? '<span class="vlive" style="background:rgba(15,23,42,.78);color:#86efac;border:1px solid rgba(74,222,128,.45)">已播</span>' : ''));
         return `<button class="${cls}" data-pg-id="${esc(it.id)}">
           <div class="vstage">
             ${stageHtml}
@@ -908,7 +908,8 @@
       const label = transition.phase === 'loading' ? '正在准备' : '未切换，请在主控检查';
       notice.textContent = label + ' · #' + transition.index + ' ' + transition.name;
     }
-    $('show-pill').textContent = st.now?.show || st.moduleLabel || '已连接';
+    const showBase = st.now?.show || st.moduleLabel || '已连接';
+    $('show-pill').textContent = st.replayGuard ? `${showBase} · 防重放` : showBase;
     document.querySelectorAll<HTMLElement>('.mod-tab').forEach((b) => b.classList.toggle('on', b.dataset.mod === st.module));
 
     $('btn-black').classList.toggle('is-black', !!st.black);
@@ -940,6 +941,13 @@
       $('now-badge').style.color = '#f87171';
       monBadge.textContent = '● 黑屏中';
       monBadge.style.color = '#f87171';
+    } else if (st.emergency) {
+      card.classList.add('frozen');
+      mon.classList.add('frozen');
+      $('now-badge').textContent = '应急背景';
+      $('now-badge').style.color = '#fbbf24';
+      monBadge.textContent = '● 应急背景中';
+      monBadge.style.color = '#fbbf24';
     } else {
       card.classList.add('live');
       mon.classList.add('live');

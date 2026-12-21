@@ -229,8 +229,35 @@ async function main() {
   for (const file of assets) {
     await uploadAsset(releaseId, file);
   }
+  await verifyCdnAssets(assets);
   console.log(`\n[publish-cnb] 完成：https://cnb.cool/${repo}/-/releases/tag/${tag}`);
   console.log("[publish-cnb] 用户端：设置 → 在线更新 → 立即检查更新\n");
+}
+
+/** 上传后回查公开下载链接体积与主程序校验文件，防 CDN 残留旧包或 CI 并发覆盖 */
+async function verifyCdnAssets(assets: ReturnType<typeof listAssets>) {
+  const base = `https://cnb.cool/${repo}/-/releases/download/${encodeURIComponent(tag)}`;
+  const checks = assets.filter((a) => a.name === 'stage-player.exe' || a.name === 'stage-player-setup.exe');
+  for (const a of checks) {
+    const res = await fetch(`${base}/${encodeURIComponent(a.name)}`, { method: 'HEAD' });
+    if (!res.ok) {
+      throw new Error(`CDN 校验失败：${a.name} HTTP ${res.status}`);
+    }
+    const len = Number(res.headers.get('content-length') || 0);
+    if (len && len !== a.size) {
+      throw new Error(`CDN 体积不匹配：${a.name} 远端=${len} 本地=${a.size}（可能存在并发覆盖或旧缓存，请重新上传）`);
+    }
+    const shaRes = await fetch(`${base}/${encodeURIComponent(a.name + '.sha256')}`);
+    if (!shaRes.ok) {
+      throw new Error(`CDN 校验文件读取失败：${a.name}.sha256 HTTP ${shaRes.status}`);
+    }
+    const remoteSha = (await shaRes.text()).trim();
+    const localSha = fs.readFileSync(a.path + '.sha256', 'utf8').trim();
+    if (remoteSha !== localSha) {
+      throw new Error(`CDN 校验值不匹配：${a.name}.sha256 远端=${remoteSha} 本地=${localSha}`);
+    }
+    console.log(`[publish-cnb] ✓ CDN 校验一致 ${a.name} (${a.size} bytes)`);
+  }
 }
 
 main().catch((e: unknown) => die(e instanceof Error ? e.stack || e.message : String(e)));

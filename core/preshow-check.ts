@@ -18,6 +18,8 @@ import { serviceChecks } from './service-plan.js';
 import { reviewServicePart } from './service-flow.js';
 import { warmShow } from './show-warmup.js';
 import { checkCaptionLink } from './lan-caption.js';
+import { isReplayGuardOn } from './replay-guard.js';
+import { setReplayGuard } from './program-activate.js';
 
 const labels = { err: '异常', warn: '提醒', ok: '通过' };
 
@@ -169,6 +171,34 @@ async function checkShow(ev: Show | null, songs: LibrarySong[]) {
   } else {
     rows.push({ level: 'warn', title: '输出窗口检测', detail: '无法确认输出窗口状态' });
   }
+
+  const loopMode = String(lsGet('sp.audio.loopMode', 'none') || 'none');
+  if (loopMode === 'all') {
+    rows.push({
+      level: 'warn',
+      title: '音乐页处于「列表循环」模式',
+      detail: '播放到最后一首后会自动回到第 1 首，演出结尾建议改为「顺序播放」（播完即停）。',
+      action: 'audio-tab',
+      actionLabel: '前往音乐页',
+    });
+  } else {
+    rows.push({
+      level: 'ok',
+      title: loopMode === 'one' ? '音乐页处于「单曲循环」模式' : '音乐页为「顺序播放」（播完即停）',
+      detail: loopMode === 'one' ? '如非暖场背景音乐，演出前请确认是否需要切回顺序播放。' : '放到最后一首后自动停止，不会重放第 1 首。',
+    });
+  }
+
+  const guardOn = isReplayGuardOn();
+  rows.push({
+    level: guardOn ? 'ok' : 'warn',
+    title: guardOn ? '防重放保护已开启' : '防重放保护未开启',
+    detail: guardOn
+      ? '节目单、现场模式、音频与视频均已防误触重播（间隔半秒再点一次重播）。'
+      : '彩排时可关闭；正式开始前建议开启，或直接进入「现场模式」（会自动开启）。',
+    action: guardOn ? undefined : 'enable-guard',
+    actionLabel: guardOn ? undefined : '立即开启',
+  });
 
   const lsBytes = lsApproxBytes();
   const lsMb = (lsBytes / (1024 * 1024)).toFixed(2);
@@ -406,6 +436,12 @@ export async function runPreShowCheck(preload = false) {
     } else if (row.action === 'fullscreen') {
       dialog.close();
       document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
+    } else if (row.action === 'audio-tab') {
+      dialog.close();
+      document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'audio' }));
+    } else if (row.action === 'enable-guard') {
+      setReplayGuard(true, false);
+      run('已开启防重放保护');
     } else {
       dialog.close();
       document.getElementById('btn-settings')?.click();

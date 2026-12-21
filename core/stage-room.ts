@@ -304,9 +304,9 @@ function pushEmergencyBg(cfg = loadEmergencyBg()) {
   pushToOutput(emergencyBgPayload(cfg), claimOutputSeq(), () => pin('背景'), { direct: true });
 }
 
-/** 快捷键 Shift+E：一键切出应急画面；若已在应急画面中且有原画面则恢复原画面 */
+/** 快捷键 Shift+E / 按钮：一键切出应急画面；若已在应急画面中且有原画面则恢复原画面 */
 export function toggleEmergencyBg() {
-  if (temporary === '背景') {
+  if (temporary === '背景' || !!getCurrentOutput()?.emergencyBg) {
     if (pinned) {
       void restore();
       return;
@@ -603,8 +603,21 @@ function paintInterruption(frame: Snapshot | null) {
   target.textContent = target.title = label ? '返回后继续 · '+label : '尚无原画面';
 }
 
+function paintEmergencyBtn() {
+  const btn = $('room-bg');
+  if (!btn) return;
+  const on = !!getCurrentOutput()?.emergencyBg;
+  btn.classList.toggle('is-on', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.textContent = on ? '退出应急' : '应急背景';
+  btn.title = on
+    ? '当前正在显示应急背景 · 点击或按 Shift+E 恢复原画面'
+    : '一键切出/恢复应急背景（快捷键 Shift+E，右键可自定义）';
+}
+
 function paint() {
   syncEvent();
+  paintEmergencyBtn();
   const frame=targetFrame();
   const back=$('room-return') as HTMLButtonElement;
   back.disabled=!frame;
@@ -704,7 +717,7 @@ function paint() {
     + part + '  ' + (i < 0 ? (group.length + ' 项') : (i + 1) + ' / ' + group.length)
     + (!review && !browsingOther && !temporary && isSermonPart(key) ? (i === group.length - 1 ? ' · 末页锁定' : ' · 翻页笔控制') : '');
 
-  const sig = JSON.stringify([ev?.id, selectedPart, group.map(it => it.id)]);
+  const sig = JSON.stringify([ev?.id, selectedPart, group.map(it => [it.id, it.note || ''])]);
   if (viewKey !== sig) {
     viewKey = sig;
     observer?.disconnect();
@@ -723,6 +736,9 @@ function paint() {
       btn.dataset.id = it.id as string;
       const text = it.type === 'lyrics' ? String(it.text || '').replace(/^\[[^\]]+\]\s*/, '') : '';
       const typeLbl = roomTypeLabel(it.type || '');
+      const note = String(it.note || '').trim();
+      const globalIdx = allItems.indexOf(it) + 1;
+      if (globalIdx > 0) btn.title = `#${globalIdx} ${it.name || it.title || typeLbl}${note ? ' · 备注：' + note : ''}`;
       btn.innerHTML =
         '<div class="room-card-head">'
           + '<span class="room-card-num">' + String(index + 1).padStart(2, '0') + '</span>'
@@ -730,7 +746,8 @@ function paint() {
           + '<span class="room-card-title">' + esc(it.name || it.title || typeLbl) + '</span>'
           + '<span class="room-card-badge" aria-hidden="true"></span>'
         + '</div>'
-        + (text ? '<div class="room-words">' + esc(text) + '</div>' : '<div class="pg-thumb" data-index="' + index + '"></div>');
+        + (text ? '<div class="room-words">' + esc(text) + '</div>' : '<div class="pg-thumb" data-index="' + index + '"></div>')
+        + (note ? '<div class="room-card-note">' + esc(note) + '</div>' : '');
       btn.onclick = e => {
         btn.blur();
         if (eventNow()?.id !== ev!.id) return;
@@ -740,7 +757,10 @@ function paint() {
         else activate(target);
       };
       board.append(btn);
-      if (!text) observer.observe(btn.lastElementChild!);
+      if (!text) {
+        const thumb = btn.querySelector<HTMLElement>('.pg-thumb');
+        if (thumb) observer.observe(thumb);
+      }
     });
     if (!group.length) board.textContent = '暂无节目，请切到筹备模式添加';
   }
@@ -884,7 +904,7 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
   $('room-clear-sub-top').onclick=e=>{(e.target as HTMLElement).blur();triggerClearSub();};
   $('room-bg').onclick=e=>{
     (e.target as HTMLElement).blur();
-    pushEmergencyBg();
+    toggleEmergencyBg();
   };
   $('room-bg').oncontextmenu=e=>{
     e.preventDefault();
@@ -899,6 +919,7 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
   }
   on('sp:leaving-video',out=>{if(current?.out.kind==='video') current.out=out!;});
   on('sp:output-changed',record);
+  on('sp:output-changed',paintEmergencyBtn);
   on('sp:caption-readiness',paintLink);
   document.addEventListener('sp:temporary-reading',()=>{if ($('panel-program').classList.contains('active')) pin('经文');});
   document.addEventListener('sp:program-activated',e=>{
@@ -907,6 +928,10 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
       current.item=active();
       pinned=null;
       temporary='';
+    }
+    if (e.detail.type!=='audio' && browsePart && browsePart!=='__all__') {
+      const act = active();
+      if (act && itemPartKey(act) !== browsePart) browsePart = null;
     }
     paint();
   });

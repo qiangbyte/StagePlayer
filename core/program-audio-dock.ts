@@ -4,6 +4,7 @@ type Bindings = Pick<Host, 'curEvent' | 'getActiveItemId' | 'save' | 'renderItem
 // 节目单背景音乐坞 + 底部漂浮播控（从 program.js 拆出）
 
 import { esc, fileName, toast, lsGet, lsSet } from './util.js';
+import { guardReplayClick, isReplayGuardOn, isReplayPlayed, markReplayPlayed } from './replay-guard.js';
 import { showCtxMenu } from './ctx-menu.js';
 import { bindCardDrag } from './list-drag.js';
 import {
@@ -233,15 +234,18 @@ export function renderBgAudioDock() {
     if (!it) return;
     const isCur = (bgAudioItemId && it.id === bgAudioItemId) || (!bgAudioItemId && snap.path && it.path === snap.path);
     const isPlay = isCur && !!snap.playing;
+    const isPlayed = !isCur && isReplayPlayed('program', it.id, ev?.id);
     row.classList.toggle('is-active', isCur as boolean);
+    row.classList.toggle('is-played', isPlayed);
     const idxEl = row.querySelector<HTMLElement>('.bg-audio-row-idx');
     const wantIdx = isPlay ? '▶' : (row.dataset.idx || '');
     if (idxEl && idxEl.textContent !== wantIdx) idxEl.textContent = wantIdx;
     const stEl = row.querySelector<HTMLElement>('.bg-audio-row-state');
     if (stEl) {
-      stEl.classList.toggle('hidden', !isCur);
-      const wantSt = isPlay ? '播放中' : '已暂停';
-      if (isCur && stEl.textContent !== wantSt) stEl.textContent = wantSt;
+      stEl.classList.toggle('hidden', !isCur && !isPlayed);
+      stEl.classList.toggle('is-played-tag', isPlayed);
+      const wantSt = isCur ? (isPlay ? '播放中' : '已暂停') : '已播';
+      if ((isCur || isPlayed) && stEl.textContent !== wantSt) stEl.textContent = wantSt;
     }
   });
   syncBgAudioDockProgress();
@@ -463,13 +467,26 @@ export function paintBgAudioCards() {
 }
 
 let bgRequest = 0;
-export async function playBgAudioItem(item: Item, opts?: { stepTrack?: boolean }) {
+export async function playBgAudioItem(item: Item, opts?: { stepTrack?: boolean; skipGuard?: boolean }) {
   if (!item || item.type !== 'audio') return false;
+  const ev = h.curEvent();
+  if (!opts?.skipGuard && isReplayGuardOn() && ev?.id && item.id != null && item.id !== bgAudioItemId) {
+    const escaped = CSS.escape(String(item.id));
+    if (guardReplayClick({
+      scope: 'program',
+      group: ev.id,
+      key: item.id,
+      currentKey: bgAudioItemId,
+      label: item.name || fileName(item.path),
+      selectors: [`#pg-items .pg-item[data-id="${escaped}"]`, `#bg-audio-dock [data-id="${escaped}"]`],
+    })) return false;
+  }
   const request = ++bgRequest;
   try {
     await Promise.resolve(audioPlay(item.path, { stay: true, pushOutput: false, stepTrack: opts?.stepTrack }));
     if (request !== bgRequest || getAudioSnapshot().path !== item.path) return false;
     bgAudioItemId = item.id;
+    if (ev?.id && item.id != null) markReplayPlayed('program', item.id, ev.id);
     syncAudioFloat();
     paintBgAudioCards();
     return true;
@@ -512,10 +529,16 @@ export function stepBgAudio(delta: number) {
     return ok;
   }
   if (idx < 0) idx = delta > 0 ? -1 : 0;
-  const next = (idx + delta + audios.length) % audios.length;
+  const raw = idx + delta;
+  if ((pgAudioMode === 'stop' || isReplayGuardOn()) && (raw < 0 || raw >= audios.length)) {
+    toast(delta > 0 ? '已到最后一首背景音乐' : '已到第一首背景音乐', 1800);
+    return false;
+  }
+  const next = ((raw % audios.length) + audios.length) % audios.length;
   const target = audios[next];
-  playBgAudioItem(target, { stepTrack: true });
-  toast(`♪ ${target.name || fileName(target.path)}`, 1400);
+  playBgAudioItem(target, { stepTrack: true }).then((ok) => {
+    if (ok) toast(`♪ ${target.name || fileName(target.path)}`, 1400);
+  });
   return true;
 }
 
@@ -626,7 +649,7 @@ export function handleProgramAudioEnded(detail: {path?: string}) {
     || (endedPath ? ev.items.find((i) => i.type === 'audio' && i.path === endedPath) : null);
 
   if (pgAudioMode === 'one') {
-    if (bgItem) playBgAudioItem(bgItem);
+    if (bgItem) playBgAudioItem(bgItem, { skipGuard: true });
     return;
   }
   if (pgAudioMode === 'stop') {
@@ -648,7 +671,7 @@ export function handleProgramAudioEnded(detail: {path?: string}) {
       toast('节目单音乐已全部播完', 2000);
       return;
     }
-    if (splitAvMode) playBgAudioItem(nextAudio);
+    if (splitAvMode) playBgAudioItem(nextAudio, { skipGuard: true });
     else h.activate(nextAudio);
     return;
   }
