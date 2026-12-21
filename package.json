@@ -1,6 +1,6 @@
 {
   "name": "stage-player",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "毅步到位：音频 / 视频 / PPT / PDF 一体化聚会活动播控",
   "private": true,
   "type": "module",
