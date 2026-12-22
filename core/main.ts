@@ -23,6 +23,7 @@ import {
   noteOutputWindowOpen, getOutputFrozenElapsedSec, getOutputBlackElapsedSec, formatOutputGateElapsed,
 } from './output-main.js';
 import { appLog, invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
+import { isReplayGuardOn } from './replay-guard.js';
 import { undoLast } from './undo.js';
 import { flushStore } from './store-sync.js';
 import { initVenue, monitorSigOf, resolveTargetMonitor } from './venue.js';
@@ -1172,7 +1173,7 @@ function initKeyboard() {
       return;
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
-    if (document.querySelector<HTMLElement>('.director-sheet[open]')) return;
+    if (document.querySelector<HTMLElement>('.director-sheet[open], .doc-review[open]')) return;
     if (workspace.menuOpen || ($('studio-find') as HTMLDialogElement)?.open || ($('pg-inspect-dialog') as HTMLDialogElement)?.open || ($('preshow') as HTMLDialogElement)?.open || ($('import-wait') as HTMLDialogElement)?.open || ($('pg-card-actions') as HTMLDialogElement)?.open) {
       if (!e.ctrlKey && !e.altKey && !e.metaKey && !isTyping(document.activeElement) &&
           ['b', 'B', '.', '。'].includes(e.key)) {
@@ -1366,6 +1367,14 @@ function initKeyboard() {
     }
 
     if (e.altKey) return;
+    // 防重放要求第二次主动按键，系统自动连发不能代替确认。
+    if (e.repeat && isReplayGuardOn() && (
+      ['[', ']', '【', '】'].includes(e.key) ||
+      (['audio', 'video'].includes(workspace.active) &&
+        ['ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Enter'].includes(e.key)))) {
+      e.preventDefault();
+      return;
+    }
     // 按住开关键只执行一次。翻页、音量微调仍允许连续输入。
     if (e.repeat && (['b','B','.','。','f','F','x','X','、','\\'].includes(e.key) ||
         (isSpace && (e.shiftKey || ['audio','video'].includes(workspace.active) ||
@@ -1502,12 +1511,12 @@ function initKeyboard() {
       case 'ArrowRight':
       case 'PageDown':
         e.preventDefault();
-        if (!navigatePages(1) && workspace.active === 'audio') toast('请先导入音频');
+        navigatePages(1);
         break;
       case 'ArrowLeft':
       case 'PageUp':
         e.preventDefault();
-        if (!navigatePages(-1) && workspace.active === 'audio') toast('请先导入音频');
+        navigatePages(-1);
         break;
       case 'ArrowUp':
       case 'ArrowDown': {

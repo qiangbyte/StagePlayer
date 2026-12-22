@@ -3,6 +3,8 @@ import type {ProgramItem as Item, ProgramEvent as Show, StoredEvent} from './pro
 import type {LibrarySong} from './lyrics-show.js';
 import type {Progress} from './import-progress.js';
 import {replaceDocumentPages} from './program-document.js';
+import {reviewReplacement, type ReviewRequest} from './program-document-review.js';
+import type {PagePlan} from './program-document.js';
 import type {Match} from './program-relink.js';
 
 type Id = Item['id'] | null;
@@ -31,7 +33,8 @@ declare global {
     'sp:output-open-change': CustomEvent<{open: boolean}>;
     'sp:media-note-changed': CustomEvent<{path: string; note: string}>;
     'sp:add-to-program': CustomEvent<Partial<import('./program-bridge.js').AddRequest> & {ok?: boolean; count?: number; error?: unknown}>;
-    'sp:replace-media-doc': CustomEvent<Replacement & {newType: 'ppt' | 'pdf'; newPages: number; updatedBlocks?: number; shortened?: boolean}>;
+    'sp:review-media-doc': CustomEvent<ReviewRequest>;
+    'sp:replace-media-doc': CustomEvent<Replacement & {newType: 'ppt' | 'pdf'; newPages: number; updatedBlocks?: number; shortened?: boolean; plan?: PagePlan}>;
     'sp:replace-audio-path': CustomEvent<Replacement>;
     'sp:request-replace-media': CustomEvent<{itemId: Id}>;
     'sp:program-mutate': CustomEvent<{
@@ -128,7 +131,7 @@ import { cardTools, openCardActions, showCardFeedback } from './program-card-act
 import { getMediaNote } from './media-library.js';
 import { isVideoLoop, toggleVideoLoopByPath } from './video.js';
 import { getPageCount as pptPages } from './ppt.js';
-import { getPageCount as pdfPages } from './pdf.js';
+import { getPageCount as pdfPages, preparePdfReplacement } from './pdf.js';
 import {
   normalizeItem, normalizeEvents, countItems,
 } from './program-store.js';
@@ -890,12 +893,27 @@ export function initProgram() {
     })().catch((err) => { detail.ok = false; detail.error = err; throw err; });
   });
 
+  document.addEventListener('sp:review-media-doc', ({detail}) => {
+    const matches = (it: Item) => it.path === detail.oldPath && (it.type === 'ppt' || it.type === 'pdf');
+    const affected = events.filter(ev => ev.items.some(matches));
+    const snapshots = affected.map(ev => ev.items.slice());
+    detail.review = reviewReplacement(affected, matches, detail).then(plan => {
+      if (plan && (events.filter(ev => ev.items.some(matches)).length !== affected.length ||
+        affected.some((ev, i) => !events.includes(ev) || ev.items.length !== snapshots[i].length ||
+          snapshots[i].some((it, j) => it !== ev.items[j])))) {
+        toast('节目已变动，请重新替换');
+        return null;
+      }
+      return plan;
+    });
+  });
+
   // PPT / PDF 覆盖替换后，原地同步更新所有包含该文件的节目单（保留顺序、备注与倒计时设置）
   document.addEventListener('sp:replace-media-doc', (e) => {
     const d = e.detail || {};
     const { oldPath, newPath, newType, newPages, newName } = d;
     if (!oldPath || !newPath || !newPages) return;
-    const snapshots: Pick<Show, "id" | "items">[] = [];
+    const restoreDocuments: Array<() => void> = [];
     let updatedEvents = 0;
     let updatedBlocks = 0;
     const fallbackBase = newName || fileName(newPath).replace(/\.(pptx|pdf)$/i, '');
@@ -903,13 +921,12 @@ export function initProgram() {
     for (const ev of events) {
       if (!Array.isArray(ev.items) || !ev.items.length) continue;
       if (!ev.items.some((it) => it && it.path === oldPath && (it.type === 'ppt' || it.type === 'pdf'))) continue;
-      snapshots.push({ id: ev.id, items: ev.items.slice() });
       const result = replaceDocumentPages(ev.items,
         it => it.path === oldPath && (it.type === 'ppt' || it.type === 'pdf'),
         {path: newPath, type: newType, pages: newPages,
           name: p => newPages > 1 ? fallbackBase + ' · P' + (p + 1) + '/' + newPages : fallbackBase},
-        genId);
-      applyDocumentReplacement(ev, result);
+        genId, d.plan);
+      restoreDocuments.push(applyDocumentReplacement(ev, result));
       if (result.shortened) d.shortened = true;
       updatedBlocks += result.groups.length;
       updatedEvents += 1;
@@ -922,15 +939,14 @@ export function initProgram() {
     renderEvents();
     renderItems({ soft: false });
     updateNowBar();
+    syncSelectionUi();
     pushUndo(`覆盖替换「${fallbackBase}」（${updatedEvents} 个节目单）`, () => {
-      for (const s of snapshots) {
-        const ev = events.find((x) => x.id === s.id);
-        if (ev) ev.items = s.items;
-      }
+      restoreDocuments.forEach(restore => restore());
       save();
       renderEvents();
       renderItems({ soft: false });
       updateNowBar();
+      syncSelectionUi();
     });
   });
 
@@ -1972,14 +1988,39 @@ function insertItemsAt(ev: Show, newItems: Item[], at: number) {
 }
 
 function applyDocumentReplacement(ev: Show, result: ReturnType<typeof replaceDocumentPages>) {
+  const previous = ev.items.slice();
+  const current = ev === curEvent();
+  const active = activeItemId;
+  const anchor = lastSelectAnchorId;
+  const selected = current ? [...selectedIds] : [];
   ev.items = result.items;
-  if (ev !== curEvent()) return;
-  for (const group of result.groups) {
+  if (current) for (const group of result.groups) {
     for (const old of group.removed) {
       selectedIds.delete(old.id);
-      if (old.id === activeItemId) activeItemId = group.kept.at(-1)?.id ?? null;
+      if (old.id === lastSelectAnchorId) lastSelectAnchorId = null;
+      if (old.id === activeItemId) {
+        // 当前页被删时，停在它之前最近的保留页，避免直接跳到文稿末尾。
+        const kept = new Set(group.kept.map(it => it.id));
+        activeItemId = previous.slice(0, previous.indexOf(old)).reverse().find(it => kept.has(it.id))?.id
+          ?? group.kept[0]?.id ?? null;
+      }
     }
   }
+  const replacementActive = activeItemId;
+  const remaining = current ? [...selectedIds] : [];
+  return () => {
+    const target = events.find(show => show.id === ev.id);
+    if (!target) return;
+    target.items = previous;
+    if (target !== curEvent()) return;
+    // 撤销文稿时不回退用户后来主动切换的节目或新选择，也不重新推屏。
+    if (current && activeItemId === replacementActive) activeItemId = active;
+    else if (!previous.some(it => it.id === activeItemId)) activeItemId = null;
+    if (current && remaining.length === selectedIds.size && remaining.every(id => selectedIds.has(id))) {
+      selected.forEach(id => selectedIds.add(id));
+      lastSelectAnchorId = anchor;
+    }
+  };
 }
 
 /** 只替换当前节目单内同一环节的文稿。 */
@@ -1997,37 +2038,59 @@ async function replaceDocAtItem(item: Item) {
 
 async function replaceProgramPages(ev: Show, item: Item, source: string, progress: Progress) {
   const type = item.type as 'ppt' | 'pdf';
-  let path = source;
-  if (item.servicePart) {
-    progress.stage('正在复制到素材库…');
-    try { path = await ensureLocalMedia(path, type); }
-    catch (err) { toast('替换失败，原文件已保留：' + err); return; }
-  }
+  // 和导入时一样保留独立副本，下一次选同名文件仍能比对旧版本。
+  progress.stage('正在复制到素材库…');
+  let path: string;
+  try { path = await ensureLocalMedia(source, type); }
+  catch (err) { toast('替换失败，原文件已保留：' + err); return; }
   const oldPath = item.path;
   const matches = (it: Item) => it.path === oldPath && it.type === type && it.servicePart === item.servicePart;
   const original = ev.items.filter(matches);
   if (!original.includes(item)) return;
   progress.stage(documentPhase(type));
-  const added = await buildMediaItems(path, type);
-  if (!added.length) return;
-  const current = ev.items.filter(matches);
-  if (ev !== curEvent() || current.length !== original.length || current.some((it, i) => it !== original[i])) {
-    return toast('节目已变动，请重新替换');
-  }
-  const pending = programTransition();
-  if (item.servicePart && original.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
-    return toast('请先切离正在播放或加载的环节');
-  }
+  const snapshot = ev.items.slice();
+  let pages: number;
+  let plan;
+  let candidate;
+  try {
+    if (type === 'pdf') candidate = await preparePdfReplacement(path);
+    pages = candidate ? candidate.pages : await pptPages(path);
+    if (!pages) return toast('新文件没有可显示的页面，已取消替换');
+    plan = await reviewReplacement([ev], matches, {
+      oldPath, newPath: path, newType: type, newPages: pages, progress, labels: candidate?.labels,
+    });
+    if (!plan) return;
+    if (ev !== curEvent() || ev.items.length !== snapshot.length || snapshot.some((it, i) => it !== ev.items[i])
+        || original.some(it => !matches(it))) {
+      return toast('节目已变动，请重新替换');
+    }
+    const pending = programTransition();
+    if (item.servicePart && original.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
+      return toast('请先切离正在播放或加载的环节');
+    }
+    candidate?.commit();
+  } catch (err) {
+    return toast('替换失败，原节目单已保留：' + ((err as Error)?.message || err), 6000);
+  } finally { candidate?.dispose(); }
   const base = fileName(source).replace(/\.[^.]+$/, '').replace(/^[0-9a-f]{12,24}_/i, '') || fileName(source).replace(/\.[^.]+$/, '');
   const result = replaceDocumentPages(ev.items, matches,
-    {path, type, pages: added.length, name: p => added.length > 1 ? `${base} · ${p + 1}/${added.length}` : base}, genId);
-  applyDocumentReplacement(ev, result);
+    {path, type, pages, name: p => pages > 1 ? `${base} · ${p + 1}/${pages}` : base}, genId, plan);
+  const restore = applyDocumentReplacement(ev, result);
+  pushUndo('替换文稿「' + base + '」', () => {
+    restore();
+    save();
+    renderEvents();
+    renderItems({soft: false});
+    updateNowBar();
+    syncSelectionUi();
+  });
   save();
+  renderEvents();
   renderItems({ soft: false });
   updateNowBar();
   syncSelectionUi();
   const tip = result.shortened ? '，页数减少，请核对穿插位置' : '，已保留穿插顺序';
-  toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${added.length} 页）${tip}`, 5000);
+  toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${pages} 页）${tip}`, 5000);
 }
 
 /** 音视频/图片：替换文件，同步更新路径与文件名，保留条目位置、备注与倒计时 */

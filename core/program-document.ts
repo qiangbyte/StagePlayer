@@ -1,10 +1,71 @@
 import type {ProgramItem as Item} from './program-store.js';
 
+// 每个旧页对应一段新页（右端不含）。source 指明哪一页继承旧 ID、备注和倒计时。
+export type PageSlot = {start: number; end: number; source: number};
+export type PagePlan = Map<Item, PageSlot>;
+
+export function pageMatches(before: string[], after: string[]) {
+  function unique(texts: string[]) {
+    const index = new Map<string, number>();
+    texts.forEach((text, i) => {
+      const key = text.normalize('NFKC').replace(/\s/g, '');
+      if (key.length >= 4) index.set(key, index.has(key) ? -1 : i);
+    });
+    return index;
+  }
+  const targets = unique(after);
+  // 保留顺序一致的最长匹配序列。封面移到末尾时，不能让它占掉后面所有正文的匹配机会。
+  type Match = {old: number; next: number; prev?: Match};
+  const tails: Match[] = [];
+  for (const [text, old] of unique(before)) {
+    const next = targets.get(text) ?? -1;
+    if (old < 0 || next < 0) continue;
+    let lo = 0, hi = tails.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (tails[mid].next < next) lo = mid + 1;
+      else hi = mid;
+    }
+    tails[lo] = {old, next, prev: tails[lo - 1]};
+  }
+  const pairs: [number, number][] = [];
+  for (let match = tails.at(-1); match; match = match.prev) pairs.push([match.old, match.next]);
+  return new Map(pairs.reverse());
+}
+
+// 人工指定的穿插边界优先。在各段内部按唯一文字对齐，无法确认的页保持原顺序。
+export function alignPages(count: number, pages: number, pairs: Map<number, number>, cuts = new Map<number, number>()) {
+  const slots: PageSlot[] = [];
+  let next = 0;
+  for (const [stop, limit] of [...cuts, [count, pages]]) {
+    if (stop <= slots.length || stop > count || limit < next || limit > pages || !Number.isInteger(limit))
+      throw new Error('穿插页码必须按播放顺序排列');
+    const fill = (until: number, max: number) => {
+      while (slots.length < until) {
+        const start = next;
+        if (next < max) next++;
+        slots.push({start, end: next, source: start});
+      }
+    };
+    for (let i = slots.length; i < stop; i++) {
+      const target = pairs.get(i);
+      if (target == null || target < next || target >= limit) continue;
+      fill(i, target);
+      slots.push({start: next, end: target + 1, source: target});
+      next = target + 1;
+    }
+    fill(stop, limit);
+    slots[stop - 1].end = next = limit;
+  }
+  return slots;
+}
+
 // 页码从 0 开始。视频等穿插条目不分割文稿，同一文件在不同环节分别处理。
 export function replaceDocumentPages(
   items: Item[], matches: (item: Item) => boolean,
   doc: {path: string; type: 'ppt' | 'pdf'; pages: number; name: (page: number) => string},
   genId: () => string,
+  plan?: PagePlan,
 ) {
   type Group = {last: number; total: number; seen: Set<number>; kept: Item[]; removed: Item[]};
   const current = new Map<string | undefined, Group>();
@@ -44,6 +105,14 @@ export function replaceDocumentPages(
       next.push(entry);
     };
     const page = item.page ?? 0;
+    const slot = plan?.get(item);
+    if (slot) {
+      if (slot.start === slot.end) group.removed.push(item);
+      for (let p = slot.start; p < slot.end; p++) {
+        put(p, p === slot.source ? item : {id: genId(), servicePart: item.servicePart, note: ''});
+      }
+      return;
+    }
     if (page < doc.pages && !emitted.has(page)) put(page, item);
     else group.removed.push(item);
     if (index !== group.last) return;

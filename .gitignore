@@ -38,6 +38,7 @@ data/score-library/
 /src/js/program-io.js
 /src/js/program.js
 /src/js/program-document.js
+/src/js/program-document-review.js
 /src/js/program-activate.js
 /src/js/replay-guard.js
 /src/js/program-start.js

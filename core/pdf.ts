@@ -497,6 +497,10 @@ export async function inspectPdfPages(path: string) {
 
 async function loadPdf(path: string) {
   const pdfDoc = await readPdf(path);
+  return registerPdf(path, pdfDoc);
+}
+
+function registerPdf(path: string, pdfDoc: pdfjsLib.PdfDocument) {
   const existing = docs.findIndex((d) => d.path === path);
   const keepName = existing >= 0 ? docs[existing].name : defaultDocName(path);
   const entry = {
@@ -744,6 +748,47 @@ export function pdfJumpPage(idx: number) {
 export async function getPageCount(path: string) {
   const di = await openPdf(path);
   return docs[di].numPages;
+}
+
+// 预读和核对共用同一个解析结果；用户确认后才写入文稿库。
+export async function preparePdfReplacement(path: string) {
+  await loading.get(path);
+  const cached = docs.find(doc => doc.path === path)?.pdfDoc;
+  const pdf = cached || await readPdf(path);
+  let owned = !cached;
+  return {
+    pages: pdf.numPages,
+    labels: () => readPageLabels(pdf),
+    commit() {
+      if (!owned || docs.some(doc => doc.path === path && doc.pdfDoc)) return;
+      registerPdf(path, pdf);
+      owned = false;
+    },
+    dispose() {
+      if (owned) pdf.destroy().catch(() => {});
+      owned = false;
+    },
+  };
+}
+
+async function readPageLabels(pdf: pdfjsLib.PdfDocument) {
+  const labels: string[] = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    try {
+      const page = await pdf.getPage(i);
+      try {
+        const content = await page.getTextContent({includeMarkedContent: false});
+        labels.push(content.items.map(part => part.str || '').join(' '));
+      } finally { releasePage(page); }
+    } catch { labels.push(''); } // 单页文字层损坏时，其他页仍可参与对齐。
+  }
+  return labels;
+}
+
+export async function pdfPageLabels(path: string) {
+  const candidate = await preparePdfReplacement(path);
+  try { return await candidate.labels(); }
+  finally { candidate.dispose(); }
 }
 
 /** 编辑时复用已打开的 PDF，避免另起 Worker 重新下载、解析整本。 */

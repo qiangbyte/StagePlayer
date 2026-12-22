@@ -6131,7 +6131,16 @@ body.live-locked #pg-clear-items {
   position: absolute; inset: 0; display: grid; place-items: center;
   margin: 0; color: var(--c-8a8a94); font-size: 13px;
 }
-.media-bg-preview-tip { margin-top: 8px; font-size: 12px; line-height: 1.5; flex-shrink: 0; }
+.media-bg-preview-tip {
+  margin-top: 8px; font-size: 12px; line-height: 1.5; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.media-bg-preview-tip button[hidden] { display: none; }
+.media-bg-preview-tip button { flex: none; }
+.media-bg-preview.show-original .out-lshow > :not(.lshow-bg),
+.media-bg-preview.show-original .lshow-bg > :not(img),
+.media-bg-preview.show-original .lshow-bg::after { visibility: hidden; }
+.media-bg-preview.show-original img.lshow-media { object-fit: contain; }
 .media-bg-card .sp-modal-actions { flex-shrink: 0; margin-top: 12px; }
 @media (max-width: 820px) {
   .media-bg-split { grid-template-columns: 1fr; }

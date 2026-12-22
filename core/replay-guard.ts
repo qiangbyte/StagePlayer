@@ -48,10 +48,12 @@ export function isReplayPlayed(scope: ReplayScope, key: string | number | null |
 
 export function markReplayPlayed(scope: ReplayScope, key: string | number | null | undefined, group = 'lib') {
   if (!replayGuardOn || key == null || key === '') return;
+  if (pending?.scopeKey === bucketKey(scope, group)) clearReplayPending();
   getBucket(scope, group, true)!.add(String(key));
 }
 
 export function resetReplayBucket(scope: ReplayScope, group = 'lib', seedKey?: string | number | null) {
+  if (pending?.scopeKey === bucketKey(scope, group)) clearReplayPending();
   const set = new Set<string>();
   if (seedKey != null && seedKey !== '') set.add(String(seedKey));
   playedByScope.set(bucketKey(scope, group), set);
@@ -63,17 +65,17 @@ export function setReplayGuardState(
 ) {
   if (replayGuardOn === next) return replayGuardOn;
   replayGuardOn = next;
-  pending = null;
+  clearReplayPending();
   if (replayGuardOn) {
     playedByScope.clear();
     if (opts.seedProgram?.eventId) {
       resetReplayBucket('program', opts.seedProgram.eventId, opts.seedProgram.activeId);
     }
     if (!opts.silent) {
-      toast('已开启防重放（未播条目单击即播，已播条目需间隔半秒再点一次重播）', 3600);
+      toast('防重放已开启，已播内容需再次确认', 2200);
     }
   } else if (!opts.silent) {
-    toast('已切回彩排模式 · 可自由重播所有节目与音视频', 2200);
+    toast('防重放已关闭，可自由重播', 1800);
   }
   document.dispatchEvent(new CustomEvent('sp:replay-guard-changed', { detail: { on: replayGuardOn } }));
   return replayGuardOn;
@@ -85,17 +87,28 @@ export function toggleReplayGuardState(
   return setReplayGuardState(!replayGuardOn, { silent: false, seedProgram });
 }
 
+const warnTimers = new WeakMap<HTMLElement, number>();
+
 function triggerWarnShake(selectors: string[]) {
+  let shown = false;
   for (const sel of selectors) {
     try {
       document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+        if (!el.getClientRects().length) return;
+        shown = true;
+        el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+        clearTimeout(warnTimers.get(el));
         el.classList.remove('is-replay-warn');
         void el.offsetWidth;
         el.classList.add('is-replay-warn');
-        setTimeout(() => el.classList.remove('is-replay-warn'), 700);
+        warnTimers.set(el, window.setTimeout(() => {
+          el.classList.remove('is-replay-warn');
+          warnTimers.delete(el);
+        }, 700));
       });
     } catch { /* ignore invalid selector */ }
   }
+  return shown;
 }
 
 /**
@@ -107,18 +120,21 @@ export function guardReplayClick(check: ReplayGuardCheck): boolean {
   if (!replayGuardOn || check.key == null || check.key === '') return false;
   const key = String(check.key);
   const group = check.group || 'lib';
-  if (check.currentKey != null && String(check.currentKey) === key) return false;
+  if (check.currentKey != null && String(check.currentKey) === key) {
+    clearReplayPending();
+    return false;
+  }
   const sk = bucketKey(check.scope, group);
 
   if (!isReplayPlayed(check.scope, key, group)) {
-    if (pending && pending.scopeKey === sk) pending = null;
+    clearReplayPending();
     return false;
   }
 
   const now = performance.now();
   if (pending && pending.scopeKey === sk && pending.key === key) {
     if (now >= pending.readyAt && now < pending.until) {
-      pending = null;
+      clearReplayPending();
       return false;
     }
     if (now < pending.readyAt) {
@@ -126,13 +142,16 @@ export function guardReplayClick(check: ReplayGuardCheck): boolean {
     }
   }
 
+  clearReplayPending();
   pending = {
     scopeKey: sk,
     key,
     readyAt: now + COOLDOWN_MS,
     until: now + CONFIRM_WINDOW_MS,
   };
-  if (check.selectors?.length) triggerWarnShake(check.selectors);
+  document.addEventListener('sp:module-change', clearReplayPending);
+  if (check.selectors && triggerWarnShake(check.selectors)) return true;
+  // 快捷键切歌时，目标卡片可能不在当前面板。
   const name = check.label || '该条目';
   const hint = check.hint || '请间隔半秒再点一次重播';
   toast(`「${name}」已播过 · ${hint}`, 3000);
@@ -141,13 +160,16 @@ export function guardReplayClick(check: ReplayGuardCheck): boolean {
 
 export function clearReplayPending() {
   pending = null;
+  document.removeEventListener('sp:module-change', clearReplayPending);
 }
 
-export function syncReplayGuardButton(btn: HTMLElement | null | undefined, labels = { on: '防重放中', off: '防重放关' }) {
+export function syncReplayGuardButton(btn: HTMLElement | null | undefined) {
   if (!btn) return;
   const on = replayGuardOn;
-  btn.textContent = on ? labels.on : labels.off;
+  btn.textContent = '防重放';
+  btn.setAttribute('aria-label', '防重放');
+  btn.title = on ? '防重放已开启，已播卡片抖动后再点一次即可重播。点击关闭并清除本轮标记'
+    : '点击开启防重放，节目单、音频库和视频库同步生效，不影响自动循环';
   btn.setAttribute('aria-pressed', String(on));
   btn.classList.toggle('is-on', on);
-  btn.classList.toggle('accent', on);
 }

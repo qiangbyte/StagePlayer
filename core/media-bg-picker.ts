@@ -57,7 +57,10 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
             <div class="media-bg-preview out-stage" id="media-bg-preview">
               <div class="empty-tip">预览</div>
             </div>
-            <div class="media-bg-preview-tip muted">选中或 AI 生成后，这里立刻显示投屏效果；确认后再点「选用」</div>
+            <div class="media-bg-preview-tip muted">
+              <span data-role="info" aria-live="polite"></span>
+              <button type="button" class="mini-btn" data-role="original" aria-pressed="false" hidden>查看原图</button>
+            </div>
           </div>
         </div>
         <div class="sp-modal-actions">
@@ -80,6 +83,15 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
     const promptEl = mask.querySelector<HTMLTextAreaElement>('#media-bg-prompt')!;
     const previewEl = mask.querySelector<HTMLElement>('#media-bg-preview')!;
     const previewMeta = mask.querySelector<HTMLElement>('#media-bg-preview-meta')!;
+    const info = mask.querySelector<HTMLElement>('[data-role="info"]')!;
+    const original = mask.querySelector<HTMLButtonElement>('[data-role="original"]')!;
+    const showOriginal = (on: boolean) => {
+      previewEl.classList.toggle('show-original', on);
+      original.setAttribute('aria-pressed', String(on));
+      original.textContent = on ? '返回投屏预览' : '查看原图';
+    };
+    original.onclick = () => showOriginal(!previewEl.classList.contains('show-original'));
+    let previewSeq = 0;
 
     const unloadVideos = (root: HTMLElement) => {
       root?.querySelectorAll('video').forEach((v) => {
@@ -118,6 +130,11 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
 
     const paintPreview = (pick: PickResult | null) => {
       if (!previewEl) return;
+      const seq = ++previewSeq;
+      okBtn.disabled = !pick;
+      original.hidden = true;
+      showOriginal(false);
+      info.textContent = '确认效果后点「选用」';
       const bg = { ...baseBg };
       if (pick?.path) {
         bg.mode = pick.kind;
@@ -157,27 +174,38 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
       try {
         // 背景素材弹窗里允许静音播放视频预览，方便直观确认视频背景效果
         renderOutput(previewEl, p, { muted: true, videoPoster: false });
+        const img = previewEl.querySelector<HTMLImageElement>('img.lshow-media');
+        if (img) {
+          const updateInfo = () => {
+            if (done || previewSeq !== seq || !previewEl.contains(img)) return;
+            const {naturalWidth: w, naturalHeight: h} = img;
+            original.hidden = !w;
+            info.textContent = w ? w + ' × ' + h + (w < 1920 || h < 1080 ? ' · 铺满 1080p 需放大' : '')
+              : '图片无法读取，请重新选择';
+            if (pick) okBtn.disabled = !w;
+          };
+          if (img.complete) updateInfo();
+          else {
+            info.textContent = '正在读取图片…';
+            okBtn.disabled = true;
+            img.onload = img.onerror = updateInfo;
+          }
+        }
       } catch (err) {
+        okBtn.disabled = true;
         previewEl.innerHTML = `<div class="empty-tip">预览失败：${esc((err as Error)?.message || err)}</div>`;
       }
     };
 
     const selectItem = (hit: Media, { scrollIntoView = false } = {}) => {
-      if (!hit) return;
+      if (!hit || done) return;
       selected = { kind, path: hit.path };
-      okBtn.disabled = false;
+      const index = listCache.findIndex(x => x.path === hit.path);
       grid.querySelectorAll<HTMLElement>('.media-bg-item').forEach((el) => {
-        const on = Number(el.dataset.i) === listCache.findIndex((x) => x.path === hit.path);
+        const on = Number(el.dataset.i) === index;
         el.classList.toggle('active', on);
         if (on && scrollIntoView) el.scrollIntoView({ block: 'nearest' });
       });
-      // 若刚切库导致 index 对不上，按 path 再标一次
-      if (!grid.querySelector<HTMLElement>('.media-bg-item.active')) {
-        grid.querySelectorAll<HTMLElement>('.media-bg-item').forEach((el) => {
-          const i = Number(el.dataset.i);
-          el.classList.toggle('active', listCache[i]?.path === hit.path);
-        });
-      }
       paintPreview(selected);
     };
 
@@ -185,7 +213,12 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
     const loadList = async ({ preferPath = '' } = {}) => {
       const seq = ++listSeq;
       const reqKind = kind;
+      previewSeq++;
+      original.hidden = true;
+      showOriginal(false);
       unloadVideos(grid);
+      grid.replaceChildren();
+      listCache = [];
       setStatus('加载中…');
       selected = null;
       okBtn.disabled = true;
@@ -237,10 +270,12 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
         }).join('');
         grid.querySelectorAll<HTMLElement>('.media-bg-item').forEach((btn) => {
           btn.addEventListener('click', () => {
+            if (busy || seq !== listSeq) return;
             const hit = listCache[Number(btn.dataset.i)];
             if (hit) selectItem(hit);
           });
           btn.addEventListener('dblclick', () => {
+            if (busy || seq !== listSeq || okBtn.disabled) return;
             const hit = listCache[Number(btn.dataset.i)];
             if (hit) finish({ kind: reqKind, path: hit.path });
           });
@@ -278,6 +313,7 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
       );
       if (!files?.length) return;
       busy = true;
+      okBtn.disabled = true;
       setStatus(`正在导入 ${files.length} 个…`);
       try {
         let last = '';
@@ -286,6 +322,7 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
         await loadList({ preferPath: last });
       } catch (err) {
         setStatus(String((err as Error)?.message || err), true);
+        paintPreview(selected);
       } finally {
         busy = false;
       }
@@ -312,6 +349,9 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
       busy = true;
       okBtn.disabled = true;
       setStatus('AI 正在生成背景（约 20～60 秒）…');
+      previewSeq++;
+      original.hidden = true;
+      info.textContent = '';
       previewMeta.textContent = 'AI 生成中…';
       previewEl.innerHTML = '<div class="empty-tip">AI 生成中，完成后会显示在这里</div>';
       try {
@@ -319,9 +359,10 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
         kind = 'image';
         paintTabs();
         await loadList({ preferPath: res.path });
-        selected = { kind: 'image', path: res.path };
-        okBtn.disabled = false;
-        paintPreview(selected);
+        if (selected?.path !== res.path) {
+          selected = { kind: 'image', path: res.path };
+          paintPreview(selected);
+        }
         setStatus(`已生成：${fileName(res.path)}，右侧可预览效果，点「选用」应用`);
         toast('背景已生成，请看右上角预览');
       } catch (err) {
@@ -333,7 +374,7 @@ export function openMediaBgPicker(opts: {kind?: Kind; title?: string; currentBg?
     });
 
     okBtn.addEventListener('click', () => {
-      if (selected) finish(selected);
+      if (!busy && selected) finish(selected);
     });
     mask.querySelector<HTMLElement>('[data-role="cancel"]')!.addEventListener('click', () => {
       if (busy) return;

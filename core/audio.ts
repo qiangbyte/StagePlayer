@@ -1610,9 +1610,12 @@ function guardAudioManualReplay(path: string) {
 
 function step(d: number) {
   const items = visibleAudioItems();
-  if (!items.length) return false;
+  if (!items.length) {
+    toast(!eventAudioItems().length ? '请先导入音频' : audioSearch.trim() ? '没有匹配的音频' : '当前目录没有音频', 1800);
+    return false;
+  }
   const idx = items.findIndex((i) => i.path === currentPath);
-  const raw = (idx < 0 ? 0 : idx) + d;
+  const raw = (idx < 0 ? (d > 0 ? -1 : 0) : idx) + d;
   if (loopMode === 'none' && (raw < 0 || raw >= items.length)) {
     toast(d > 0 ? '已到最后一首（顺序播放）' : '已到第一首', 1800);
     return false;
@@ -1835,6 +1838,7 @@ function renderList() {
     getItemLoopMode, loopBtnMeta, getItemVocalCancel, vocalBtnMeta, getItemCue,
     cueBadgeText, resolveItemNote, cardVolLabel, paintMissing, scheduleDurProbe, checkMissing,
   });
+  if (isReplayGuardOn()) paintSongActive();
 }
 
 

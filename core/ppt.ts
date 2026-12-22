@@ -27,6 +27,7 @@ import { observeDocumentThumbs } from './document-thumbs.js';
 import { openPageEditor } from './page-edit.js';
 import {
   getPageCount as pdfGetPageCount,
+  preparePdfReplacement,
   getPdfPageText,
   mountPdfPreview,
   playPage as pdfPlayPage,
@@ -435,13 +436,15 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     return false;
   }
 
-  // 解析新文件页数（强制刷新解析缓存）
+  // 核对前不改变文稿库。
   progress.stage(documentPhase(newType), source);
   let parsedDoc = null;
+  let candidate;
   let newPages = 0;
   try {
     if (newType === 'pdf') {
-      newPages = await pdfGetPageCount(newPath);
+      candidate = await preparePdfReplacement(newPath);
+      newPages = candidate.pages;
     } else {
       parsedDoc = await parseOnce(newPath);
       newPages = parsedDoc?.slides?.length || 0;
@@ -451,10 +454,23 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     return false;
   }
   if (!newPages) {
+    candidate?.dispose();
     toast('新文件没有可显示的页面，已取消替换');
     return false;
   }
 
+  let plan;
+  try {
+    const slides = parsedDoc?.slides;
+    const review: import('./program-document-review.js').ReviewRequest = {
+      oldPath, newPath, newType, newPages, progress,
+      labels: slides ? async () => slides.map(slideToPageText) : candidate?.labels,
+    };
+    document.dispatchEvent(new CustomEvent('sp:review-media-doc', {detail: review}));
+    plan = await review.review;
+    if (plan === null) return false;
+    candidate?.commit();
+  } finally { candidate?.dispose(); }
   const idx = docs.findIndex((d) => d.path === oldPath);
   const oldFolder = folderOfPath('ppt', oldPath);
   const nextName = fileName(source).replace(/\.(pptx|pdf)$/i, '').replace(/^[0-9a-f]{12,24}_/i, '')
@@ -491,6 +507,7 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     newType,
     newPages,
     newName: nextName,
+    plan,
     updatedEvents: 0,
     updatedBlocks: 0,
     shortened: false,
@@ -859,6 +876,10 @@ export function pptJumpPage(idx: number) {
 /** 返回幻灯片页数（节目单按页展开用） */
 export async function getPageCount(path: string) {
   return (await readPresentation(path)).slides.length;
+}
+
+export async function pptPageLabels(path: string) {
+  return (await readPresentation(path)).slides.map(slideToPageText);
 }
 
 /** 把某一页缩略图画进容器（节目单小图/大图）——与输出预览同一套 HTML 幻灯片 */

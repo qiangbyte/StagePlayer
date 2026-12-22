@@ -53,25 +53,32 @@ body.live-locked #pg-items :is(.pg-num,.pg-corner-num)::before,
 }
 #pg-items .pg-item.pg-taken { animation: pg-confirm .65s ease-out; --pg-ring: var(--link); }
 #pg-items .pg-item.pg-moved, #pg-outline .pg-moved { animation: pg-confirm .75s ease-out; --pg-ring: #eab658; }
+#room-board button.is-replay-warn,
 #pg-items .pg-item.is-replay-warn,
 .audio-card.is-replay-warn,
 .video-card.is-replay-warn,
 .bg-audio-row.is-replay-warn {
-  animation: pg-confirm .7s ease-out;
+  animation: pg-confirm .7s ease-out, replay-shake .48s ease-in-out;
   --pg-ring: #f59e0b;
 }
+@keyframes replay-shake {
+  0%, 100% { translate: 0; }
+  12%, 44% { translate: -5px; }
+  28%, 60% { translate: 5px; }
+  76% { translate: -3px; }
+  90% { translate: 2px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes replay-shake { from, to { translate: 0; } }
+}
 #pg-items .pg-item.is-played,
-.audio-card.is-played,
-.video-card.is-played,
 .bg-audio-row.is-played {
   opacity: .68;
 }
 .bg-audio-row-state.is-played-tag {
   color: #86efac;
 }
-#pg-items .pg-item .pg-played-badge,
-.audio-card .media-played-badge,
-.video-card .media-played-badge {
+#pg-items .pg-item .pg-played-badge {
   position: absolute; right: 6px; bottom: 6px; z-index: 4;
   padding: 1px 6px; border-radius: 999px;
   font-size: 10px; font-weight: 600; line-height: 1.5;
@@ -79,14 +86,37 @@ body.live-locked #pg-items :is(.pg-num,.pg-corner-num)::before,
   border: 1px solid rgba(74, 222, 128, .45);
   pointer-events: none;
 }
-.audio-card .media-played-badge,
-.video-card .media-played-badge {
-  position: static; margin-left: auto; flex: none;
+.audio-card.is-played .audio-card-name { opacity: .8; }
+.audio-card.is-played .audio-card-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  padding-inline: 6px 28px; gap: 3px;
+}
+.audio-card.is-played .audio-card-dur { font-size: 11px; letter-spacing: 0; white-space: nowrap; }
+.audio-card .media-played-badge {
+  order: -1; padding: 0 4px; border-radius: 5px;
+  font-size: 10px; font-weight: 600; line-height: 15px; white-space: nowrap;
+  background: #164339; color: #9aefd0; pointer-events: none;
+}
+.media-played-badge::before { content: '✓ '; }
+body:has(#panel-audio.active) #sp-toast-box,
+body:has(#panel-video.active) #sp-toast-box {
+  top: 66px; bottom: auto;
 }
 #pg-items.view-list .pg-item .pg-played-badge { position: static; margin-left: 6px; flex: none; }
-#pg-replay-guard.is-on,
-#audio-replay-guard.is-on,
-#video-replay-guard.is-on {
+:is(#audio-replay-guard, #video-replay-guard) {
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+}
+:is(#audio-replay-guard, #video-replay-guard)::after {
+  content: ''; width: 22px; height: 12px; border-radius: 10px;
+  background: radial-gradient(circle at 6px center, white 4px, transparent 4.5px) #707583;
+}
+:is(#audio-replay-guard, #video-replay-guard).is-on {
+  border-color: #36987d; background: #164339; color: #acffe0;
+}
+:is(#audio-replay-guard, #video-replay-guard).is-on::after {
+  background: radial-gradient(circle at 16px center, #10392d 4px, transparent 4.5px) #71edbe;
+}
+#pg-replay-guard.is-on {
   background: rgba(245, 158, 11, .18);
   border-color: rgba(245, 158, 11, .65);
   color: #fbbf24;
@@ -164,3 +194,21 @@ body.live-locked #pg-outline .pg-outline-grip,
   #pg-items .pg-item:is(.pg-taken,.pg-moved), #pg-outline .pg-moved { animation: none; outline: 2px solid var(--pg-ring); }
   #pg-items .pg-item[aria-busy="true"] :is(.pg-num,.pg-corner-num)::before { animation: none; }
 }
+.doc-review {
+  width: min(570px, 90vw); padding: 22px; color: var(--ink); background: var(--sheet);
+  border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 16px 60px #0006;
+}
+.doc-review::backdrop { background: #06081399; }
+.doc-review h2 { margin: 0; font-size: 18px; }
+.doc-review p { margin: 10px 0 16px; font-size: 13px; line-height: 1.6; }
+.doc-review section { overflow: auto; max-height: 55vh; }
+.doc-review strong { display: block; font-size: 13px; padding: 6px 0; }
+.doc-review label {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px 12px; align-items: center;
+  padding: 12px; margin-bottom: 8px; border-radius: 10px; background: var(--chrome); font-size: 14px;
+}
+.doc-review label span, .doc-review small { overflow-wrap: anywhere; }
+.doc-review small { grid-column: 1 / -1; color: var(--muted); }
+.doc-review b { font-size: 13px; white-space: nowrap; }
+.doc-review input { width: 74px; text-align: center; font-variant-numeric: tabular-nums; }
+.doc-review footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }

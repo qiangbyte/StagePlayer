@@ -40,7 +40,7 @@ export function paintAudioSongActive(host: CardHost & {folderTitle: string | (()
       playedBadge = document.createElement('span');
       playedBadge.className = 'media-played-badge';
       playedBadge.textContent = '已播';
-      (row.querySelector('.audio-card-meta, .audio-card-foot, .audio-card-top') || row).appendChild(playedBadge);
+      (row.querySelector('.audio-card-foot') || row).appendChild(playedBadge);
     } else if (!played && playedBadge) {
       playedBadge.remove();
     }

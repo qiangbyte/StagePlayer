@@ -723,7 +723,7 @@ function paintVideoActive() {
       playedBadge = document.createElement('span');
       playedBadge.className = 'media-played-badge';
       playedBadge.textContent = '已播';
-      (card.querySelector('.audio-card-meta, .audio-card-foot, .audio-card-top') || card).appendChild(playedBadge);
+      (card.querySelector('.audio-card-foot') || card).appendChild(playedBadge);
     } else if (!played && playedBadge) {
       playedBadge.remove();
     }
@@ -809,6 +809,7 @@ function renderList() {
   }).join('');
   scheduleDurProbe(items.map((it) => it.path));
   scheduleThumbLoad(items.map((it) => it.path));
+  if (isReplayGuardOn()) paintVideoActive();
 }
 
 /** 从视频列表移除一个（不删除电脑上的文件） */

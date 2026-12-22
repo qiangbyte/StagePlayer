@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { replaceDocumentPages } from '#core/program-document.js';
+import { alignPages, pageMatches, replaceDocumentPages } from '#core/program-document.js';
 import type { ProgramItem } from '#core/program-store.js';
 import { programLyricBg, showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '#core/program-relink.js';
 
@@ -52,6 +52,29 @@ for (const type of ['ppt', 'pdf'] as const) {
   assert.equal(stale.groups.length, 1);
   assert.deepEqual(stale.items.map(it => it.page), [0, 1, 2, 3, 4]);
   assert.deepEqual(order, snapshot);
+  const texts = ['第一章引言','第二章标题','第三章标题','第四章标题'];
+  const update = (next: string[], cuts = new Map<number, number>()) => {
+    const slots = alignPages(4, next.length, pageMatches(texts, next), cuts);
+    return replaceDocumentPages(order, it => it.path === 'old',
+      {path:'new', type, pages: next.length, name:String}, () => 'added'+(++n),
+      new Map(pages.map((row,i) => [row, slots[i]])));
+  };
+  const inserted = update(['新增封面', ...texts.slice(0,2), '新增内容', ...texts.slice(2)]);
+  assert.deepEqual(inserted.items.map(it => it.page ?? it.id), [0,1,2,'A',3,4,'B',5,'tail']);
+  assert.equal(inserted.items[2].id, pages[1].id);
+  assert.equal(inserted.items[2].note, pages[1].note);
+  assert.deepEqual(update(texts.slice(1)).items.map(it => it.page ?? it.id), [0,'A',1,'B',2,'tail']);
+  assert.deepEqual(update(Array(6).fill(''), new Map([[2,4],[3,4]])).items.map(it => it.page ?? it.id),
+    [0,1,2,3,'A','B',4,5,'tail']);
+  assert.throws(() => alignPages(4, 6, new Map(), new Map([[2,4],[3,2]])));
+  assert.equal(pageMatches(['重复的页面','重复的页面'], ['重复的页面']).size, 0);
+  const moved = update([...texts.slice(1), texts[0]]);
+  assert.deepEqual(moved.items.map(it => it.page ?? it.id), [0,'A',1,'B',2,3,'tail']);
+  assert.equal(moved.items[0].id, pages[1].id);
+  const twelve = Array.from({length:12}, (_,i) => '第' + (i + 1) + '页正文');
+  const pairs = pageMatches(twelve, ['新增封面','新增目录','新增前言', ...twelve]);
+  assert.equal(alignPages(12, 15, pairs)[9].end, 13);
+  assert.equal(alignPages(12, 15, pairs, new Map([[10, 0]]))[9].end, 0);
 }
 console.log('PPT/PDF in-place replacement with interleaved videos PASS');
 const refs = showFileRefs(show);
