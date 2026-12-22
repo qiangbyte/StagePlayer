@@ -39,6 +39,7 @@ export interface LyricShow {
   bg?: {
     mode: 'gradient' | 'image' | 'video' | 'chroma';
     color?: string; anim?: boolean; speed?: number; dim?: number; image?: string; video?: string;
+    brightness?: number; blur?: number;
   };
   style?: {
     scale?: number; coverScale?: number | null; font?: string; anim?: string;

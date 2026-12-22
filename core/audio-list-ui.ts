@@ -1,3 +1,4 @@
+import {mediaCaption} from './util.js';
 import type { Track, Cue } from './audio-types.js';
 interface ButtonMeta {icon: string; title: string; cls: string}
 export interface CardHost {
@@ -88,7 +89,7 @@ export function renderAudioList(host: ListHost) {
             <button type="button" class="audio-card-go ${lm.cls}" data-act="loop" title="${esc(lm.title)}">${lm.icon}</button>
           </div>
         </div>
-        <div class="audio-card-name">${esc(label)}</div>
+        <div class="audio-card-name">${esc(mediaCaption(label))}</div>
         ${note ? `<div class="audio-card-note" title="${esc(note)}">${esc(note)}</div>` : ''}
         ${badge ? `<div class="audio-card-cue">${esc(badge)}</div>` : ''}
         ${metaBadges ? `<div class="audio-card-chips">${metaBadges}</div>` : ''}

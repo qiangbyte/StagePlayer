@@ -1,0 +1,90 @@
+import type {ProgramEvent,ProgramItem} from './program-store.js';
+import type {PagePlan,PageSlot} from './program-document.js';
+
+export interface CustomGroup {show:ProgramEvent; indices:number[]}
+type Attach=(row:HTMLElement,cut:number,input:HTMLInputElement,range:()=>PageSlot|null)=>HTMLDetailsElement;
+
+// UI 页码从 1 开始，内部使用左闭右开区间。明确填 0 才跳过旧条目。
+export function pageRange(value:string,total:number,matched?:number):PageSlot|null {
+  const text=value.normalize('NFKC').trim();
+  if(text==='0')return {start:0,end:0,source:0};
+  const parts=/^(\d+)(?:\s*[-–—至]\s*(\d+))?$/.exec(text);
+  if(!parts)return null;
+  const start=Number(parts[1])-1;
+  const end=Number(parts[2]??parts[1]);
+  if(start<0||end<=start||end>total)return null;
+  return {start,end,source:matched!=null && matched>=start && matched<end ? matched : start};
+}
+
+export function addCustomPages(section:HTMLElement,group:CustomGroup,total:number,
+  pairs:Map<number,number>,plan:PagePlan,attach:Attach,expand:boolean) {
+  const {show,indices}=group;
+  const heading=document.createElement('strong');
+  heading.textContent=show.name+' · 自定义页序 · 原节目 #'+(indices[0]+1)+' 至 #'+(indices.at(-1)!+1);
+  const hint=document.createElement('p');
+  hint.textContent='按现有节目顺序填写新版页码。填 3-5 可在该位置连续放入第 3 至 5 页，填 0 跳过该条。未选的页面不会自动添加。';
+  const summary=document.createElement('p');
+  summary.className='review-summary';
+  section.append(heading,hint,summary);
+  const fields:{item:ProgramItem;input:HTMLInputElement;range:()=>PageSlot|null}[]=[];
+  function summarize(){
+    const ranges=fields.map(f=>f.range());
+    const invalid=ranges.filter(r=>!r).length;
+    const skipped=ranges.filter(r=>r&&r.start===r.end).length;
+    const spans=ranges.filter((r):r is PageSlot=>!!r&&r.start<r.end).sort((a,b)=>a.start-b.start);
+    let end=0,used=0,count=0;
+    for(const r of spans){
+      count+=r.end-r.start;
+      used+=Math.max(0,r.end-Math.max(end,r.start));
+      end=Math.max(end,r.end);
+    }
+    summary.textContent='新版共 '+total+' 页 · 选用 '+used+' 页 · 重复播放 '+(count-used)+' 页次 · 跳过 '+skipped+' 条'+(invalid?' · 待填写 '+invalid+' 条':'');
+    if(ranges[0])fields[0].input.setCustomValidity(!invalid&&!count?'请至少保留一页':'');
+    if(!invalid&&!count)return false;
+    return !invalid;
+  }
+  indices.forEach((index,i)=>{
+    const item=show.items[index];
+    const page=item.page??0;
+    const matched=pairs.get(page);
+    if(i && index>indices[i-1]+1){
+      const gap=document.createElement('div');
+      gap.className='review-gap';
+      gap.textContent='保留穿插 · '+show.items.slice(indices[i-1]+1,index).map(it=>it.name||it.title||it.type).join(' → ');
+      section.append(gap);
+    }
+    const row=document.createElement('article');
+    row.className='custom-page';
+    row.dataset.cut=String(page+1);
+    row.innerHTML='<span></span><b>新版 <input required type="text" placeholder="页码或范围" autocomplete="off"> 页</b><small></small>';
+    const label='#'+(index+1)+' · 原第 '+(page+1)+' 页';
+    row.querySelector('span')!.textContent=label+(item.note?' · '+item.note:'');
+    const input=row.querySelector('input')!;
+    input.setAttribute('aria-label',label+' 对应新版页码');
+    input.value=matched!=null?String(matched+1):page<total?String(page+1):'';
+    const range=()=>pageRange(input.value,total,matched);
+    fields.push({item,input,range});
+    const refresh=()=>{
+      const slot=range();
+      input.setCustomValidity(slot?'':'请填写 1 到 '+total+' 的页码、连续范围或 0');
+      const status=row.querySelector('small')!;
+      status.textContent=!slot?'请指定新版页码或填 0 跳过':slot.end===slot.start?'此条及其备注将移除':
+        (slot.source===matched?'文字匹配':'请核对')+' · 备注和计时保留在新版第 '+(slot.source+1)+' 页';
+      status.classList.toggle('needs-review',!slot||slot.end===slot.start);
+    };
+    input.addEventListener('input',()=>{refresh();summarize();});
+    refresh();
+    const details=attach(row,page+1,input,range);
+    if(i===0 && expand)details.open=true;
+    section.append(row);
+  });
+  summarize();
+  return ()=>{
+    if(!summarize()){
+      fields.find(f=>!f.input.validity.valid)?.input.reportValidity();
+      return false;
+    }
+    for(const field of fields)plan.set(field.item,field.range()!);
+    return true;
+  };
+}

@@ -1,0 +1,62 @@
+#show-desk-open { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+#show-ready:not(:empty) { color: var(--link); font-size: 11px; font-variant-numeric: tabular-nums; }
+#show-ready.has-issue { color: #e69929; }
+.show-desk {
+  width: min(820px,94vw); height: min(630px,88vh); box-sizing: border-box;
+  padding: 0; color: var(--ink); background: var(--sheet);
+  border-radius: 16px; border: 1px solid var(--line); box-shadow: 0 22px 90px #0006;
+}
+.show-desk[open] { display: grid; grid-template-rows: auto auto minmax(0,1fr) auto; }
+.show-desk::backdrop { background: rgb(4 8 18 / .62); }
+.show-desk header, .show-desk nav, .show-desk article, .sd-actions {
+  display: flex; align-items: center; gap: 10px;
+}
+.show-desk header { padding: 18px 22px 14px; }
+.show-desk h2 { margin: 0; font-size: 19px; white-space: nowrap; }
+.show-desk h3 { font-size: 13px; margin: 22px 0 6px; color: var(--muted); }
+.show-desk header span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.show-desk header span, .show-desk p, .show-desk footer, .show-desk small {
+  color: var(--muted); font-size: 13px; line-height: 1.6;
+}
+.show-desk nav { padding: 0 20px; overflow-x: auto; border-bottom: 1px solid var(--line); }
+.show-desk nav .btn {
+  background: transparent; color: var(--muted); border: none; border-radius: 0; padding: 10px 8px;
+  border-bottom: 3px solid transparent; white-space: nowrap;
+}
+.show-desk nav .btn:is(:hover,[aria-pressed=true]) { color: var(--link); border-bottom-color: currentColor; }
+.show-desk section { overflow: auto; padding: 18px 22px; overscroll-behavior: contain; }
+.show-desk article { padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.show-desk article div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.show-desk article small { display: block; margin-top: 3px; }
+.show-desk article b { color: var(--link); }
+.show-desk .btn { white-space: nowrap; }
+.show-desk summary { cursor: pointer; color: var(--link); padding: 7px 0; }
+.show-desk details { font-size: 13px; overflow-wrap: anywhere; line-height: 1.7; }
+.show-desk footer { background: var(--chrome); padding: 9px 22px; min-height: 21px; }
+.show-desk footer:empty::before { content: '预选只在主控准备画面，不会自动切入大屏'; }
+.show-desk .sd-actions { flex-wrap: wrap; }
+.show-desk .sd-actions input:not([type=checkbox]) { flex: 1; min-width: 120px; }
+.show-desk .sd-actions label { font-size: 13px; margin-left: auto; }
+.settings-dialog-head #settings-query { min-width: 0; width: min(44%,280px); margin-left: auto; }
+#settings-matches { max-height: 32vh; overflow: auto; padding-inline: 16px; }
+#settings-matches button { display: block; width: 100%; padding: 8px; text-align: left; background: transparent; color: var(--ink); border: none; border-radius: 6px; cursor: pointer; }
+#settings-matches button:hover { background: var(--tint); }
+.settings-hit { outline: 2px solid var(--link); outline-offset: 2px; }
+@media (max-width: 1470px) { #pg-tool-secondary #show-desk-open { display:none; } }
+#lshow-media-controls label { display:flex; align-items:center; gap:8px; margin-block:8px; }
+#lshow-media-controls input { flex:1; min-width:0; }
+#lshow-media-controls output { width:44px; text-align:right; font-variant-numeric:tabular-nums; }
+#lshow-contrast { font-size:12px; line-height:1.6; }
+#lshow-contrast.is-low { color:#e7a439; }
+.media-bg-preview.show-original img.lshow-media { filter:none!important; scale:none!important; }
+
+#ppt-grid .thumb-cell.ppt-ready .thumb-num { background: #116848; color: white; }
+#ppt-grid .thumb-cell.ppt-ready .thumb-num::after { content: " ✓"; }
+
+#show-recovery:not([hidden]) {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px;
+  background:color-mix(in srgb,#efab33 10%,var(--sheet)); border-left:3px solid #efab33;
+}
+#show-recovery span { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:13px; }
+
+.show-desk .sd-missing { color: var(--ink); background: color-mix(in srgb,#efab33 10%,var(--sheet)); padding:10px 12px; border-left:3px solid #efab33; overflow-wrap:anywhere; }

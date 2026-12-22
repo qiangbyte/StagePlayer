@@ -750,6 +750,22 @@ export async function getPageCount(path: string) {
   return docs[di].numPages;
 }
 
+export async function prepareShowPage(path: string, page: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (pageCache.has(pageCacheKey(path,page))) return;
+  // 预读节目单独有的 PDF 时不调用 registerPdf，避免改变文稿库。
+  await loading.get(path);
+  const cached=docs.find(d=>d.path===path)?.pdfDoc;
+  const pdfDoc=cached||await readPdf(path);
+  try {
+    signal.throwIfAborted();
+    if (page<0 || page>=pdfDoc.numPages) throw new Error('无效页码');
+    await renderPageDataUrl({name:fileName(path),path,pdfDoc,numPages:pdfDoc.numPages},page);
+  } finally {
+    if(!cached) await pdfDoc.destroy().catch(()=>{});
+  }
+}
+
 // 预读和核对共用同一个解析结果；用户确认后才写入文稿库。
 export async function preparePdfReplacement(path: string) {
   await loading.get(path);
@@ -759,6 +775,13 @@ export async function preparePdfReplacement(path: string) {
   return {
     pages: pdf.numPages,
     labels: () => readPageLabels(pdf),
+    async preview(box:HTMLElement,index:number,signal:AbortSignal) {
+      if(index<0||index>=pdf.numPages||signal.aborted)return false;
+      const canvas=await renderPdfCanvas(pdf,index,true,signal);
+      if(!canvas||signal.aborted)return false;
+      box.replaceChildren(canvas);
+      return true;
+    },
     commit() {
       if (!owned || docs.some(doc => doc.path === path && doc.pdfDoc)) return;
       registerPdf(path, pdf);

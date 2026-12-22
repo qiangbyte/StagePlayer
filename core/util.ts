@@ -102,6 +102,9 @@ interface Invoke {
   (command: 'lan_sync_pull_pack', args: {host: string; port: number; pin: string | null}): Promise<string>;
   (command: 'ensure_playable_video' | 'media_url', args: {path: string}): Promise<string>;
   (command: 'media_warm', args: {path: string}): Promise<void>;
+  (command: 'probe_audio_start', args: {path: string}): Promise<void>;
+  (command: 'measure_track', args: {path: string}): Promise<[number, number]>;
+  (command: 'duplicate_media', args: {paths: string[]}): Promise<string[][]>;
   (command: 'make_video_thumb' | 'make_image_thumb', args: {path: string}): Promise<string | null>;
   (command: 'audio_state'): Promise<import('./stage.js').AudioState>;
   (command: 'system_volume_get'): Promise<SystemVolume>;
@@ -143,6 +146,7 @@ interface Invoke {
 }
 
 export interface Incoming extends OutputEvents {
+  'ppt:page-ready': [string,number,string];
   'main:close-requested': boolean;
   'spl:tick': import('./spl.js').Tick;
   'sp-update-progress': {percent: number; total: number; downloaded: number; phase: string; message: string};
@@ -268,6 +272,12 @@ export function esc(s: unknown) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]!));
+}
+
+/** 仅用于卡片显示，保留原名供搜索和悬停核对。 */
+export function mediaCaption(label:string) {
+  return label.replace(/^[a-f0-9]{16,64}_(?=.)/i,'')
+    .replace(/\.(mp3|wav|ogg|flac|aac|m4a|opus|wma|mp4|mov|mkv|webm|avi|m4v|wmv)$/i,'') || label;
 }
 
 export function fileName(p: string) {

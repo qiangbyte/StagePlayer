@@ -7,7 +7,7 @@ interface Entry { name: string; path: string; doc: Presentation | null; numPages
 
 // PPT 播放模块：解析 pptx → 幻灯片网格 → 输出同步
 
-import { pickFiles, esc, fileName, fileExt, invoke, lsGet, lsSet, toast } from './util.js';
+import { pickFiles, esc, fileName, fileExt, invoke, listen, lsGet, lsSet, toast } from './util.js';
 import { pushToOutput, clearOutput, isOutputFrozen, claimOutputSeq, currentOutputSeq } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
 import {
@@ -44,6 +44,28 @@ let selectDocToken = 0;
 /** path → 正在解析的 Promise，节目单并发取缩略图时只解析一次 */
 const parsing = new Map<string, Promise<Presentation>>();
 const preparing = new WeakMap<Presentation, Promise<void>>();
+const pageSignals = new WeakMap<Presentation, EventTarget>();
+
+function waitForRaster(doc:Presentation,index:number) {
+  const pending=preparing.get(doc);
+  const signal=pageSignals.get(doc);
+  if (!pending || !signal || !doc.slides[index] || doc.slides[index].raster) return;
+  return new Promise<void>(resolve=>{
+    signal.addEventListener(String(index),()=>resolve(),{once:true});
+    pending.then(resolve,resolve);
+  });
+}
+
+function updatePageInfo(doc:Presentation,i:number) {
+  const info=$('ppt-info');
+  if(!info)return;
+  const total=doc.slides.length;
+  const ready=doc.slides.filter(s=>s.raster).length;
+  const prefix=i>=0?`${i+1} / ${total}`:`共 ${total} 页`;
+  info.textContent=prefix+(preparing.has(doc)
+    ? ` · 原稿 ${ready}/${total} · ${ready?'已生成页可投屏':'可先编排'}`
+    : ready<total?' · 含近似还原页':'');
+}
 
 const $ = (id: string) => document.getElementById(id)!;
 
@@ -67,7 +89,24 @@ function parseOnce(path: string) {
 /** 解析结果立即用于编排，原稿导出期间同一路径的请求共享该文稿。 */
 async function prepareRasters(path: string, doc: Presentation) {
   let ready = false;
+  const signal=new EventTarget();
+  pageSignals.set(doc,signal);
+  let unlisten:(()=>void)|undefined;
   try {
+    unlisten=await listen('ppt:page-ready',({payload:[source,index,file]})=>{
+      if(source!==path || !doc.slides[index] || !file || !preparing.has(doc))return;
+      doc.slides[index].raster=file;
+      signal.dispatchEvent(new Event(String(index)));
+      if(docs[currentDoc]?.doc!==doc)return;
+      updatePageInfo(doc,currentSlide);
+      if(gridPath!==path)return;
+      const cell=$('ppt-grid')?.children[index];
+      cell?.classList.add('ppt-ready');
+      const canvas=cell?.querySelector<HTMLElement>(':scope > .slide-canvas');
+      if(canvas){
+        renderSlide(canvas,applySlideOverride(doc.slides[index],path,index));
+      }
+    }).catch(()=>undefined);
     const full = await invoke('parse_pptx', { path, phase: 'rasters' });
     if (full.slides.length === doc.slides.length && full.slides.every(s => s.raster)) {
       doc.slides.forEach((slide, i) => { slide.raster = full.slides[i].raster; });
@@ -76,6 +115,8 @@ async function prepareRasters(path: string, doc: Presentation) {
   } catch (err) {
     console.warn('原稿导出失败', err);
   } finally {
+    unlisten?.();
+    pageSignals.delete(doc);
     preparing.delete(doc);
     parsing.delete(path);
   }
@@ -220,6 +261,7 @@ function renderGrid(error = false) {
   for (let i = 0; i < total; i++) {
     const cell = document.createElement('div');
     cell.className = 'thumb-cell';
+    if(cur.doc && preparing.has(cur.doc) && cur.doc.slides[i]?.raster)cell.classList.add('ppt-ready');
     (cell.dataset as {i?: string | number}).i = i;
     cell.title = '单击投屏 · 双击编辑本页文字';
     const editBtn = document.createElement('button');
@@ -310,8 +352,7 @@ function highlightSlide(i: number) {
     const total = docPageCount(docs[currentDoc]);
     info.textContent = i >= 0 ? `${i + 1} / ${total}` : `共 ${total} 页`;
     const doc = docs[currentDoc].doc;
-    if (doc && preparing.has(doc)) info.textContent += ' · 原稿生成中，可先编排';
-    else if (doc && !doc.slides[0]?.raster) info.textContent += ' · 近似还原';
+    if (doc) updatePageInfo(doc,i);
   }
   return true;
 }
@@ -344,8 +385,8 @@ function goto(i: number, opts: Playback = {}) {
   if (!doc) return false;
   const slides = doc.slides;
   if (i < 0 || i >= slides.length) return false;
-  if (preparing.has(doc)) {
-    toast('原稿画面生成中，请稍后再投屏', 3000);
+  if (preparing.has(doc) && !slides[i].raster) {
+    toast('本页原稿生成中，请先选择已就绪的页面', 3000);
     return false;
   }
   currentSlide = i;
@@ -438,7 +479,7 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
 
   // 核对前不改变文稿库。
   progress.stage(documentPhase(newType), source);
-  let parsedDoc = null;
+  let parsedDoc:Presentation|null = null;
   let candidate;
   let newPages = 0;
   try {
@@ -465,6 +506,7 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     const review: import('./program-document-review.js').ReviewRequest = {
       oldPath, newPath, newType, newPages, progress,
       labels: slides ? async () => slides.map(slideToPageText) : candidate?.labels,
+      preview: candidate?.preview || ((box,index)=>mountSlidePreview(box,newPath,index,parsedDoc)),
     };
     document.dispatchEvent(new CustomEvent('sp:review-media-doc', {detail: review}));
     plan = await review.review;
@@ -874,6 +916,21 @@ export function pptJumpPage(idx: number) {
 }
 
 /** 返回幻灯片页数（节目单按页展开用） */
+export async function prepareShowSlide(path:string,page:number,signal?:AbortSignal) {
+  const doc=await readPresentation(path);
+  if (!doc.slides[page]) throw Error('页码越界');
+  signal?.throwIfAborted();
+  const pending=waitForRaster(doc,page);
+  if(pending && signal){
+    await new Promise<void>((resolve,reject)=>{
+      const stop=()=>reject(signal.reason);
+      signal.addEventListener('abort',stop,{once:true});
+      pending.then(()=>{signal.removeEventListener('abort',stop);resolve();});
+    });
+  } else await pending;
+  return !!doc.slides[page].raster;
+}
+
 export async function getPageCount(path: string) {
   return (await readPresentation(path)).slides.length;
 }
@@ -883,9 +940,9 @@ export async function pptPageLabels(path: string) {
 }
 
 /** 把某一页缩略图画进容器（节目单小图/大图）——与输出预览同一套 HTML 幻灯片 */
-export async function mountSlidePreview(container: HTMLElement, path: string, pageIndex: number = 0) {
+export async function mountSlidePreview(container: HTMLElement, path: string, pageIndex: number = 0, source?:Presentation|null) {
   if (!container) return false;
-  const doc = await readPresentation(path);
+  const doc = source || await readPresentation(path);
   const slide = doc.slides[pageIndex];
   if (!slide) return false;
   const r = doc.slide_width / doc.slide_height || 16 / 9;
@@ -915,7 +972,7 @@ export async function playPage(path: string, pageIndex = 0, opts: Playback = {})
     document.dispatchEvent(new CustomEvent('sp:switch-module', { detail: 'ppt' }));
   }
   const doc = await readPresentation(path);
-  const pending = preparing.get(doc);
+  const pending = waitForRaster(doc,pageIndex);
   if (pending) {
     toast('正在生成原稿画面，完成后播放所选页…', 4000);
     await pending;

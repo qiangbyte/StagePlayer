@@ -750,7 +750,13 @@ pub async fn parse_pptx(app: AppHandle, path: String, lyrics_only: Option<bool>,
         else {
             match phase.as_deref() {
                 Some("preview") => parse_deck(path, cache_root, DeckMode::Preview),
-                Some("rasters") => parse_deck(path, cache_root, DeckMode::Rasters),
+                Some("rasters") => {
+                    use tauri::Emitter;
+                    let report = |index: usize, file: &Path| {
+                        let _ = app.emit_to("main", "ppt:page-ready", (&path, index, file));
+                    };
+                    parse_deck_progress(path.clone(), cache_root, DeckMode::Rasters, Some(&report))
+                },
                 _ => parse_pptx_blocking(path, cache_root),
             }
         }
@@ -778,6 +784,12 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
 enum DeckMode { Full, Lyrics, Preview, Rasters }
 
 fn parse_deck(path: String, cache_root: Option<PathBuf>, mode: DeckMode) -> Result<PptxDoc, String> {
+    parse_deck_progress(path, cache_root, mode, None)
+}
+
+type PageReady<'a> = Option<&'a dyn Fn(usize, &Path)>;
+
+fn parse_deck_progress(path: String, cache_root: Option<PathBuf>, mode: DeckMode, progress: PageReady<'_>) -> Result<PptxDoc, String> {
     let canon = fs::canonicalize(&path).ok();
     let dir = cache_root
         .as_ref()
@@ -856,7 +868,7 @@ fn parse_deck(path: String, cache_root: Option<PathBuf>, mode: DeckMode) -> Resu
             .map(|index| Slide { index, ..Default::default() }).collect();
         #[cfg(windows)]
         if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
-            attach_slide_rasters(c, root, cx, cy, &mut slides, true);
+            attach_slide_rasters(c, root, cx, cy, &mut slides, true, progress);
         }
         return Ok(PptxDoc { name: String::new(), slide_width: cx as f64, slide_height: cy as f64, slides });
     }
@@ -1004,7 +1016,7 @@ fn parse_deck(path: String, cache_root: Option<PathBuf>, mode: DeckMode) -> Resu
     // 有 PowerPoint 时导出整页位图，保证舞台上看到的样式与原稿一致
     #[cfg(windows)]
     if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
-        attach_slide_rasters(c, root, cx, cy, &mut slides, mode == DeckMode::Full);
+        attach_slide_rasters(c, root, cx, cy, &mut slides, mode == DeckMode::Full, None);
     }
 
     let doc = PptxDoc {
@@ -1045,7 +1057,7 @@ fn path_for_office(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slides: &mut [Slide], allow_export: bool) {
+fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slides: &mut [Slide], allow_export: bool, progress: PageReady<'_>) {
     let n = slides.len();
     if n == 0 {
         return;
@@ -1086,7 +1098,7 @@ fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slide
         }
     }
     let office_src = path_for_office(canon);
-    match export_slides_with_powerpoint(&office_src, &raster_dir, n, cx, cy) {
+    match export_slides_with_powerpoint(&office_src, &raster_dir, n, cx, cy, progress) {
         Ok(paths) => {
             let _ = fs::remove_file(&skip_marker);
             for (i, p) in paths.into_iter().enumerate() {
@@ -1160,6 +1172,7 @@ fn export_slides_with_powerpoint(
     expected: usize,
     cx: i64,
     cy: i64,
+    progress: PageReady<'_>,
 ) -> Result<Vec<String>, String> {
     use std::time::{Duration, Instant};
 
@@ -1234,17 +1247,18 @@ try {{
     if ($count -le 0) {{ throw 'no slides' }}
     $n = [Math]::Min($count, $expected)
     for ($i = 1; $i -le $n; $i++) {{
-      $out = Join-Path $dir ("slide-$i.png")
+      $out = Join-Path $dir ("pending-$i.png")
       if (Test-Path -LiteralPath $out) {{ Remove-Item -LiteralPath $out -Force }}
       $pres.Slides.Item($i).Export($out, 'PNG', $w, $h)
       if (-not [IO.File]::Exists($out)) {{ Start-Sleep -Milliseconds 40 }}
       if (-not (Test-Path -LiteralPath $out)) {{
-        $alt = Get-ChildItem -LiteralPath $dir -Filter ("slide-$i.*") -ErrorAction SilentlyContinue |
+        $alt = Get-ChildItem -LiteralPath $dir -Filter ("pending-$i.*") -ErrorAction SilentlyContinue |
           Where-Object {{ $_.Extension -match '^\.png$' }} |
           Select-Object -First 1
-        if ($alt) {{ Rename-Item -LiteralPath $alt.FullName -NewName ("slide-$i.png") -Force }}
+        if ($alt) {{ Rename-Item -LiteralPath $alt.FullName -NewName ("pending-$i.png") -Force }}
       }}
       if (-not (Test-Path -LiteralPath $out)) {{ throw ("export failed slide " + $i) }}
+      [IO.File]::Move($out, (Join-Path $dir ("slide-$i.png")))
     }}
   }} finally {{
     $pres.Close()
@@ -1274,7 +1288,19 @@ try {{
     // 页数多时给足时间：打开文稿较慢，每页再留余量
     let timeout = Duration::from_secs((120 + expected as u64 * 5).min(900));
     let deadline = Instant::now() + timeout;
+    // Office 导出完成后才原子改名，预读不会拿到正在写入的 PNG。
+    let mut published = 0;
     let waited = loop {
+        if let Some(report) = progress {
+            while published < expected {
+                let file = out_dir.join(format!("slide-{}.png", published + 1));
+                if !file.metadata().is_ok_and(|m| m.len() > 64) {
+                    break;
+                }
+                report(published, &file);
+                published += 1;
+            }
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Ok(Some(st)),
             Ok(None) if Instant::now() >= deadline => {
@@ -1545,6 +1571,32 @@ mod lyrics_import_tests {
     eprintln!("PPTX preview: {} slides in {:?}", doc.slides.len(), start.elapsed());
     assert!(!doc.slides.is_empty());
     assert!(doc.slides.iter().all(|s| s.raster.is_none()));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  #[ignore = "通过 SP_PPT_BENCH 指定受信任的本地 PPTX，实测 Office 导出首屏和整份文稿"]
+  fn progressive_office_export() {
+    let path = std::env::var("SP_PPT_BENCH").unwrap();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ppt-office-bench")
+      .join(std::process::id().to_string());
+    let start = std::time::Instant::now();
+    let preview = parse_deck(path.clone(), Some(root.clone()), DeckMode::Preview).unwrap();
+    let count = preview.slides.len();
+    assert!(count > 0);
+    eprintln!("Preview: {count} slides in {:?}", start.elapsed());
+    let pages = std::cell::Cell::new(0);
+    let report = |index: usize, file: &Path| {
+      assert_eq!(pages.get(), index);
+      assert!(file.is_file());
+      if index == 0 { eprintln!("First page: {:?}", start.elapsed()); }
+      pages.set(index + 1);
+    };
+    let full = parse_deck_progress(path, Some(root), DeckMode::Rasters, Some(&report)).unwrap();
+    eprintln!("All pages: {:?}, published: {}", start.elapsed(), pages.get());
+    assert_eq!(count, full.slides.len());
+    assert!(full.slides.iter().all(|s| s.raster.is_some()));
+    assert!(pages.get() > 0);
   }
 
   fn slide_plain(s: &Slide) -> Vec<String> {

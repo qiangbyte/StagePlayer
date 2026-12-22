@@ -723,5 +723,129 @@ try {
   assert.deepEqual(controls.stopFail,{...live,trace:[playB,['stop',null]]})
   assert.deepEqual(controls.stop,{trace:[playB,['stop',null]],playing:false,ui:false,stopped:true})
   assert.deepEqual(errors,[])
+  await page.route("**/*.mp3",route=>route.abort())
+  await page.setViewportSize({width:1680,height:960})
+  await page.evaluate(async()=>{
+    const pg=await import('/js/program.js')
+    const invoke=window.__TAURI__.core.invoke
+    window.__TAURI__.core.invoke=async (cmd,args)=>{
+      if(cmd==='existing_files')return []
+      if(cmd==='measure_track')return [-10,-1]
+      if(cmd==='pick_save_path')return 'report.txt'
+      if(cmd==='write_text_file'){localStorage.setItem('test-report',String(args && 'text' in args ? args.text : ''));return}
+      return invoke(cmd,args)
+    }
+    pg.appendImportedProgramEvent({id:'demo',name:'演出测试',items:[
+      {id:'one',type:'blank',name:'开场',path:''},
+      {id:'two',type:'audio',name:'音乐',path:'演出.mp3'},
+    ]})
+    document.dispatchEvent(new CustomEvent('sp:switch-module',{detail:'program'}))
+    document.dispatchEvent(new CustomEvent('sp:program-activated',{detail:{id:'one',type:'blank'}}))
+  })
+  const desk=page.locator('.show-desk')
+  const action=(name:string)=>desk.locator('[data-action="'+name+'"]').first().click()
+  const tab=(name:string)=>desk.locator('nav button').filter({hasText:name}).click()
+  await page.click('#show-desk-open')
+  await tab('历史版本')
+  await desk.locator('form input').fill('彩排版')
+  await desk.locator('form button').click()
+  await action('close')
+  await page.evaluate(async()=>{
+    const pg=await import('/js/program.js')
+    pg.programInsertItems([{id:'three',name:'结束',type:'blank',path:''}],{focus:false})
+  })
+  await page.click('#show-desk-open')
+  await tab('历史版本')
+  assert.match(await desk.innerText(),/彩排版/)
+  assert.match(await desk.innerText(),/\+1/)
+  await action('restore')
+  await desk.getByRole('button',{name:'仍然恢复'}).waitFor()
+  assert.match(await desk.locator('.sd-missing').innerText(),/演出.mp3/)
+  await action('restore')
+  await desk.waitFor({state:'hidden'})
+  assert.equal(await page.evaluate(async()=>(await import('/js/program.js')).getCurrentProgramEvent()?.items.length),2)
+  await page.click('#show-desk-open')
+  await tab('响度均衡')
+  await action('measure')
+  await desk.locator('[data-action="toggle"]').waitFor()
+  await page.evaluate(()=>document.body.classList.add('live-locked'))
+  await action('toggle')
+  assert.match(await desk.innerText(),/现场锁定中/)
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('sp.shows.levels')!)['演出.mp3'].enabled),false)
+  await page.evaluate(()=>document.body.classList.remove('live-locked'))
+  await action('toggle')
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('sp.shows.levels')!)['演出.mp3'].enabled),true)
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('sp.shows.levels')!)['演出.mp3'].gain),-6)
+  const adjusted=await page.evaluate(async()=>{
+    const levels=await import('/js/show-records.js')
+    return levels.balancedVolume('演出.mp3',.8)
+  })
+  assert.ok(Math.abs(adjusted-.401)<.001)
+  await tab('走台记录')
+  await action('export')
+  assert.match(await page.evaluate(()=>localStorage.getItem('test-report')||''),/未切入 1 项.*音乐[\s\S]+开场/)
+  await action('reset')
+  await action('reset')
+  await tab('演前准备')
+  assert.doesNotMatch(await desk.innerText(),/上次切入/)
+  await action('close')
+  await page.setViewportSize({width:1240,height:820})
+  await page.click('[data-pg-menu="manage"]')
+  await page.click('#show-desk-menu')
+  await tab('素材关联')
+  await desk.getByRole('button',{name:'音频 1'}).click()
+  assert.match(await desk.innerText(),/音频 · 1 处引用/)
+  await action('storage')
+  await page.fill('#settings-query','投屏')
+  await page.locator('#settings-matches button').first().click()
+  await page.locator('.settings-hit').first().waitFor({state:'visible'})
+  assert.equal(await page.evaluate(()=>localStorage.getItem('stageplayer.pendingCut')),null)
+  await page.evaluate(()=>{
+    document.dispatchEvent(new CustomEvent('sp:program-activated',{detail:{id:'one',type:'blank'}}))
+  })
+  await page.reload()
+  await ready()
+  await page.evaluate(()=>{document.dispatchEvent(new CustomEvent('sp:switch-module',{detail:'program'}))})
+  await page.locator('#show-recovery button').first().click()
+  assert.deepEqual(await page.evaluate(async()=>{
+    const standby=await import('/js/program-standby.js')
+    const pg=await import('/js/program.js')
+    return [standby.sharedStandby().id,pg.programActiveItem()?.id??null,localStorage.getItem('stageplayer.pendingCut')]
+  }),['one',null,null])
+  const pages=await page.evaluate(async()=>{
+    const ppt=await import('/js/ppt.js')
+    const invoke=window.__TAURI__.core.invoke
+    let finish!:()=>void
+    let started!:()=>void
+    const start=new Promise<void>(resolve=>{started=resolve})
+    window.__TAURI__.core.invoke=async(cmd,args)=>{
+      if(cmd!=='parse_pptx') return invoke(cmd,args)
+      const full='phase' in args && args.phase==='rasters'
+      if(full)await new Promise<void>(resolve=>{finish=resolve;started()})
+      return {slides:[0,1].map(index=>({index,raster:full?'slide-'+index+'.png':undefined}))}
+    }
+    try{
+      const first=ppt.prepareShowSlide('test.pptx',0)
+      const second=ppt.prepareShowSlide('test.pptx',1)
+      await start
+      const done:boolean[]=[]
+      first.then(()=>done.push(true))
+      second.then(()=>done.push(false))
+      const send=(path:string)=>window.hooks['ppt:page-ready'].forEach(fn=>fn({payload:[path,0,'slide-0.png']}))
+      send('other.pptx')
+      await new Promise(resolve=>setTimeout(resolve,15))
+      const unrelated=done.length
+      send('test.pptx')
+      await new Promise(resolve=>setTimeout(resolve,15))
+      const partial=done.slice()
+      finish()
+      return {unrelated,partial,complete:await Promise.all([first,second])}
+    }finally{window.__TAURI__.core.invoke=invoke}
+  })
+  assert.deepEqual(pages,{unrelated:0,partial:[true],complete:[true,true]})
+  await (await import('./check-document-review.mts')).checkDocumentReview(page)
+  console.log('Recovery without autoplay and per-page PPT readiness PASS')
+  console.log('Show desk snapshots, restore, gain and report PASS')
+  assert.deepEqual(errors,[])
   console.log('Stage buses, reconnect, stale events, cache retry, rapid audio keys and controls PASS')
 } finally {await browser.close()}

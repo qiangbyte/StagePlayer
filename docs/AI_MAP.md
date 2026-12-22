@@ -105,6 +105,10 @@ flowchart LR
 | `service-batch.js`, `service-drafts.js` | 批量识别、敬拜校对、筹备草稿 |
 | `stage-room.js`, `../css/service-console.css` | 节目单操作模式、现场预选定位、插播翻页与应急回退 |
 | `stage-song.js` | 临时诗歌搜索、异步读取与分段预览，确认后交给现场模式插播 |
+| `program-document-review.js` / `program-picture-review.js` / `program-custom-pages.js` | 文稿换版核对、穿插页对照、PDF 唯一画面匹配 |
+| `show-desk.js` / `show-records.js` | 演出管理、版本、走台记录与响度设置 |
+| `show-readiness.js` | 预读队列、异常退出后恢复预选 |
+| `settings-search.js` | 设置搜索与定位 |
 | `show-warmup.js` | 全场离屏素材检查与预加载 |
 | `show-plan.js` | 演出时间轴相关 |
 | `preshow-check.js` | 演前自检 |

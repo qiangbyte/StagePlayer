@@ -75,6 +75,7 @@ import {
 } from './replay-guard.js';
 import { renderAudioList } from './audio-list-ui.js';
 import { paintAudioSongActive, bindAudioListInteractions } from './audio-list-actions.js';
+import {balancedVolume,enabledGain} from './show-records.js';
 import { emitBus, on as onBus } from './sp-bus.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
@@ -1079,7 +1080,7 @@ function applySongVolumeToFader(path: string, { writeEngine = true } = {}) {
   const vol = $('audio-volume');
   if (!vol) return false;
   const preset = path ? getItemVolume(path) : null;
-  const target = preset != null ? preset : globalDefaultVolume();
+  const target = preset != null ? preset : balancedVolume(path, globalDefaultVolume());
   vol.value = String(target);
   if (writeEngine) {
     cancelFade();
@@ -1099,7 +1100,7 @@ function resetItemVolume(path: string | null) {
   fillCueBar(path);
   applySongVolumeToFader(path);
   renderList();
-  toast(`已清除本曲音量 · 恢复默认 ${Math.round(globalDefaultVolume() * 100)}%`);
+  toast(`已清除本曲音量 · 开播音量 ${Math.round(balancedVolume(path,globalDefaultVolume()) * 100)}%`);
 }
 
 /** 卡片角标：有预设显示百分比；无预设固定显示「默认」，绝不跟当前推子跑 */
@@ -1112,6 +1113,11 @@ function cardVolLabel(path: string) {
       title: `本曲预设 ${pct}%`,
       preset: true,
     };
+  }
+  const gain=enabledGain(path);
+  if(gain!==null){
+    const pct=Math.round(balancedVolume(path,globalDefaultVolume())*100);
+    return {text:`均衡 ${pct}%`, title:`下次开播 ${pct}% · 响度调整 ${gain>0?'+':''}${gain} dB`,preset:false};
   }
   const defPct = Math.round(globalDefaultVolume() * 100);
   return {
@@ -1844,6 +1850,7 @@ function renderList() {
 
 
 export function initAudio() {
+  document.addEventListener('show-gain-change',paintSongActive);
   migrateLibrary();
   bindTransportHost({ syncVolReadout });
   bindWaveUiHost({

@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="css/console.css" />
   <link rel="stylesheet" href="css/service-console.css" />
   <link rel="stylesheet" href="css/program-card-actions.css" />
+  <link rel="stylesheet" href="css/show-desk.css" />
   <link rel="stylesheet" href="css/import-progress.css" />
   <link rel="stylesheet" href="css/workspace.css" />
   <link rel="stylesheet" href="css/studio.css" />
@@ -1011,6 +1012,12 @@
                   <label class="lshow-check"><input type="checkbox" id="lshow-bg-anim" checked /> 渐变流动</label>
                   <label>流动周期（秒，越小越快）<input type="range" id="lshow-bg-speed" min="6" max="60" step="2" value="24" /></label>
                   <label>图片 / 视频压暗 <input type="range" id="lshow-bg-dim" min="0" max="0.85" step="0.05" value="0.45" /></label>
+                  <div id="lshow-media-controls" hidden>
+                    <label>亮度 <input type="range" id="lshow-brightness" min="40" max="150" step="5" value="100"><output id="lshow-brightness-value">100%</output></label>
+                    <label>模糊 <input type="range" id="lshow-blur" min="0" max="30" value="0"><output id="lshow-blur-value">0</output></label>
+                    <button type="button" class="mini-btn" id="lshow-media-reset">还原清晰度与亮度</button>
+                  </div>
+                  <div id="lshow-contrast" class="muted"></div>
                   <div class="lshow-row2">
                     <button type="button" class="mini-btn" id="lshow-bg-apply-cat" title="把当前歌的背景应用到本分类全部歌曲/经文，并同步更新节目单">背景同步到本分类全部</button>
                   </div>
@@ -1153,12 +1160,14 @@
             </div>
             <span class="grow"></span>
             <div class="pg-tool-group pg-tool-secondary" id="pg-tool-secondary">
+              <button type="button" class="mini-btn pg-chip" id="show-desk-open" title="演前准备、版本、素材、响度与走台记录">演出管理 <span id="show-ready"></span></button>
               <input type="search" id="pg-search" class="pg-search" placeholder="搜节目" aria-label="筛选节目" aria-controls="pg-items" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索环节、歌词、经文、名称、备注、类型或 #序号，↑↓ 选择，Enter 定位，Alt+Enter 预选" />
               <button type="button" class="mini-btn pg-chip pg-split-chip" id="pg-split-av" title="音画分离（背景音乐模式，快捷键 Alt+V）：点音乐只在后台播放不抢大屏">音画分离</button>
               <button type="button" class="mini-btn pg-chip" id="pg-lobby-toggle" title="开场页：到点大屏倒计时，可自动播节目单第一条">开场页</button>
               <div class="pg-menu-wrap">
                 <button type="button" class="mini-btn pg-menu-trigger" data-pg-menu="manage" title="整场打包、导入、自检与演出管理">更多 ▾</button>
                 <div class="pg-menu pg-menu-right hidden" id="pg-menu-manage">
+                  <button type="button" class="pg-menu-item" id="show-desk-menu">演出管理与历史版本</button>
                   <div class="pg-menu-label">插入位置</div>
                   <label class="pg-menu-insert" title="新导入的音乐/视频/PPT/PDF 插到哪里">
                     <select id="pg-insert-at">

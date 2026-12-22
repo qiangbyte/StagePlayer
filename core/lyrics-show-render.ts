@@ -348,10 +348,13 @@ export const LSHOW_SWATCHES = [
   { name: '晨光', color: '#e07a4f' },
   { name: '青绿', color: '#2aa58f' },
   { name: '酒红', color: '#a8324a' },
+  { name: '松石', color: '#297888' },
+  { name: '暮霞', color: '#ba5278' },
+  { name: '靛青', color: '#4856b5' },
 ];
 
 export function defaultLshowBg(): Required<NonNullable<Frame['bg']>> {
-  return { mode: 'gradient', color: '#c8902e', anim: true, speed: 24, dim: 0.45, image: '', video: '' };
+  return { mode: 'gradient', color: '#c8902e', anim: true, speed: 24, dim: 0.45, image: '', video: '', brightness:100, blur:0 };
 }
 
 // ---------- 渲染 ----------
@@ -657,7 +660,16 @@ function paintLabel(wrap: Wrapper, p: Frame) {
 /** 宽高比 ≥ 1.9（如 2048×896 的长条屏）走宽屏排版 */
 const WIDE_RATIO = 1.9;
 
+function mediaFilter(bg:SongBackground) {
+  const light=Math.min(150,Math.max(40,Number(bg.brightness)||100));
+  const blur=Math.min(30,Math.max(0,Number(bg.blur)||0));
+  return {filter:[light===100?'':'brightness('+light+'%)',blur?'blur('+blur/10+'cqh)':''].filter(Boolean).join(' '),
+    scale:blur?String(1+blur*0.006):''};
+}
+
 function paint(wrap: Wrapper, p: Frame, force: boolean = false, instantScroll = false) {
+  const media=wrap.querySelector<HTMLElement>('.lshow-media');
+  if (media) Object.assign(media.style,mediaFilter(p.bg||{}));
   const w = wrap.clientWidth, h = wrap.clientHeight;
   if (h > 0) wrap.classList.toggle('is-wide', w / h >= WIDE_RATIO);
   if (isStanzaView(p)) paintStanza(wrap, p, force);
@@ -1088,7 +1100,7 @@ export function mountLyricsPreview(el: HTMLElement, item: ProgramItem) {
   if (!isChroma && bg.mode === 'image' && bg.image) {
     bgLayer += `<img class="pg-lyrics-thumb-media" src="${esc(convertFileSrc(bg.image))}" alt="" draggable="false">`;
   }
-  const dim = isChroma ? 0 : Math.min(0.85, Math.max(0.25, +bg.dim! || 0.45));
+  const dim = isChroma ? 0 : Math.min(0.85, Math.max(0, Number(bg.dim ?? 0.45)));
 
   // 封面页只展示干净歌名 + 署名，不重复显示两遍歌名；展开后的单段页底部已有标题，缩略图留给大字歌词
   const coverTitle = isCover ? (bodyLines[0] || title) : title;
@@ -1104,6 +1116,8 @@ export function mountLyricsPreview(el: HTMLElement, item: ProgramItem) {
       ${renderBodyLines.length ? `<div class="pg-lyrics-thumb-body">${renderBodyLines.map((t) => `<div>${esc(t)}</div>`).join('')}</div>` : ''}
     </div>`;
 
+  const photo=stage.querySelector<HTMLElement>(".pg-lyrics-thumb-media");
+  if(photo) Object.assign(photo.style,mediaFilter(bg));
   el.appendChild(stage);
   for (const node of keep) el.appendChild(node);
   return true;

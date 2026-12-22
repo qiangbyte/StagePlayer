@@ -1,3 +1,4 @@
+import {clearPendingCut} from './show-readiness.js';
 import { initScreens } from './screens.js';
 // 主控窗口入口：模块切换、侧栏、输出控制、快捷键
 
@@ -24,6 +25,7 @@ import {
 } from './output-main.js';
 import { appLog, invoke, listen, lsGet, lsSet, lsApproxBytes, toast } from './util.js';
 import { isReplayGuardOn } from './replay-guard.js';
+import {initSettingsSearch} from './settings-search.js';
 import { undoLast } from './undo.js';
 import { flushStore } from './store-sync.js';
 import { initVenue, monitorSigOf, resolveTargetMonitor } from './venue.js';
@@ -86,6 +88,7 @@ function initTabs() {
 
 function initSettings() {
   const pop = $('settings-pop');
+  initSettingsSearch(pop);
   const selMonitor = $('sel-monitor') as HTMLSelectElement;
   const updateScreens = initScreens();
   const selFit = $('sel-fit') as HTMLSelectElement;
@@ -214,7 +217,7 @@ function initSettings() {
     if (e.target === pop) pop.classList.add('hidden');
   });
   document.addEventListener('click', (e) => {
-    if (!pop.classList.contains('hidden') && !(e.target as HTMLElement).closest<HTMLElement>('.settings-wrap')) {
+    if (!pop.classList.contains('hidden') && !e.composedPath().includes(pop) && !(e.target as HTMLElement).closest<HTMLElement>('.settings-wrap')) {
       pop.classList.add('hidden');
     }
   });
@@ -776,7 +779,7 @@ function initLiveLock() {
 
 /** 弹窗 / 内联面板打开时，屏蔽 Enter / G / 空格等走台键，避免翻页笔误切条 */
 function isLiveUiBlocking() {
-  if (workspace.menuOpen) return true;
+  if (workspace.menuOpen || document.querySelector('.show-desk[open], .doc-review[open]')) return true;
   const modalIds = [
     'countdown-modal', 'notice-modal', 'shortcuts-modal', 'settings-pop', 'bible-quick-modal',
   ];
@@ -919,6 +922,7 @@ function initOutputControls() {
     }
 
     try {
+      clearPendingCut();
       await invoke('quit_app');
     } catch (err) {
       try { await invoke('close_request_handled', { active: false }); } catch { /* ignore */ }
@@ -1173,7 +1177,7 @@ function initKeyboard() {
       return;
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
-    if (document.querySelector<HTMLElement>('.director-sheet[open], .doc-review[open]')) return;
+    if (document.querySelector<HTMLElement>('.director-sheet[open], .doc-review[open], .show-desk[open]')) return;
     if (workspace.menuOpen || ($('studio-find') as HTMLDialogElement)?.open || ($('pg-inspect-dialog') as HTMLDialogElement)?.open || ($('preshow') as HTMLDialogElement)?.open || ($('import-wait') as HTMLDialogElement)?.open || ($('pg-card-actions') as HTMLDialogElement)?.open) {
       if (!e.ctrlKey && !e.altKey && !e.metaKey && !isTyping(document.activeElement) &&
           ['b', 'B', '.', '。'].includes(e.key)) {

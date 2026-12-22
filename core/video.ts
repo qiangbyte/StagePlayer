@@ -1,3 +1,5 @@
+import {balancedVolume,enabledGain} from './show-records.js';
+import {mediaCaption} from './util.js';
 import { getActiveModule } from './workspace.js';
 import type { VideoTime } from './render.js';
 interface VideoElements {
@@ -701,6 +703,11 @@ function syncVideoCardBadge(card: HTMLElement, on: boolean, playing: boolean) {
   badge.textContent = text;
 }
 
+function videoVolumeLabel(path:string,percent:number) {
+  if(enabledGain(path)===null)return '🔊 '+percent+'%';
+  return '均衡 '+Math.round(balancedVolume(path,percent/100)*100)+'%';
+}
+
 function paintVideoActive() {
   const list = $('video-song-list') || $('video-list')!;
   if (!list) return;
@@ -729,7 +736,7 @@ function paintVideoActive() {
     }
     syncVideoCardBadge(card, isOut || (outIdx < 0 && isSel), isOut ? playing : (outIdx < 0 && isSel && playing));
     const volEl = card.querySelector<HTMLElement>('.audio-card-vol');
-    if (volEl) volEl.textContent = `🔊 ${vol}`;
+    if (volEl) volEl.textContent = videoVolumeLabel(path,vol);
     const go = card.querySelector<HTMLElement>('.audio-card-go');
     if (go) {
       go.textContent = isOut && playing ? '⏸' : '⇥';
@@ -790,7 +797,7 @@ function renderList() {
       <div class="audio-card-body">
         <div class="video-card-poster">${thumbUrl ? `<img class="video-card-thumb" src="${thumbUrl}" alt="" draggable="false" />` : ''}</div>
         <div class="audio-card-top">
-          <span class="audio-card-vol">🔊 ${vol}</span>
+          <span class="audio-card-vol" title="下次播放的起始音量">${videoVolumeLabel(it.path,vol)}</span>
           <div class="audio-card-actions">
             <button type="button" class="audio-card-rename" data-act="rename" title="重命名显示名">✎</button>
             <button type="button" class="audio-card-go" data-push="${idx}" title="${isOut && livePlay ? '暂停输出' : (isOut ? '继续播放' : '推送到输出')}">${isOut && livePlay ? '⏸' : '⇥'}</button>
@@ -798,7 +805,7 @@ function renderList() {
         </div>
         ${on && livePlay ? '<div class="audio-card-playing-badge" aria-live="polite">播放中</div>' : ''}
         ${on && !livePlay ? '<div class="audio-card-paused-badge" aria-live="polite">已暂停</div>' : ''}
-        <div class="audio-card-name">${esc(label)}</div>
+        <div class="audio-card-name">${esc(mediaCaption(label))}</div>
         ${note ? `<div class="audio-card-note" title="${esc(note)}">📝 ${esc(note)}</div>` : ''}
       </div>
       <div class="audio-card-foot">
@@ -1155,7 +1162,7 @@ function pushCurrent(outputSeq?: number | null, src: string | null = null, opts:
     src: src || undefined, // 缺省回退 asset: 协议
     autoplay: true,
     loop,
-    volume: vol ? +vol.value : 0.9,
+    volume: balancedVolume(path, vol ? +vol.value : 0.9),
     startAt,
     restart: !!(opts.restart || opts.startAt === 0),
   }, outputSeq) !== false;
@@ -1315,6 +1322,7 @@ function initMonitorVideo() {
 }
 
 export function initVideo() {
+  document.addEventListener('show-gain-change',paintVideoActive);
   initMonitorVideo();
   const preview = $('video-preview')!;
   const list = $('video-song-list') || $('video-list')!;

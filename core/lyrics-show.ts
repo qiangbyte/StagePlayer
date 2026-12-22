@@ -1304,6 +1304,12 @@ function renderEditor() {
   ($('lshow-bg-anim') as HTMLInputElement).checked = bg.anim !== false;
   ($('lshow-bg-speed') as HTMLInputElement).value = String(bg.speed);
   ($('lshow-bg-dim') as HTMLInputElement).value = String(bg.dim);
+  $('lshow-media-controls').hidden = !['image','video'].includes(bg.mode);
+  for (const key of ['brightness','blur'] as const) {
+    const input=$('lshow-'+key) as HTMLInputElement;
+    input.value=String(bg[key]);
+    $('lshow-'+key+'-value').textContent=input.value+(key==='brightness'?'%':'');
+  }
   $('lshow-bg-file').textContent = bg.mode === 'image' ? (bg.image ? fileName(bg.image) : '未选择图片')
     : bg.mode === 'video' ? (bg.video ? fileName(bg.video) : '未选择视频') : '';
   document.querySelectorAll<HTMLElement>('#lshow-swatches .lshow-swatch').forEach((el) => {
@@ -1495,7 +1501,45 @@ function paintLines(instant = false) {
 }
 
 /** 设置区的小预览（不论是否已投屏都能看到效果） */
+let contrastTimer=0;
+function checkContrast(stage:HTMLElement) {
+  const label=$('lshow-contrast');
+  const bg=song?.bg;
+  if (!label || bg?.mode==='chroma') return;
+  const media=stage.querySelector<HTMLImageElement|HTMLVideoElement>('img.lshow-media,video.lshow-media');
+  const source=media||stage.querySelector<HTMLCanvasElement>('canvas.lshow-canvas');
+  if (!source || (!media && (bg?.mode==='image'||bg?.mode==='video'))) return;
+  if (media instanceof HTMLImageElement && !media.complete) {
+    media.addEventListener('load',()=>{if(stage.contains(media)) checkContrast(stage);},{once:true});
+    return;
+  }
+  const sample=document.createElement('canvas');
+  sample.width=16;sample.height=9;
+  const ctx=sample.getContext('2d')!;
+  function lum(r:number,g:number,b:number) {
+    const linear=(n:number)=>{const v=Math.min(n/255,1);return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;};
+    return .2126*linear(r)+.7152*linear(g)+.0722*linear(b);
+  }
+  try {
+    ctx.drawImage(source,0,0,16,9);
+    const data=ctx.getImageData(3,2,10,5).data;
+    const c=parseInt((style.textColor||'#ffffff').slice(1),16);
+    const fg=lum(c>>16,(c>>8)&255,c&255);
+    const light=media?(bg?.brightness??100)/100*(1-(bg?.dim??.45)*.7):1;
+    const ratios=[];
+    for(let i=0;i<data.length;i+=4) {
+      const l=lum(data[i]*light,data[i+1]*light,data[i+2]*light);
+      ratios.push((Math.max(l,fg)+.05)/(Math.min(l,fg)+.05));
+    }
+    const ratio=ratios.sort((a,b)=>a-b)[4];
+    label.classList.toggle('is-low',ratio<3);
+    label.textContent='中央区域对比度约 '+ratio.toFixed(1)+'∶1'+(ratio<3?' · 建议调整文字颜色或背景亮度':'');
+  } catch { label.textContent='请在预览中核对文字对比度'; }
+}
+
 function renderMini() {
+  clearTimeout(contrastTimer);
+  $('lshow-contrast').textContent='';
   const el = $('lshow-mini');
   if (!el) return;
   if (!song || !sheet.lines.length) {
@@ -1504,6 +1548,7 @@ function renderMini() {
     return;
   }
   renderOutput(el, cue >= 0 ? payload(cue, true) : payload(), { muted: true, videoPoster: true });
+  contrastTimer=window.setTimeout(()=>checkContrast(el),250);
 }
 
 // ---------- 编辑 ----------
@@ -3395,6 +3440,11 @@ export function initLyricsShow() {
   $('lshow-bg-speed')?.addEventListener('change', (e) => setBg({ speed: +(e.target as HTMLInputElement).value }));
   $('lshow-bg-dim')?.addEventListener('input', (e) => setBg({ dim: +(e.target as HTMLInputElement).value }));
   $('lshow-bg-dim')?.addEventListener('change', (e) => setBg({ dim: +(e.target as HTMLInputElement).value }));
+  for (const key of ['brightness','blur'] as const) {
+    const input=$('lshow-'+key) as HTMLInputElement;
+    input.addEventListener('input',()=>setBg({[key]:Number(input.value)}));
+  }
+  $('lshow-media-reset').onclick=()=>setBg({brightness:100,blur:0});
   $('lshow-bg-pick')?.addEventListener('click', async () => {
     if (!song) return toast('请先选一首歌');
     const prefer = ($('lshow-bg-mode') as HTMLSelectElement).value === 'video' ? 'video' : 'image';

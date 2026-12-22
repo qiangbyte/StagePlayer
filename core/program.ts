@@ -1,3 +1,4 @@
+import {initShowDesk} from './show-desk.js';
 import { getActiveModule } from './workspace.js';
 import type {ProgramItem as Item, ProgramEvent as Show, StoredEvent} from './program-store.js';
 import type {LibrarySong} from './lyrics-show.js';
@@ -102,7 +103,7 @@ import { initShowPlan } from './show-plan.js';
 // 节目单 = 一场演出的时间轴（按顺序混排：音频/视频/图片/PPT页/PDF页，逐条播放）
 
 import {
-  pickFiles, esc, fileName, fileExt, lsGet, lsSet, toast, convertFileSrc, listen, lsApproxBytes,
+  pickFiles, esc, fileName, mediaCaption, fileExt, lsGet, lsSet, toast, convertFileSrc, listen, lsApproxBytes,
   invoke, fmtTime, AUDIO_EXT, VIDEO_EXT, IMAGE_EXT, PPT_EXT, PDF_EXT, detectMediaType,
 } from './util.js';
 import { emitBus } from './sp-bus.js';
@@ -282,6 +283,14 @@ function pickTargetProgramEvent({ title = '选择要加入的节目单', exclude
 
 function curEvent() {
   return events.find((e) => e.id === currentId);
+}
+
+function programCaption(it:Item) {
+  const raw=it.name || fileName(it.path||'') || '未命名';
+  if(it.type==='video'||it.type==='audio')return mediaCaption(raw);
+  if(it.type==='pdf'||it.type==='ppt'||it.type==='image')
+    return raw.replace(/^[a-f0-9]{16,64}_(?=.)/i,'').replace(/\.(pdf|pptx?|png|jpe?g|webp)$/i,'')||raw;
+  return raw;
 }
 
 /** 若当前没有任何演出，自动新建一场「本场演出」（删空后直接导入文件时无缝衔接） */
@@ -676,6 +685,33 @@ export function initProgram() {
     syncLobbyRemain();
   });
 
+  initShowDesk({
+    current:curEvent,events:()=>events,active:programActiveItem,
+    cue(item) {
+      setProgramSelectMode(false);
+      revealProgramItem(item.id);
+      previewProgram(item.id);
+    },
+    restore(snapshot) {
+      if (snapshot.id!==currentId || programTransition()?.phase==='loading' || document.body.classList.contains('live-locked')) return false;
+      const next=events.map(ev=>ev.id===snapshot.id?snapshot:ev);
+      if(!persistProgram(next,currentId,false))return false;
+      events=next;
+      cancelStandby();
+      clearProgramFilter();
+      activeItemId=null;
+      selectedIds.clear();
+      lastSelectAnchorId=null;
+      document.dispatchEvent(new CustomEvent('sp:program-changed',{detail:{source:'program'}}));
+      renderEvents();
+      renderItems();
+      syncSelectionUi();
+      updateNowBar();
+      syncAudioBar();
+      fillLobbyForm();
+      return true;
+    },
+  });
   bindTransitionNotice();
 
   // 节目单音频播完：按节目单策略（播完停 / 单曲循环 / 顺播下首音乐 / 顺播下条节目）执行
@@ -2057,7 +2093,7 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
     pages = candidate ? candidate.pages : await pptPages(path);
     if (!pages) return toast('新文件没有可显示的页面，已取消替换');
     plan = await reviewReplacement([ev], matches, {
-      oldPath, newPath: path, newType: type, newPages: pages, progress, labels: candidate?.labels,
+      oldPath, newPath: path, newType: type, newPages: pages, progress, labels: candidate?.labels, preview:candidate?.preview,
     });
     if (!plan) return;
     if (ev !== curEvent() || ev.items.length !== snapshot.length || snapshot.some((it, i) => it !== ev.items[i])
@@ -2826,7 +2862,7 @@ function trySoftRefreshItems() {
     const meta = TYPE_META[it.type!] || { icon: '▪', label: '', color: '#888' };
     const pageBadge = itemPageBadge(it);
     const partTitle = it.servicePart && partLabel(it.servicePart, ev?.service?.kind, ev?.service?.parts);
-    const displayName = (partTitle ? partTitle + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
+    const displayName = (partTitle ? partTitle + ' · ' : '') + programCaption(it);
     const noteText = (it.note || '').trim();
     const lyricHint = (!noteText && it.type === 'lyrics')
       ? lyricPreviewSnippet(it.text || '', { maxLines: 2, maxChars: 56 })
@@ -2958,7 +2994,7 @@ function itemRowHtml(it: Item, i: number, state: string, isGrid: boolean) {
   const noteCls = (noteText || subHint) ? 'pg-note has-text' : 'pg-note is-empty';
   const curEv = curEvent();
   const partTitle = it.servicePart && partLabel(it.servicePart, curEv?.service?.kind, curEv?.service?.parts);
-  const displayName = (partTitle ? partTitle + ' · ' : '') + String(it.name ?? fileName(it.path || '') ?? '未命名');
+  const displayName = (partTitle ? partTitle + ' · ' : '') + programCaption(it);
   const remainSlot = (it.type === 'audio' || it.type === 'video')
     ? `<span class="pg-remain hidden" title="剩余播放时间"></span>`
     : '';

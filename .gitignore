@@ -37,6 +37,7 @@ data/score-library/
 /src/js/output-main.js
 /src/js/program-io.js
 /src/js/program.js
+/src/js/program-custom-pages.js
 /src/js/program-document.js
 /src/js/program-document-review.js
 /src/js/program-activate.js
@@ -62,6 +63,11 @@ data/score-library/
 /src/js/media-vault.js
 /src/js/service-drafts.js
 /src/js/show-warmup.js
+/src/js/program-picture-review.js
+/src/js/show-desk.js
+/src/js/show-records.js
+/src/js/show-readiness.js
+/src/js/settings-search.js
 /src/js/program-audit.js
 /src/js/song-order.js
 /src/js/page-overrides.js

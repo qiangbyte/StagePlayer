@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { alignPages, pageMatches, replaceDocumentPages } from '#core/program-document.js';
+import { partitionPageRuns, alignPages, pageMatches, replaceDocumentPages } from '#core/program-document.js';
 import type { ProgramItem } from '#core/program-store.js';
 import { programLyricBg, showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '#core/program-relink.js';
 
@@ -20,6 +20,9 @@ for (const type of ['ppt', 'pdf'] as const) {
   const video = (id: string): ProgramItem => ({id, type:'video', path:id, name:id, startAt:5, loop:true});
   const a = video('A'), b = video('B'), tail = video('tail');
   const order = [pages[0], pages[1], a, pages[2], b, pages[3], tail];
+  const mixed=[pages[3],...order,pages[2],...pages]
+  const indices=mixed.flatMap((it,i)=>it.path==='old'?[i]:[])
+  assert.deepEqual(partitionPageRuns(mixed,indices).map(x=>[x.complete,x.indices.length]),[[false,1],[true,4],[false,1],[true,4]])
   const snapshot = structuredClone(order);
   let n = 0;
   const replace = (count: number, items = order) => replaceDocumentPages(items,

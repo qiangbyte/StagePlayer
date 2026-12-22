@@ -60,6 +60,34 @@ export function alignPages(count: number, pages: number, pairs: Map<number, numb
   return slots;
 }
 
+// 按完整的 0…N-1 序列识别每次播放，前后的选页独立保留，穿插节目不参与页码判断。
+export function partitionPageRuns(items:Item[], indices:number[]) {
+  const groups:{complete:boolean;indices:number[]}[]=[];
+  let pending=0;
+  for(let i=0;i<indices.length;){
+    const first=items[indices[i]];
+    const count=first.pages||0;
+    if(first.page!==0 || !Number.isInteger(count) || count<=0 || count>indices.length-i){
+      i++;
+      continue;
+    }
+    let length=1;
+    while(length<count){
+      const item=items[indices[i+length]];
+      if(item.page!==length || (item.pages && item.pages!==count))break;
+      length++;
+    }
+    if(length===count){
+      if(pending<i)groups.push({complete:false,indices:indices.slice(pending,i)});
+      groups.push({complete:true,indices:indices.slice(i,i+count)});
+      pending=i+count;
+    }
+    i+=length;
+  }
+  if(pending<indices.length)groups.push({complete:false,indices:indices.slice(pending)});
+  return groups;
+}
+
 // 页码从 0 开始。视频等穿插条目不分割文稿，同一文件在不同环节分别处理。
 export function replaceDocumentPages(
   items: Item[], matches: (item: Item) => boolean,

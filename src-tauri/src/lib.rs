@@ -1,5 +1,6 @@
 mod audio;
 mod audio_decode;
+mod show_analysis;
 mod audio_pack;
 mod llm;
 mod dialog;
@@ -143,6 +144,9 @@ pub fn run() {
             media_server::media_warm,
             video_compat::ensure_playable_video,
             video_compat::ffmpeg_available,
+            show_analysis::probe_audio_start,
+            show_analysis::measure_track,
+            show_analysis::duplicate_media,
             store::transcribe_read_text,
             store::transcribe_write_text,
             store::transcribe_delete_text,
