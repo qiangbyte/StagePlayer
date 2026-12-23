@@ -14,7 +14,7 @@ import { showCtxMenu } from './ctx-menu.js';
 import { bindCardDrag } from './list-drag.js';
 
 /** 只改高亮/状态，不重建整表（起播零卡顿关键） */
-export function paintAudioSongActive(host: CardHost & {folderTitle: string | (() => string); isPlayed?: (path: string) => boolean}) {
+export function paintAudioSongActive(host: CardHost & {folderTitle: string | (() => string); isPlayed?: (path: string) => boolean; stopped: boolean}) {
   const {
     $, currentPath, selectedSongPath, playing, cardVolLabel, getItemLoopMode, loopBtnMeta,
     getItemVocalCancel, vocalBtnMeta, folderTitle, visibleAudioItems, isPlayed,
@@ -33,7 +33,7 @@ export function paintAudioSongActive(host: CardHost & {folderTitle: string | (()
     row.classList.toggle('keyboard-selected', kb);
     row.classList.toggle('current', on);
     row.classList.toggle('playing', isPlaying);
-    const played = !on && !!isPlayed?.(path);
+    const played = (!on || host.stopped) && !!isPlayed?.(path);
     row.classList.toggle('is-played', played);
     let playedBadge = row.querySelector<HTMLElement>('.media-played-badge');
     if (played && !playedBadge) {

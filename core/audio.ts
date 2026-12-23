@@ -1293,6 +1293,8 @@ async function openTrack(startAt: number, opts: StartPlaybackOpts) {
     syncVolReadout();
   }
   playing = !opts.paused;
+  // 预选后首次播放、手动重播和直接点卡片都在引擎确认起播后登记。
+  if (playing) markReplayPlayed('audio', targetPath);
   updatePlayBtn();
   fillCueBar(targetPath);
   // 起播路径默认不整表重渲，只刷高亮
@@ -1319,9 +1321,12 @@ async function play() {
     } else if (st.exists && isEnginePath(st.path) && st.playing) {
       playing = true;
     } else {
+      // 停止或播完后仍保留选曲，只有真正续播才免确认。
+      if (guardAudioManualReplay(currentPath)) return false;
       await startPlayback(0, { skipList: true });
       return;
     }
+    markReplayPlayed('audio', currentPath);
     updatePlayBtn();
     paintSongActive();
   } catch (err) {
@@ -1441,7 +1446,6 @@ function loadFile(path: string, autoplay = true, opts: LoadOptions = {}) {
     return playP
       .then(() => {
         if (myGen !== loadGen) return;
-        markReplayPlayed('audio', path);
         if (pushOutput) pushCard(outSeq).catch(() => {});
         paintSongActive();
       })
@@ -1604,11 +1608,10 @@ function audioCardSelector(path: string) {
 }
 
 function guardAudioManualReplay(path: string) {
-  if (!isReplayGuardOn() || path === currentPath) return false;
+  if (!isReplayGuardOn()) return false;
   return guardReplayClick({
     scope: 'audio',
     key: path,
-    currentKey: currentPath,
     label: cardLabel(findItem(path) || { path }),
     selectors: [audioCardSelector(path)],
   });
@@ -1665,7 +1668,7 @@ export async function playSelectedAudio() {
   selectedSongPath = path;
   paintSongActive();
   if (path === currentPath) {
-    if (!playing) await play();
+    if (!playing && await play() === false) return false;
   } else {
     if (guardAudioManualReplay(path!)) return false;
     await loadFile(path!, true, { skipList: true });
@@ -1832,6 +1835,7 @@ function fillAudioMoveSelect() {
 function paintSongActive() {
   paintAudioSongActive({
     $, currentPath, selectedSongPath, playing, cardVolLabel, getItemLoopMode, loopBtnMeta,
+    stopped: !playing && !playPath,
     getItemVocalCancel, vocalBtnMeta, folderTitle: () => folderTitle('audio'), visibleAudioItems,
     isPlayed: (path) => isReplayPlayed('audio', path),
   });
@@ -1982,6 +1986,7 @@ export function initAudio() {
   });
   function handleAudioEnd() {
     playing = false;
+    playPath = null;
     playFalseStreak = 0;
     updatePlayBtn();
     const fromProgram = playSource === 'program';

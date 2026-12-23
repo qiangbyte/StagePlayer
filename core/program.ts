@@ -166,6 +166,7 @@ import {
   bindActivateHost, activate, programTransition, clearTransition, programGo as activateProgramGo, programStep as activateProgramStep,
   syncPlayGoBtn, programStepIndex, isReplayGuardOn, isItemPlayed, toggleReplayGuard,
 } from './program-activate.js';
+import { syncReplayGuardButton } from './replay-guard.js';
 
 export { stepBgAudio, toggleBgAudio } from './program-audio-dock.js';
 
@@ -1096,17 +1097,9 @@ export function initProgram() {
     });
   }
   $('pg-select-mode')?.addEventListener('click', () => setSelectMode(!selectMode));
-  const syncReplayGuardBtn = () => {
-    const btn = $('pg-replay-guard');
-    if (!btn) return;
-    const on = isReplayGuardOn();
-    btn.classList.toggle('is-on', on);
-    btn.setAttribute('aria-pressed', String(on));
-    btn.textContent = on ? '防重放中' : '开始活动';
-  };
+  const syncReplayGuardBtn = () => syncReplayGuardButton($('pg-replay-guard'));
   $('pg-replay-guard')?.addEventListener('click', () => {
     toggleReplayGuard();
-    syncReplayGuardBtn();
   });
   document.addEventListener('sp:replay-guard-changed', () => {
     syncReplayGuardBtn();

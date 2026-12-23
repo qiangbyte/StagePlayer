@@ -592,6 +592,66 @@ try {
   await page.route(/\/[A-D]\.mp3$/,route=>route.abort())
   await page.reload()
   await ready()
+  // 从节目单启用保护，首次进入音频库无需再切开关。
+  const guardResult = await page.evaluate(async () => {
+    const audio = await import('/js/audio.js')
+    const stage = await import('/js/stage-bus.js')
+    const original = window.__TAURI__.core.invoke
+    const played: string[] = []
+    let engine = {session:0,exists:false,playing:false,paused:false,path:''}
+    window.__TAURI__.core.invoke = async (cmd,args) => {
+      if (cmd==='audio_state') return engine
+      if (cmd!=='stage_apply') return original(cmd,args)
+      const {id,change,expectedRevision}=(args as {request: Request}).request
+      const revision=expectedRevision+1
+      if(change.audio?.action==='play'){
+        played.push(change.audio.path!)
+        engine={session:revision,exists:true,playing:true,paused:false,path:change.audio.path!}
+      } else if(change.audio?.action==='pause'||change.audio?.action==='resume'){
+        engine.paused=change.audio.action==='pause'
+        engine.playing=!engine.paused
+      } else if(change.audio?.action==='stop'){
+        engine={session:revision,exists:false,playing:false,paused:false,path:''}
+      }
+      return {id,state:{...stage.mixer,revision,audio_live:engine}}
+    }
+    document.getElementById('pg-replay-guard')!.click()
+    const switches = () => ['pg','audio','video'].map(scope =>
+      document.getElementById(scope+'-replay-guard')!.getAttribute('aria-pressed'))
+    const on=switches()
+    document.dispatchEvent(new CustomEvent('sp:switch-module',{detail:'audio'}))
+    await new Promise(requestAnimationFrame)
+    const card = (name:string) => document.querySelector<HTMLElement>('.audio-card[data-path="'+name+'.mp3"]')!
+    const click = async (name:string) => {
+      card(name).click()
+      await new Promise(requestAnimationFrame)
+      await stage.applyStage({sync:true})
+      await new Promise(requestAnimationFrame)
+    }
+    await click('A')
+    await audio.toggleAudio()
+    const paused=engine.paused
+    await audio.toggleAudio()
+    const resumed=engine.playing
+    await click('B')
+    await click('A')
+    const blocked = card('A').classList.contains('is-replay-warn')
+    await audio.stopAudio()
+    const badge=!!card('B').querySelector('.media-played-badge')
+    await click('B')
+    const stopped = card('B').classList.contains('is-replay-warn')
+    const beforeConfirm=played.slice()
+    await new Promise(resolve=>setTimeout(resolve,550))
+    await click('B')
+    document.getElementById('audio-replay-guard')!.click()
+    const off=switches()
+    await click('A')
+    return {beforeConfirm,played,blocked,stopped,paused,resumed,badge,on,off}
+  })
+  assert.deepEqual(guardResult,{beforeConfirm:['A.mp3','B.mp3'],played:['A.mp3','B.mp3','B.mp3','A.mp3'],
+    blocked:true,stopped:true,paused:true,resumed:true,badge:true,on:['true','true','true'],off:['false','false','false']})
+  await page.reload()
+  await ready()
   for (const keys of [['ArrowRight','ArrowRight','ArrowLeft','ArrowLeft'],[']',']','[','[']]) {
     const music = await page.evaluate(async (keys: string[])=>{
       const audio = await import('/js/audio.js')

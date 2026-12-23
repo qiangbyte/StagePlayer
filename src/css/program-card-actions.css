@@ -103,23 +103,18 @@ body:has(#panel-video.active) #sp-toast-box {
   top: 66px; bottom: auto;
 }
 #pg-items.view-list .pg-item .pg-played-badge { position: static; margin-left: 6px; flex: none; }
-:is(#audio-replay-guard, #video-replay-guard) {
+:is(#pg-replay-guard, #audio-replay-guard, #video-replay-guard) {
   display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
 }
-:is(#audio-replay-guard, #video-replay-guard)::after {
+:is(#pg-replay-guard, #audio-replay-guard, #video-replay-guard)::after {
   content: ''; width: 22px; height: 12px; border-radius: 10px;
   background: radial-gradient(circle at 6px center, white 4px, transparent 4.5px) #707583;
 }
-:is(#audio-replay-guard, #video-replay-guard).is-on {
+:is(#pg-replay-guard, #audio-replay-guard, #video-replay-guard).is-on {
   border-color: #36987d; background: #164339; color: #acffe0;
 }
-:is(#audio-replay-guard, #video-replay-guard).is-on::after {
+:is(#pg-replay-guard, #audio-replay-guard, #video-replay-guard).is-on::after {
   background: radial-gradient(circle at 16px center, #10392d 4px, transparent 4.5px) #71edbe;
-}
-#pg-replay-guard.is-on {
-  background: rgba(245, 158, 11, .18);
-  border-color: rgba(245, 158, 11, .65);
-  color: #fbbf24;
 }
 @keyframes pg-confirm {
   0%, 45% { outline: 3px solid var(--pg-ring); outline-offset: -3px; }
