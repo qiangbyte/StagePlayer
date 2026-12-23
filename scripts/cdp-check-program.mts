@@ -9,7 +9,7 @@ const pages = await new Promise<Page[]>((res, rej) =>
     r.on('end', () => res(JSON.parse(d)));
   }).on('error', rej)
 );
-const page = pages.find((p) => p.title.includes('StagePlayer'));
+const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'));
 if (!page) {
   console.log('no page', pages.map((p) => p.title));
   process.exit(1);

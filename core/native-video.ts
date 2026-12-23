@@ -45,9 +45,15 @@ export function mountNativeVideo(
   } else stage.appendChild(img);
   let after = 0, url: string | undefined, previous: string | undefined, lastReport = 0;
   const decoder = new TextDecoder();
+  const revokeCurrent = () => {
+    if (url) {
+      URL.revokeObjectURL(url);
+      url = undefined;
+    }
+  };
   async function pull() {
     if (!img.isConnected) {
-      if (url) URL.revokeObjectURL(url);
+      revokeCurrent();
       return;
     }
     const started = performance.now();
@@ -62,7 +68,7 @@ export function mountNativeVideo(
         const serial = state.serial;
         const next = URL.createObjectURL(new Blob([bytes.subarray(split + 1)], {type:'image/jpeg'}));
         img.src = next;
-        if (url) URL.revokeObjectURL(url);
+        revokeCurrent();
         url = next;
         if (present) {
           await img.decode();
@@ -88,7 +94,8 @@ export function mountNativeVideo(
       }
       delay = 250;
     } finally {
-      setTimeout(pull, delay);
+      if (img.isConnected) setTimeout(pull, delay);
+      else revokeCurrent();
     }
   }
   pull();

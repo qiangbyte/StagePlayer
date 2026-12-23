@@ -16,7 +16,7 @@ const pages = await getJson('http://127.0.0.1:9223/json');
 console.log('pages:');
 pages.forEach((p) => console.log(' -', p.title, '|', p.url));
 
-const page = pages.find((p) => p.title.includes('StagePlayer'));
+const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'));
 const ws = new WebSocket(page!.webSocketDebuggerUrl);
 await new Promise<void>((r, j) => {
   ws.on('open', r);

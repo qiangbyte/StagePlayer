@@ -344,7 +344,6 @@ async function startMeasure() {
   } catch {
     /* ignore */
   }
-  document.dispatchEvent(new CustomEvent('sp:audio-force-pause'));
   await pushParams();
   try {
     await invoke('spl_start', {

@@ -274,6 +274,20 @@ fn export_blocking(dest: &str, mut event: Value) -> Result<String, String> {
   })
 }
 
+fn is_safe_media_rel(rel: &str) -> bool {
+  if !rel.starts_with("media/") {
+    return false;
+  }
+  !Path::new(rel).components().any(|c| {
+    matches!(
+      c,
+      std::path::Component::ParentDir
+        | std::path::Component::RootDir
+        | std::path::Component::Prefix(_)
+    )
+  })
+}
+
 fn rewrite_field_for_import(
   obj: &mut serde_json::Map<String, Value>,
   key: &str,
@@ -286,6 +300,10 @@ fn rewrite_field_for_import(
   };
   let rel = raw.replace('\\', "/");
   if !rel.starts_with("media/") {
+    return;
+  }
+  if !is_safe_media_rel(&rel) {
+    *missing = missing.saturating_add(1);
     return;
   }
   let target = root.join(&rel);
@@ -413,4 +431,55 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<ShowPackImportResult, 
     imported_files,
     missing_files,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn sanitizes_pack_filenames_and_checks_compression() {
+    assert_eq!(sanitize_file_name("a/b:c*d?.mp4"), "a_b_c_d_.mp4");
+    assert_eq!(sanitize_file_name("   ...  "), "media.bin");
+    let long = format!("{}.pptx", "敬拜诗歌".repeat(20));
+    let safe = sanitize_file_name(&long);
+    assert!(safe.ends_with(".pptx"));
+    assert!(safe.chars().count() <= 56);
+    assert!(already_compressed("video.MP4"));
+    assert!(already_compressed("slides.pdf"));
+    assert!(!already_compressed("audio.wav"));
+    assert!(!already_compressed("notes.txt"));
+  }
+
+  #[test]
+  fn rewrite_field_blocks_path_traversal_and_resolves_media() {
+    let dir = std::env::temp_dir().join(format!("sp-showpack-test-{}", unix_now()));
+    let media_dir = dir.join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+    let sample = media_dir.join("0001_song.mp3");
+    fs::write(&sample, b"ok").unwrap();
+    let outside = dir.join("secret.txt");
+    fs::write(&outside, b"secret").unwrap();
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("path".into(), Value::String("media/0001_song.mp3".into()));
+    obj.insert("evil".into(), Value::String("media/../secret.txt".into()));
+    obj.insert("gone".into(), Value::String("media/missing.mp3".into()));
+    obj.insert("other".into(), Value::String("D:/local/keep.mp3".into()));
+
+    let mut imported = 0;
+    let mut missing = 0;
+    rewrite_field_for_import(&mut obj, "path", &dir, &mut imported, &mut missing);
+    rewrite_field_for_import(&mut obj, "evil", &dir, &mut imported, &mut missing);
+    rewrite_field_for_import(&mut obj, "gone", &dir, &mut imported, &mut missing);
+    rewrite_field_for_import(&mut obj, "other", &dir, &mut imported, &mut missing);
+
+    assert_eq!(imported, 1);
+    assert_eq!(missing, 2);
+    assert_eq!(Path::new(obj["path"].as_str().unwrap()), sample.as_path());
+    assert_eq!(obj["evil"].as_str().unwrap(), "media/../secret.txt");
+    assert_eq!(obj["other"].as_str().unwrap(), "D:/local/keep.mp3");
+
+    let _ = fs::remove_dir_all(&dir);
+  }
 }

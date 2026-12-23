@@ -59,7 +59,7 @@ async function connect(pred: (page: Page) => boolean) {
 let main;
 for (let i = 0; i < 20; i++) {
   try {
-    main = await connect((p) => p.title.includes('StagePlayer'));
+    main = await connect((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'));
     break;
   } catch {
     await new Promise((r) => setTimeout(r, 400));

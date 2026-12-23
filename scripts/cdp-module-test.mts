@@ -110,7 +110,7 @@ async function switchModule(cdp: CDP, mod: string) {
 
 async function main() {
   const pages = await getJson(`http://127.0.0.1:${PORT}/json`);
-  const page = pages.find((p) => p.title.includes('StagePlayer'))
+  const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'))
     || pages.find((p) => p.url.includes('tauri') && !p.url.includes('output.html'));
   if (!page) throw new Error('未找到主窗口: ' + JSON.stringify(pages));
   log(true, '连接 WebView2', page.title);

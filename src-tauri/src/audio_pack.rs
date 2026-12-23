@@ -384,14 +384,22 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
   let file = File::open(p).map_err(|e| format!("打不开文件: {e}"))?;
   let mut zip = ZipArchive::new(file).map_err(|_| "不是有效的音频打包文件".to_string())?;
 
+  const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
   let mut manifest_s = String::new();
   {
-    let mut entry = zip
+    let entry = zip
       .by_name("manifest.json")
       .map_err(|_| "打包内缺少 manifest.json".to_string())?;
+    if entry.size() > MAX_MANIFEST_BYTES {
+      return Err("manifest.json 过大".into());
+    }
     entry
+      .take(MAX_MANIFEST_BYTES + 1)
       .read_to_string(&mut manifest_s)
       .map_err(|e| format!("读取 manifest 失败: {e}"))?;
+    if manifest_s.len() as u64 > MAX_MANIFEST_BYTES {
+      return Err("manifest.json 过大".into());
+    }
   }
   let manifest: Value =
     serde_json::from_str(&manifest_s).map_err(|e| format!("manifest 无效: {e}"))?;
@@ -474,7 +482,7 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
       .and_then(|x| x.as_str())
       .unwrap_or("")
       .replace('\\', "/");
-    if file_rel.is_empty() {
+    if !is_safe_pack_rel(&file_rel, "media/") {
       missing += 1;
       continue;
     }
@@ -487,24 +495,30 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
 
     // 歌词放到音频同目录同名，便于 loadLyricsFor
     if let Some(lrel) = raw.get("lyricsFile").and_then(|x| x.as_str()) {
-      let lp = root.join(lrel.replace('\\', "/"));
-      if lp.is_file() {
-        let ext = lp
-          .extension()
-          .map(|e| e.to_string_lossy().into_owned())
-          .unwrap_or_else(|| "lrc".into());
-        let stem = abs.file_stem().map(|s| s.to_string_lossy().into_owned());
-        if let Some(stem) = stem {
-          let dest_l = abs.with_file_name(format!("{stem}.{ext}"));
-          let _ = fs::copy(&lp, &dest_l);
+      let lrel_norm = lrel.replace('\\', "/");
+      if is_safe_pack_rel(&lrel_norm, "lyrics/") {
+        let lp = root.join(&lrel_norm);
+        if lp.is_file() {
+          let ext = lp
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "lrc".into());
+          let stem = abs.file_stem().map(|s| s.to_string_lossy().into_owned());
+          if let Some(stem) = stem {
+            let dest_l = abs.with_file_name(format!("{stem}.{ext}"));
+            let _ = fs::copy(&lp, &dest_l);
+          }
         }
       }
     }
 
     if let Some(srel) = raw.get("stemFile").and_then(|x| x.as_str()) {
-      let sp = root.join(srel.replace('\\', "/"));
-      if sp.is_file() {
-        let _ = place_stem(app, &abs_s, &sp);
+      let srel_norm = srel.replace('\\', "/");
+      if is_safe_pack_rel(&srel_norm, "stems/") {
+        let sp = root.join(&srel_norm);
+        if sp.is_file() {
+          let _ = place_stem(app, &abs_s, &sp);
+        }
       }
     }
 
@@ -549,4 +563,36 @@ fn import_blocking(app: &AppHandle, path: &str) -> Result<AudioPackImportResult,
     missing,
     message: format!("已导入 {imported} 首到本机曲库"),
   })
+}
+
+fn is_safe_pack_rel(rel: &str, prefix: &str) -> bool {
+  if !rel.starts_with(prefix) || rel.len() <= prefix.len() {
+    return false;
+  }
+  !Path::new(rel).components().any(|c| {
+    matches!(
+      c,
+      std::path::Component::ParentDir
+        | std::path::Component::RootDir
+        | std::path::Component::Prefix(_)
+    )
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn validates_audio_pack_relative_paths() {
+    assert!(is_safe_pack_rel("media/0001_song.mp3", "media/"));
+    assert!(is_safe_pack_rel("lyrics/0001_song.lrc", "lyrics/"));
+    assert!(is_safe_pack_rel("stems/0001_stem.wav", "stems/"));
+    assert!(!is_safe_pack_rel("media/", "media/"));
+    assert!(!is_safe_pack_rel("media/../ai.json", "media/"));
+    assert!(!is_safe_pack_rel("lyrics/../../secret.txt", "lyrics/"));
+    assert!(!is_safe_pack_rel("C:/Windows/win.ini", "media/"));
+    assert!(!is_safe_pack_rel("/etc/passwd", "media/"));
+    assert!(!is_safe_pack_rel("other/0001.mp3", "media/"));
+  }
 }

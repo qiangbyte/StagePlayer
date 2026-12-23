@@ -17,15 +17,27 @@ let timer: number | undefined;
 let lastFrame = '';
 let lastSent = 0;
 let settle = 0;
+let captureCanvas: HTMLCanvasElement | null = null;
 
 export function previewRevision() { return revision; }
 
-function surface(w: number, h: number) {
-  const c = document.createElement('canvas');
+function sizeSurface(c: HTMLCanvasElement, w: number, h: number) {
   const scale = Math.min(720 / w, 540 / h);
-  c.width = Math.max(1, Math.round(w * scale));
-  c.height = Math.max(1, Math.round(h * scale));
+  const nw = Math.max(1, Math.round(w * scale));
+  const nh = Math.max(1, Math.round(h * scale));
+  if (c.width !== nw) c.width = nw;
+  if (c.height !== nh) c.height = nh;
   return c;
+}
+
+function surface(w: number, h: number) {
+  return sizeSurface(document.createElement('canvas'), w, h);
+}
+
+function releaseCanvas(c: HTMLCanvasElement | null) {
+  if (!c) return;
+  c.width = 0;
+  c.height = 0;
 }
 
 async function decoded(url: string) {
@@ -42,8 +54,12 @@ async function inlineImage(url: string) {
   const work = (async () => {
     const img = await decoded(url);
     const c = surface(img.naturalWidth, img.naturalHeight);
-    c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
-    return c.toDataURL('image/png');
+    try {
+      c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
+      return c.toDataURL('image/png');
+    } finally {
+      releaseCanvas(c);
+    }
   })();
   if (sources.size >= 10) sources.delete(sources.keys().next().value!);
   sources.set(url, work);
@@ -97,8 +113,12 @@ async function stageImage(stage: HTMLElement, width: number, height: number) {
       (out as HTMLImageElement).src = (node as HTMLCanvasElement).toDataURL();
     } else if ((node as Element).matches('video')) {
       const c = surface(width, height);
-      drawFit(c, node as HTMLVideoElement, css.objectFit);
-      (out as HTMLImageElement).src = c.toDataURL('image/jpeg', .8);
+      try {
+        drawFit(c, node as HTMLVideoElement, css.objectFit);
+        (out as HTMLImageElement).src = c.toDataURL('image/jpeg', .8);
+      } finally {
+        releaseCanvas(c);
+      }
     } else {
       for (const child of node.childNodes) {
         const clone = copy(child);
@@ -118,7 +138,8 @@ async function stageImage(stage: HTMLElement, width: number, height: number) {
 export async function captureStage(stage: HTMLElement) {
   const w = stage.clientWidth, h = stage.clientHeight;
   if (!w || !h) return '';
-  const c = surface(w,h);
+  captureCanvas ||= document.createElement('canvas');
+  const c = sizeSurface(captureCanvas, w, h);
   const video = stage.querySelector<HTMLVideoElement>('video.out-preview-video');
   const img = stage.querySelector<HTMLImageElement>('img.out-fit, img.slide-raster');
   if (video) {
@@ -149,18 +170,30 @@ async function publish() {
   const stage = document.getElementById('preview-stage');
   const kind = getCurrentOutput()?.kind;
   const motion = kind === 'video';
-  let delay = motion ? 250 : ['lobby','countdown','audio'].includes(kind) ? 900 : 4000;
+  const periodic = motion || ['lobby', 'countdown', 'audio'].includes(kind || '');
+  let delay = motion ? 250 : periodic ? 900 : 4000;
+  let idleStatic = false;
   busy = true;
   try {
-    if (!stage || isOutputBlack() || isPreviewPending() || isOutputFrozen() || !kind || kind === 'clear' || kind === 'black') return;
-    if (stage.querySelector('.out-video-poster.is-low-spec')) return;
+    if (!stage || isOutputBlack() || isPreviewPending() || isOutputFrozen() || !kind || kind === 'clear' || kind === 'black') {
+      idleStatic = !periodic;
+      return;
+    }
+    if (stage.querySelector('.out-video-poster.is-low-spec')) {
+      idleStatic = !periodic;
+      return;
+    }
     const frame = await captureStage(stage);
     if (!running || rev !== revision || isOutputBlack()) return;
     if (!frame) { delay = 350; return; }
-    if (frame !== lastFrame || Date.now() - lastSent > 8000) {
+    if (frame !== lastFrame || (periodic && Date.now() - lastSent > 8000)) {
       await invoke('remote_publish_preview', { revision: rev, frame });
       lastFrame = frame;
       lastSent = Date.now();
+    }
+    if (!periodic && settle <= 0 && lastFrame) {
+      // 静态画面已稳定落盘到 Rust watch 通道，停止空转栅格化直到下一次画面变化
+      idleStatic = true;
     }
   } catch (err) {
     delay = 1200;
@@ -168,7 +201,8 @@ async function publish() {
   } finally {
     busy = false;
     if (settle > 0) { settle--; delay = Math.min(delay, 360); }
-    schedule(rev === revision ? delay : 50);
+    if (rev !== revision) schedule(50);
+    else if (!idleStatic) schedule(delay);
   }
 }
 
@@ -183,6 +217,11 @@ export function enableRemotePreview(enabled: boolean) {
   if (running === enabled) return;
   running = enabled;
   document.documentElement.toggleAttribute('data-pad-preview', enabled);
-  if (!enabled) sources.clear();
+  if (!enabled) {
+    clearTimeout(timer);
+    sources.clear();
+    releaseCanvas(captureCanvas);
+    captureCanvas = null;
+  }
   refreshRemotePreview();
 }

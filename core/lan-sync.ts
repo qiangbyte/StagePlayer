@@ -1173,10 +1173,15 @@ export function initLanSync() {
     masterStatus.clients = n;
     prevLanClients = n;
     paintUi();
-    if (cfg.role === 'master' && masterStatus.running && prev > 0 && n === 0) {
+    if (cfg.role === 'master' && masterStatus.running && prev > 0 && n < prev) {
       const pill = $('btn-lan-pill');
       pill?.classList.add('is-warn');
-      toast('从机已掉线 · 绿幕/镜像可能停在最后一帧', 4500);
+      toast(
+        n === 0
+          ? '从机已掉线 · 绿幕/镜像可能停在最后一帧'
+          : `有 ${prev - n} 台局域网从机已断开（当前在线 ${n} 台）`,
+        4500,
+      );
       setTimeout(() => pill?.classList.remove('is-warn'), 5000);
     }
   }).catch(() => {});

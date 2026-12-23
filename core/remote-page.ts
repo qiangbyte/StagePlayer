@@ -13,7 +13,39 @@
   function $(id: string) { return document.getElementById(id)!; }
   let ws: WebSocket | null = null;
   let state: State | null = null;
-  let savedCode = sessionStorage.getItem('sp_code') || '';
+  function readSavedCode(): string {
+    // 优先读取扫码 URL fragment (#code=123456)，读取后立刻从地址栏抹除
+    const hashMatch = /(?:^|[#&])code=(\d{6})(?:&|$)/.exec(location.hash || '');
+    if (hashMatch) {
+      try {
+        history.replaceState(null, '', location.pathname + location.search);
+      } catch { /* ignore */ }
+      try { localStorage.setItem('sp_code', hashMatch[1]); } catch { /* ignore */ }
+      return hashMatch[1];
+    }
+    try {
+      const persisted = localStorage.getItem('sp_code');
+      if (persisted && /^\d{6}$/.test(persisted)) return persisted;
+    } catch { /* ignore */ }
+    const legacy = sessionStorage.getItem('sp_code') || '';
+    if (/^\d{6}$/.test(legacy)) {
+      try { localStorage.setItem('sp_code', legacy); } catch { /* ignore */ }
+      return legacy;
+    }
+    return '';
+  }
+  function persistSavedCode(code: string) {
+    savedCode = code;
+    try {
+      if (code) localStorage.setItem('sp_code', code);
+      else localStorage.removeItem('sp_code');
+    } catch { /* ignore */ }
+    try {
+      if (code) sessionStorage.setItem('sp_code', code);
+      else sessionStorage.removeItem('sp_code');
+    } catch { /* ignore */ }
+  }
+  let savedCode = readSavedCode();
   let safetyLocked = false;
   let oneTapPlay = localStorage.getItem('sp_pad_1tap') !== '0';
   let padGridView = localStorage.getItem('sp_pad_grid') !== '0';
@@ -98,7 +130,8 @@
   let wakeLock: WakeLockSentinel | null = null;
 
   async function syncWakeLock() {
-    const active = prompterOn && !$('app')?.classList.contains('hidden') && document.visibilityState === 'visible';
+    // 导播台与讲台提词器只要已连上且在前台均保持屏幕常亮，避免演出间隙息屏断连
+    const active = !$('app')?.classList.contains('hidden') && document.visibilityState === 'visible';
     if (active) {
       if (!wakeLock && navigator.wakeLock?.request) {
         try {
@@ -115,6 +148,11 @@
     void syncWakeLock();
     // iPad 息屏/切后台回来后 Safari 常断开 WebSocket，立刻触发重连无需干等
     if (document.visibilityState === 'visible' && savedCode && (!ws || ws.readyState >= 2) && !$('app')?.classList.contains('hidden')) {
+      connect(savedCode);
+    }
+  });
+  window.addEventListener('online', () => {
+    if (savedCode && (!ws || ws.readyState >= 2) && !$('app')?.classList.contains('hidden')) {
       connect(savedCode);
     }
   });
@@ -270,13 +308,104 @@
   });
 
   let toastT = 0;
-  function showToast(msg: string) {
+  function showToast(msg: string, ms = 1800) {
     const el = $('toast');
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastT);
-    toastT = setTimeout(() => el.classList.remove('show'), 1800);
+    toastT = setTimeout(() => el.classList.remove('show'), ms);
   }
+
+  // Pad 浏览器全屏：兼容标准 Fullscreen API 与 Safari webkit 前缀；
+  // 若已通过「添加到主屏幕」以独立全屏模式运行则隐藏按钮。
+  const docEl = document.documentElement as HTMLElement & {
+    webkitRequestFullscreen?: () => Promise<void> | void;
+  };
+  const fsDoc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+    webkitExitFullscreen?: () => Promise<void> | void;
+  };
+  const isStandalone = () =>
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  const isFullscreen = () => Boolean(document.fullscreenElement || fsDoc.webkitFullscreenElement);
+
+  function syncFullscreenButtons() {
+    const standalone = isStandalone();
+    const fs = isFullscreen();
+    for (const id of ['btn-fullscreen', 'pr-fs']) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.classList.toggle('hidden', standalone);
+      btn.classList.toggle('is-fs', fs);
+      btn.textContent = fs ? '退全屏' : '全屏';
+      btn.setAttribute('aria-pressed', String(fs));
+    }
+  }
+
+  async function toggleFullscreen() {
+    if (isStandalone()) return;
+    try {
+      if (isFullscreen()) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (fsDoc.webkitExitFullscreen) await fsDoc.webkitExitFullscreen();
+      } else if (docEl.requestFullscreen) {
+        await docEl.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
+      } else if (docEl.webkitRequestFullscreen) {
+        await docEl.webkitRequestFullscreen();
+      } else {
+        showToast('当前浏览器不支持一键全屏，请点分享 →「添加到主屏幕」即可全屏使用', 3600);
+        return;
+      }
+      syncFullscreenButtons();
+    } catch {
+      showToast('未能进入全屏，可在浏览器菜单选「全屏」或「添加到主屏幕」', 3200);
+    }
+  }
+
+  $('btn-fullscreen')?.addEventListener('click', () => { vibrate(10); void toggleFullscreen(); });
+  $('pr-fs')?.addEventListener('click', () => { vibrate(10); void toggleFullscreen(); });
+  document.addEventListener('fullscreenchange', syncFullscreenButtons);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenButtons);
+  syncFullscreenButtons();
+
+  // Pad 外接键盘 / 蓝牙翻页笔快捷键（自动忽略输入框与修饰键，遵守防误触锁）
+  document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if ($('app')?.classList.contains('hidden')) return;
+    const target = e.target as HTMLElement | null;
+    if (target && (target.matches('input, textarea, select') || target.isContentEditable)) return;
+
+    const k = e.key;
+    if (k === 'ArrowRight' || k === 'PageDown' || k === ' ') {
+      e.preventDefault();
+      if (prompterOn && !prompterUnlockNav) {
+        showToast('提词器已锁防误触，点右上角「🔒 仅看」解锁后可翻页', 2400);
+        return;
+      }
+      vibrate(14);
+      sendAction('next');
+    } else if (k === 'ArrowLeft' || k === 'PageUp') {
+      e.preventDefault();
+      if (prompterOn && !prompterUnlockNav) {
+        showToast('提词器已锁防误触，点右上角「🔒 仅看」解锁后可翻页', 2400);
+        return;
+      }
+      vibrate(14);
+      sendAction('prev');
+    } else if (k === 'f' || k === 'F') {
+      e.preventDefault();
+      void toggleFullscreen();
+    } else if ((k === 'b' || k === 'B') && !prompterOn) {
+      e.preventDefault();
+      runWithSafetyLock($('btn-black'), '黑屏', () => sendAction('toggleBlack'));
+    } else if (k === 'Escape' && prompterOn) {
+      e.preventDefault();
+      prompterOn = false;
+      localStorage.setItem('sp_prompter', '0');
+      applyPrompterUI();
+    }
+  });
 
   function fmtSec(s: number | string) {
     s = Math.max(0, Math.floor(Number(s) || 0));
@@ -1076,6 +1205,8 @@
   }
 
   let reconnTimer = 0;
+  let reconnAttempt = 0;
+  let lastRxAt = 0;
   function connect(code: string) {
     clearTimeout(reconnTimer);
     if (ws && ws.readyState < 2) ws.close();
@@ -1090,17 +1221,20 @@
     sock.onopen = () => {
       if (ws !== sock) return;
       clearTimeout(reconnTimer);
-      savedCode = code;
-      sessionStorage.setItem('sp_code', code);
+      reconnAttempt = 0;
+      lastRxAt = Date.now();
+      persistSavedCode(code);
       $('gate-wrap').classList.add('hidden');
       $('app').classList.remove('hidden');
       $('dot').classList.add('on');
       $('conn-banner').classList.add('hidden');
       $('pr-conn')?.classList.add('hidden');
       applyPrompterUI();
+      void syncWakeLock();
     };
     sock.onmessage = (ev) => {
       if (ws !== sock) return;
+      lastRxAt = Date.now();
       try {
         const msg: Frame | {type: 'pong'} | {type: 'hello'; clientId: number} | (State & {type?: never}) = JSON.parse(ev.data);
         if (msg.type === 'pong') return;
@@ -1120,25 +1254,28 @@
       $('peer-time').textContent = '';
       $('dot').classList.remove('on');
       if (ev.code === 4001 || ev.code === 4003) {
-        sessionStorage.removeItem('sp_code');
+        persistSavedCode('');
         $('app').classList.add('hidden');
         $('gate-wrap').classList.remove('hidden');
         $('conn-banner').classList.add('hidden');
         $('err').textContent = ev.reason || '配对码错误或连接被拒，请重试';
         applyPrompterUI();
+        void syncWakeLock();
       } else if (!$('app').classList.contains('hidden')) {
         $('show-pill').textContent = '重连中…';
         $('conn-banner').classList.remove('hidden');
         $('pr-conn')?.classList.remove('hidden');
         if (state) renderPrompter(state);
         clearTimeout(reconnTimer);
-        reconnTimer = setTimeout(() => { if (savedCode) connect(savedCode); }, 2000);
+        const delay = [1500, 2000, 3000, 5000][Math.min(reconnAttempt++, 3)];
+        reconnTimer = setTimeout(() => { if (savedCode) connect(savedCode); }, delay);
       }
     };
   }
 
   $('pr-reconnect')?.addEventListener('click', () => {
     if (savedCode) {
+      reconnAttempt = 0;
       showToast('正在尝试重新连接…');
       connect(savedCode);
     }
@@ -1146,6 +1283,7 @@
 
   $('btn-reconnect').addEventListener('click', () => {
     if (savedCode) {
+      reconnAttempt = 0;
       showToast('正在尝试重新连接…');
       connect(savedCode);
     }
@@ -1157,12 +1295,21 @@
       $('err').textContent = '请输入 6 位数字配对码';
       return;
     }
+    reconnAttempt = 0;
     connect(c);
   });
   $('code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-join').click(); });
 
+  // 每 5s 发心跳；超过 14s 未收到任何回包（含 pong）判定 Wi-Fi 半开假死并立刻重连
   setInterval(() => {
-    if (ws && ws.readyState === 1) ws.send('{"type":"ping"}');
+    if (!ws || ws.readyState !== 1) return;
+    if (lastRxAt && Date.now() - lastRxAt > 14000) {
+      try { ws.close(); } catch { /* ignore */ }
+      return;
+    }
+    try { ws.send('{"type":"ping"}'); } catch {
+      try { ws.close(); } catch { /* ignore */ }
+    }
   }, 5000);
 
   if (/^\d{6}$/.test(savedCode)) {

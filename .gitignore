@@ -1,4 +1,5 @@
 node_modules/
+.npm-cache/
 dist/
 src-tauri/target/
 src-tauri/gen/schemas/
@@ -68,6 +69,7 @@ data/score-library/
 /src/js/show-records.js
 /src/js/show-readiness.js
 /src/js/settings-search.js
+/src/js/prefs-io.js
 /src/js/program-audit.js
 /src/js/song-order.js
 /src/js/page-overrides.js

@@ -86,7 +86,7 @@ class CDP {
 
 async function main() {
   const pages = await getJson(`http://127.0.0.1:${PORT}/json`);
-  const page = pages.find((p) => p.title.includes('StagePlayer'))
+  const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'))
     || pages.find((p) => p.url.includes('tauri') && !p.url.includes('output.html'));
   if (!page) throw new Error('no page');
   const cdp = new CDP(page.webSocketDebuggerUrl);

@@ -79,8 +79,12 @@ pub async fn measure_track(path: String) -> Result<(f64, f64), String> {
 #[tauri::command]
 pub async fn duplicate_media(paths: Vec<String>) -> Result<Vec<Vec<String>>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let mut seen = std::collections::HashSet::<String>::new();
         let mut sizes = HashMap::<u64, Vec<String>>::new();
         for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.is_file() {
                     sizes.entry(meta.len()).or_default().push(path);
@@ -91,16 +95,24 @@ pub async fn duplicate_media(paths: Vec<String>) -> Result<Vec<Vec<String>>, Str
         let mut buf = vec![0; 256 * 1024];
         for list in sizes.into_values().filter(|v| v.len() > 1) {
             for path in list {
-                let mut file = File::open(&path).map_err(|e| e.to_string())?;
+                let Ok(mut file) = File::open(&path) else {
+                    continue;
+                };
                 let mut hash = Sha256::new();
+                let mut failed = false;
                 loop {
-                    let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        break;
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hash.update(&buf[..n]),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
                     }
-                    hash.update(&buf[..n]);
                 }
-                groups.entry(hash.finalize()).or_default().push(path);
+                if !failed {
+                    groups.entry(hash.finalize()).or_default().push(path);
+                }
             }
         }
         Ok(groups.into_values().filter(|v| v.len() > 1).collect())

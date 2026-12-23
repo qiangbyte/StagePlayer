@@ -194,6 +194,35 @@ fn mime_by_ext(path: &str) -> &'static str {
     }
 }
 
+/// 解析单个 HTTP Range 字节范围（`bytes=` 之后的部分）：不支持多段。
+fn parse_byte_range(spec: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let (start_s, end_s) = spec.trim().split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    let (s, e) = if start_s.is_empty() {
+        let n = end_s.parse::<u64>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        (total.saturating_sub(n), total - 1)
+    } else {
+        let s = start_s.parse::<u64>().ok()?;
+        let e = if end_s.is_empty() {
+            total - 1
+        } else {
+            end_s.parse::<u64>().ok()?.min(total - 1)
+        };
+        (s, e)
+    };
+    if s >= total || s > e {
+        return None;
+    }
+    Some((s, e))
+}
+
 async fn serve_media(
     State(st): State<Arc<MediaState>>,
     Path(route_token): Path<String>,
@@ -212,7 +241,7 @@ async fn serve_media(
     if is_sensitive_config_file(std::path::Path::new(&path), &st.blocked_dirs) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if !meta.is_file() {
@@ -241,62 +270,13 @@ async fn serve_media(
     // Range 解析：bytes=start- / bytes=start-end / bytes=-N；不支持多段
     let (status, start, end) = match range_hdr {
         Some(v) if v.starts_with("bytes=") => {
-            let spec = v["bytes=".len()..].trim();
-            let Some((start_s, end_s)) = spec.split_once('-') else {
+            let Some((s, e)) = parse_byte_range(&v["bytes=".len()..], total) else {
                 return (
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     [(header::CONTENT_RANGE, format!("bytes */{total}"))],
                 )
                     .into_response();
             };
-            let start_s = start_s.trim();
-            let end_s = end_s.trim();
-            let (s, e) = if start_s.is_empty() {
-                // bytes=-N：最后 N 字节
-                let Ok(n) = end_s.parse::<u64>() else {
-                    return (
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                    )
-                        .into_response();
-                };
-                if n == 0 {
-                    return (
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                    )
-                        .into_response();
-                }
-                (total.saturating_sub(n), total - 1)
-            } else {
-                let Ok(s) = start_s.parse::<u64>() else {
-                    return (
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                    )
-                        .into_response();
-                };
-                let e = if end_s.is_empty() {
-                    total - 1
-                } else {
-                    let Ok(parsed_end) = end_s.parse::<u64>() else {
-                        return (
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                        )
-                            .into_response();
-                    };
-                    parsed_end.min(total - 1)
-                };
-                (s, e)
-            };
-            if s >= total || s > e {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                )
-                    .into_response();
-            }
             (StatusCode::PARTIAL_CONTENT, s, e)
         }
         _ => (StatusCode::OK, 0, total - 1),
@@ -350,4 +330,56 @@ pub async fn media_warm(path: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_invalid_byte_ranges() {
+        assert_eq!(parse_byte_range("0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("100-", 1000), Some((100, 999)));
+        assert_eq!(parse_byte_range("-50", 1000), Some((950, 999)));
+        assert_eq!(parse_byte_range("-5000", 1000), Some((0, 999)));
+        assert_eq!(parse_byte_range("10-9999", 1000), Some((10, 999)));
+        assert_eq!(parse_byte_range("-0", 1000), None);
+        assert_eq!(parse_byte_range("500-100", 1000), None);
+        assert_eq!(parse_byte_range("1000-", 1000), None);
+        assert_eq!(parse_byte_range("abc-def", 1000), None);
+        assert_eq!(parse_byte_range("0-10", 0), None);
+    }
+
+    #[test]
+    fn blocks_sensitive_config_files_only_in_blocked_dirs() {
+        let blocked = vec![PathBuf::from("C:/AppData/StagePlayer")];
+        assert!(is_sensitive_config_file(
+            std::path::Path::new("C:/AppData/StagePlayer/ai.json"),
+            &blocked
+        ));
+        assert!(is_sensitive_config_file(
+            std::path::Path::new("C:/AppData/StagePlayer/stage.db-wal"),
+            &blocked
+        ));
+        assert!(is_sensitive_config_file(
+            std::path::Path::new("C:/AppData/StagePlayer/backups/store-2026.json"),
+            &blocked
+        ));
+        assert!(!is_sensitive_config_file(
+            std::path::Path::new("C:/AppData/StagePlayer/media/song.mp3"),
+            &blocked
+        ));
+        assert!(!is_sensitive_config_file(
+            std::path::Path::new("D:/Shows/ai.json"),
+            &blocked
+        ));
+    }
+
+    #[test]
+    fn maps_common_media_mimes() {
+        assert_eq!(mime_by_ext("demo.MP4"), "video/mp4");
+        assert_eq!(mime_by_ext("song.flac"), "audio/flac");
+        assert_eq!(mime_by_ext("slides.pdf"), "application/pdf");
+        assert_eq!(mime_by_ext("unknown.xyz"), "application/octet-stream");
+    }
 }

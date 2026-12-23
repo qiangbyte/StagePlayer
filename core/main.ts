@@ -36,6 +36,7 @@ import { initLanSync } from './lan-sync.js';
 import { initStageRoom, stageInterruptionStep, toggleEmergencyBg } from './stage-room.js';
 import { initNotice, openNoticeModal, isNoticeActive, clearNotice } from './notice.js';
 import { initPreShowCheck } from './preshow-check.js';
+import { initPrefsIo } from './prefs-io.js';
 import { sermonLoading } from './program-activate.js';
 import { isSermonPart } from './service-plan.js';
 import { initFeatures } from './features.js';
@@ -1721,6 +1722,7 @@ function boot() {
   safeInit('现场操作', () => initStageRoom(setLiveLock));
   safeInit('通知条', initNotice);
   safeInit('演前自检', initPreShowCheck);
+  safeInit('偏好迁移', initPrefsIo);
   $('btn-store-export')?.addEventListener('click', async () => {
     const status = $('store-status');
     try {

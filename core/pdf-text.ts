@@ -92,12 +92,17 @@ async function pageToPngBytes(page: pdfjsLib.PdfPage) {
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(vp.width));
   canvas.height = Math.max(1, Math.floor(vp.height));
-  await page.render({ canvasContext: canvas.getContext('2d', { alpha: false })!, viewport: vp }).promise;
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('渲图失败'))), 'image/png');
-  });
-  const buf = await blob.arrayBuffer();
-  return new Uint8Array(buf);
+  try {
+    await page.render({ canvasContext: canvas.getContext('2d', { alpha: false })!, viewport: vp }).promise;
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('渲图失败'))), 'image/png');
+    });
+    const buf = await blob.arrayBuffer();
+    return new Uint8Array(buf);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /**

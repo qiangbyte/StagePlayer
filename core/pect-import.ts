@@ -27,7 +27,12 @@ function pageText(verse?: string) {
  */
 export async function readPect(path: string) {
   const { index, files } = await invoke('import_pect', { path });
-  const doc: {name?: string; list?: PectSong[]} = JSON.parse(index);
+  let doc: {name?: string; list?: PectSong[]};
+  try {
+    doc = JSON.parse(index);
+  } catch {
+    throw new Error('无法解析 .pect 索引文件，文件可能已损坏');
+  }
   const songs = (doc.list || []).slice().sort(byOrder).map((it) => {
     const pages = (it.list || []).slice().sort(byOrder)
       .filter((s) => !s.isSongName)

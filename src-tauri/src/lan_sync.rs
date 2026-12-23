@@ -232,6 +232,13 @@ fn parse_caption_report(text: &str) -> Option<CaptionReport> {
     Some(report)
 }
 
+async fn send_ws_msg(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
     static NEXT_CLIENT: AtomicUsize = AtomicUsize::new(1);
     let client = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
@@ -251,11 +258,13 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
         "black": ctx.last_black.load(Ordering::Relaxed),
     })
     .to_string();
-    let _ = socket.send(Message::Text(hello.into())).await;
+    let mut alive = send_ws_msg(&mut socket, Message::Text(hello.into())).await;
 
     let initial_out = ctx.last_output.lock().clone();
-    if let Some(msg) = initial_out {
-        let _ = socket.send(Message::Text(msg.into())).await;
+    if alive {
+        if let Some(msg) = initial_out {
+            alive = send_ws_msg(&mut socket, Message::Text(msg.into())).await;
+        }
     }
 
     let pack_notice = ctx.pack_slot.lock().as_ref().map(|(_, name, size, id)| {
@@ -267,23 +276,32 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
         })
         .to_string()
     });
-    if let Some(msg) = pack_notice {
-        let _ = socket.send(Message::Text(msg.into())).await;
+    if alive {
+        if let Some(msg) = pack_notice {
+            alive = send_ws_msg(&mut socket, Message::Text(msg.into())).await;
+        }
     }
 
+    // 从机每 4s 发一次 ping；超过 25s 无任何消息/Pong 判定半开死链，及时清理幽灵从机
+    const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
+    let mut last_rx = tokio::time::Instant::now();
     let mut keepalive = tokio::time::interval(Duration::from_secs(10));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
+    while alive {
         tokio::select! {
             _ = keepalive.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if last_rx.elapsed() >= HEARTBEAT_TIMEOUT {
+                    crate::logger::warn("lan-sync", "ws client heartbeat timeout, closing stale peer");
+                    break;
+                }
+                if !send_ws_msg(&mut socket, Message::Ping(Vec::new().into())).await {
                     break;
                 }
             }
             recv = rx.recv() => {
                 match recv {
                     Ok(txt) => {
-                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                        if !send_ws_msg(&mut socket, Message::Text(txt.into())).await {
                             break;
                         }
                     }
@@ -292,7 +310,7 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                         // 滞后追帧：立刻补发最新一帧，避免从机停在旧页
                         let latest = ctx.last_output.lock().clone();
                         if let Some(msg) = latest {
-                            if socket.send(Message::Text(msg.into())).await.is_err() {
+                            if !send_ws_msg(&mut socket, Message::Text(msg.into())).await {
                                 break;
                             }
                         }
@@ -303,20 +321,26 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        last_rx = tokio::time::Instant::now();
+                        if !send_ws_msg(&mut socket, Message::Pong(p)).await {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        last_rx = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Text(t))) => {
+                        last_rx = tokio::time::Instant::now();
                         if t.as_str() == "ping" {
-                            if socket.send(Message::Text("pong".into())).await.is_err() {
+                            if !send_ws_msg(&mut socket, Message::Text("pong".into())).await {
                                 break;
                             }
                         } else if t.as_str() == "sync" {
                             let latest = ctx.last_output.lock().clone();
                             if let Some(msg) = latest {
-                                let _ = socket.send(Message::Text(msg.into())).await;
+                                if !send_ws_msg(&mut socket, Message::Text(msg.into())).await {
+                                    break;
+                                }
                             }
                         } else if last_report.is_none_or(|at| at.elapsed() >= Duration::from_millis(20)) {
                             if let Some(report) = parse_caption_report(t.as_str()) {
@@ -329,7 +353,9 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
-                    _ => {}
+                    _ => {
+                        last_rx = tokio::time::Instant::now();
+                    }
                 }
             }
         }

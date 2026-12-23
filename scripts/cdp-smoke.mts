@@ -113,7 +113,7 @@ function makeWav(filePath: string, seconds = 1, freq = 440) {
 async function main() {
   const pages = await getJson(`http://127.0.0.1:${PORT}/json`);
   // 正式版输出窗口也是 tauri.localhost，必须排除 output.html，否则会连到输出窗口
-  const page = pages.find((p) => p.title.includes('StagePlayer'))
+  const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'))
     || pages.find((p) => p.url.includes('tauri') && !p.url.includes('output.html'));
   if (!page) throw new Error('未找到主窗口 page: ' + JSON.stringify(pages));
   log(true, '连接 WebView2', page.title);

@@ -292,8 +292,15 @@ function captureVideoFrameThumb(path: string) {
         const c = document.createElement('canvas');
         c.width = cw;
         c.height = ch;
-        c.getContext('2d')!.drawImage(v, 0, 0, cw, ch);
-        finish(c.toDataURL('image/jpeg', 0.78));
+        let url: string | null = null;
+        try {
+          c.getContext('2d')!.drawImage(v, 0, 0, cw, ch);
+          url = c.toDataURL('image/jpeg', 0.78);
+        } finally {
+          c.width = 0;
+          c.height = 0;
+        }
+        finish(url);
       } catch {
         finish(null);
       }
@@ -317,10 +324,16 @@ function captureVideoFrameThumb(path: string) {
 
 async function resolveVideoThumb(path: string) {
   if (!path) return null;
-  if (thumbCache.has(path)) return thumbCache.get(path);
+  if (thumbCache.has(path)) {
+    const hit = thumbCache.get(path)!;
+    thumbCache.delete(path);
+    thumbCache.set(path, hit);
+    return hit;
+  }
   let url = await invoke('make_video_thumb', { path }).catch(() => null);
   if (!url) url = await captureVideoFrameThumb(path);
   if (url) {
+    thumbCache.delete(path);
     thumbCache.set(path, url);
     while (thumbCache.size > 160) {
       thumbCache.delete(thumbCache.keys().next().value!);

@@ -18,6 +18,7 @@ if (!arg) {
 
 const pkgPath = path.join(root, 'package.json');
 const cargoPath = path.join(root, 'src-tauri', 'Cargo.toml');
+const cargoLockPath = path.join(root, 'src-tauri', 'Cargo.lock');
 const tauriPath = path.join(root, 'src-tauri', 'tauri.conf.json');
 const htmlPath = path.join(root, 'src', 'index.html');
 const readmePath = path.join(root, 'README.md');
@@ -52,6 +53,17 @@ let cargo = fs.readFileSync(cargoPath, 'utf8');
 cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);
 fs.writeFileSync(cargoPath, cargo, 'utf8');
 
+if (fs.existsSync(cargoLockPath)) {
+  const cargoLock = fs.readFileSync(cargoLockPath, 'utf8');
+  const updatedLock = cargoLock.replace(
+    /(\[\[package\]\]\r?\nname = "stage-player"\r?\nversion = ")[^"]+(")/,
+    `$1${ver}$2`,
+  );
+  if (updatedLock !== cargoLock) {
+    fs.writeFileSync(cargoLockPath, updatedLock, 'utf8');
+  }
+}
+
 const tauri: {version: string} = JSON.parse(fs.readFileSync(tauriPath, 'utf8'));
 tauri.version = ver;
 fs.writeFileSync(tauriPath, `${JSON.stringify(tauri, null, 2)}\n`, 'utf8');
@@ -74,6 +86,7 @@ if (fs.existsSync(readmePath)) {
 console.log(`✓ 版本已统一为 ${ver}`);
 console.log('  - package.json');
 console.log('  - src-tauri/Cargo.toml');
+console.log('  - src-tauri/Cargo.lock');
 console.log('  - src-tauri/tauri.conf.json');
 console.log('  - src/index.html (upd-cur-ver)');
 console.log('  - README.md (当前版本)');

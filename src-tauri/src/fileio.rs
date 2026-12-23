@@ -29,6 +29,23 @@ impl ApprovedSavePaths {
     }
 }
 
+fn sanitize_save_name(default_name: &str) -> String {
+    let safe_default: String = default_name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = safe_default.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "export".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 保存文件对话框（返回所选路径，取消返回 None）
 #[tauri::command]
 pub async fn pick_save_path(
@@ -37,11 +54,12 @@ pub async fn pick_save_path(
     default_name: String,
     extensions: Vec<String>,
 ) -> Result<Option<String>, String> {
+    let file_name = sanitize_save_name(&default_name);
     let mut builder = app
         .dialog()
         .file()
         .set_title("保存文件")
-        .set_file_name(&default_name);
+        .set_file_name(&file_name);
     if !extensions.is_empty() {
         let exts: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();
         builder = builder.add_filter("文件", &exts);
@@ -764,4 +782,26 @@ unsafe fn bitmap_to_image(
     }
     let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     image::RgbImage::from_raw(w as u32, h as u32, rgb).map(image::DynamicImage::ImageRgb8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approved_save_paths_enforces_user_confirmation() {
+        let store = ApprovedSavePaths::default();
+        assert!(store.check("C:/tmp/unapproved.json").is_err());
+        store.approve(PathBuf::from("C:/tmp/approved.json"));
+        assert!(store.check("C:/tmp/approved.json").is_ok());
+        assert!(store.check("C:/tmp/other.json").is_err());
+    }
+
+    #[test]
+    fn sanitize_save_name_cleans_illegal_chars_and_fallbacks() {
+        assert_eq!(sanitize_save_name("2026/12/23:主日*记录?.txt"), "2026_12_23_主日_记录_.txt");
+        assert_eq!(sanitize_save_name("  show...  "), "show");
+        assert_eq!(sanitize_save_name("   ...  "), "export");
+        assert_eq!(sanitize_save_name("a\nb\tc.txt"), "a_b_c.txt");
+    }
 }

@@ -1,6 +1,6 @@
 {
   "name": "stage-player",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "毅步到位：音频 / 视频 / PPT / PDF 一体化聚会活动播控",
   "private": true,
   "type": "module",
@@ -27,7 +27,8 @@
     "test:workspace": "npm run ui:build && node scripts/test-workspace.mjs",
     "core:build": "tsc -p tsconfig.core.json && node --import tsx/esm scripts/copy-pdfjs.mts",
     "core:watch": "node --import tsx/esm scripts/copy-pdfjs.mts && tsc -p tsconfig.core.json --watch",
-    "typecheck": "tsc --noEmit && npm run check:scripts && npm run check --workspace stage-vue-check",
+    "typecheck": "tsc --noEmit && npm run check:scripts && npm run check:contracts && npm run check --workspace stage-vue-check",
+    "check:contracts": "node scripts/check-tauri-contracts.mjs",
     "prepare": "npm run core:build",
     "check:scripts": "tsc -p tsconfig.core.json --declaration --emitDeclarationOnly --outDir .tmp-test/types && node --import tsx/esm scripts/copy-core-types.mts && tsc -p tsconfig.scripts.json"
   },

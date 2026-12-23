@@ -9,7 +9,7 @@ const pages = await new Promise<Page[]>((res, rej) =>
     r.on('end', () => res(JSON.parse(d)));
   }).on('error', rej)
 );
-const page = pages.find((p) => p.title.includes('StagePlayer'));
+const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'));
 const ws = new WebSocket(page!.webSocketDebuggerUrl);
 await new Promise<void>((r, j) => {
   ws.on('open', r);

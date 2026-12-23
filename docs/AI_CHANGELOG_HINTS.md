@@ -18,6 +18,7 @@
 2. `src-tauri/src/lib.rs` 的 `generate_handler![...]` 登记  
 3. `src-tauri/permissions/app.toml` 的 `commands.allow` 增加同名  
 4. 前端 `invoke('command_name', …)`（通常经 `util.js`）
+5. 运行 `npm run check:contracts`（已挂入 `npm run typecheck`）验证命令、权限、事件边界与版本号一致
 
 ## 新 `sp-bus` 事件
 

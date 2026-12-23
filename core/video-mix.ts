@@ -65,16 +65,22 @@ function pipeline(canvas: HTMLCanvasElement) {
   };
 }
 
-function captions(w: number, h: number) {
-  const canvas = document.createElement('canvas');
+function captions(canvas: HTMLCanvasElement, w: number, h: number) {
   const box = document.getElementById('output-captions')!;
   if (box.classList.contains('hidden')) {
-    canvas.width = canvas.height = 1;
+    if (canvas.width !== 1 || canvas.height !== 1) {
+      canvas.width = canvas.height = 1;
+    } else {
+      canvas.getContext('2d')?.clearRect(0, 0, 1, 1);
+    }
     return canvas;
   }
-  canvas.width = w;
-  canvas.height = h;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
   const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
   const font = Math.min(w*.042, h*.09);
   ctx.font = 'bold ' + font + 'px sans-serif';
   ctx.textAlign = 'center';
@@ -106,11 +112,13 @@ function captions(w: number, h: number) {
 
 export function createVideoMix(scene: HTMLElement, stage: HTMLElement) {
   const canvas = document.createElement('canvas');
+  const captionCanvas = document.createElement('canvas');
   canvas.className = 'video-mix';
   let draw: ReturnType<typeof pipeline> | undefined, failed = false, image: HTMLImageElement | null;
   function reset() {
     image = null;
     canvas.remove();
+    captionCanvas.width = captionCanvas.height = 0;
     delete scene.dataset.backend;
   }
   function fallback(error: unknown) {
@@ -133,7 +141,7 @@ export function createVideoMix(scene: HTMLElement, stage: HTMLElement) {
       const ratio = image.naturalWidth / image.naturalHeight * h / w;
       const fit = stage.classList.contains('fit-cover') ? Math.max : Math.min;
       const stretch = stage.classList.contains('fit-stretch');
-      draw(newFrame ? image : null, dirty ? captions(w,h) : null,
+      draw(newFrame ? image : null, dirty ? captions(captionCanvas, w, h) : null,
         stretch ? 1 : fit(1,ratio), stretch ? 1 : fit(1,1/ratio));
       if (!canvas.isConnected) stage.appendChild(canvas);
       scene.dataset.backend = 'WebGL2';

@@ -450,6 +450,12 @@
               </div>
 
               <div class="pop-pane hidden" data-pop-pane="storage">
+                <div class="pop-title">偏好配置</div>
+                <div class="pop-row">
+                  <button type="button" id="btn-prefs-export" class="mini-btn">导出偏好</button>
+                  <button type="button" id="btn-prefs-import" class="mini-btn">导入偏好</button>
+                </div>
+                <div class="pop-tip" id="prefs-io-status" role="status">迁移主题、场地方案等设置。导入后会刷新界面，请在演出前操作。</div>
                 <div class="pop-title">演出存档</div>
                 <div class="pop-row">
                   <button type="button" class="mini-btn" id="btn-store-export">保存并导出 JSON</button>
@@ -469,7 +475,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.2.16</b>
+                    <b id="upd-cur-ver" class="mono">v0.2.17</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />

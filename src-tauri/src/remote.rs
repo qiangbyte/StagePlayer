@@ -117,8 +117,10 @@ struct Shared {
     fail_count: AtomicU32,
     locked_until: AtomicI64,
     next_client_id: AtomicU64,
-    /// 多设备状态广播通道（iPad + 手机可同时连，最多 MAX_CLIENTS 台）
-    clients: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// 多设备连接表（有界通道，仅用于点对点 hello/pong，避免慢连接堆积）
+    clients: Mutex<HashMap<u64, tokio::sync::mpsc::Sender<String>>>,
+    /// 最新广播状态（watch 语义：零积压，新连入和慢连接自动拿到最新一帧）
+    state: tokio::sync::watch::Sender<String>,
     /// Pad 缩略图白名单：key → 磁盘图片路径（PPT 原稿位图 / 图片文件，FIFO 淘汰）
     thumb_files: Mutex<BoundedCache<PathBuf>>,
     // 慢连接只读取最新帧，避免在控制消息队列中积压图片。
@@ -133,8 +135,7 @@ impl Shared {
     }
 
     fn broadcast(&self, msg: &str) {
-        let mut map = self.clients.lock();
-        map.retain(|_, tx| tx.send(msg.to_string()).is_ok());
+        let _ = self.state.send(msg.to_string());
     }
 }
 
@@ -412,6 +413,7 @@ pub async fn remote_start(app: AppHandle, st: State<'_, RemoteState>) -> Result<
         locked_until: AtomicI64::new(0),
         next_client_id: AtomicU64::new(1),
         clients: Mutex::new(HashMap::new()),
+        state: tokio::sync::watch::channel(String::new()).0,
         thumb_files: Mutex::new(BoundedCache::new(2000)),
         preview: tokio::sync::watch::channel(String::new()).0,
         thumb_data: Mutex::new(BoundedCache::new(400)),
@@ -600,9 +602,21 @@ async fn serve_thumb(
         .into_response()
 }
 
+fn qr_pair_url(full: &str, code: &str) -> String {
+    if full.is_empty() {
+        String::new()
+    } else if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+        // 用 URL fragment 传配对码：不会发往服务端日志/代理，扫码打开即自动填码直连
+        format!("{full}#code={code}")
+    } else {
+        full.to_string()
+    }
+}
+
 fn status_snapshot(addr: &str, code: &str, client_count: usize) -> RemoteStatus {
     let full = if addr.is_empty() { String::new() } else { format!("http://{addr}/") };
-    let qr = if full.is_empty() { String::new() } else { qr_svg(&full) };
+    let qr_target = qr_pair_url(&full, code);
+    let qr = if qr_target.is_empty() { String::new() } else { qr_svg(&qr_target) };
     RemoteStatus {
         running: true,
         addr: full,
@@ -645,6 +659,8 @@ async fn run_server(app: AppHandle, shared: Arc<Shared>, shutdown_rx: tokio::syn
     let routes = Router::new()
         .route("/", get(control_page))
         .route("/remote-page.js", get(control_script))
+        .route("/manifest.webmanifest", get(control_manifest))
+        .route("/icon.svg", get(control_icon))
         .route("/ws", get(ws_upgrade))
         .route("/thumb/{key}", get(serve_thumb))
         .with_state(st);
@@ -680,6 +696,43 @@ async fn control_page() -> impl IntoResponse {
     )
 }
 
+async fn control_manifest() -> impl IntoResponse {
+    const MANIFEST: &str = r##"{
+  "name": "毅步到位 无线导播台",
+  "short_name": "毅步到位",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f1015",
+  "theme_color": "#0f1015",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}"##;
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        MANIFEST,
+    )
+}
+
+async fn control_icon() -> impl IntoResponse {
+    const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#3a6fe8"/><stop offset="100%" stop-color="#22c3ee"/></linearGradient></defs>
+  <rect width="128" height="128" rx="28" fill="url(#g)"/>
+  <polygon points="48,34 94,64 48,94" fill="#ffffff"/>
+</svg>"##;
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        ICON,
+    )
+}
+
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     Query(params): Query<HashMap<String, String>>,
@@ -709,11 +762,27 @@ async fn ws_upgrade(
     ws.on_upgrade(move |socket| ws_loop(socket, st))
 }
 
+async fn send_text_with_timeout(socket: &mut WebSocket, text: String, secs: u64) -> bool {
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(secs),
+            socket.send(Message::text(text)),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
 async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
+    let mut state_rx = st.shared.state.subscribe();
     let mut preview = st.shared.preview.subscribe();
     let cid = st.shared.next_client_id.fetch_add(1, Ordering::SeqCst);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let _ = tx.send(serde_json::json!({ "type": "hello", "clientId": cid }).to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+    let _ = tx.try_send(serde_json::json!({ "type": "hello", "clientId": cid }).to_string());
+    let initial_state = state_rx.borrow_and_update().clone();
+    if !initial_state.is_empty() {
+        let _ = tx.try_send(initial_state);
+    }
     let count = {
         let mut map = st.shared.clients.lock();
         map.insert(cid, tx.clone());
@@ -746,15 +815,19 @@ async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
                 }
             }
             Some(out) = rx.recv() => {
-                if socket.send(Message::text(out)).await.is_err() {
+                if !send_text_with_timeout(&mut socket, out, 5).await {
+                    break;
+                }
+            }
+            Ok(()) = state_rx.changed() => {
+                let snapshot = state_rx.borrow_and_update().clone();
+                if !snapshot.is_empty() && !send_text_with_timeout(&mut socket, snapshot, 5).await {
                     break;
                 }
             }
             Ok(()) = preview.changed() => {
                 let frame = preview.borrow_and_update().clone();
-                if !matches!(tokio::time::timeout(
-                    std::time::Duration::from_secs(3), socket.send(Message::text(frame))
-                ).await, Ok(Ok(()))) {
+                if !frame.is_empty() && !send_text_with_timeout(&mut socket, frame, 3).await {
                     break;
                 }
             }
@@ -765,7 +838,11 @@ async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
             }
             changed = st.shutdown_rx.changed() => {
                 if changed.is_err() || *st.shutdown_rx.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        socket.send(Message::Close(None)),
+                    )
+                    .await;
                     break;
                 }
             }
@@ -791,7 +868,7 @@ async fn ws_loop(mut socket: WebSocket, mut st: AppState) {
     }
 }
 
-fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::UnboundedSender<String>, raw: &str, cid: u64) {
+fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::Sender<String>, raw: &str, cid: u64) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
     match v.get("type").and_then(|x| x.as_str()) {
         Some("key") => {
@@ -874,8 +951,55 @@ fn handle_msg(app: &AppHandle, tx: &tokio::sync::mpsc::UnboundedSender<String>, 
             let _ = app.emit("remote:cmd", payload);
         }
         Some("ping") => {
-            let _ = tx.send(r#"{"type":"pong"}"#.to_string());
+            let _ = tx.try_send(r#"{"type":"pong"}"#.to_string());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_cache_evicts_oldest_and_updates_in_place() {
+        let mut cache = BoundedCache::new(2);
+        cache.insert("a".into(), 1);
+        cache.insert("b".into(), 2);
+        cache.insert("a".into(), 10); // 更新不应挤掉 b
+        assert_eq!(cache.get("a"), Some(&10));
+        assert_eq!(cache.get("b"), Some(&2));
+        cache.insert("c".into(), 3); // 淘汰最早的 a
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("b"), Some(&2));
+        assert_eq!(cache.get("c"), Some(&3));
+        cache.clear();
+        assert_eq!(cache.get("b"), None);
+    }
+
+    #[test]
+    fn gen_code_produces_six_digits_and_mime_maps_images() {
+        let code = gen_code();
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(mime_from_path(std::path::Path::new("a.PNG")), "image/png");
+        assert_eq!(mime_from_path(std::path::Path::new("b.jpeg")), "image/jpeg");
+        assert_eq!(mime_from_path(std::path::Path::new("c.bin")), "application/octet-stream");
+    }
+
+    #[test]
+    fn qr_pair_url_embeds_six_digit_code_in_fragment() {
+        assert_eq!(qr_pair_url("http://192.168.1.5:8787/", "123456"), "http://192.168.1.5:8787/#code=123456");
+        assert_eq!(qr_pair_url("http://192.168.1.5:8787/", ""), "http://192.168.1.5:8787/");
+        assert_eq!(qr_pair_url("", "123456"), "");
+    }
+
+    #[test]
+    fn security_lists_protect_dangerous_keys_and_allow_core_actions() {
+        assert!(BLOCKED_KEYS.contains(&"escape"));
+        assert!(BLOCKED_KEYS.contains(&"f5"));
+        assert!(ALLOWED_ACTIONS.contains(&"toggleBlack"));
+        assert!(ALLOWED_ACTIONS.contains(&"next"));
+        assert!(ALLOWED_MODULES.contains(&"program"));
     }
 }

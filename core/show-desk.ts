@@ -280,7 +280,8 @@ function openDesk(host:Host) {
       }
       if(op==='export'){
         const {entries,missed}=report();
-        const path=await invoke('pick_save_path',{defaultName:show.name+'-走台记录.txt',extensions:['txt']});
+        const safeName=(show.name||'演出').replace(/[\\/:*?"<>|]+/g,'_').trim()||'演出';
+        const path=await invoke('pick_save_path',{defaultName:safeName+'-走台记录.txt',extensions:['txt']});
         if(!path)return;
         const lines=entries.reverse().map(({x,detail})=>'#'+(x.index+1)+'  '+x.name+'  '+detail);
         await invoke('write_text_file',{path,text:[show.name,'未切入 '+missed.length+' 项　'+missed.map(title).join('、'),...lines].join('\r\n')});

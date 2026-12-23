@@ -137,7 +137,16 @@ export function thumbCacheKey(item: Item) {
   return `${item.type}|${item.path}|${item.page ?? 0}`;
 }
 
+function touchThumb(key: string): Node | string | undefined {
+  if (!thumbCache.has(key)) return undefined;
+  const val = thumbCache.get(key)!;
+  thumbCache.delete(key);
+  thumbCache.set(key, val);
+  return val;
+}
+
 function rememberThumb(key: string, value: Node | string) {
+  if (thumbCache.has(key)) thumbCache.delete(key);
   thumbCache.set(key, value);
   while (thumbCache.size > 64) {
     thumbCache.delete(thumbCache.keys().next().value!);
@@ -146,7 +155,8 @@ function rememberThumb(key: string, value: Node | string) {
 
 async function captureVideoThumb(path: string) {
   const key = `video|${path}|0`;
-  if (thumbCache.has(key)) return thumbCache.get(key) as string;
+  const hit = touchThumb(key);
+  if (hit) return hit as string;
   // 系统缩略图（Rust 侧，不在 WebView 里加载视频）；无系统解码器时回退截帧
   const url = await invoke('make_video_thumb', { path }).catch(() => null)
     || await captureVideoFrame(path);
@@ -178,8 +188,13 @@ function captureVideoFrame(path: string) {
         const c = document.createElement('canvas');
         c.width = w;
         c.height = h;
-        c.getContext('2d')!.drawImage(v, 0, 0, w, h);
-        const url = c.toDataURL('image/jpeg', 0.72);
+        let url: string | null = null;
+        try {
+          c.getContext('2d')!.drawImage(v, 0, 0, w, h);
+          url = c.toDataURL('image/jpeg', 0.72);
+        } finally {
+          c.width = c.height = 0;
+        }
         clearTimeout(timer);
         finish(url);
       } catch {
@@ -264,7 +279,8 @@ function putThumbImage(el: HTMLElement, url: string, alt = '') {
 
 async function captureImageThumb(path: string) {
   const key = `image|${path}|0`;
-  if (thumbCache.has(key)) return thumbCache.get(key) as string;
+  const hit = touchThumb(key);
+  if (hit) return hit as string;
   try {
     // 由 Rust 原生生成小图 dataURL，避免渲染进程解码原图 OOM
     const url = await invoke('make_image_thumb', { path });
@@ -375,7 +391,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
   const key = thumbCacheKey(item);
 
   if (item.type === 'image') {
-    let url = thumbCache.get(key) as string | null | undefined;
+    let url = touchThumb(key) as string | null | undefined;
     if (!url) url = await captureImageThumb(item.path);
     if (!isCurrent()) return;
     if (url) {
@@ -387,7 +403,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
     return;
   }
   if (item.type === 'video') {
-    let url = thumbCache.get(key) as string | null | undefined;
+    let url = touchThumb(key) as string | null | undefined;
     if (!url) url = await captureVideoThumb(item.path);
     if (!isCurrent()) return;
     if (url) {
@@ -399,7 +415,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
     return;
   }
   if (item.type === 'blank') {
-    const cached = thumbCache.get(key) as Node | undefined;
+    const cached = touchThumb(key) as Node | undefined;
     if (cached?.nodeType === 1) {
       preserveThumbChrome(el, () => {
         el.innerHTML = '';
@@ -415,7 +431,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
     return;
   }
   if (item.type === 'bible') {
-    const cached = thumbCache.get(key) as Node | undefined;
+    const cached = touchThumb(key) as Node | undefined;
     if (cached?.nodeType === 1) {
       preserveThumbChrome(el, () => {
         el.innerHTML = '';
@@ -431,7 +447,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
     return;
   }
   if (item.type === 'lyrics') {
-    const cached = thumbCache.get(key) as Node | undefined;
+    const cached = touchThumb(key) as Node | undefined;
     if (cached?.nodeType === 1) {
       preserveThumbChrome(el, () => {
         el.innerHTML = '';
@@ -448,7 +464,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
   }
   // PPT：缓存克隆的 slide-canvas，避免每次重解析/重渲
   if (item.type === 'ppt') {
-    const cached = thumbCache.get(key) as Node | undefined;
+    const cached = touchThumb(key) as Node | undefined;
     if (cached?.nodeType === 1) {
       preserveThumbChrome(el, () => {
         el.innerHTML = '';
@@ -473,12 +489,19 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
     return;
   }
   if (item.type === 'pdf') {
-    let url = thumbCache.get(key) as string | null | undefined;
+    let url = touchThumb(key) as string | null | undefined;
     if (!url) {
       const canvas = await renderPdfThumbnail(item.path, item.page ?? 0);
-      if (!isCurrent()) return;
-      if (!canvas) return restoreThumbFallback(el, item);
-      url = canvas.toDataURL('image/jpeg', 0.72);
+      if (!canvas) {
+        if (isCurrent()) restoreThumbFallback(el, item);
+        return;
+      }
+      try {
+        if (!isCurrent()) return;
+        url = canvas.toDataURL('image/jpeg', 0.72);
+      } finally {
+        canvas.width = canvas.height = 0;
+      }
       rememberThumb(key, url);
       rememberPdfThumbData(item.path, item.page ?? 0, url);
     }
@@ -500,7 +523,7 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
     return;
   }
   if (item.type === 'audio') {
-    const cached = thumbCache.get(key) as Node | undefined;
+    const cached = touchThumb(key) as Node | undefined;
     if (cached?.nodeType === 1) {
       preserveThumbChrome(el, () => {
         el.innerHTML = '';

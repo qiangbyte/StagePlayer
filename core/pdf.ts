@@ -249,9 +249,16 @@ async function renderThumbsLazy(d: Entry) {
       const canvas = document.createElement('canvas');
       canvas.width = vp.width;
       canvas.height = vp.height;
-      await page.render({ canvasContext: canvas.getContext('2d')!, viewport: vp }).promise;
-      releasePage(page);
-      d.thumbs[n - 1] = canvas.toDataURL('image/jpeg', 0.8);
+      let thumbUrl = '';
+      try {
+        await page.render({ canvasContext: canvas.getContext('2d')!, viewport: vp }).promise;
+        thumbUrl = canvas.toDataURL('image/jpeg', 0.8);
+      } finally {
+        releasePage(page);
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      d.thumbs[n - 1] = thumbUrl;
       if (docs[currentDoc] === d && getActiveModule() === 'pdf') {
         const cell = $('pdf-grid')?.querySelector<HTMLImageElement>(`.thumb-cell[data-i="${n - 1}"] img`);
         if (cell) cell.src = d.thumbs[n - 1];
@@ -296,7 +303,14 @@ async function renderPageDataUrl(d: Entry, pageIndex: number) {
   if (inflight) return inflight;
   const job = (async () => {
     const canvas = await renderPdfCanvas(d.pdfDoc!, pageIndex, false);
-    const dataUrl = canvas!.toDataURL('image/jpeg', 0.88);
+    if (!canvas) throw new Error('PDF 页面渲染失败');
+    let dataUrl = '';
+    try {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     if (d.pdfDoc) rememberPage(d.path, pageIndex, dataUrl);
     return dataUrl;
   })().finally(() => {
@@ -831,8 +845,10 @@ export async function renderPdfThumbnail(path: string, pageIndex: number = 0, si
 
 async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, thumbnail: boolean, signal?: AbortSignal) {
   const page = await pdfDoc.getPage(pageIndex + 1);
-  let task: pdfjsLib.RenderTask;
-  const cancel = () => task.cancel();
+  let task: pdfjsLib.RenderTask | undefined;
+  let canvas: HTMLCanvasElement | null = null;
+  let returned = false;
+  const cancel = () => task?.cancel();
   try {
     if (signal?.aborted) return null;
     const base = page.getViewport({ scale: 1 });
@@ -840,16 +856,22 @@ async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, 
       ? Math.min(320 / base.width, 640 / base.height, 2.2)
       : Math.min(1600 / base.width, 2.4);
     const vp = page.getViewport({ scale });
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(vp.width));
     canvas.height = Math.max(1, Math.round(vp.height));
     task = page.render({ canvasContext: canvas.getContext('2d')!, viewport: vp });
     signal?.addEventListener('abort', cancel, { once: true });
     await task.promise;
-    return signal?.aborted ? null : canvas;
+    if (signal?.aborted) return null;
+    returned = true;
+    return canvas;
   } finally {
     signal?.removeEventListener('abort', cancel);
     releasePage(page);
+    if (!returned && canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 

@@ -11,11 +11,12 @@ const getJson = (url: string) =>
     }).on('error', rej)
   );
 
-async function connect(titleIncludes: string) {
+async function connect(titleIncludes: string | string[]) {
   const pages = await getJson('http://127.0.0.1:9223/json');
   console.log('pages:', pages.map((p) => p.title).join(' | '));
-  const page = pages.find((p) => p.title.includes(titleIncludes));
-  if (!page) throw new Error('page not found: ' + titleIncludes);
+  const needles = Array.isArray(titleIncludes) ? titleIncludes : [titleIncludes];
+  const page = pages.find((p) => needles.some((s) => p.title.includes(s)));
+  if (!page) throw new Error('page not found: ' + needles.join('/'));
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise<void>((r, j) => {
     ws.on('open', r);
@@ -60,7 +61,7 @@ async function connect(titleIncludes: string) {
 let main;
 for (let i = 0; i < 15; i++) {
   try {
-    main = await connect('StagePlayer');
+    main = await connect(['毅步到位', 'StagePlayer']);
     break;
   } catch {
     await new Promise((r) => setTimeout(r, 500));

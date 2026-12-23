@@ -23,7 +23,8 @@ export function initSettingsSearch(pop:HTMLElement) {
       const tab=pop.querySelector<HTMLElement>('[data-pop-tab="'+pane.dataset.popPane+'"]');
       const button=document.createElement('button');
       button.type='button';
-      button.textContent=tab?.textContent+'  /  '+text.slice(0,65);
+      const tabName=(tab?.textContent||'').trim();
+      button.textContent=(tabName?tabName+'  /  ':'')+text.slice(0,65);
       button.onclick=()=>{
         clear();
         tab?.click();

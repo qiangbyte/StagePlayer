@@ -1082,9 +1082,15 @@ function modeOf(st: typeof style) {
 
 /** 字体是否装在本机：与等宽兜底字体比字宽，宽度不同即说明命中了该字体 */
 const fontCache: Record<string, boolean> = {};
+let fontProbeCtx: CanvasRenderingContext2D | null = null;
 function fontInstalled(name: string) {
   if (name in fontCache) return fontCache[name];
-  const g = document.createElement('canvas').getContext('2d')!;
+  if (!fontProbeCtx) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 1;
+    fontProbeCtx = c.getContext('2d')!;
+  }
+  const g = fontProbeCtx;
   const probe = '敬拜赞美永远歌唱主恩 Aa1';
   return (fontCache[name] = ['monospace', 'serif'].some((base) => {
     g.font = `40px ${base}`;
@@ -2661,9 +2667,15 @@ async function colorFromImage(path: string) {
   await img.decode();
   const c = document.createElement('canvas');
   c.width = c.height = 48;
-  const ctx = c.getContext('2d')!;
-  ctx.drawImage(img, 0, 0, 48, 48);
-  const px = ctx.getImageData(0, 0, 48, 48).data;
+  let px: Uint8ClampedArray;
+  try {
+    const ctx = c.getContext('2d')!;
+    ctx.drawImage(img, 0, 0, 48, 48);
+    px = ctx.getImageData(0, 0, 48, 48).data;
+  } finally {
+    c.width = 0;
+    c.height = 0;
+  }
   // 按色相分 24 桶，以饱和度×亮度适中加权，取最显著的色相
   const bins = new Array(24).fill(0);
   const sat = new Array(24).fill(0);

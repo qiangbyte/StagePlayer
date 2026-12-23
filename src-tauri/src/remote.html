@@ -4,8 +4,14 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<title>StagePlayer 无线导播台</title>
+<meta name="apple-mobile-web-app-title" content="毅步到位" />
+<meta name="theme-color" content="#0f1015" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="icon" type="image/svg+xml" href="/icon.svg" />
+<link rel="apple-touch-icon" href="/icon.svg" />
+<title>毅步到位 无线导播台</title>
 <style>
   :root {
     color-scheme: dark;
@@ -65,7 +71,11 @@
   #err { color: #ff8a8a; font-size: 13px; min-height: 18px; margin-top: 10px; }
 
   /* ───── 公共顶栏 ───── */
-  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  #app {
+    display: flex; flex-direction: column; height: 100vh; height: 100dvh;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
   .topbar {
     display: flex; align-items: center; gap: 10px; flex-shrink: 0;
     min-height: 54px; padding: 8px 14px;
@@ -106,6 +116,7 @@
   .sbtn.is-frozen { background: var(--amber); border-color: var(--amber); color: #111; }
   .sbtn.is-emergency { background: #d97706; border-color: #f59e0b; color: #fff; }
   .sbtn.is-locked { background: rgba(245, 158, 11, .18); border-color: rgba(245, 158, 11, .6); color: #fbbf24; }
+  .sbtn.is-fs { background: var(--accent-soft); border-color: rgba(58, 111, 232, .65); color: #93c5fd; }
   .sbtn.ghost { background: transparent; color: var(--muted); }
 
   /* ───── PAD 两栏触控导播台 ───── */
@@ -562,7 +573,7 @@
   <div id="gate-wrap" class="gate-wrap">
     <div class="gate">
       <div class="gate-logo">▶</div>
-      <h1>StagePlayer 无线导播台</h1>
+      <h1>毅步到位 无线导播台</h1>
       <p>手机自动进入精简遥控，iPad / 平板自动展开为触控导播台。<br/>请输入电脑设置面板显示的 6 位配对码：</p>
       <input id="code" type="tel" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000" />
       <button id="btn-join" class="btn-primary">连接主控电脑</button>
@@ -574,7 +585,7 @@
     <header class="topbar">
       <div class="brand">
         <span id="dot" class="dot"></span>
-        <span class="brand-name">StagePlayer</span>
+        <span class="brand-name">毅步到位</span>
         <span id="show-pill" class="show-pill">未连接</span>
       </div>
 
@@ -596,6 +607,7 @@
         <button id="btn-emergency" class="sbtn" title="一键切出 / 恢复应急画面">应急</button>
         <button id="btn-clear" class="sbtn ghost">清屏</button>
         <button id="btn-lock" class="sbtn ghost" title="锁住黑屏/清屏防误触">🔓</button>
+        <button id="btn-fullscreen" class="sbtn ghost" title="切换浏览器全屏显示">全屏</button>
         <button id="btn-layout" class="sbtn ghost" title="切换 Pad 导播台 / 精简模式">Pad</button>
       </div>
     </header>
@@ -633,7 +645,7 @@
         <div class="deck">
           <div id="pad-monitor" class="pad-monitor">
             <span id="pad-mon-badge" class="pad-mon-badge">ON AIR</span>
-            <div id="pad-mon-body">StagePlayer 无线监看</div>
+            <div id="pad-mon-body">毅步到位 无线监看</div>
             <div id="pad-frame"></div>
           </div>
 
@@ -715,6 +727,7 @@
         <button id="pr-sm" type="button" title="缩小字号">A-</button>
         <button id="pr-lg" type="button" title="放大字号">A+</button>
         <button id="pr-touch" type="button" title="默认锁住触控防误翻，点击可临时展开上下页按键">🔒 仅看</button>
+        <button id="pr-fs" type="button" title="切换全屏显示">全屏</button>
         <button id="pr-exit" type="button">退出提词</button>
       </div>
     </div>

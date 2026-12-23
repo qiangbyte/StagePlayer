@@ -75,7 +75,12 @@
 3. **program**
    - `syncAudioBar` 顶栏可并入 seek 或独立 transport-bar
    - 大纲拖拽 / 批量编排若继续膨胀再拆文件
-4. **总线**
+4. **lyrics-show（当前全仓最大，~3,648 行）**
+   - `lyrics-editor-ui.ts`：歌词编辑弹窗 / 段落编排 / 简谱编辑器 UI
+   - `lyrics-follow-ui.ts`：语音跟词控制条与实时命中渲染
+5. **总线**
    - 更多列表刷新改为只发 `sp:*-invalidate`，宿主单点订阅，继续瘦 `bind*Host` 袋子
+6. **后端（按需减重）**
+   - `llm.rs`（~2,694 行）：拆出 provider 客户端、提示词构造与流式解析子模块
 
 原则不变：行为先稳住，再搬家。

@@ -72,6 +72,18 @@ function updatePeerCount(st: PeerStatus | null) {
   peerCount = Number(st?.clientCount) || (st?.clientConnected ? 1 : 0);
   syncRemotePolling();
   if (previous > 0 && peerCount > previous) refreshRemotePreview();
+  if (remoteRunning && previous > 0 && peerCount < previous) {
+    const dropped = previous - peerCount;
+    const pill = $('btn-remote-pill');
+    pill?.classList.add('is-warn');
+    setTimeout(() => pill?.classList.remove('is-warn'), 4500);
+    toast(
+      peerCount === 0
+        ? 'Pad 无线导播台已断开连接'
+        : `有 ${dropped} 台 Pad 远控已断开（当前在线 ${peerCount} 台）`,
+      3800,
+    );
+  }
   const el = document.getElementById('show-peers');
   if (el) el.textContent = peerCount ? '远控在线 ' + peerCount + ' 台' : '';
 }
@@ -173,16 +185,19 @@ async function runPdfThumbWorker() {
         schedulePdfThumbPush();
         continue;
       }
-      let timer: number | undefined;
+      const ac = new AbortController();
+      const timer = window.setTimeout(() => ac.abort(), 12000);
       try {
-        const canvas = await Promise.race([
-          renderPdfThumbnail(job.path, job.page),
-          new Promise<null>((resolve) => {
-            timer = window.setTimeout(() => resolve(null), 12000);
-          }),
-        ]);
+        const canvas = await renderPdfThumbnail(job.path, job.page, ac.signal);
         if (canvas) {
-          rememberPdfThumb(job.key, canvas.toDataURL('image/jpeg', 0.68));
+          let url = '';
+          try {
+            url = canvas.toDataURL('image/jpeg', 0.68);
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+          rememberPdfThumb(job.key, url);
           schedulePdfThumbPush();
         } else {
           rememberPdfThumb(job.key, '');
@@ -1009,7 +1024,12 @@ export function initRemote() {
       void pushState();
     }
   });
-  listen('sp:program-changed', () => pushState()).catch(() => {});
+  document.addEventListener('sp:program-changed', () => {
+    if (remoteRunning && peerCount) {
+      lastState = '';
+      void pushState();
+    }
+  });
   document.addEventListener('sp:module-change', () => {
     lastState = '';
     pushState();

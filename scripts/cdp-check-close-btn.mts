@@ -10,7 +10,7 @@ const pages = await new Promise<Page[]>((res, rej) =>
   }).on('error', rej)
 );
 console.log('pages:', pages.map((p) => p.title).join(' | '));
-const page = pages.find((p) => p.title.includes('StagePlayer'));
+const page = pages.find((p) => p.title.includes('毅步到位') || p.title.includes('StagePlayer'));
 if (!page) process.exit(1);
 
 const ws = new WebSocket(page.webSocketDebuggerUrl);
