@@ -489,6 +489,38 @@ try {
   })
   assert.deepEqual(switches, ['旧正文','b',2,false,['c']])
   assert.deepEqual(errors,[])
+  // 用浏览器生成真实矢量 PDF。同一页切换输出分辨率时不能复用低清预热图。
+  const paper = await browser.newPage()
+  await paper.setContent('<style>@page{size:960px 540px;margin:0}</style><p style="border:1px solid red">PDF 012345</p>')
+  const pdfBytes = await paper.pdf({preferCSSPageSize:true})
+  await paper.close()
+  await page.route('**/quality.pdf', route=>route.fulfill({body:pdfBytes,contentType:'application/pdf'}))
+  const pdfFrames = await page.evaluate(async () => {
+    const pdf = await import('/js/pdf.js')
+    const output = await import('/js/output-main.js')
+    const mode = document.querySelector<HTMLSelectElement>('#resolution-live')!
+    const path = 'http://stage.test/quality.pdf'
+    const frames = []
+    mode.value='hd'
+    await pdf.prepareShowPage(path,0,new AbortController().signal)
+    const monitor = new Option('测试扩展屏','99',true,true)
+    Object.assign(monitor.dataset,{width:'2560',height:'1440'})
+    document.querySelector<HTMLSelectElement>('#sel-monitor')!.add(monitor)
+    for(const value of ['full','uhd','hd','auto']){
+      mode.value=value
+      await pdf.playPage(path,0,{stay:true})
+      const frame = output.getCurrentOutput()
+      if(frame.kind!=='pdf') throw new Error('PDF 未输出')
+      const img=new Image()
+      img.src=frame.dataUrl
+      await img.decode()
+      frames.push({width:img.naturalWidth,height:img.naturalHeight,png:img.src.startsWith('data:image/png;')})
+    }
+    return frames
+  })
+  assert.deepEqual(pdfFrames.map(f=>f.width),[1920,3840,1280,2560])
+  // Chromium 打印时纸张尺寸有小数舍入，等比渲染允许一像素误差。
+  for(const frame of pdfFrames) assert.ok(frame.png && Math.abs(frame.height-frame.width*9/16)<=1)
   // 桌面端 stage_apply 异步确认。拒绝时不得提前更新当前节目和走台计时。
   await page.addInitScript(() => {
     window.__TAURI_INTERNALS__ = {}
@@ -874,12 +906,17 @@ try {
   }),['one',null,null])
   const pages=await page.evaluate(async()=>{
     const ppt=await import('/js/ppt.js')
+    const mode=document.querySelector<HTMLSelectElement>('#resolution-live')!
+    const previous=mode.value
+    mode.value='uhd'
+    const sizes: unknown[]=[]
     const invoke=window.__TAURI__.core.invoke
     let finish!:()=>void
     let started!:()=>void
     const start=new Promise<void>(resolve=>{started=resolve})
     window.__TAURI__.core.invoke=async(cmd,args)=>{
       if(cmd!=='parse_pptx') return invoke(cmd,args)
+      sizes.push('outputSize' in args ? args.outputSize : null)
       const full='phase' in args && args.phase==='rasters'
       if(full)await new Promise<void>(resolve=>{finish=resolve;started()})
       return {slides:[0,1].map(index=>({index,raster:full?'slide-'+index+'.png':undefined}))}
@@ -899,10 +936,10 @@ try {
       await new Promise(resolve=>setTimeout(resolve,15))
       const partial=done.slice()
       finish()
-      return {unrelated,partial,complete:await Promise.all([first,second])}
-    }finally{window.__TAURI__.core.invoke=invoke}
+      return {unrelated,partial,complete:await Promise.all([first,second]),sizes}
+    }finally{window.__TAURI__.core.invoke=invoke;mode.value=previous}
   })
-  assert.deepEqual(pages,{unrelated:0,partial:[true],complete:[true,true]})
+  assert.deepEqual(pages,{unrelated:0,partial:[true],complete:[true,true],sizes:[[3840,2160],[3840,2160]]})
   await (await import('./check-document-review.mts')).checkDocumentReview(page)
   console.log('Recovery without autoplay and per-page PPT readiness PASS')
   console.log('Show desk snapshots, restore, gain and report PASS')

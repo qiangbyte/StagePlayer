@@ -743,19 +743,19 @@ fn background_from_xml(
 /// 解析 pptx；放到阻塞线程池执行，避免大文件卡住主线程（窗口/输出无响应）
 /// 前端按路径缓存结果，后端不再常驻一份含 base64 图片的副本
 #[tauri::command]
-pub async fn parse_pptx(app: AppHandle, path: String, lyrics_only: Option<bool>, phase: Option<String>) -> Result<PptxDoc, String> {
+pub async fn parse_pptx(app: AppHandle, path: String, lyrics_only: Option<bool>, phase: Option<String>, output_size: Option<[u32; 2]>) -> Result<PptxDoc, String> {
     let cache_root = app.path().app_cache_dir().ok();
     tauri::async_runtime::spawn_blocking(move || {
         if lyrics_only.unwrap_or(false) { parse_lyrics_file(path) }
         else {
             match phase.as_deref() {
-                Some("preview") => parse_deck(path, cache_root, DeckMode::Preview),
+                Some("preview") => parse_deck_progress(path, cache_root, DeckMode::Preview, None, output_size),
                 Some("rasters") => {
                     use tauri::Emitter;
                     let report = |index: usize, file: &Path| {
                         let _ = app.emit_to("main", "ppt:page-ready", (&path, index, file));
                     };
-                    parse_deck_progress(path.clone(), cache_root, DeckMode::Rasters, Some(&report))
+                    parse_deck_progress(path.clone(), cache_root, DeckMode::Rasters, Some(&report), output_size)
                 },
                 _ => parse_pptx_blocking(path, cache_root),
             }
@@ -784,12 +784,12 @@ fn parse_pptx_blocking(path: String, cache_root: Option<PathBuf>) -> Result<Pptx
 enum DeckMode { Full, Lyrics, Preview, Rasters }
 
 fn parse_deck(path: String, cache_root: Option<PathBuf>, mode: DeckMode) -> Result<PptxDoc, String> {
-    parse_deck_progress(path, cache_root, mode, None)
+    parse_deck_progress(path, cache_root, mode, None, None)
 }
 
 type PageReady<'a> = Option<&'a dyn Fn(usize, &Path)>;
 
-fn parse_deck_progress(path: String, cache_root: Option<PathBuf>, mode: DeckMode, progress: PageReady<'_>) -> Result<PptxDoc, String> {
+fn parse_deck_progress(path: String, cache_root: Option<PathBuf>, mode: DeckMode, progress: PageReady<'_>, output_size: Option<[u32; 2]>) -> Result<PptxDoc, String> {
     let canon = fs::canonicalize(&path).ok();
     let dir = cache_root
         .as_ref()
@@ -868,7 +868,7 @@ fn parse_deck_progress(path: String, cache_root: Option<PathBuf>, mode: DeckMode
             .map(|index| Slide { index, ..Default::default() }).collect();
         #[cfg(windows)]
         if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
-            attach_slide_rasters(c, root, cx, cy, &mut slides, true, progress);
+            attach_slide_rasters(c, root, slide_pixels(cx, cy, output_size), &mut slides, true, progress);
         }
         return Ok(PptxDoc { name: String::new(), slide_width: cx as f64, slide_height: cy as f64, slides });
     }
@@ -1016,7 +1016,7 @@ fn parse_deck_progress(path: String, cache_root: Option<PathBuf>, mode: DeckMode
     // 有 PowerPoint 时导出整页位图，保证舞台上看到的样式与原稿一致
     #[cfg(windows)]
     if let (Some(root), Some(c)) = (cache_root.as_ref(), canon.as_ref()) {
-        attach_slide_rasters(c, root, cx, cy, &mut slides, mode == DeckMode::Full, None);
+        attach_slide_rasters(c, root, slide_pixels(cx, cy, output_size), &mut slides, mode == DeckMode::Full, None);
     }
 
     let doc = PptxDoc {
@@ -1056,8 +1056,18 @@ fn path_for_office(path: &Path) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+// 延用普通屏的导出宽度。高分屏按等比适配所需像素导出，竖版和超宽稿也限制长边和总像素。
+#[cfg(any(windows, test))]
+fn slide_pixels(cx: i64, cy: i64, output: Option<[u32; 2]>) -> (u32, u32) {
+    let ratio = if cx > 0 && cy > 0 { cx as f64 / cy as f64 } else { 16.0 / 9.0 };
+    let [width, height] = output.unwrap_or([1920, 1080]);
+    let w = (width as f64).min(height as f64 * ratio).max(1920.0)
+        .min(3840.0).min(3840.0 * ratio).min((3840.0 * 2160.0 * ratio).sqrt());
+    (w.round().max(1.0) as u32, (w / ratio).round().max(1.0) as u32)
+}
+
 #[cfg(windows)]
-fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slides: &mut [Slide], allow_export: bool, progress: PageReady<'_>) {
+fn attach_slide_rasters(canon: &Path, cache_root: &Path, pixels: (u32, u32), slides: &mut [Slide], allow_export: bool, progress: PageReady<'_>) {
     let n = slides.len();
     if n == 0 {
         return;
@@ -1066,7 +1076,9 @@ fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slide
         return;
     };
     // 位图单独放子目录；版本号升高以丢掉旧失败缓存
-    let raster_dir = dir.join("raster-v3");
+    let (w, h) = pixels;
+    let raster_dir = if w == 1920 { dir.join("raster-v3") }
+        else { dir.join(format!("raster-v4-{w}x{h}")) };
     if let Some(paths) = load_raster_cache(&raster_dir, n) {
         for (i, p) in paths.into_iter().enumerate() {
             if let Some(s) = slides.get_mut(i) {
@@ -1098,7 +1110,7 @@ fn attach_slide_rasters(canon: &Path, cache_root: &Path, cx: i64, cy: i64, slide
         }
     }
     let office_src = path_for_office(canon);
-    match export_slides_with_powerpoint(&office_src, &raster_dir, n, cx, cy, progress) {
+    match export_slides_with_powerpoint(&office_src, &raster_dir, n, pixels, progress) {
         Ok(paths) => {
             let _ = fs::remove_file(&skip_marker);
             for (i, p) in paths.into_iter().enumerate() {
@@ -1170,8 +1182,7 @@ fn export_slides_with_powerpoint(
     src: &Path,
     out_dir: &Path,
     expected: usize,
-    cx: i64,
-    cy: i64,
+    pixels: (u32, u32),
     progress: PageReady<'_>,
 ) -> Result<Vec<String>, String> {
     use std::time::{Duration, Instant};
@@ -1190,12 +1201,7 @@ fn export_slides_with_powerpoint(
         let _ = fs::remove_file(&p);
     }
 
-    let w = 1920i64;
-    let h = if cx > 0 {
-        ((w as f64) * (cy as f64) / (cx as f64)).round().max(1.0) as i64
-    } else {
-        1080
-    };
+    let (w, h) = pixels;
 
     let script_path = out_dir.join("_export_slides.ps1");
     let pid_file = out_dir.join("_com.pid");
@@ -1561,6 +1567,16 @@ mod lyrics_import_tests {
   use super::*;
 
   #[test]
+  fn raster_follows_display_and_preserves_aspect() {
+    assert_eq!(slide_pixels(16, 9, None), (1920, 1080));
+    assert_eq!(slide_pixels(16, 9, Some([2560,1440])), (2560,1440));
+    assert_eq!(slide_pixels(16, 9, Some([3840,2160])), (3840,2160));
+    assert_eq!(slide_pixels(4, 3, Some([3840,2160])), (2880,2160));
+    assert_eq!(slide_pixels(9, 16, Some([2160,3840])), (2160,3840));
+    assert_eq!(slide_pixels(16, 9, Some([7680,4320])), (3840,2160));
+  }
+
+  #[test]
   #[ignore = "通过 SP_PPT_BENCH 指定本地 PPTX，使用独立缓存测量首次预览"]
   fn preview_without_office() {
     let path = std::env::var("SP_PPT_BENCH").unwrap();
@@ -1592,10 +1608,17 @@ mod lyrics_import_tests {
       if index == 0 { eprintln!("First page: {:?}", start.elapsed()); }
       pages.set(index + 1);
     };
-    let full = parse_deck_progress(path, Some(root), DeckMode::Rasters, Some(&report)).unwrap();
+    let full = parse_deck_progress(path, Some(root), DeckMode::Rasters, Some(&report), Some([3840,2160])).unwrap();
     eprintln!("All pages: {:?}, published: {}", start.elapsed(), pages.get());
     assert_eq!(count, full.slides.len());
     assert!(full.slides.iter().all(|s| s.raster.is_some()));
+    let expected = slide_pixels(full.slide_width as i64, full.slide_height as i64, Some([3840,2160]));
+    for slide in &full.slides {
+      let png = fs::read(slide.raster.as_ref().unwrap()).unwrap();
+      assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+      assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), expected.0);
+      assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), expected.1);
+    }
     assert!(pages.get() > 0);
   }
 

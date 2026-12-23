@@ -491,14 +491,14 @@ async function mountItemThumb(el: HTMLElement, item: Item, isCurrent: () => bool
   if (item.type === 'pdf') {
     let url = touchThumb(key) as string | null | undefined;
     if (!url) {
-      const canvas = await renderPdfThumbnail(item.path, item.page ?? 0);
+      const canvas = await renderPdfThumbnail(item.path, item.page ?? 0, undefined, 'card');
       if (!canvas) {
         if (isCurrent()) restoreThumbFallback(el, item);
         return;
       }
       try {
         if (!isCurrent()) return;
-        url = canvas.toDataURL('image/jpeg', 0.72);
+        url = canvas.toDataURL('image/jpeg', 0.9);
       } finally {
         canvas.width = canvas.height = 0;
       }

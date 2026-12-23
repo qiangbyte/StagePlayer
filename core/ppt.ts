@@ -10,6 +10,7 @@ interface Entry { name: string; path: string; doc: Presentation | null; numPages
 import { pickFiles, esc, fileName, fileExt, invoke, listen, lsGet, lsSet, toast } from './util.js';
 import { pushToOutput, clearOutput, isOutputFrozen, claimOutputSeq, currentOutputSeq } from './output-main.js';
 import { renderSlide, makeSlideCanvas } from './slide-render.js';
+import { liveOutputSize } from './screen-runtime.js';
 import {
   renderDirList, filterByFolder, folderTitle,
   assignPath, assignToSelectedFolder, folderOfPath, listFolders, getSelectedFolder, FOLDER_UNCAT,
@@ -45,6 +46,20 @@ let selectDocToken = 0;
 const parsing = new Map<string, Promise<Presentation>>();
 const preparing = new WeakMap<Presentation, Promise<void>>();
 const pageSignals = new WeakMap<Presentation, EventTarget>();
+const rasterWidths = new WeakMap<Presentation, number>();
+
+function displayWidth(doc: Presentation, [width, height]: [number, number]) {
+  return Math.max(1920, Math.min(3840, width, Math.round(height * (doc.slide_width / doc.slide_height || 16 / 9))));
+}
+
+// 连接更大的投影屏后后台更新原稿图，生成期间继续使用已有画面。
+function upgradeRasters(path: string, doc: Presentation) {
+  const size = liveOutputSize();
+  const width = displayWidth(doc, size);
+  if (preparing.has(doc) || width <= (rasterWidths.get(doc) ?? 1920)) return;
+  rasterWidths.set(doc, width);
+  preparing.set(doc, prepareRasters(path, doc, size));
+}
 
 function waitForRaster(doc:Presentation,index:number) {
   const pending=preparing.get(doc);
@@ -72,13 +87,15 @@ const $ = (id: string) => document.getElementById(id)!;
 function parseOnce(path: string) {
   let p = parsing.get(path);
   if (!p) {
-    p = invoke('parse_pptx', { path, phase: 'preview' }).then(doc => {
+    const outputSize = liveOutputSize();
+    p = invoke('parse_pptx', { path, phase: 'preview', outputSize }).then(doc => {
       // 预热和缩略图也走这里。空结果不能进入缓存，否则重新播放时总是“页码越界”。
       if (!Array.isArray(doc?.slides) || !doc.slides.length) {
         throw new Error('未读取到幻灯片，请检查文稿后重试');
       }
+      rasterWidths.set(doc, displayWidth(doc, outputSize));
       if (doc.slides.every(s => s.raster)) parsing.delete(path);
-      else preparing.set(doc, prepareRasters(path, doc));
+      else preparing.set(doc, prepareRasters(path, doc, outputSize));
       return doc;
     }).catch(err => { parsing.delete(path); throw err; });
     parsing.set(path, p);
@@ -87,7 +104,7 @@ function parseOnce(path: string) {
 }
 
 /** 解析结果立即用于编排，原稿导出期间同一路径的请求共享该文稿。 */
-async function prepareRasters(path: string, doc: Presentation) {
+async function prepareRasters(path: string, doc: Presentation, outputSize: [number, number]) {
   let ready = false;
   const signal=new EventTarget();
   pageSignals.set(doc,signal);
@@ -107,7 +124,7 @@ async function prepareRasters(path: string, doc: Presentation) {
         renderSlide(canvas,applySlideOverride(doc.slides[index],path,index));
       }
     }).catch(()=>undefined);
-    const full = await invoke('parse_pptx', { path, phase: 'rasters' });
+    const full = await invoke('parse_pptx', { path, phase: 'rasters', outputSize });
     if (full.slides.length === doc.slides.length && full.slides.every(s => s.raster)) {
       doc.slides.forEach((slide, i) => { slide.raster = full.slides[i].raster; });
       ready = true;
@@ -129,6 +146,7 @@ async function prepareRasters(path: string, doc: Presentation) {
     if (ready && wantRasterTips()) toast(`已按原稿样式加载全部 ${doc.slides.length} 页`, 4000);
   }
   if (ready) emitBus('sp:ppt-rasters-ready', path);
+  else if (doc.slides.every(s => s.raster)) toast('高清导出失败，继续使用已有原稿画面', 5000);
   else toast(`「${fileName(path)}」未能导出原稿画面，当前为近似还原，请在投屏前核对`, 8000);
 }
 
@@ -304,7 +322,10 @@ async function ensureDocLoaded(i: number, token = selectDocToken) {
     if (token === selectDocToken && wantRasterTips()) toast(`已加载 PDF 共 ${numPages} 页`, 3000);
     return j;
   }
-  if (docs[i].doc) return i;
+  if (docs[i].doc) {
+    upgradeRasters(path, docs[i].doc!);
+    return i;
+  }
   const doc = await parseOnce(path);
   const j = docs.findIndex((d) => d.path === path);
   if (j < 0) return -1;
@@ -383,6 +404,7 @@ function goto(i: number, opts: Playback = {}) {
   }
   const doc = cur.doc;
   if (!doc) return false;
+  upgradeRasters(cur.path, doc);
   const slides = doc.slides;
   if (i < 0 || i >= slides.length) return false;
   if (preparing.has(doc) && !slides[i].raster) {
@@ -600,7 +622,10 @@ async function editCurrentPage() {
 const programDocs = new Map<string, Presentation>();
 async function readPresentation(path: string) {
   const cached = docs.find(d => d.path === path)?.doc || programDocs.get(path);
-  if (cached) return cached;
+  if (cached) {
+    upgradeRasters(path, cached);
+    return cached;
+  }
   const doc = await parseOnce(path);
   const entry = docs.find(d => d.path === path);
   if (entry) entry.doc = doc;

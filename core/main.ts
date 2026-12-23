@@ -241,7 +241,7 @@ function initSettings() {
           const sizeTxt = `${m.width}×${m.height}`;
           const tag = m.is_primary ? '主屏' : '扩展屏';
           const star = target !== null && m.index === target ? ' ✔ 当前投屏' : '';
-          return `<option value="${m.index}">${m.index + 1}. ${tag} ${m.name ? m.name + ' ' : ''}${sizeTxt}${star}</option>`;
+          return `<option value="${m.index}" data-width="${m.width}" data-height="${m.height}">${m.index + 1}. ${tag} ${m.name ? m.name + ' ' : ''}${sizeTxt}${star}</option>`;
         }).join('');
         if (target !== null) selMonitor.value = String(target);
         // 未开输出窗时，也按目标扩展屏的真实分辨率提前对齐监看比例（换现场不同尺寸屏即刻生效）

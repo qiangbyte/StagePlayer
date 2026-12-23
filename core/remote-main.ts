@@ -554,7 +554,8 @@ function buildState() {
   } else if (kind === 'ppt' && cur?.slide?.raster) {
     nowThumbKey = queueThumbSource(cur.slide.raster, `outppt|${cur.path}|${cur.index}|${cur.total}`, pendingFiles, pendingData);
   } else if (kind === 'pdf' && cur?.dataUrl) {
-    nowThumbKey = queueThumbSource(cur.dataUrl, `outpdf|${cur.path}|${cur.index}|${cur.total}|${cur.dataUrl.length}`, pendingFiles, pendingData);
+    const thumb = cur.path ? resolvePdfThumbForPad(cur.path, cur.index ?? 0, true) : cur.dataUrl;
+    if (thumb) nowThumbKey = queueThumbSource(thumb, `outpdf|${cur.path}|${cur.index}|${cur.total}|${thumb.length}`, pendingFiles, pendingData);
   } else if (kind === 'video' && cur?.path) {
     const vt = videoThumbCache.get(cur.path);
     if (vt) nowThumbKey = queueThumbSource(vt, `vid|${cur.path}`, pendingFiles, pendingData);

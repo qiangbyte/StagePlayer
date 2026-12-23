@@ -7,6 +7,14 @@ export function dimensions(mode: string | undefined, w: number, h: number, dpr =
   return {width, height, scale: Math.min(w / width, h / height)};
 }
 
+/** 主控预热和实际推屏共用，未连接扩展屏时按 1080p 准备。 */
+export function liveOutputSize(): [number, number] {
+  const monitor = document.querySelector<HTMLSelectElement>('#sel-monitor')?.selectedOptions[0]?.dataset;
+  const mode = document.querySelector<HTMLSelectElement>('#resolution-live')?.value;
+  const {width, height} = dimensions(mode, Number(monitor?.width) || 1920, Number(monitor?.height) || 1080);
+  return [width, height];
+}
+
 export class Quality {
   reduced = false;
   streak = 0;

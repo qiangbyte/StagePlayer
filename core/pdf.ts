@@ -25,6 +25,7 @@ import { runImport, documentPhase } from './import-progress.js';
 import { overlayFromOverride, getOverride, mediaPageKey, applyOverlayToContainer } from './page-overrides.js';
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
+import { liveOutputSize } from './screen-runtime.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../lib/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 
@@ -70,16 +71,39 @@ function destroyDoc(d: Entry) {
   }
 }
 
-function pageCacheKey(path: string, pageIndex: number) {
-  return `${path}#${pageIndex}`;
+function outputTarget() {
+  const [width, height] = liveOutputSize();
+  const fit = ($('sel-fit') as HTMLSelectElement)?.value || 'contain';
+  return {width, height, fit};
 }
 
-function rememberPage(path: string, pageIndex: number, dataUrl: string) {
-  pageCache.set(pageCacheKey(path, pageIndex), dataUrl);
-  // dataURL 是不可流式释放的大字符串（每页 150-500KB）：12 页 ≈ 5MB 封顶
-  while (pageCache.size > 12) {
-    pageCache.delete(pageCache.keys().next().value!);
+function pageCacheKey(path: string, pageIndex: number, target = outputTarget()) {
+  return `${path}#${pageIndex}#${target.width}x${target.height}:${target.fit}`;
+}
+
+function rememberPage(key: string, dataUrl: string) {
+  pageCache.set(key, dataUrl);
+  let size = 0;
+  for (const url of pageCache.values()) size += url.length;
+  while (pageCache.size > 12 || size > 24 * 1024 * 1024) {
+    const oldest = pageCache.keys().next().value!;
+    size -= pageCache.get(oldest)!.length;
+    pageCache.delete(oldest);
   }
+}
+
+// 文字、线条用无损 PNG。照片页避免传递超大的位图，异步编码不阻塞翻页操作。
+async function encodeOutput(canvas: HTMLCanvasElement) {
+  const encode = (type: string, quality?: number) => new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('PDF 页面编码失败')), type, quality));
+  let blob = await encode('image/png');
+  if (blob.size > 3 * 1024 * 1024) blob = await encode('image/jpeg', 0.97);
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
 }
 
 function ensureVisibleDocSelected() {
@@ -193,7 +217,7 @@ function renderGrid(d: Entry) {
 }
 
 function thumbTargetWidth() {
-  return getViewSize('pdf', 180);
+  return Math.min(720, Math.ceil(getViewSize('pdf', 180) * Math.min(2, window.devicePixelRatio || 1)));
 }
 
 async function selectDoc(i: number) {
@@ -292,7 +316,8 @@ function highlightPdfPage(i: number) {
 }
 
 async function renderPageDataUrl(d: Entry, pageIndex: number) {
-  const key = pageCacheKey(d.path, pageIndex);
+  const target = outputTarget();
+  const key = pageCacheKey(d.path, pageIndex, target);
   const cached = pageCache.get(key);
   if (cached) {
     pageCache.delete(key);
@@ -302,16 +327,16 @@ async function renderPageDataUrl(d: Entry, pageIndex: number) {
   const inflight = pageRendering.get(key);
   if (inflight) return inflight;
   const job = (async () => {
-    const canvas = await renderPdfCanvas(d.pdfDoc!, pageIndex, false);
+    const canvas = await renderPdfCanvas(d.pdfDoc!, pageIndex, target);
     if (!canvas) throw new Error('PDF 页面渲染失败');
     let dataUrl = '';
     try {
-      dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      dataUrl = await encodeOutput(canvas);
     } finally {
       canvas.width = 0;
       canvas.height = 0;
     }
-    if (d.pdfDoc) rememberPage(d.path, pageIndex, dataUrl);
+    if (d.pdfDoc) rememberPage(key, dataUrl);
     return dataUrl;
   })().finally(() => {
     pageRendering.delete(key);
@@ -734,7 +759,7 @@ export function getPdfRemoteState() {
   const total = d.numPages || 0;
   const thumbs = [];
   for (let i = 0; i < total; i++) {
-    thumbs.push({ index: i, dataUrl: d.thumbs?.[i] || pageCache.get(pageCacheKey(d.path, i)) || '' });
+    thumbs.push({ index: i, dataUrl: d.thumbs?.[i] || '' });
   }
   return { docIndex: currentDoc, path: d.path || '', name: d.name || '', page: currentPage, total, docs: docList, thumbs };
 }
@@ -742,7 +767,7 @@ export function getPdfRemoteState() {
 /** 供节目单 Pad 缩略图复用已渲染的 PDF 页缩略图 */
 export function getPdfThumbDataUrl(path: string, pageIndex: number = 0) {
   const d = docs.find((x) => x.path === path);
-  return d?.thumbs?.[pageIndex || 0] || pageCache.get(pageCacheKey(path, pageIndex || 0)) || '';
+  return d?.thumbs?.[pageIndex || 0] || '';
 }
 
 export function pdfSelectDoc(idx: number) {
@@ -791,7 +816,7 @@ export async function preparePdfReplacement(path: string) {
     labels: () => readPageLabels(pdf),
     async preview(box:HTMLElement,index:number,signal:AbortSignal) {
       if(index<0||index>=pdf.numPages||signal.aborted)return false;
-      const canvas=await renderPdfCanvas(pdf,index,true,signal);
+      const canvas=await renderPdfCanvas(pdf,index,'thumb',signal);
       if(!canvas||signal.aborted)return false;
       box.replaceChildren(canvas);
       return true;
@@ -835,15 +860,15 @@ export function getPdfPageText(path: string, pageIndex: number) {
 }
 
 /** 文稿和节目单共用。取消只影响本次缩略图，不中断同页高清输出。 */
-export async function renderPdfThumbnail(path: string, pageIndex: number = 0, signal?: AbortSignal) {
+export async function renderPdfThumbnail(path: string, pageIndex: number = 0, signal?: AbortSignal, size: 'thumb' | 'card' = 'thumb') {
   const di = await openPdf(path);
   if (signal?.aborted) return null;
   const d = docs[di];
   if (!d?.pdfDoc || d.path !== path || pageIndex < 0 || pageIndex >= d.numPages) return null;
-  return renderPdfCanvas(d.pdfDoc!, pageIndex, true, signal);
+  return renderPdfCanvas(d.pdfDoc!, pageIndex, size, signal);
 }
 
-async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, thumbnail: boolean, signal?: AbortSignal) {
+async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, target: 'thumb' | 'card' | ReturnType<typeof outputTarget>, signal?: AbortSignal) {
   const page = await pdfDoc.getPage(pageIndex + 1);
   let task: pdfjsLib.RenderTask | undefined;
   let canvas: HTMLCanvasElement | null = null;
@@ -852,9 +877,16 @@ async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, 
   try {
     if (signal?.aborted) return null;
     const base = page.getViewport({ scale: 1 });
-    const scale = thumbnail
-      ? Math.min(320 / base.width, 640 / base.height, 2.2)
-      : Math.min(1600 / base.width, 2.4);
+    let scale: number;
+    if (typeof target === 'string') {
+      scale = target === 'card' ? Math.min(640 / base.width, 640 / base.height)
+        : Math.min(320 / base.width, 640 / base.height, 2.2);
+    } else {
+      const fit = target.fit === 'contain' ? Math.min : Math.max;
+      // 以实际显示像素渲染，限制超宽、超长页面及 4K 以上设备的画布占用。
+      scale = Math.min(fit(target.width / base.width, target.height / base.height),
+        8192 / Math.max(base.width, base.height), Math.sqrt(3840 * 2160 / (base.width * base.height)));
+    }
     const vp = page.getViewport({ scale });
     canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(vp.width));
