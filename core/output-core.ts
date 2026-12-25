@@ -595,17 +595,20 @@ export function renderOutput(stage: Stage | null, payload: Frame, opts: RenderOp
   stage.querySelectorAll<Player>('video.lshow-media').forEach((v) => {
     try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ }
   });
+  const isEmergency = !!payload?.emergencyBg;
   const nextChroma = kind === 'lyricshow' && payload?.bg?.mode === 'chroma';
+  const isInstant = nextChroma || isEmergency;
   const chromaCol = nextChroma
     ? (/^#[0-9a-fA-F]{6}$/.test(String(payload.bg!.color || '')) ? payload.bg!.color! : '#00b140')
     : '';
-  // 进绿幕/绿幕间切换：先铺绿再清空，避免空窗露出黑底；并跳过整屏淡入（淡入会让绿幕整体透明一帧）
+  // 进绿幕/应急背景：先铺底再清空，避免空窗露出黑底；并跳过整屏淡入（淡入会从黑屏渐显一帧）
   if (nextChroma) stage.style.background = chromaCol;
+  else if (isEmergency && kind === 'blank' && payload.bg) stage.style.background = payload.bg;
   else stage.style.background = '';
   stage.innerHTML = '';
   stage.classList.add('out-stage');
   stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank', 'is-bible');
-  if (nextChroma) stage.classList.remove('is-fading');
+  if (isInstant) stage.classList.remove('is-fading');
   else triggerStageFade(stage);
 
   if (kind === 'black') {

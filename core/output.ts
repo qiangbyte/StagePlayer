@@ -113,7 +113,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain') as Fit);
     // 同类型差分渲染不经过全量换页的淡入路径。
     if (!nativeVideo && meta.transition === 'smooth' && !stage().classList.contains('is-fading') &&
-        (e.payload.bg as LyricShow['bg'])?.mode !== 'chroma') triggerStageFade(stage());
+        (e.payload.bg as LyricShow['bg'])?.mode !== 'chroma' && !e.payload.emergencyBg) triggerStageFade(stage());
     if (!nativeVideo) screen.mark(meta.issuedAt);
     frame = meta.frame;
     acknowledge();
