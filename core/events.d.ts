@@ -10,6 +10,7 @@ export interface Events {
   'sp:module-change': string;
   'sp:ppt-rasters-ready': string;
   'sp:program-locate': {id: string};
+  'sp:program-song-target': {songs: import('./lyrics-show.js').LibrarySong[]; label: string};
   'sp:program-activate': {id: string; type: string; name: string};
   'sp:program-transport': {delta: number; handled: boolean};
   'sp:media-index-saved': {count: number};

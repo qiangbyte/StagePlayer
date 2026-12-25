@@ -1,0 +1,55 @@
+dialog.program-picker {
+  width:min(1100px,95vw);height:min(750px,90vh);padding:0;
+  margin:auto;background:var(--canvas,#191b24);color:var(--ink);border:1px solid var(--line);
+  border-radius:16px;box-shadow:0 24px 90px #0007;overflow:hidden
+}
+dialog.program-picker[open] {display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+dialog.program-picker::backdrop {background:#040615a6}
+dialog.program-picker :is(header,footer) {display:flex;align-items:center;gap:12px;padding:16px 20px}
+dialog.program-picker header {justify-content:space-between;border-bottom:1px solid var(--line)}
+dialog.program-picker header div {display:grid;gap:5px;min-width:0}
+dialog.program-picker strong {font-size:19px}
+dialog.program-picker :is(span,small) {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+dialog.program-picker :is(header span,small,label) {font-size:13px;color:var(--muted);font-weight:400}
+dialog.program-picker label {display:flex;gap:10px;align-items:center;flex:none}
+dialog.program-picker :is(select,button) {font:inherit;color:var(--ink);background:var(--canvas);border:1px solid var(--line);border-radius:8px;padding:9px 12px;cursor:pointer}
+dialog.program-picker select {width:min(260px,34vw);font-size:15px}
+dialog.program-picker button:hover {background:var(--hover);border-color:var(--link)}
+dialog.program-picker main {display:grid;grid-template-columns:clamp(190px,26%,280px) 1fr;min-height:0}
+dialog.program-picker :is(aside,section) {display:flex;flex-direction:column;min-width:0;min-height:0}
+dialog.program-picker aside {border-right:1px solid var(--line)}
+dialog.program-picker h3 {margin:0;padding:14px 18px;font-size:15px}
+dialog.program-picker h3 small {margin-left:12px}
+dialog.program-picker :is(nav,.st-grid) {overflow:auto;min-height:0;padding:4px 14px 16px;scroll-padding:10px}
+dialog.program-picker nav button {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;width:100%;margin-bottom:5px;text-align:left;background:none;border-color:transparent;font-size:14px}
+dialog.program-picker nav b {color:var(--link);font-size:12px}
+dialog.program-picker .st-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(190px,100%),1fr));gap:14px;align-content:start;flex:1}
+dialog.program-picker .st-grid button {padding:0;min-width:0;text-align:left;overflow:hidden;font-size:13px}
+dialog.program-picker .st-grid button > span {display:block;padding:9px}
+dialog.program-picker .st-grid p {grid-column:1/-1;color:var(--muted);text-align:center}
+dialog.program-picker [aria-pressed=true] {background:var(--tint);border-color:var(--link);color:var(--link)}
+dialog.program-picker .st-grid [aria-pressed=true] {outline:2px solid var(--link);box-shadow:7px 0 0 -2px #26bd91}
+dialog.program-picker .st-grid[data-side=before] [aria-pressed=true] {box-shadow:-7px 0 0 -2px #26bd91}
+dialog.program-picker footer {border-top:1px solid var(--line);font-size:14px}
+dialog.program-picker footer span {flex:1}
+dialog.program-picker footer button {white-space:nowrap}
+dialog.program-picker .st-side {white-space:nowrap}
+dialog.program-picker .st-side button:first-child {border-radius:8px 0 0 8px}
+dialog.program-picker .st-side button:last-child {border-radius:0 8px 8px 0}
+dialog.program-picker [data-confirm] {background:#514eda;color:white;border-color:transparent}
+dialog.program-picker [data-confirm]:enabled:hover {background:#4541c5}
+dialog.program-picker [data-confirm]:disabled {opacity:.5;cursor:default}
+@media(max-width:760px){
+  dialog.program-picker footer {flex-wrap:wrap;gap:6px}
+  dialog.program-picker footer span {order:-1;flex:1 0 100%}
+  dialog.program-picker .st-side {margin-right:auto}
+  dialog.program-picker h3 small {display:none}
+}
+#pg-arranger[open] {grid-template-rows:auto minmax(0,1fr) auto auto}
+#pg-arranger .arrange-tools {display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 20px;border-top:1px solid var(--line);font-size:14px}
+#pg-arranger .arrange-tools input {width:66px;font:inherit;padding:7px;border:1px solid var(--line);background:var(--canvas);color:var(--ink);border-radius:6px}
+#pg-arranger .arrange-tools select {flex:1;min-width:160px}
+#pg-arranger button:disabled {opacity:.45;cursor:default}
+#pg-arranger .st-grid [aria-pressed=true] {box-shadow:none}
+#pg-arranger .st-grid [aria-pressed=true] > span {background:#514eda;color:white}
+#pg-arrange {white-space:nowrap}

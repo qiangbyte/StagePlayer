@@ -46,6 +46,8 @@ export function openCardActions(anchor: HTMLElement, item: Item, index: number, 
       ${button('note','编辑备注')}${button('cue','定时开播')}
       ${editable ? button('edit','编辑内容') : ''}
       ${relink ? button('replace',replaceLabel,locked) : ''}
+      ${button('insert-after','在此后插入文件…',locked)}
+      ${button('insert-lyrics','插入歌词…',locked)}
     </div>
     ${locked ? '<p>现场已锁定，不能调序或移除</p>' :
       `<div class="pg-card-options order">

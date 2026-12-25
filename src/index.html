@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="css/console.css" />
   <link rel="stylesheet" href="css/service-console.css" />
   <link rel="stylesheet" href="css/program-card-actions.css" />
+  <link rel="stylesheet" href="css/program-song-target.css" />
   <link rel="stylesheet" href="css/show-desk.css" />
   <link rel="stylesheet" href="css/import-progress.css" />
   <link rel="stylesheet" href="css/workspace.css" />
@@ -559,6 +560,7 @@
           <div id="program-events" class="file-list pg-events-box"></div>
           <div class="pg-outline-head">
             <span>节目目录</span>
+            <button type="button" class="mini-btn" id="pg-arrange">快速编排</button>
             <span class="pg-outline-count" id="pg-outline-count" title="点名称定位，点更多操作管理整组">0 组</span>
           </div>
           <div id="pg-outline" class="file-list pg-outline-list" aria-label="节目目录"></div>
@@ -1145,6 +1147,7 @@
                   <button type="button" class="pg-menu-item" id="pg-add-ppt">文 添加文稿（PPT）</button>
                   <button type="button" class="pg-menu-item" id="pg-add-pdf">文 添加文稿（PDF）</button>
                   <div class="pg-menu-sep"></div>
+                  <button type="button" class="pg-menu-item" id="pg-insert-lyrics" title="选歌并指定插入位置，不改变当前播放">词 插入歌词…</button>
                   <button type="button" class="pg-menu-item" id="pg-add-song" title="搜索本地诗歌库或歌谱，展开加入当前节目单（证道翻页笔不受影响）">词 搜诗歌 / 加歌词</button>
                   <button type="button" class="pg-menu-item" id="pg-add-blank" title="新建歌名片或歌词段空白页">＋ 空白页 / 歌名片</button>
                   <button type="button" class="pg-menu-item" id="pg-add-songset" title="歌名 + 歌词空行分段，一次生成多页">＋ 歌曲页组</button>

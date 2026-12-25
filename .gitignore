@@ -88,6 +88,11 @@ data/score-library/
 /src/js/remote-main.js
 /src/js/program-audio-dock.js
 /src/js/program-card-actions.js
+/src/js/program-song-insert.js
+/src/js/program-song-target.js
+/src/js/program-groups.js
+/src/js/program-arrange.js
+/src/js/program-picker-thumbs.js
 /src/js/program-live-preview.js
 /src/js/program-search.js
 /src/js/program-seek-ui.js

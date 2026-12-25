@@ -20,17 +20,23 @@ function normSongQuery(s: string) {
 const credits = (s: Result | (Draft & {composer?: string})) => [...new Set([s.singer, s.lyricist, s.composer, s.category].filter(Boolean))].join(' · ');
 
 // 搜索与读歌分开计数。旧查询不能覆盖列表，读歌返回时也不能自行投屏。
-export function openStageSong(songs: LibrarySong[], play: (pick: Picked, save: boolean) => void) {
+export function openStageSong(songs: LibrarySong[], play: (pick: Picked, save: boolean, index: number, before: boolean) => void,
+  position?: {labels: string[]; index: number}) {
   if (document.getElementById('room-song')) return;
   const dialog = document.createElement('dialog');
   dialog.className = 'director-sheet svc-dialog';
   dialog.id = 'room-song';
   dialog.setAttribute('aria-labelledby','room-song-heading');
   dialog.innerHTML = `
-    <header><strong id="room-song-heading">临时诗歌</strong><span>先核对歌词，再插播</span>
+    <header><strong id="room-song-heading">${position ? '插入歌词' : '临时诗歌'}</strong><span>${position ? '只调整节目单，不播放' : '先核对歌词，再插播'}</span>
       <button type="button" class="mini-btn" data-close>取消 Esc</button></header>
+    ${position ? `<div class="room-song-bar song-position">
+      <label for="song-anchor">插入位置</label>
+      <select id="song-anchor"></select>
+      <select id="song-side" aria-label="插入方向"><option value="after">之后</option><option value="before">之前</option></select>
+    </div>` : ''}
     <div class="room-song-bar">
-      <input type="search" placeholder="搜歌名、作者或一句歌词" aria-label="搜索临时诗歌" autocomplete="off">
+      <input type="search" placeholder="搜歌名、作者或一句歌词" aria-label="${position ? '搜索歌词' : '搜索临时诗歌'}" autocomplete="off">
       <span>↑ ↓ 选歌　Enter 查看</span>
     </div>
     <div class="room-song-body">
@@ -43,12 +49,23 @@ export function openStageSong(songs: LibrarySong[], play: (pick: Picked, save: b
     <footer>
       <label class="room-song-save" hidden><input type="checkbox" id="room-song-keep" checked> 同时存入歌词库</label>
       <span role="status"></span>
-      <button type="button" id="room-song-play" class="mini-btn primary" aria-keyshortcuts="Control+Enter" disabled>插播这首　Ctrl+Enter</button>
+      <button type="button" id="room-song-play" class="mini-btn primary" aria-keyshortcuts="Control+Enter" disabled>${position ? '插入歌词' : '插播这首'}　Ctrl+Enter</button>
     </footer>`;
   const get = (selector: string) => dialog.querySelector<HTMLElement>(selector)!;
   const input = get('[type=search]') as HTMLInputElement & {oncompositionstart: () => void; oncompositionend: () => void}, list = get('section'), local = get('[data-local]'), db = get('[data-db]');
   const preview = get('.room-song-lyrics'), status = get('[role=status]'), take = get('#room-song-play') as HTMLButtonElement;
   const keep = get('#room-song-keep') as HTMLInputElement;
+  const anchor = dialog.querySelector<HTMLSelectElement>('#song-anchor');
+  const side = dialog.querySelector<HTMLSelectElement>('#song-side');
+  if (position && anchor && side) {
+    position.labels.forEach((label,i) => anchor.add(new Option(`#${i+1}　${label}`,String(i))));
+    anchor.selectedIndex = position.index;
+    if (!position.labels.length) {
+      anchor.add(new Option('节目单开头'));
+      anchor.disabled = true;
+      side.hidden = true;
+    }
+  }
   let timer: number, queryId = 0, loadId = 0, selected: HTMLButtonElement | null, ready: Picked | null, composing = false;
   const catalog = new WeakMap<LibrarySong, {title: string; author: string}>();
   const candidates = new WeakMap<HTMLButtonElement, {song: Result; offline: boolean}>();
@@ -101,7 +118,7 @@ export function openStageSong(songs: LibrarySong[], play: (pick: Picked, save: b
       preview.innerHTML = sheet.sections.map((sec,i) => `<div><small>${i+1}　${esc(sec.name || (sec as {label?: string}).label || '歌词')}</small><p>${esc(sheet.lines.slice(sec.start,sec.end).join('\n'))}</p></div>`).join('');
       preview.scrollTop = 0;
       get('.room-song-save').hidden = !offline;
-      status.textContent = `共 ${sheet.sections.length} 段 · 从开头插播`;
+      status.textContent = `共 ${sheet.sections.length} 段 · ${position ? '按顺序整首插入' : '从开头插播'}`;
       ready = {draft, offline, id:song.id} as Picked;
       take.disabled = false;
     } catch (err) {
@@ -229,7 +246,7 @@ export function openStageSong(songs: LibrarySong[], play: (pick: Picked, save: b
     if (!ready || !dialog.open || take.disabled || composing) return;
     take.disabled = true;
     try {
-      play(ready, keep.checked);
+      play(ready, keep.checked, anchor?.selectedIndex ?? -1, side?.value === 'before');
       close(e);
     } catch (err) {
       status.textContent = (err as Error)?.message || String(err);

@@ -1,4 +1,5 @@
 import { getActiveModule } from './workspace.js';
+import { emitBus } from './sp-bus.js';
 declare global {
   interface DocumentEventMap {
     'sp:drop-files': CustomEvent<{module: string; paths: string[]}>;
@@ -2753,6 +2754,10 @@ export function expandLyricSongToProgramItems(s: LibrarySong, idGen = genId, ext
 async function addSongsToProgram(list: LibrarySong[], label: string, { targetCurrent = false } = {}) {
   const valid = (list || []).filter((s) => s && s.id);
   if (!valid.length) return toast('没有可加入节目单的歌曲');
+  if (!targetCurrent) {
+    emitBus('sp:program-song-target', {songs:valid,label});
+    return;
+  }
   let addedCards = 0;
   const detail: DocumentEventMap['sp:program-mutate']['detail'] = {
     pickEvent: !targetCurrent,
@@ -3043,10 +3048,7 @@ export function initLyricsShow() {
     showCtxMenu(e, [
       {
         label: '加入节目单',
-        action: () => {
-          loadSong(s);
-          addToProgram();
-        },
+        action: () => addSongsToProgram([s], `「${s.title || '歌词'}」`),
       },
       {
         label: '根据诗歌生成字幕投屏…',

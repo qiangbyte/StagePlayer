@@ -1,14 +1,11 @@
-interface Group {
-  groupKey: string | null; type: Item['type']; start: number; end: number; count: number;
-  ids: Item['id'][]; icon: string; typeCls: string; title: string; eventId?: string; row?: HTMLElement;
-}
+import {buildProgramOutline, groupRange, type Group} from './program-groups.js';
+import {openArrange} from './program-arrange.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
 type Bindings = Pick<Host, 'curEvent' | 'active' | 'staged' | 'selecting' | 'reveal' | 'activate' | 'rememberBatch' | 'save' | 'remove' | 'transfer'>;
 interface Controls {
 }
-import { esc, fileName, toast } from './util.js';
-import { getDisplayName } from './media-library.js';
+import { esc, toast } from './util.js';
 import { bindCardDrag } from './list-drag.js';
 import { openProgramActions, actionButton as button, showCardFeedback } from './program-card-actions.js';
 import { standbyOnClick, previewProgram } from './program-standby.js';
@@ -23,103 +20,16 @@ let staged: Group | null | undefined = null;
 const locked = () => document.body.classList.contains('live-locked');
 const canEdit = () => !locked() && !host.selecting();
 
-/** 清理本地缓存路径里的 16 位哈希前缀，让目录名更干净直观 */
-function cleanOutlineTitle(raw: string) {
-  const s = String(raw || '').trim();
-  if (!s) return '未命名';
-  return s.replace(/^[0-9a-f]{12,24}_/i, '').trim() || s;
-}
-
-/**
- * 把节目单扁平条目按「连续同来源」聚合成左侧节目目录：
- * - 连续同 path 的 PPT/PDF 页 → 合并为 1 条（显示文稿名 + N页）
- * - 连续同 songId 的歌词段 → 合并为 1 条（显示歌名 + N段）
- * - 音频 / 视频 / 图片 / 圣经 / 空白页 → 独立 1 条
- */
-function buildProgramOutline(items: Item[]) {
-  const groups: Group[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    if (!it) continue;
-    let groupKey = null;
-    if ((it.type === 'ppt' || it.type === 'pdf') && it.path) {
-      groupKey = `${it.type}:${it.path}`;
-    } else if (it.type === 'lyrics' && it.songId) {
-      groupKey = `lyrics:${it.songId}`;
-    }
-
-    const prev = groups[groups.length - 1];
-    if (groupKey && prev && prev.groupKey === groupKey) {
-      prev.end = i + 1;
-      prev.count += 1;
-      prev.ids.push(it.id);
-      continue;
-    }
-
-    let icon = '•';
-    let typeCls = '';
-    let title = '';
-    if (it.type === 'ppt') {
-      icon = 'P';
-      typeCls = 't-ppt';
-      const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PPT');
-      title = cleanOutlineTitle(base);
-    } else if (it.type === 'pdf') {
-      icon = 'PDF';
-      typeCls = 't-pdf';
-      const base = it.path ? getDisplayName(it.path, fileName(it.path).replace(/\.[^.]+$/, '')) : (it.name || 'PDF');
-      title = cleanOutlineTitle(base);
-    } else if (it.type === 'lyrics') {
-      const isBibleSec = /^经文/.test(String(it.sectionLabel || '')) || /^\s*\[经文/m.test(String(it.text || ''));
-      icon = isBibleSec ? '经' : '词';
-      typeCls = isBibleSec ? 't-bible' : 't-lyrics';
-      const rawName = String(it.name || '歌词').replace(/\s*·\s*(歌名|歌名页|T\s*封面|T\s*歌名页|第\d+段|V\d*\s*主歌|C\d*\s*副歌|经文\s*\d*).*$/i, '');
-      title = cleanOutlineTitle(rawName || it.name || '歌词');
-    } else if (it.type === 'video') {
-      icon = '▶';
-      typeCls = 't-video';
-      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '视频'));
-    } else if (it.type === 'audio') {
-      icon = '♪';
-      typeCls = 't-audio';
-      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '音乐'));
-    } else if (it.type === 'image') {
-      icon = '图';
-      typeCls = 't-image';
-      title = cleanOutlineTitle(it.name || (it.path ? fileName(it.path).replace(/\.[^.]+$/, '') : '图片'));
-    } else if (it.type === 'bible') {
-      icon = '经';
-      typeCls = 't-bible';
-      title = String(it.name || it.ref || '经文').trim();
-    } else {
-      icon = '页';
-      typeCls = 't-blank';
-      title = String(it.name || '空白页').trim();
-    }
-
-    groups.push({
-      groupKey,
-      type: it.type,
-      start: i,
-      end: i + 1,
-      count: 1,
-      ids: [it.id],
-      icon,
-      typeCls,
-      title,
-    });
-  }
-  return groups;
-}
-
 function paint(g?: Group | null) {
   if (!g) return;
   const active = current === g;
   const pending = staged === g;
   const page = active ? g.ids.indexOf(host.active() as Item['id']) + 1 : 0;
   const range = g.count === 1 ? `#${g.start + 1}` : `#${g.start + 1}–${g.end}`;
-  const idle = g.count > 1 ? `${g.count} 页 · ${range}` : range;
-  const info = active ? (g.count > 1 ? `当前 ${page}/${g.count}` : '当前') : pending ? range : idle;
+  const doc = g.type==='ppt'||g.type==='pdf';
+  const idle = doc ? groupRange(g)+' · '+range : g.count>1 ? `${g.count} 段 · ${range}` : range;
+  const info = !active ? idle : doc ? `当前 P${g.firstPage+page} · ${groupRange(g)}`
+    : g.count>1 ? `当前 ${page}/${g.count}` : '当前';
   const badge = g.row!.querySelector<HTMLElement>('.pg-outline-badge')!;
   badge.textContent = pending ? info + ' · 预选' : info;
   g.row!.classList.toggle('is-active', active);
@@ -189,6 +99,8 @@ function menu(g: Group) {
     ${button('top','移到最前',i === 0)}${button('bottom','移到最后',i === last)}
   </div><div class="pg-card-options">
     ${button('move','移动到其他场…')}${button('copy','复制到其他场…')}
+    ${button('insert-after','在此组后插入文件…')}
+    ${button('insert-lyrics','插入歌词…')}
     ${(docPath || mediaPath) ? button('replace',replaceBtnLabel) : ''}
   </div>${button('del',`移除整组（${g.count} 项）…`)}` :
     `<p>${locked() ? '现场已锁定' : '多选中'}，不能调整整组节目</p>`);
@@ -203,6 +115,9 @@ function menu(g: Group) {
       case 'top': return move(g, groups[0], false);
       case 'bottom': return move(g, groups[last], true);
       case 'move': case 'copy': return host.transfer(g, op === 'copy', () => valid(g) && canEdit());
+      case 'insert-after': case 'insert-lyrics':
+        document.dispatchEvent(new CustomEvent('sp:request-insert-after', {detail:{itemId:g.ids[g.ids.length - 1], lyrics:op==='insert-lyrics'}}));
+        return;
       case 'del': return host.remove(g, () => valid(g) && canEdit());
       case 'replace':
         if (docPath) document.dispatchEvent(new CustomEvent('sp:request-replace-doc', {detail:{oldPath:docPath}}));
@@ -213,6 +128,18 @@ function menu(g: Group) {
 
 export function initProgramOutline(options: Bindings) {
   host = options;
+  $('pg-arrange').onclick=()=>{
+    if (!canEdit()) return toast('请先解除现场锁并退出多选');
+    const ev=host.curEvent();
+    if (!ev || ev.items.length<2) return toast('至少需要两项节目才能调整顺序');
+    openArrange(ev,host.active(),next=>{
+      if (!canEdit() || host.curEvent()!==ev) return false;
+      host.rememberBatch('快速编排',ev,ev.items,true);
+      ev.items=next;
+      host.save();
+      return true;
+    });
+  };
   const box = $('pg-outline');
   const drag = bindCardDrag(box, {
     cardSelector: '.pg-outline-row', handleSelector: '.pg-outline-grip', dataKey: 'id',

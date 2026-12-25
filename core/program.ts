@@ -38,6 +38,7 @@ declare global {
     'sp:replace-media-doc': CustomEvent<Replacement & {newType: 'ppt' | 'pdf'; newPages: number; updatedBlocks?: number; shortened?: boolean; plan?: PagePlan}>;
     'sp:replace-audio-path': CustomEvent<Replacement>;
     'sp:request-replace-media': CustomEvent<{itemId: Id}>;
+    'sp:request-insert-after': CustomEvent<{itemId: Id; lyrics?: boolean}>;
     'sp:program-mutate': CustomEvent<{
       fn?(event: Show, index: number): void; insertedAfterSermon?: boolean; eventName?: string;
       pickEvent?: boolean; targetCurrent?: boolean; promise?: Promise<boolean>; ok?: boolean;
@@ -106,7 +107,8 @@ import {
   pickFiles, esc, fileName, mediaCaption, fileExt, lsGet, lsSet, toast, convertFileSrc, listen, lsApproxBytes,
   invoke, fmtTime, AUDIO_EXT, VIDEO_EXT, IMAGE_EXT, PPT_EXT, PDF_EXT, detectMediaType,
 } from './util.js';
-import { emitBus } from './sp-bus.js';
+import { emitBus, on as onBus } from './sp-bus.js';
+import { openSongTarget } from './program-song-target.js';
 import { isOutputWindowOpen, isOutputFrozen } from './output-main.js';
 import {
   bindSeekHost, bindMediaSeek, bindProgramCardSeek, syncItemSeek,
@@ -129,6 +131,7 @@ import {
 } from './audio.js';
 import { bindCardDrag } from './list-drag.js';
 import { cardTools, openCardActions, showCardFeedback } from './program-card-actions.js';
+import { chooseProgramSong } from './program-song-insert.js';
 import { getMediaNote } from './media-library.js';
 import { isVideoLoop, toggleVideoLoopByPath } from './video.js';
 import { getPageCount as pptPages } from './ppt.js';
@@ -862,6 +865,12 @@ export function initProgram() {
   initBgAudioDock();
 
   // 供音频/歌词等模块改节目（pickEvent=true 且多场次时弹窗选目标节目单；targetCurrent=true 直接写入当前场次）
+  onBus('sp:program-song-target', ({songs,label}) => {
+    if (document.body.classList.contains('live-locked')) return toast('请先解除现场锁');
+    const current = ensureCurrentEvent();
+    const sermon = isSermonPart(programActiveItem()?.servicePart) ? afterSermonIndex(current) : -1;
+    openSongTarget({events:()=>events,genId,current,sermon,songs,label,caption:programCaption,commit:commitInsertion});
+  });
   document.addEventListener('sp:program-mutate', (e) => {
     const detail = e.detail || {};
     const sermonLocked = () => isSermonPart(programActiveItem()?.servicePart);
@@ -994,6 +1003,14 @@ export function initProgram() {
     if (item) void relinkMediaAtItem(item);
   });
 
+  // 左侧目录或卡片菜单触发「在此后插入文稿/素材」
+  document.addEventListener('sp:request-insert-after', (e) => {
+    const itemId = e.detail?.itemId;
+    const item = itemId ? curEvent()?.items.find((it) => it.id === itemId) : null;
+    if (item && e.detail.lyrics) insertLyrics(item);
+    else if (item) void insertFilesAfterItem(item);
+  });
+
   // 音频库「右键替换音频文件」后，同步更新所有节目单中引用该音频的条目
   document.addEventListener('sp:replace-audio-path', (e) => {
     const d = e.detail || {};
@@ -1058,6 +1075,7 @@ export function initProgram() {
   $('pg-add-image')?.addEventListener('click', () => addItems('image'));
   $('pg-add-ppt').addEventListener('click', () => addItems('ppt'));
   $('pg-add-pdf').addEventListener('click', () => addItems('pdf'));
+  $('pg-insert-lyrics')?.addEventListener('click', () => insertLyrics());
   $('pg-add-song')?.addEventListener('click', async () => {
     try {
       const { openScoreSearchForProgram } = await import('./lyrics-show.js');
@@ -1390,7 +1408,7 @@ export function initProgram() {
       const index = ev.items.indexOf(item);
       openCardActions(btn, item, index, ev.items.length, op => {
         if (curEvent() !== ev || ev.items[index] !== item || selectMode) return toast('节目单已变动，请重新选择');
-        if (['up','down','position','del','replace'].includes(op) && document.body.classList.contains('live-locked')) {
+        if (['up','down','position','del','replace','insert-after'].includes(op) && document.body.classList.contains('live-locked')) {
           return toast('请先解除现场锁');
         }
         if (op === 'note') editItemNote(item);
@@ -1398,6 +1416,8 @@ export function initProgram() {
         if (op === 'edit') editItemContent(item);
         if (op === 'position') editItemOrder(item);
         if (op === 'up' || op === 'down') moveItemToIndex(index, index + (op === 'up' ? -1 : 1));
+        if (op === 'insert-after') void insertFilesAfterItem(item);
+        if (op === 'insert-lyrics') insertLyrics(item);
         if (op === 'replace') {
           if (item.type === 'ppt' || item.type === 'pdf') replaceDocAtItem(item);
           else relinkMediaAtItem(item);
@@ -1984,6 +2004,34 @@ async function clearAllItems() {
   save();
 }
 
+function insertLyrics(anchor?: Item) {
+  if (document.body.classList.contains('live-locked')) return toast('请先解除现场锁');
+  const ev = ensureCurrentEvent();
+  const index = anchor ? ev.items.indexOf(anchor) : ev.items.length - 1;
+  chooseProgramSong(ev, index, programCaption, curEvent, (items, at) => {
+    commitInsertion(ev, items, at, true);
+    toast(`已从第 ${at+1} 项插入歌词，共 ${items.length} 页 · 可撤销`, 3200);
+  });
+}
+
+async function insertFilesAfterItem(anchorItem: Item) {
+  const ev = curEvent();
+  if (!ev || !anchorItem) return;
+  if (document.body.classList.contains('live-locked')) {
+    toast('已开启现场锁 · 插入请先 Ctrl+L 解锁', 2800);
+    return;
+  }
+  const anchorIdx = ev.items.findIndex((it) => it.id === anchorItem.id);
+  if (anchorIdx < 0) return;
+  const all = [...PPT_EXT, ...PDF_EXT, ...VIDEO_EXT, ...AUDIO_EXT, ...IMAGE_EXT];
+  const files = await pickFiles(
+    [{ name: '演出素材', extensions: all }],
+    `在第 #${anchorIdx + 1} 项后插入（PPT / PDF / 视频 / 音频 / 图片）`,
+  );
+  if (!files.length) return;
+  await addFilesToProgram(files, null, ev, { afterItemId: anchorItem.id });
+}
+
 /** 解析「导入插到哪」：返回 splice 下标；ask 时可能取消返回 null */
 async function resolveInsertIndex(ev: Show, addCount: number) {
   const len = ev.items.length;
@@ -1993,11 +2041,13 @@ async function resolveInsertIndex(ev: Show, addCount: number) {
     return idx >= 0 ? idx + 1 : len;
   }
   // ask
-  const def = activeItemId
-    ? String((ev.items.findIndex((i) => i.id === activeItemId) + 1) || len)
+  const activeIdx = activeItemId ? ev.items.findIndex((i) => i.id === activeItemId) : -1;
+  const def = activeIdx >= 0
+    ? String(Math.min(len + 1, activeIdx + 2))
     : String(len + 1);
+  const activeTip = activeIdx >= 0 ? `（当前第 ${activeIdx + 1} 项后 = ${Math.min(len + 1, activeIdx + 2)}）` : '';
   const v = await uiPrompt(
-    `本次将加入约 ${addCount || '?'} 条\n插入位置：1=最前，${len + 1}=末尾\n输入要插入的位置序号`,
+    `本次将加入约 ${addCount || '?'} 条\n插入位置：1=最前，${len + 1}=末尾${activeTip}\n输入要插入的位置序号`,
     def,
     { title: '选择插入位置' },
   );
@@ -2357,7 +2407,12 @@ async function prepareProgramFiles(files: string[], forcedType: Media | null, co
   });
 }
 
-export async function addFilesToProgram(paths: string[], forcedType: Media | null = null, targetEvent: Show | null = null) {
+export async function addFilesToProgram(
+  paths: string[],
+  forcedType: Media | null = null,
+  targetEvent: Show | null = null,
+  opts: { afterItemId?: Id } = {},
+) {
   const ev = targetEvent || ensureCurrentEvent();
   const list = (paths || []).filter(Boolean);
   if (!list.length) return 0;
@@ -2375,17 +2430,59 @@ export async function addFilesToProgram(paths: string[], forcedType: Media | nul
   }
   const built = await prepareProgramFiles(list,forcedType,true);
   if (!built?.length) return 0;
-  const at = await resolveInsertIndex(ev, built.length);
-  if (at == null) return 0;
+  let at: number | null;
+  if (opts?.afterItemId) {
+    const anchorIdx = ev.items.findIndex((it) => it.id === opts.afterItemId);
+    if (anchorIdx < 0) {
+      toast('原位置节目已变动，已取消插入，避免顺序错乱', 4500);
+      return 0;
+    }
+    const anchorPart = ev.items[anchorIdx].servicePart;
+    if (anchorPart) {
+      for (const it of built) {
+        if (!it.servicePart) it.servicePart = anchorPart;
+      }
+    }
+    at = anchorIdx + 1;
+  } else {
+    at = await resolveInsertIndex(ev, built.length);
+    if (at == null) return 0;
+  }
+  const n = commitInsertion(ev, built, at, !!opts.afterItemId);
+  if (opts.afterItemId) toast(`已在第 #${at} 项后插入 ${n} 条 · 可点撤销`, 3200);
+  else if (isOutputWindowOpen()) toast(`已加入 ${n} 条 · 大屏未断，时间轴已变`, 2600);
+  return n;
+}
+
+function commitInsertion(ev: Show, built: Item[], at: number, reveal: boolean) {
   insertItemsAt(ev, built, at);
   const n = built.length;
+  const insertedIds = new Set(built.map((it) => it.id));
+  const eventId = ev.id;
+  pushUndo(`插入 ${n} 条节目`, () => {
+    const target = events.find((event) => event.id === eventId);
+    if (!target) return;
+    target.items = target.items.filter((it) => !insertedIds.has(it.id));
+    if (activeItemId && insertedIds.has(activeItemId)) activeItemId = null;
+    insertedIds.forEach((id) => selectedIds.delete(id));
+    save();
+    renderEvents();
+    if (target.id === currentId) {
+      renderItems();
+      updateNowBar();
+    }
+  });
   save();
   renderEvents();
   if (ev.id === currentId) {
     renderItems();
     updateNowBar();
+    if (reveal && built[0]?.id) {
+      const firstRow = $('pg-items')?.querySelector<HTMLElement>(`.pg-item[data-id="${CSS.escape(String(built[0].id))}"]`);
+      firstRow?.scrollIntoView({ block: 'nearest' });
+      if (firstRow) showCardFeedback(firstRow, 'pg-moved');
+    }
   }
-  if (isOutputWindowOpen()) toast(`已加入 ${n} 条 · 大屏未断，时间轴已变`, 2600);
   return n;
 }
 
