@@ -249,7 +249,7 @@ flowchart LR
 | `wave.rs` | 波形/频谱 |
 | `karaoke.rs` | 人声消除导出 |
 | `stem.rs` | HTDemucs 伴奏分离 |
-| `sysvol.rs` | Windows 系统音量 |
+| `sysvol.rs` | 软件当前输出设备的系统音量 |
 | `spl.rs` | 声压级采集 |
 
 ### PPT / 歌谱 / 文稿

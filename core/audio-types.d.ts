@@ -31,7 +31,7 @@ export interface StemProgress {
   phase?: string; percent?: number; path?: string | null; message?: string;
   bytesTotal?: number | null; bytesDone?: number | null; busy?: boolean;
 }
-export interface SystemVolume { volume: number; muted: boolean }
+export interface SystemVolume { volume: number; muted: boolean; device?: string }
 export interface WaveCache {
   peaks: Float32Array; waveDur: number; sampleRate: number;
   bands: Uint8Array | null; bandsSr: number; bandsN: number;

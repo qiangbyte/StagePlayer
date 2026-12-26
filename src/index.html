@@ -477,7 +477,7 @@
                 <div id="updater-box">
                   <div class="pop-row" style="justify-content:space-between;font-size:12px">
                     <span class="muted">当前版本</span>
-                    <b id="upd-cur-ver" class="mono">v0.2.24</b>
+                    <b id="upd-cur-ver" class="mono">v0.2.25</b>
                   </div>
                   <div class="pop-row" style="margin-top:6px">
                     <input type="text" id="upd-gitee-repo" style="flex:1" placeholder="https://cnb.cool/meilizhou/stagePlayer" />
@@ -761,7 +761,7 @@
                     <span class="vol-db mono" id="audio-vol-db">-0.9 dB</span>
                   </span>
                   <button class="mini-btn" id="audio-vol-unity" title="音量回到 100%（0 dB）">0 dB</button>
-                  <span class="vol-wrap sys-vol-wrap" id="sys-vol-wrap" title="Windows 系统音量（默认播放设备）。键盘 Fn+音量键调的就是它。实际出声 = 系统 × VOL">
+                  <span class="vol-wrap sys-vol-wrap" id="sys-vol-wrap" title="软件当前输出设备的系统音量。Windows 把本软件送到另一块声卡时，这里调的是那块声卡，软件声音才会跟着变。实际出声 = 系统 × VOL">
                     <span class="vol-label">系统</span>
                     <input type="range" id="sys-volume" min="0" max="1" step="0.01" value="0" />
                     <span class="vol-pct mono" id="sys-vol-label">--</span>

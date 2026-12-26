@@ -2761,9 +2761,14 @@ export function initAudio() {
   window.addEventListener('resize', () => { draw(); drawSpectrum(); drawVU(); });
 }
 
+/** 软件当前选用的输出声卡；空则后端按本进程实际出声设备或系统默认设备处理 */
+function sysVolDeviceName() {
+  return (lsGet(LS_DEVICE_NAME, null) as string | null) || null;
+}
+
 /**
- * 「系统」音量条：Windows 系统总音量（键盘 Fn+音量键调的就是它）。
- * 音乐页可见时每 0.4 秒读一次，按键改了系统音量这里跟着动；拖它则直接改系统音量。
+ * 「系统」音量条：跟软件当前出声的那块设备，而不是只跟 Windows 默认播放设备。
+ * 音乐页可见时每 0.4 秒读一次；系统音量键若改的是默认设备，后端会把变化同步到软件输出。
  */
 function initSystemVolume() {
   const wrap = $('sys-vol-wrap');
@@ -2781,6 +2786,8 @@ function initSystemVolume() {
     if (!dragging) slider.value = String(st.volume);
     const pct = Math.round(st.volume * 100);
     if (label) label.textContent = st.muted ? '静音' : `${pct}%`;
+    const dev = st.device ? `当前输出：${st.device}。` : '';
+    wrap.title = `${dev}拖动这里会改变软件正在使用的声卡音量。实际出声 = 系统 × VOL`;
     paintSysMutePill(st);
   };
   const unavailable = () => {
@@ -2791,7 +2798,7 @@ function initSystemVolume() {
   async function refresh() {
     if (dragging || setBusy) return;
     try {
-      paint(await invoke('system_volume_get'));
+      paint(await invoke('system_volume_get', { deviceName: sysVolDeviceName() }));
       failCount = 0;
     } catch {
       // 偶发失败（切换默认设备的瞬间）不立刻变灰
@@ -2806,7 +2813,7 @@ function initSystemVolume() {
     const v = setPending;
     setPending = null;
     try {
-      paint(await invoke('system_volume_set', { v }));
+      paint(await invoke('system_volume_set', { v, deviceName: sysVolDeviceName() }));
     } catch (err) {
       toast('无法设置系统音量：' + err);
     } finally {
@@ -2845,6 +2852,7 @@ function initSystemVolume() {
   document.addEventListener('sp:module-change', (e) => {
     if (e.detail === 'audio') refresh();
   });
+  document.addEventListener('sp:audio-device-changed', () => { refresh(); });
   // 启动后立刻拉一拍，不必先进音频页才看得到系统静音告警
   refreshMuteWatch();
 }
@@ -2853,7 +2861,7 @@ function initSystemVolume() {
 let lastSysMute = false;
 async function refreshMuteWatch() {
   try {
-    const st = await invoke('system_volume_get');
+    const st = await invoke('system_volume_get', { deviceName: sysVolDeviceName() });
     paintSysMutePill(st);
   } catch { /* 非 Windows / 偶发失败忽略 */ }
 }
@@ -2871,9 +2879,9 @@ function paintSysMutePill(st: SystemVolume) {
     pill.className = 'btn btn-ghost-top sys-mute-pill hidden';
     pill.addEventListener('click', async () => {
       try {
-        const cur = await invoke('system_volume_get');
+        const cur = await invoke('system_volume_get', { deviceName: sysVolDeviceName() });
         const target = Math.max(0.35, Number(cur?.volume) || 0.35);
-        const next = await invoke('system_volume_set', { v: target });
+        const next = await invoke('system_volume_set', { v: target, deviceName: sysVolDeviceName() });
         paintSysMutePill(next);
         toast(`已恢复系统音量 ${Math.round((next?.volume || target) * 100)}%`, 2200);
       } catch (err) {

@@ -107,8 +107,8 @@ interface Invoke {
   (command: 'duplicate_media', args: {paths: string[]}): Promise<string[][]>;
   (command: 'make_video_thumb' | 'make_image_thumb', args: {path: string}): Promise<string | null>;
   (command: 'audio_state'): Promise<import('./stage.js').AudioState>;
-  (command: 'system_volume_get'): Promise<SystemVolume>;
-  (command: 'system_volume_set', args: {v: number}): Promise<SystemVolume>;
+  (command: 'system_volume_get', args?: {deviceName?: string | null}): Promise<SystemVolume>;
+  (command: 'system_volume_set', args: {v: number; deviceName?: string | null}): Promise<SystemVolume>;
   (command: 'list_audio_output_devices'): Promise<Probes['list_audio_output_devices']['result']>;
   (command: 'stem_cancel'): Promise<void>;
   (command: 'stem_job_status'): Promise<Required<StemProgress>>;
