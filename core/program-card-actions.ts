@@ -44,6 +44,7 @@ export function openCardActions(anchor: HTMLElement, item: Item, index: number, 
   openProgramActions(anchor, `#${index+1}　${item.name || item.title || '未命名节目'}`, `
     <div class="pg-card-options">
       ${button('note','编辑备注')}${button('cue','定时开播')}
+      ${button('chapter',item.chapterTitle?'编辑目录…':'设为目录…',locked)}
       ${editable ? button('edit','编辑内容') : ''}
       ${relink ? button('replace',replaceLabel,locked) : ''}
       ${button('insert-after','在此后插入文件…',locked)}

@@ -1,7 +1,7 @@
 import type {ProgramEvent as Show, ProgramItem as Item} from './program-store.js';
 import {invoke,lsGet, lsGetCached, lsSet, toast} from './util.js';
 
-export type Revision = {at:number; label:string; pinned:boolean; show:Show};
+export type Revision = {at:number; label:string; pinned:boolean; show:Show; replacement?:boolean};
 export type RecordEntry = {at:number; show:string; item:Item['id']; index:number; name:string; status:string; session?:number; skipped?:number};
 const HISTORY = 'sp.shows.history';
 const JOURNAL = 'sp.shows.journal';
@@ -50,6 +50,40 @@ export function checkpoint(show:Show, label:string, pinned = true) {
   const copy = cleanCopy(show);
   if (!pinned && list[0]?.show.id===show.id && JSON.stringify(list[0].show)===JSON.stringify(copy)) return true;
   return saveVersions([{at:Date.now(), label, pinned, show:copy},...list]);
+}
+
+// 整批只写一次。每场最近一次替换前的版本受保护，更早的随普通自动版本轮转。
+export async function archiveDocument(path:string) {
+  if(/^https?:\/\//i.test(path))return path;
+  const copy=await invoke('import_media',{path,kind:'doc-version'});
+  if(!copy)throw new Error('无法保留旧文稿，已取消替换');
+  return copy;
+}
+
+const archivedOriginal=new WeakMap<Show,string>();
+export function backupBeforeReplacement(shows:Show[],name:string|((show:Show)=>string),archive?:{path:string;copy:string}) {
+  if(!shows.length)return true;
+  if(document.body.classList.contains('live-locked')){
+    toast('现场已锁定，未替换文稿');
+    return false;
+  }
+  const ids=new Set(shows.map(show=>show.id));
+  const history=versions().map(row=>row.replacement && ids.has(row.show.id)
+    ? {...row,pinned:false}:row);
+  const at=Math.max(Date.now(),...history.map(row=>row.at+1));
+  const copies=shows.map(show=>{
+    const version=cleanCopy(show);
+    if(archive)for(const it of version.items) {
+      if(it.path===archive.path && (it.type==='pdf'||it.type==='ppt')) it.path=archive.copy;
+    }
+    return {at,label:'替换前 · '+(typeof name==='string'?name:name(show)),pinned:true,replacement:true,show:version};
+  });
+  if(saveVersions([...copies,...history])){
+    for(const show of shows)archivedOriginal.set(show,serialize(show));
+    return true;
+  }
+  toast('替换前快照未能保存，已取消替换。请在「演出管理 → 历史版本」清理空间后重试。',7000);
+  return false;
 }
 
 export const autoMeasureKey='sp.shows.autoMeasure';
@@ -107,7 +141,9 @@ export function observeChanges(events:()=>Show[],current:()=>Show|undefined) {
         const structural = prior.items.length!==ev.items.length ||
           prior.items.some((it,i)=>it.path!==ev.items[i].path || it.id!==ev.items[i].id);
         if (structural || Date.now()-(last.get(ev.id)||0)>60000) {
-          if (!checkpoint(prior, structural?'编排调整前':'内容修改前',false) && !warned) {
+          const backedUp=structural && archivedOriginal.get(ev)===before;
+          archivedOriginal.delete(ev);
+          if (!backedUp && !checkpoint(prior, structural?'编排调整前':'内容修改前',false) && !warned) {
             warned=true;
             toast('版本空间不足，本次未自动留存，请导出节目单备份');
           }

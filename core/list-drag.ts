@@ -1,4 +1,5 @@
 export interface DragOptions {
+  dragButtons?:boolean;
   cardSelector: string;
   handleSelector?: string;
   dataKey?: 'path' | 'id';
@@ -16,7 +17,7 @@ export interface DragOptions {
  * @param {{ cardSelector: string, handleSelector?: string, onReorder: (src: string, target: string, where: 'before'|'after') => void, dataKey?: 'path'|'id', disabled?: () => boolean, dropSelector?: string, onDrop?: (src: string, dropEl: Element) => void }} opts
  */
 export function bindCardDrag(list: HTMLElement | null, options: DragOptions): {consumeClickIfDragged(): boolean};
-export function bindCardDrag(list: HTMLElement | null, { cardSelector, handleSelector, onReorder, dataKey = 'path', disabled, dropSelector, onDrop  }: Partial<DragOptions> = {}) {
+export function bindCardDrag(list: HTMLElement | null, { cardSelector, handleSelector, onReorder, dataKey = 'path', disabled, dropSelector, onDrop, dragButtons }: Partial<DragOptions> = {}) {
   if (!list) return { consumeClickIfDragged: () => false };
 
   const readKey = (el?: HTMLElement | null) => (dataKey === 'id' ? el?.dataset?.id : el?.dataset?.path) || null;
@@ -52,7 +53,7 @@ export function bindCardDrag(list: HTMLElement | null, { cardSelector, handleSel
     const card = (e.target as Element).closest<HTMLElement>(cardSelector!);
     const key = readKey(card);
     if (!key) return;
-    if ((e.target as Element).closest<HTMLElement>('button, input, select, textarea, a')) return; // 控件不触发拖拽
+    if (!dragButtons && (e.target as Element).closest<HTMLElement>('button, input, select, textarea, a')) return;
     dragKey = key;
     started = false;
     startX = e.clientX;

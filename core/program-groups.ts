@@ -36,7 +36,7 @@ export function buildProgramOutline(items: Item[]) {
     const contiguous = it.type === 'lyrics'
       ? it.sectionIndex == null || last?.sectionIndex == null || it.sectionIndex === last.sectionIndex + 1
       : it.page != null && prev && it.page === prev.lastPage + 1;
-    if (groupKey && prev && prev.groupKey === groupKey && contiguous && last?.servicePart === it.servicePart) {
+    if (!it.chapterTitle && groupKey && prev && prev.groupKey === groupKey && contiguous && last?.servicePart === it.servicePart) {
       prev.end = i + 1;
       prev.count += 1;
       prev.ids.push(it.id);
@@ -97,7 +97,7 @@ export function buildProgramOutline(items: Item[]) {
       ids: [it.id],
       icon,
       typeCls,
-      title,
+      title: it.chapterTitle || title,
       firstPage: it.page ?? 0,
       lastPage: it.page ?? 0,
       docPages: Number(it.pages) || 0,
@@ -112,7 +112,9 @@ export function buildProgramOutline(items: Item[]) {
     sources.set(g.groupKey,parts);
   }
   for(const parts of sources.values()) {
-    if(parts.length>1) parts.forEach((g,i)=>{g.title=`${i+1}/${parts.length} 段 · ${g.title}`;});
+    if(parts.length>1) parts.forEach((g,i)=>{
+      if(!items[g.start].chapterTitle) g.title=`${i+1}/${parts.length} 段 · ${g.title}`;
+    });
   }
   return groups;
 }

@@ -533,9 +533,14 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     document.dispatchEvent(new CustomEvent('sp:review-media-doc', {detail: review}));
     plan = await review.review;
     if (plan === null) return false;
+    if (!plan) {
+      toast('节目单尚未就绪，未替换文稿');
+      return false;
+    }
     candidate?.commit();
   } finally { candidate?.dispose(); }
   const idx = docs.findIndex((d) => d.path === oldPath);
+  let refreshIndex=-1;
   const oldFolder = folderOfPath('ppt', oldPath);
   const nextName = fileName(source).replace(/\.(pptx|pdf)$/i, '').replace(/^[0-9a-f]{12,24}_/i, '')
     || defaultDocName(source)
@@ -560,7 +565,7 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     const nextIdx = docs.findIndex((d) => d.path === newPath);
     if (currentDoc === idx && nextIdx >= 0) {
       currentSlide = -1;
-      await selectDoc(nextIdx);
+      refreshIndex=nextIdx;
     }
   }
 
@@ -577,8 +582,9 @@ async function replaceLocalDoc(oldPath: string, source: string, newType: 'pdf' |
     shortened: false,
   };
   document.dispatchEvent(new CustomEvent('sp:replace-media-doc', { detail }));
+  if(refreshIndex>=0) await selectDoc(refreshIndex).catch(()=>toast('文稿已替换，请重新打开预览'));
   const evTip = detail.updatedEvents > 0
-    ? `，已同步更新 ${detail.updatedEvents} 个节目单`
+    ? `，已同步更新 ${detail.updatedEvents} 个节目单，可在「演出管理 → 历史版本」恢复`
     : '';
   const pageTip = detail.shortened ? '，页数减少，请核对穿插位置' : '';
   toast(`已覆盖替换「${nextName}」（共 ${newPages} 页）${evTip}${pageTip}`, 5000);

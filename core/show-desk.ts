@@ -89,7 +89,7 @@ function openDesk(host:Host) {
       history=versions().filter(x=>x.show.id===show.id);
       const now=cleanCopy(show);
       body.innerHTML=`<form class="sd-actions"><input required maxlength="48" placeholder="例如　彩排确认版" aria-label="版本名称"><button class="btn accent">保存版本</button></form>
-        <p>保留节目编排和素材路径。手动版本不会自动清理，原文件请另行打包备份。</p>`+
+        <p>保留节目编排、目录和素材路径。手动版本和本场最近一次文稿替换前的快照不会自动清理。原文件请另行备份。</p>`+
         history.map((v,i)=>{
           const d=compareShows(v.show,now);
           const checked=confirm==='restore'+i && checkedVersion?.at===v.at;

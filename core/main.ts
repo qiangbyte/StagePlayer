@@ -1140,7 +1140,8 @@ function initKeyboard() {
   document.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || ($('studio-find') as HTMLDialogElement)?.open) return;
-    if (($('pg-card-actions') as HTMLDialogElement)?.open) return;
+    if (($('pg-card-actions') as HTMLDialogElement)?.open ||
+        document.querySelector('.program-picker[open], .doc-review[open]') || (e.target === $('room-chapters') || (e.target as Element)?.closest?.('#room-work aside'))) return;
     const pageKey = e.key === 'PageDown' || e.key === 'PageUp';
     // 方向键、空格和 Enter 只在节目单走台时抑制长按，不干扰其他模块及文本输入。
     if (!pageKey) {
@@ -1178,7 +1179,8 @@ function initKeyboard() {
       return;
     }
     // 放大时由浏览器处理 Esc。保留现场黑屏键，但不把预览翻页传给输出窗口。
-    if (document.querySelector<HTMLElement>('.director-sheet[open], .doc-review[open], .show-desk[open]')) return;
+    if (document.querySelector<HTMLElement>('.director-sheet[open], .doc-review[open], .show-desk[open], .program-picker[open]') ||
+        (e.target === $('room-chapters') || (e.target as Element)?.closest?.('#room-work aside'))) return;
     if (workspace.menuOpen || ($('studio-find') as HTMLDialogElement)?.open || ($('pg-inspect-dialog') as HTMLDialogElement)?.open || ($('preshow') as HTMLDialogElement)?.open || ($('import-wait') as HTMLDialogElement)?.open || ($('pg-card-actions') as HTMLDialogElement)?.open) {
       if (!e.ctrlKey && !e.altKey && !e.metaKey && !isTyping(document.activeElement) &&
           ['b', 'B', '.', '。'].includes(e.key)) {

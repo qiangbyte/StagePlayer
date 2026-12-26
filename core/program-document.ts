@@ -1,7 +1,7 @@
 import type {ProgramItem as Item} from './program-store.js';
 
 // 每个旧页对应一段新页（右端不含）。source 指明哪一页继承旧 ID、备注和倒计时。
-export type PageSlot = {start: number; end: number; source: number};
+export type PageSlot = {start: number; end: number; source: number;clearChapter?:boolean};
 export type PagePlan = Map<Item, PageSlot>;
 
 export function pageMatches(before: string[], after: string[]) {
@@ -137,7 +137,8 @@ export function replaceDocumentPages(
     if (slot) {
       if (slot.start === slot.end) group.removed.push(item);
       for (let p = slot.start; p < slot.end; p++) {
-        put(p, p === slot.source ? item : {id: genId(), servicePart: item.servicePart, note: ''});
+        put(p, p === slot.source ? (slot.clearChapter?{...item,chapterTitle:undefined,chapterColor:undefined}:item)
+          : {id: genId(), servicePart: item.servicePart, note: ''});
       }
       return;
     }

@@ -1,3 +1,4 @@
+import {skipped} from './program-skip.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
 type Bindings = Pick<Host, 'curEvent' | 'activate' | 'types' | 'reveal'>;
@@ -183,7 +184,7 @@ export function syncStandby(scroll = false) {
   const item = selectedItem();
   const box = $('pg-items');
   const row = item && box.querySelector<HTMLElement>(`.pg-item[data-id="${CSS.escape(pending!.id as string)}"]`);
-  if (!row) return cancelStandby();
+  if (!row || skipped(item)) return cancelStandby();
   // 主控的本地筛选不能撤销 Pad 已发出的预选，也不能改变其确认版本号。
   const outside = row.classList.contains('pg-filtered-out');
   if (outside && pending!.owner === '主控') return cancelStandby();
@@ -220,6 +221,7 @@ export function syncStandby(scroll = false) {
 
 export function previewProgram(id: Item["id"], owner = '主控') {
   if (!host || $('pg-items').classList.contains('select-mode')) return;
+  if(skipped(host.curEvent()?.items.find(it=>it.id===id)))return toast('此项已跳过，请先恢复');
   const changed = pending?.id !== id || pending!.owner !== owner;
   if (changed) pending = { id, eventId: host.curEvent()!.id, owner };
   syncStandby(true);
@@ -227,7 +229,7 @@ export function previewProgram(id: Item["id"], owner = '主控') {
 }
 
 export function browseStandby(delta: number) {
-  const rows = [...$('pg-items').querySelectorAll<HTMLElement>('.pg-item:not(.pg-filtered-out)')];
+  const rows = [...$('pg-items').querySelectorAll<HTMLElement>('.pg-item:not(.pg-filtered-out):not(.plan-skipped)')];
   let i = rows.findIndex(row => row.classList.contains(pending ? 'is-standby' : 'active'));
   if (pending && i < 0) return;
   if (i < 0 && delta < 0) i = rows.length;

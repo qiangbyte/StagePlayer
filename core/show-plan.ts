@@ -1,3 +1,4 @@
+import {skipped as isSkipped} from './program-skip.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
 type Bindings = Pick<Host, 'curEvent' | 'activeIndex' | 'save'>;
@@ -22,13 +23,14 @@ function estimate(item: Item) {
 }
 
 export function timeline(items: Item[], index: number, now = Date.now(), seconds = items.map(estimate)) {
+  if(items.some(isSkipped))seconds=seconds.map((s,i)=>isSkipped(items[i])?0:s);
   const active = items[index];
   const elapsed = active?._startedAt ? Math.max(0, Math.floor((now - active._startedAt) / 1000)) : 0;
   const current = seconds[index] || 0;
   const total = seconds.reduce((a,b) => a + b, 0);
   const rest = seconds.slice(Math.max(index, 0));
   const left = rest.reduce((a,b) => a + b, 0) - Math.min(current, elapsed);
-  const unknown = rest.filter((n, i) => !n && items[Math.max(index, 0) + i].planSec !== 0).length;
+  const unknown = rest.filter((n, i) => !n && !isSkipped(items[Math.max(index,0)+i]) && items[Math.max(index, 0) + i].planSec !== 0).length;
   const end = new Date(now + left * 1000);
   const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
   const nextDay = (day(end) - day(new Date(now))) / 86400000;

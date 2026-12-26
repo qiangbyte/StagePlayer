@@ -1,3 +1,4 @@
+import {skipped as isSkipped} from './program-skip.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
 type Bindings = Pick<Host, 'activate' | 'curEvent' | 'renderItems' | 'save' | 'updateNowBar'>;
@@ -36,7 +37,7 @@ function tomorrowStr() {
 
 /** 节目开播时间点 → 毫秒时间戳 */
 export function cueStartAtMs(item: Item) {
-  if (!item?.cueTime) return 0;
+  if (!item?.cueTime || isSkipped(item)) return 0;
   const date = item.cueDate || todayStr();
   const [y, m, d] = date.split('-').map(Number);
   const parts = String(item.cueTime).split(':').map(Number);

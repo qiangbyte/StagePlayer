@@ -1,8 +1,9 @@
+import {documentDiff} from './program-diff.js';
 import {alignPages, pageMatches, partitionPageRuns, type PagePlan,type PageSlot} from './program-document.js';
 import type {ProgramEvent, ProgramItem} from './program-store.js';
 import type {Progress} from './import-progress.js';
 
-import {addCustomPages,type CustomGroup} from './program-custom-pages.js';
+import {addCustomPages,addChapterCheck,type CustomGroup} from './program-custom-pages.js';
 type DocType = 'pdf' | 'ppt';
 import {addPictureSearch,type PagePreview} from './program-picture-review.js';
 
@@ -122,11 +123,9 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
   }
   const plan: PagePlan = new Map();
   const hasGaps=groups.some(group=>group.gaps?.size);
-  const needsReview=hasGaps || groups.some(group=>!group.gaps);
-  if(!needsReview && !groups.some(({show,indices})=>indices.some(i=>{
-    const it=show.items[i];
-    return it.note || it.planSec || it.cue;
-  })))return plan;
+  const chapterCount=groups.reduce((count,{show,indices})=>count+indices.filter(i=>show.items[i].chapterTitle).length,0);
+  const needsReview=chapterCount>0 || hasGaps || groups.some(group=>!group.gaps);
+  if(!groups.length)return plan;
   const oldType=groups[0].show.items[groups[0].indices[0]].type as DocType;
   progress.stage('正在核对穿插节目和新旧页面…');
   let oldPdf:Awaited<ReturnType<typeof import('./pdf.js').preparePdfReplacement>>|undefined;
@@ -145,13 +144,13 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
       oldType==='pdf' ? oldPdf?.labels().catch(()=>[])??[] : labels(oldType,oldPath), request.labels?.().catch(() => []) ?? labels(newType, newPath),
     ]) : [[], []];
     const matched=after.length===newPages?pageMatches(before,after):new Map<number,number>();
-    // 完整且无穿插的位置不需要询问，但也要让备注、计时和定时指令跟随原内容。
+    // 无穿插、无目录时静默对齐备注、计时和定时指令。
     for(const {show,indices,gaps} of groups){
-      if(gaps?.size!==0)continue;
+      if(gaps?.size!==0 || indices.some(i=>show.items[i].chapterTitle))continue;
       const pairs=before.length===indices.length?matched:new Map<number,number>();
       alignPages(indices.length,newPages,pairs).forEach((slot,i)=>plan.set(show.items[indices[i]],slot));
     }
-    if(!needsReview)return plan;
+
     return await progress.ask(() => new Promise<PagePlan | null>(resolve => {
       const dialog = document.createElement('dialog');
       dialog.className = 'doc-review';
@@ -166,6 +165,23 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
       let initial=true;
       const apply: (() => boolean)[] = [];
       if(!hasGaps)dialog.querySelector('p')!.textContent='视频和歌曲保留在原有节目之间。请检查每条文稿对应的新版页码。';
+      if(chapterCount) {
+        const title='核对目录'+(hasGaps?'和穿插位置':'')+' · '+chapterCount+' 个目录起点';
+        dialog.setAttribute('aria-label',title);
+        dialog.querySelector('h2')!.textContent=title;
+        dialog.querySelector('p')!.textContent='请核对原页和新版页码。确认后先备份节目单，可在「演出管理 → 历史版本」恢复。'+
+          (hasGaps?'穿插节目按原顺序保留，填 0 页后表示放在首页前。':'');
+      }
+      const first=groups[0];
+      const count=before.length || first.show.items[first.indices[0]].pages || first.indices.length;
+      const diff=documentDiff(before,after,count,newPages,matched,chapterCount,groups.reduce((n,g)=>n+g.indices.filter((index,i)=>i>0 && index>g.indices[i-1]+1).length,0));
+      section.append(diff);
+      if(!needsReview){
+        dialog.querySelector('h2')!.textContent='核对文稿更新';
+        dialog.setAttribute('aria-label','核对文稿更新');
+        dialog.querySelector('p')!.textContent='确认后备份原节目单和文稿，可在「演出管理 → 历史版本」恢复。';
+        diff.open=true;
+      }
       for(const group of groups){
         const {show,indices,gaps}=group;
         if(!gaps){
@@ -173,12 +189,13 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
           initial=false;
           continue;
         }
-        if(!gaps.size)continue;
         const rows=indices.map(i=>show.items[i]);
+        const chapters=rows.some(it=>it.chapterTitle);
+        if(!gaps.size && !chapters)continue;
         const pairs = before.length === rows.length ? matched : new Map<number, number>();
         const auto = alignPages(rows.length, newPages, pairs);
         const heading = document.createElement('strong');
-        heading.textContent = show.name + ' · 穿插位置 · 节目 #'+(indices[0]+1)+' 起　' + rows.length + ' → ' + newPages + ' 页';
+        heading.textContent = show.name + (gaps.size?' · 穿插位置':' · 自定义目录')+' · 节目 #'+(indices[0]+1)+' 起　' + rows.length + ' → ' + newPages + ' 页';
         section.append(heading);
         const controls = new Map<number, HTMLInputElement>();
         for (const [cut, name] of gaps) {
@@ -214,6 +231,8 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
           refresh();
           section.append(row);
         }
+        const check=addChapterCheck(section,rows,newPages,pairs,auto,compare.attach,initial);
+        if(chapters)initial=false;
         apply.push(() => {
           const cuts = new Map<number, number>();
           let last = 0;
@@ -225,7 +244,9 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
             }
             cuts.set(cut, last = input.valueAsNumber);
           }
-          alignPages(rows.length, newPages, pairs, cuts).forEach((slot, i) => plan.set(rows[i], slot));
+          const slots=check(cuts);
+          if(!slots)return false;
+          slots.forEach((slot, i) => plan.set(rows[i], slot));
           return true;
         });
       }

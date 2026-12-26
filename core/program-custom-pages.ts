@@ -1,8 +1,64 @@
 import type {ProgramEvent,ProgramItem} from './program-store.js';
 import type {PagePlan,PageSlot} from './program-document.js';
+import {alignPages} from './program-document.js';
 
 export interface CustomGroup {show:ProgramEvent; indices:number[]}
 type Attach=(row:HTMLElement,cut:number,input:HTMLInputElement,range:()=>PageSlot|null)=>HTMLDetailsElement;
+
+// 目录锚定新版中的某一页；穿插节目锚定两页间的间隙，两者都要满足。
+export function addChapterCheck(section:HTMLElement,rows:ProgramItem[],total:number,
+  pairs:Map<number,number>,auto:PageSlot[],attach:Attach,expand:boolean) {
+  const controls=new Map<number,HTMLInputElement>();
+  rows.forEach((item,i)=>{
+    if(!item.chapterTitle)return;
+    const row=document.createElement('article');
+    row.className='custom-page chapter-check';
+    row.dataset.cut=String(i+1);
+    row.innerHTML='<span></span><b>新版第 <input type="number" required min="0" step="1"> 页</b><small></small>';
+    const label='目录「'+item.chapterTitle+'」 · 原第 '+(i+1)+' 页';
+    row.querySelector('span')!.textContent=label;
+    const input=row.querySelector('input')!;
+    input.setAttribute('aria-label',label+' 对应新版页码');
+    input.max=String(total);
+    const slot=auto[i];
+    input.value=slot.end>slot.start?String(slot.source+1):'';
+    const refresh=()=>{
+      input.setCustomValidity('');
+      const tip=input.value==='0'?'将移除此目录标记':pairs.get(i)===input.valueAsNumber-1?'文字匹配':'请核对起始页';
+      const status=row.querySelector('small')!;
+      status.textContent=tip+' · 填 0 只移除标记';
+      status.classList.toggle('needs-review',!input.value || input.value==='0' || pairs.get(i)!==input.valueAsNumber-1);
+    };
+    input.oninput=refresh;
+    refresh();
+    controls.set(i,input);
+    const details=attach(row,i+1,input,()=>pageRange(input.value,total));
+    if(expand){details.open=true;expand=false;}
+    section.append(row);
+  });
+  // 编辑别的目录或穿插位置后，原先的冲突可能已解决。
+  if(controls.size)section.addEventListener('input',()=>controls.forEach(field=>field.setCustomValidity('')));
+  return (cuts:Map<number,number>)=>{
+    const pinned=new Map(pairs);
+    let limit=total;
+    for(let i=rows.length-1;i>=0;i--){
+      const page=controls.get(i)?.valueAsNumber;
+      if(page){limit=page-1;pinned.set(i,limit);}
+      else if((pairs.get(i)??-1)>=limit)pinned.delete(i);
+    }
+    const slots=alignPages(rows.length,total,pinned,cuts);
+    for(const [i,input] of controls) {
+      const slot=slots[i];
+      if(input.valueAsNumber===0){slot.clearChapter=true;continue;}
+      if(slot.source!==input.valueAsNumber-1 || slot.start===slot.end) {
+        input.setCustomValidity('目录页码与其他目录或穿插位置冲突，请按演出顺序调整');
+        input.reportValidity();
+        return null;
+      }
+    }
+    return slots;
+  };
+}
 
 // UI 页码从 1 开始，内部使用左闭右开区间。明确填 0 才跳过旧条目。
 export function pageRange(value:string,total:number,matched?:number):PageSlot|null {
@@ -58,7 +114,7 @@ export function addCustomPages(section:HTMLElement,group:CustomGroup,total:numbe
     row.dataset.cut=String(page+1);
     row.innerHTML='<span></span><b>新版 <input required type="text" placeholder="页码或范围" autocomplete="off"> 页</b><small></small>';
     const label='#'+(index+1)+' · 原第 '+(page+1)+' 页';
-    row.querySelector('span')!.textContent=label+(item.note?' · '+item.note:'');
+    row.querySelector('span')!.textContent=label+(item.chapterTitle?' · 目录「'+item.chapterTitle+'」':'')+(item.note?' · '+item.note:'');
     const input=row.querySelector('input')!;
     input.setAttribute('aria-label',label+' 对应新版页码');
     input.value=matched!=null?String(matched+1):page<total?String(page+1):'';
@@ -68,8 +124,8 @@ export function addCustomPages(section:HTMLElement,group:CustomGroup,total:numbe
       const slot=range();
       input.setCustomValidity(slot?'':'请填写 1 到 '+total+' 的页码、连续范围或 0');
       const status=row.querySelector('small')!;
-      status.textContent=!slot?'请指定新版页码或填 0 跳过':slot.end===slot.start?'此条及其备注将移除':
-        (slot.source===matched?'文字匹配':'请核对')+' · 备注和计时保留在新版第 '+(slot.source+1)+' 页';
+      status.textContent=!slot?'请指定新版页码或填 0 跳过':slot.end===slot.start?(item.chapterTitle?'此条、目录和备注将移除':'此条及其备注将移除'):
+        (slot.source===matched?'文字匹配':'请核对')+' · '+(item.chapterTitle?'目录、':'')+'备注和计时保留在新版第 '+(slot.source+1)+' 页';
       status.classList.toggle('needs-review',!slot||slot.end===slot.start);
     };
     input.addEventListener('input',()=>{refresh();summarize();});

@@ -11,7 +11,7 @@ const normalize = (value: unknown) => String(value ?? '').normalize('NFKC').toLo
 
 function matches(item: Item | undefined, q: string, ev?: Show) {
   if (!item) return false;
-  return [item.name, item.title, item.note, item.type, host.types[item.type!]?.label,
+  return [item.name, item.title, item.chapterTitle, item.note, item.type, host.types[item.type!]?.label,
     partLabel(item.servicePart, ev?.service?.kind, ev?.service?.parts), item.responseTitle, item.responseGroup ? '回应诗歌' : '',
     item.sectionLabel, item.type === 'bible' ? '经文' : '', item.ref, item.subtitle,
     item.text, item.body, item.path?.split(/[\\/]/).pop()]

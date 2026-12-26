@@ -4,11 +4,14 @@ type Output = Frame & {index?: number; secOf?: number[]; sections?: {type: strin
 interface Snapshot {out: Output; item?: ProgramItem | null; lyric: ReturnType<typeof captureLyricPosition>}
 // 主控的操作模式和画面回退。只持有上一帧和临时插播前的帧，不写入节目单。
 import {on} from './sp-bus.js';
+import {initLiveNav} from './program-live-nav.js';
+import {skipped} from './program-skip.js';
+let liveNav:ReturnType<typeof initLiveNav>|undefined;
 import {showCardFeedback} from './program-card-actions.js';
 import {toast,esc,lsGet,lsSet,convertFileSrc,fileName} from './util.js';
 import {openStageSong} from './stage-song.js';
 import {getCurrentProgramEvent as eventNow, programActiveItem as active, clearProgramFilter, programStep} from './program.js';
-import {activate,programTransition,isItemPlayed,isReplayGuardOn,setReplayGuard,toggleReplayGuard} from './program-activate.js';
+import {programStepIndex,activate,programTransition,isItemPlayed,isReplayGuardOn,setReplayGuard,toggleReplayGuard} from './program-activate.js';
 import {previewProgram,standbyOnClick,sharedStandby,paintMode} from './program-standby.js';
 import {mountStandbyThumb} from './program-thumbs.js';
 import {getCurrentOutput,claimOutputSeq,pushToOutput,outputConfirmation,isOutputBlack,isOutputFrozen} from './output-main.js';
@@ -643,6 +646,7 @@ function paint() {
   }
   const ev=eventNow(), item=active(), board=$('room-board');
   const allItems = ev?.items || [];
+  liveNav?.paint(allItems,item);
   const staged=sharedStandby().id;
   const review = reviewId && staged && allItems.find(it=>it.id===staged);
   if (!review) reviewId='';
@@ -666,16 +670,20 @@ function paint() {
   }
   const hasParts = partsMap.size > 1 || (partsMap.size === 1 && allItems.some(it => !itemPartKey(it)));
   const partsBar = $('room-parts');
+  const chapters=allItems.flatMap((it,i)=>it.chapterTitle && it.id!=null ? [{
+    id:String(it.id),title:it.chapterTitle,position:it.type==='pdf'||it.type==='ppt'?'P'+((it.page??0)+1):'#'+(i+1),
+    label:it.chapterTitle+'　·　'+(it.type==='pdf'||it.type==='ppt'?'第 '+((it.page??0)+1)+' 页　':'')+'#'+(i+1)
+  }] : []);
   if (browsePart && browsePart !== '__all__' && !partsMap.has(browsePart)) {
     browsePart = null;
   }
   const activePartKey = focus ? itemPartKey(focus) : '';
   const selectedPart = browsePart ?? (activePartKey || '__all__');
 
-  const pSig = JSON.stringify([ev?.id, allItems.length, [...partsMap.values()].map(p => [p.key, p.label, p.count, p.hasActive]), selectedPart, browsePart]);
+  const pSig = JSON.stringify([ev?.id, allItems.length, chapters, [...partsMap.values()].map(p => [p.key, p.label, p.count, p.hasActive]), selectedPart, browsePart]);
   if (partsSig !== pSig) {
     partsSig = pSig;
-    partsBar.hidden = !hasParts;
+    partsBar.hidden = !hasParts && !chapters.length;
     if (hasParts) {
       const pills: string[] = [];
       const mkPill = (key: string, label: string, count: number, isActivePart: boolean) => {
@@ -692,6 +700,34 @@ function paint() {
     } else {
       partsBar.replaceChildren();
     }
+    if(chapters.length) {
+      const menu=document.createElement('select');
+      menu.id='room-chapters';
+      menu.setAttribute('aria-label','节目目录');
+      menu.title='只定位，不切换大屏';
+      menu.add(new Option('节目目录 · '+chapters.length+' 项',''));
+      for(const entry of chapters) menu.add(new Option(entry.label,entry.id));
+      menu.onchange=()=>{
+        const id=menu.value;
+        menu.selectedIndex=0;
+        menu.blur();
+        if(!id || !live() || ev!==eventNow()) return;
+        locateOnBoard(id,true);
+      };
+      partsBar.prepend(menu);
+      if(browsePart==='__all__' && !partsBar.querySelector('[data-part-follow]')) {
+        partsBar.insertAdjacentHTML('beforeend','<button type="button" class="room-part-follow" data-part-follow="1">回到当前</button>');
+      }
+      if(!hasParts) for(const chapter of chapters) {
+        const jump=document.createElement('button');
+        jump.type='button';
+        jump.className='room-part-pill';
+        jump.dataset.chapter=chapter.id;
+        jump.title=chapter.label+' · 只定位，不切屏';
+        jump.innerHTML=esc(chapter.title)+' <span>'+esc(chapter.position)+'</span>';
+        partsBar.append(jump);
+      }
+    }
   }
 
   const group = selectedPart === '__all__'
@@ -707,8 +743,8 @@ function paint() {
   // 首尾自动禁用上下页按钮
   const prevBtn = $('room-prev') as HTMLButtonElement;
   const nextBtn = $('room-next') as HTMLButtonElement;
-  if (prevBtn) prevBtn.disabled = !allItems.length || activeIdxAll <= 0;
-  if (nextBtn) nextBtn.disabled = !allItems.length || (activeIdxAll >= 0 && activeIdxAll >= allItems.length - 1);
+  if (prevBtn) prevBtn.disabled = programStepIndex(allItems,activeIdxAll,-1)<0;
+  if (nextBtn) nextBtn.disabled = programStepIndex(allItems,activeIdxAll,1)<0;
 
   board.classList.toggle('reviewing', !!review);
   $('room-review').hidden = !review;
@@ -717,7 +753,7 @@ function paint() {
     + part + '  ' + (i < 0 ? (group.length + ' 项') : (i + 1) + ' / ' + group.length)
     + (!review && !browsingOther && !temporary && isSermonPart(key) ? (i === group.length - 1 ? ' · 末页锁定' : ' · 翻页笔控制') : '');
 
-  const sig = JSON.stringify([ev?.id, selectedPart, group.map(it => [it.id, it.note || ''])]);
+  const sig = JSON.stringify([ev?.id, selectedPart, group.map(it => [it.id, it.note || '',it.chapterTitle,skipped(it)])]);
   if (viewKey !== sig) {
     viewKey = sig;
     observer?.disconnect();
@@ -743,7 +779,7 @@ function paint() {
         '<div class="room-card-head">'
           + '<span class="room-card-num">' + String(index + 1).padStart(2, '0') + '</span>'
           + '<span class="room-card-type" data-type="' + esc(it.type) + '">' + esc(typeLbl) + '</span>'
-          + '<span class="room-card-title">' + esc(it.name || it.title || typeLbl) + '</span>'
+          + '<span class="room-card-title">' + esc(it.chapterTitle?'◆ '+it.chapterTitle:it.name || it.title || typeLbl) + '</span>'
           + '<span class="room-card-badge" aria-hidden="true"></span>'
         + '</div>'
         + (text ? '<div class="room-words">' + esc(text) + '</div>' : '<div class="pg-thumb" data-index="' + index + '"></div>')
@@ -756,6 +792,8 @@ function paint() {
         if (reviewId || e.altKey || standbyOnClick()) previewProgram(target.id);
         else activate(target);
       };
+      btn.classList.toggle('plan-skipped',skipped(it));
+      btn.disabled=skipped(it);
       board.append(btn);
       if (!text) {
         const thumb = btn.querySelector<HTMLElement>('.pg-thumb');
@@ -782,11 +820,18 @@ function paint() {
   }
 }
 
-function locateOnBoard(id: string) {
+function locateOnBoard(id: string, chapter=false) {
   if (!live() || !id) return;
-  reviewId = id===sharedStandby().id && id!==active()?.id ? id : '';
+  // 目录只滚动定位，不能把「浏览预选」变回单击直接播放。
+  if(chapter) browsePart='__all__';
+  else {
+    browsePart=null;
+    reviewId = id===sharedStandby().id && id!==active()?.id ? id : '';
+  }
   paint();
-  const row = $('room-board').querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
+  const board=$('room-board');
+  board.querySelectorAll('.pg-taken').forEach(node=>node.classList.remove('pg-taken'));
+  const row = board.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
   row?.scrollIntoView({block:'nearest'});
   showCardFeedback(row,'pg-taken');
 }
@@ -808,7 +853,10 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
     '<div id="room-parts" role="tablist" aria-label="环节切换" hidden></div>'+
     '<div id="room-interrupt" role="status" hidden><strong></strong><b></b><span></span></div>'+
     '<div id="room-review" hidden><strong>浏览预选 · 点卡片仅预选</strong><span>Ctrl+Enter 播放预选 · 翻页键仍控制当前画面</span><button class="mini-btn">回到当前</button></div>'+
-    '<div id="room-board"></div>');
+    '<div id="room-progress"><button id="room-directory">节目目录</button><span></span><strong></strong><button id="room-skip" title="仅本次现场模式生效">跳过下一项</button><button hidden id="room-resume"></button></div>'+
+    '<div id="room-work"><aside><form><select aria-label="跳页文稿"></select><input aria-label="跳转页码" autocomplete="off"><button>预选</button></form>'+
+    '<button id="room-take-page" disabled>确认投放预选页</button><nav aria-label="现场节目目录"></nav></aside><div id="room-board"></div></div>');
+  liveNav=initLiveNav(locateOnBoard,paint);
   on('sp:program-transport', request => {
     if (!temporary) return;
     request.handled = true;
@@ -819,6 +867,10 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
     if (!btn) return;
     btn.blur();
+    if(btn.dataset.chapter) {
+      locateOnBoard(btn.dataset.chapter,true);
+      return;
+    }
     if (btn.dataset.partFollow) {
       browsePart = null;
       reviewId = '';
@@ -861,6 +913,7 @@ export function initStageRoom(setLock: (locked: boolean, silent: boolean) => voi
       guardOwned=false;
       observer?.disconnect();
       viewKey=reviewId=partsSig='';
+      liveNav?.reset();
       browsePart=null;
       $('room-parts').hidden=true;
       $('room-parts').replaceChildren();

@@ -1,5 +1,7 @@
 import {buildProgramOutline, groupRange, type Group} from './program-groups.js';
 import {openArrange} from './program-arrange.js';
+import {editChapters} from './program-chapters.js';
+import {pushUndo} from './undo.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
 type Bindings = Pick<Host, 'curEvent' | 'active' | 'staged' | 'selecting' | 'reveal' | 'activate' | 'rememberBatch' | 'save' | 'remove' | 'transfer'>;
@@ -37,7 +39,7 @@ function paint(g?: Group | null) {
   const link = g.row!.querySelector<HTMLElement>('.pg-outline-jump')!;
   if (active) link.setAttribute('aria-current','step');
   else link.removeAttribute('aria-current');
-  link.title = `${g.title}　${idle}\n单击定位${active ? '当前页' : '第一页'} · Alt+单击预选第一页`;
+  link.title = `${g.title}　${idle}\n单击定位${active && !host.curEvent()?.items[g.start]?.chapterTitle ? '当前页' : '第一页'} · Alt+单击预选第一页`;
 }
 
 // 翻页只更新前后两组，保留目录滚动位置、焦点和已打开的菜单。
@@ -101,6 +103,7 @@ function menu(g: Group) {
     ${button('move','移动到其他场…')}${button('copy','复制到其他场…')}
     ${button('insert-after','在此组后插入文件…')}
     ${button('insert-lyrics','插入歌词…')}
+    ${button('chapter',firstItem.chapterTitle?'编辑目录…':'自定义目录…')}
     ${(docPath || mediaPath) ? button('replace',replaceBtnLabel) : ''}
   </div>${button('del',`移除整组（${g.count} 项）…`)}` :
     `<p>${locked() ? '现场已锁定' : '多选中'}，不能调整整组节目</p>`);
@@ -110,6 +113,7 @@ function menu(g: Group) {
     if (op === 'preview' || op === 'play') return first(g, op === 'play');
     if (!canEdit()) return;
     switch (op) {
+      case 'chapter': return editChapters(host.curEvent()!,firstItem,host.curEvent,host.save);
       case 'up': return move(g, groups[i-1], false);
       case 'down': return move(g, groups[i+1], true);
       case 'top': return move(g, groups[0], false);
@@ -131,10 +135,21 @@ export function initProgramOutline(options: Bindings) {
   $('pg-arrange').onclick=()=>{
     if (!canEdit()) return toast('请先解除现场锁并退出多选');
     const ev=host.curEvent();
-    if (!ev || ev.items.length<2) return toast('至少需要两项节目才能调整顺序');
+    if (!ev?.items.length) return toast('请先添加节目');
     openArrange(ev,host.active(),next=>{
       if (!canEdit() || host.curEvent()!==ev) return false;
-      host.rememberBatch('快速编排',ev,ev.items,true);
+      const before=ev.items.slice();
+      const previous=new Map(before.map(it=>[it.id,it]));
+      const added=new Set(next.filter(it=>!previous.has(it.id)).map(it=>it.id));
+      pushUndo('快速编排',()=>{
+        const now=new Map(ev.items.map(it=>[it.id,it]));
+        const restored=before.filter(it=>now.has(it.id)).map(it=>{
+          const current=now.get(it.id)!;
+          return {...current,planSec:it.planSec,skipped:it.skipped,chapterTitle:it.chapterTitle,chapterColor:it.chapterColor};
+        });
+        ev.items=[...restored,...ev.items.filter(it=>!previous.has(it.id)&&!added.has(it.id))];
+        host.save();
+      });
       ev.items=next;
       host.save();
       return true;
@@ -154,11 +169,12 @@ export function initProgramOutline(options: Bindings) {
     if ((e.target as Element).closest<HTMLElement>('.pg-outline-grip')) return;
     if (e.detail) (e.target as Element).closest<HTMLElement>('button')?.blur();
     if (e.altKey) first(g, false);
-    else host.reveal(g === current ? host.active() : g.ids[0]);
+    else host.reveal(g === current && !host.curEvent()?.items[g.start]?.chapterTitle ? host.active() : g.ids[0]);
   });
   box.addEventListener('dblclick', e => {
     const g = groupAt(e);
-    if (!g || !(e.target as Element).closest<HTMLElement>('.pg-outline-jump') || e.altKey) return;
+    if (!g || !(e.target as Element).closest<HTMLElement>('.pg-outline-jump') || e.altKey ||
+        host.curEvent()?.items[g.start]?.chapterTitle) return;
     // 现场锁和筹备期间，连续点名称不会让大屏突然回到第一页。
     first(g, !locked() && !standbyOnClick());
   });
@@ -192,7 +208,7 @@ export function renderProgramOutline(ev?: Show) {
     <div class="pg-outline-row" data-id="${esc(g.ids[0])}">
       <span class="pg-outline-grip" title="拖动调整整组顺序" aria-hidden="true">⠿</span>
       <button type="button" class="pg-outline-jump">
-        <span class="pg-outline-name">${esc(g.title)}</span>
+        <span class="pg-outline-name">${ev?.items[g.start]?.chapterTitle?'<b aria-label="自定义目录">◆ </b>':''}${esc(g.title)}</span>
         <span class="pg-outline-meta"><span class="pg-outline-ic ${g.typeCls}">${esc(g.icon)}</span>
         <span class="pg-outline-badge"></span></span>
       </button>

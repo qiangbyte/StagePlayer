@@ -127,17 +127,56 @@ export async function checkDocumentReview(page:Page){
   assert.equal(await dialog.getByRole('textbox').inputValue(),'4')
   await dialog.locator('footer button').last().click()
   assert.deepEqual(await result(),[2,3])
-  const shift=await page.evaluate(async()=>{
+  const shift=page.evaluate(async()=>{
     const {reviewReplacement}=await import('/js/program-document-review.js')
     const {replaceDocumentPages}=await import('/js/program-document.js')
     const oldPath='earlier.pptx',newPath='later.pptx'
     const items:ProgramItem[]=Array.from({length:3},(_,page)=>({id:'n'+page,name:'页',type:'ppt',path:oldPath,page,pages:3,note:'备注'+page}))
     const plan=await reviewReplacement([{id:'solo',name:'单场',items}],()=>true,{
-      oldPath,newPath,newType:'ppt',newPages:4,progress:{ask(){throw Error('没有穿插时无需弹窗')},file(){},stage(){}}
+      oldPath,newPath,newType:'ppt',newPages:4,progress:{ask:fn=>fn(),file(){},stage(){}}
     })
     return replaceDocumentPages(items,()=>true,{type:'ppt',path:newPath,pages:4,name:String},()=> 'new',plan!).items.map(it=>it.note)
   })
-  assert.deepEqual(shift,['','备注0','备注1','备注2'])
+  await dialog.locator('.document-diff[open]').waitFor()
+  assert.match(await dialog.locator('.document-diff summary').innerText(),/新增 1/)
+  await dialog.locator('footer button').last().click()
+  assert.deepEqual(await shift,['','备注0','备注1','备注2'])
+  await page.evaluate(async()=>{
+    const {reviewReplacement}=await import('/js/program-document-review.js')
+    const {replaceDocumentPages}=await import('/js/program-document.js')
+    const items:ProgramItem[]=Array.from({length:3},(_,page)=>({id:'a'+page,name:'页',type:'ppt',path:'earlier.pptx',page,pages:3}))
+    items[1].chapterTitle='敬拜'
+    const review=reviewReplacement([{id:'chapters',name:'目录',items}],()=>true,{
+      oldPath:'earlier.pptx',newPath:'later.pptx',newType:'ppt',newPages:4,progress:{ask:fn=>fn(),file(){},stage(){}}
+    }).then(plan=>plan && replaceDocumentPages(items,()=>true,{type:'ppt',path:'later.pptx',pages:4,name:String},()=> 'added',plan).items.map(it=>it.chapterTitle||''))
+    Object.assign(window,{review})
+  })
+  assert.equal(await dialog.locator('.chapter-check input').inputValue({timeout:3500}),'3')
+  assert.match(await dialog.locator('.chapter-check').innerText(),/原第 2 页[\s\S]*文字匹配/)
+  await dialog.locator('footer button').last().click()
+  assert.deepEqual(await result(),['','','敬拜',''])
+  await page.evaluate(async()=>{
+    const {reviewReplacement}=await import('/js/program-document-review.js')
+    const {replaceDocumentPages}=await import('/js/program-document.js')
+    const path='review-old.pdf'
+    const items:ProgramItem[]=Array.from({length:3},(_,page)=>({id:'c'+page,name:'页',type:'pdf',path,page,pages:3}))
+    items[0].chapterTitle='开场'
+    items[1].chapterTitle='敬拜'
+    items[2].chapterTitle='结束'
+    const review=reviewReplacement([{id:'manual',name:'手动核对',items}],()=>true,{
+      oldPath:path,newPath:path,newType:'pdf',newPages:5,progress:{ask:fn=>fn(),file(){},stage(){}}
+    }).then(plan=>plan && replaceDocumentPages(items,()=>true,{type:'pdf',path,pages:5,name:String},()=> 'new',plan)
+      .items.map(it=>it.chapterTitle||''))
+    Object.assign(window,{review})
+  })
+  const markers=dialog.locator('.chapter-check input')
+  await markers.nth(1).fill('4',{timeout:3000})
+  await dialog.locator('footer button').last().click()
+  assert.ok(await markers.nth(2).evaluate((el:HTMLInputElement)=>el.validity.customError))
+  await markers.nth(2).fill('5')
+  await markers.first().fill('0')
+  await dialog.locator('footer button').last().click()
+  assert.deepEqual(await result(),['','','','敬拜','结束'])
   console.log('Mixed full presentation and encore, standalone notes PASS')
   console.log('PDF and PPT visual review, interleaved media order and cancel PASS')
 }

@@ -1,3 +1,4 @@
+import {skipped as isSkipped} from './program-skip.js';
 import type { ProgramEvent, ProgramItem } from './program-store.js';
 
 type Id = ProgramItem['id'] | null;
@@ -216,6 +217,7 @@ export async function activate(
   opts?: { skipReplayGuard?: boolean },
 ) {
   if (!item) return false;
+  if(isSkipped(item) && !restoreFrame){toast('该节目已跳过，请先恢复');return false;}
   // 活动防重放：已播过的条目需间隔 500ms 后（3.5 秒内）再点一次或再按一次上一条才重播；未播过的临场跳播与明确设定的定时/倒计时自动开播不受影响。
   if (typeof restoreFrame !== 'function' && !opts?.skipReplayGuard && guardReplayClick(item)) return false;
   // 音画分离模式：点击音乐只切背景声，绝不抢走当前大屏 PPT/PDF/经文/歌词的焦点
@@ -354,7 +356,8 @@ export function programGo() {
   const activeId = h.getActiveItemId();
   let idx = -1;
   if (activeId) idx = ev.items.findIndex((i) => i.id === activeId);
-  if (idx < 0) idx = 0;
+  if (idx < 0 || isSkipped(ev.items[idx])) idx = ev.items.findIndex(it=>!isSkipped(it));
+  if(idx<0){toast('本场节目均已跳过');return false;}
   const item = ev.items[idx];
   if (item.type === 'audio') {
     const snap = getAudioSnapshot();
@@ -382,7 +385,7 @@ export function programGo() {
 export function programStepIndex(items: ProgramItem[], index: number, delta: number, split = h.getSplitAvMode()) {
   if (!delta) return -1;
   let next = index + delta;
-  while (split && items[next]?.type === 'audio') next += Math.sign(delta);
+  while (isSkipped(items[next]) || (split && items[next]?.type === 'audio')) next += Math.sign(delta);
   return items[next] ? next : -1;
 }
 

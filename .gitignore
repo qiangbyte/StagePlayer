@@ -91,6 +91,11 @@ data/score-library/
 /src/js/program-song-insert.js
 /src/js/program-song-target.js
 /src/js/program-groups.js
+/src/js/program-chapters.js
+/src/js/program-planning.js
+/src/js/program-live-nav.js
+/src/js/program-skip.js
+/src/js/program-diff.js
 /src/js/program-arrange.js
 /src/js/program-picker-thumbs.js
 /src/js/program-live-preview.js

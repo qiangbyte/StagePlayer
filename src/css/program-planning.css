@@ -1,0 +1,58 @@
+#pg-arranger .arrange-position label {font-size:12px}
+#pg-arranger .arrange-position input {width:76px}
+#pg-arranger .arrange-tools {gap:6px;padding:9px 14px}
+#pg-arranger .arrange-tools button {padding:7px 9px}
+#pg-arranger .arrange-tools select {min-width:130px}
+#pg-arranger .st-grid button {position:relative;touch-action:pan-y;cursor:grab;border-top:3px solid var(--stripe)}
+#pg-arranger .st-grid .pg-thumb {pointer-events:none}
+#pg-arranger .st-grid .drag-before {box-shadow:-6px 0 #25d4a8}
+#pg-arranger .st-grid .drag-after {box-shadow:6px 0 #25d4a8}
+#pg-arranger .st-grid .dragging {opacity:.55;cursor:grabbing}
+#pg-arranger .dense {gap:9px}
+#pg-arranger .dense button > span {font-size:11px;padding:5px}
+#pg-arranger nav button[hidden],#room-work [hidden],#room-progress [hidden] {display:none}
+#pg-arranger .arr-section {display:flex;border-left:3px solid var(--stripe);padding-left:3px;margin:6px 0}
+#pg-arranger .arr-section button {margin:0;padding:7px 5px;font-weight:600;grid-template-columns:1fr auto}
+#pg-arranger .arr-section [data-fold] {width:30px;color:var(--stripe)}
+.plan-skipped {opacity:.53;position:relative}
+.plan-skipped::after {content:'已跳过';position:absolute;right:4px;top:4px;z-index:3;color:white;background:#352526;padding:3px 6px;border-radius:6px;font-size:11px;pointer-events:none}
+dialog.program-picker:is(.plan-popup,.plan-templates) {width:min(92vw,530px);height:auto;max-height:85vh;overflow:auto}
+dialog.program-picker.plan-popup[open] {display:block;padding:20px}
+.plan-popup p,.plan-templates p,.plan-templates small {color:var(--muted);line-height:1.6;font-size:14px}
+.plan-popup [data-at] {width:100%;text-align:left;margin-top:6px}
+.plan-popup footer {justify-content:flex-end}
+.plan-popup label {margin-top:12px}
+.plan-popup input,.plan-templates input,#room-work :is(input,select) {min-width:0;flex:1;color:var(--ink);background:var(--canvas);border:1px solid var(--line);border-radius:7px;padding:8px}
+.plan-popup input[type=color] {padding:2px;max-width:70px;height:32px}
+.plan-templates section {padding:0 18px 14px;overflow:auto}
+.plan-templates article {display:flex;align-items:center;gap:6px;padding:10px 0;border-top:1px solid var(--line)}
+.plan-templates article div {flex:1;min-width:0;display:grid;overflow-wrap:anywhere}
+#room-progress,#room-work {display:none}
+.room-live #room-progress,.room-live #room-work {display:flex;min-width:0}
+.room-live #room-work {flex:1;min-height:0}
+#room-progress {align-items:center;gap:9px;padding:6px var(--pad);font-size:13px;border-bottom:1px solid var(--line)}
+#room-progress strong {flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#room-progress .media-next {color:#df9420}
+#room-work aside {display:flex;flex-direction:column;gap:8px;width:clamp(174px,16vw,264px);padding:10px;border-right:1px solid var(--line);background:var(--sheet)}
+#room-work nav {overflow:auto}
+#room-work aside button,#room-progress button {color:var(--ink);background:var(--canvas);border:1px solid var(--line);border-radius:7px;padding:6px 9px;cursor:pointer;font:inherit}
+#room-work aside button:disabled,#room-progress button:disabled {opacity:.45;cursor:default}
+#room-work nav button {display:flex;gap:7px;text-align:left;align-items:center;width:100%;font-size:14px;padding:10px 6px;margin:4px 0;border-left:3px solid var(--stripe)}
+#room-work nav small {color:var(--muted);white-space:nowrap}
+#room-work nav span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#room-work nav .live-current {background:var(--tint);color:var(--link);font-weight:bold}
+#room-work nav .live-next {border-color:#2bae88}
+#room-work nav button:hover,#room-progress button:hover {border-color:var(--link)}
+#room-work form {display:flex;flex-wrap:wrap;gap:5px}
+#room-work form select {flex-basis:100%;width:100%}
+#room-work aside #room-take-page:enabled {background:#514eda;color:white}
+#room-work #room-board {min-width:0}
+
+#pg-arranger nav .drag-before{box-shadow:inset 0 3px #88adff}
+#pg-arranger nav .drag-after{box-shadow:inset 0 -3px #88adff}
+.doc-review .document-diff{border:1px solid #555973;border-radius:8px;padding:10px;overflow-wrap:anywhere}
+.document-diff summary{cursor:pointer;font-weight:600}
+.document-diff [data-change]{padding:5px 0;border-top:1px solid #ffffff18}
+.document-diff [data-change="新增"]{color:#5cdba0}
+.document-diff [data-change="疑似修改"]{color:#ffce66}
+.document-diff [data-change="删除"]{color:#ff8a91}

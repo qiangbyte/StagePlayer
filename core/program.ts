@@ -1,4 +1,7 @@
+import {skipped as isSkipped} from './program-skip.js';
 import {initShowDesk} from './show-desk.js';
+import {openTemplates} from './program-planning.js';
+import {archiveDocument,backupBeforeReplacement} from './show-records.js';
 import { getActiveModule } from './workspace.js';
 import type {ProgramItem as Item, ProgramEvent as Show, StoredEvent} from './program-store.js';
 import type {LibrarySong} from './lyrics-show.js';
@@ -109,6 +112,7 @@ import {
 } from './util.js';
 import { emitBus, on as onBus } from './sp-bus.js';
 import { openSongTarget } from './program-song-target.js';
+import { editChapters } from './program-chapters.js';
 import { isOutputWindowOpen, isOutputFrozen } from './output-main.js';
 import {
   bindSeekHost, bindMediaSeek, bindProgramCardSeek, syncItemSeek,
@@ -742,7 +746,8 @@ export function initProgram() {
       toast('⏰ 倒计时已结束，但输出画面已冻结 · 请解冻后手动播放第 1 条', 5000);
       return;
     }
-    const first = ev.items[0];
+    const first = ev.items.find(it=>!isSkipped(it));
+    if(!first)return toast('本场节目均已跳过');
     toast(`⏰ 倒计时结束 · 自动播放「${first.name || first.title || '第 1 条'}」`, 3200);
     activate(first, null, { skipReplayGuard: true });
     if (!isOutputWindowOpen()) {
@@ -943,15 +948,18 @@ export function initProgram() {
     const matches = (it: Item) => it.path === detail.oldPath && (it.type === 'ppt' || it.type === 'pdf');
     const affected = events.filter(ev => ev.items.some(matches));
     const snapshots = affected.map(ev => ev.items.slice());
-    detail.review = reviewReplacement(affected, matches, detail).then(plan => {
+    detail.review = reviewReplacement(affected, matches, detail).then(async plan => {
+      if(!plan || !affected.length)return plan;
+      const copy=await archiveDocument(detail.oldPath);
       if (plan && (events.filter(ev => ev.items.some(matches)).length !== affected.length ||
         affected.some((ev, i) => !events.includes(ev) || ev.items.length !== snapshots[i].length ||
           snapshots[i].some((it, j) => it !== ev.items[j])))) {
         toast('节目已变动，请重新替换');
         return null;
       }
+      if(!backupBeforeReplacement(affected,show=>programCaption(show.items.find(matches)!),{path:detail.oldPath,copy}))return null;
       return plan;
-    });
+    }).catch(err=>{toast('未替换文稿：'+String(err),6000);return null;});
   });
 
   // PPT / PDF 覆盖替换后，原地同步更新所有包含该文件的节目单（保留顺序、备注与倒计时设置）
@@ -1076,6 +1084,7 @@ export function initProgram() {
   $('pg-add-ppt').addEventListener('click', () => addItems('ppt'));
   $('pg-add-pdf').addEventListener('click', () => addItems('pdf'));
   $('pg-insert-lyrics')?.addEventListener('click', () => insertLyrics());
+  $('pg-templates').onclick=()=>openTemplates(curEvent,appendImportedProgramEvent);
   $('pg-add-song')?.addEventListener('click', async () => {
     try {
       const { openScoreSearchForProgram } = await import('./lyrics-show.js');
@@ -1412,6 +1421,7 @@ export function initProgram() {
           return toast('请先解除现场锁');
         }
         if (op === 'note') editItemNote(item);
+        if (op === 'chapter') editChapters(ev,item,curEvent,save);
         if (op === 'cue') editItemCue(item);
         if (op === 'edit') editItemContent(item);
         if (op === 'position') editItemOrder(item);
@@ -2139,6 +2149,7 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
       oldPath, newPath: path, newType: type, newPages: pages, progress, labels: candidate?.labels, preview:candidate?.preview,
     });
     if (!plan) return;
+    const copy=await archiveDocument(oldPath);
     if (ev !== curEvent() || ev.items.length !== snapshot.length || snapshot.some((it, i) => it !== ev.items[i])
         || original.some(it => !matches(it))) {
       return toast('节目已变动，请重新替换');
@@ -2147,6 +2158,7 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
     if (item.servicePart && original.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
       return toast('请先切离正在播放或加载的环节');
     }
+    if(!backupBeforeReplacement([ev],programCaption(item),{path:oldPath,copy}))return;
     candidate?.commit();
   } catch (err) {
     return toast('替换失败，原节目单已保留：' + ((err as Error)?.message || err), 6000);
@@ -2169,7 +2181,7 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
   updateNowBar();
   syncSelectionUi();
   const tip = result.shortened ? '，页数减少，请核对穿插位置' : '，已保留穿插顺序';
-  toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${pages} 页）${tip}`, 5000);
+  toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${pages} 页）${tip}。可在「演出管理 → 历史版本」恢复`, 5000);
 }
 
 /** 音视频/图片：替换文件，同步更新路径与文件名，保留条目位置、备注与倒计时 */
@@ -2947,6 +2959,7 @@ function trySoftRefreshItems() {
   const aidx = activeIndex();
   items.forEach((it, i) => {
     const row = rows[i];
+    row.classList.toggle('plan-skipped',!!isSkipped(it));
     row.classList.toggle('active', it.id === activeItemId);
     row.classList.toggle('done', aidx >= 0 && i < aidx);
     const meta = TYPE_META[it.type!] || { icon: '▪', label: '', color: '#888' };
@@ -3146,6 +3159,7 @@ function itemRowHtml(it: Item, i: number, state: string, isGrid: boolean) {
 
 /** 只改序号与 active/done 状态（复用行在重排后调用） */
 function patchRowPosition(row: HTMLElement, it: Item, i: number, aidx: number) {
+  row.classList.toggle('plan-skipped',!!isSkipped(it));
   row.classList.toggle('active', it.id === activeItemId);
   row.classList.toggle('done', aidx >= 0 && i < aidx);
   row.classList.toggle('is-selected', selectedIds.has(it.id));

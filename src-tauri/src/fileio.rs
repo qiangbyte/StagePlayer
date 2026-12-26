@@ -212,7 +212,7 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
 
   let kind = kind.trim().to_ascii_lowercase();
   let kind = match kind.as_str() {
-    "audio" | "video" | "ppt" | "pdf" | "image" | "lyrics" | "other" => kind,
+    "audio" | "video" | "ppt" | "pdf" | "image" | "lyrics" | "other" | "doc-version" => kind,
     _ => "other".into(),
   };
   let src = PathBuf::from(path.trim().trim_matches('"'));
@@ -233,14 +233,14 @@ fn import_media_blocking(app: &AppHandle, path: &str, kind: &str) -> Result<Stri
   let canon_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
   // 已经在素材库里：不再复制
   if let Ok(root) = fs::canonicalize(&media_root) {
-    if canon_src.starts_with(&root) {
+    if canon_src.starts_with(&root) && (kind != "doc-version" || canon_src.starts_with(root.join("doc-version"))) {
       return Ok(canon_src.to_string_lossy().into_owned());
     }
   }
   // 也认 AppData/media（旧导入）
   if let Ok(ad) = app.path().app_data_dir() {
     if let Ok(root) = fs::canonicalize(ad.join("media")) {
-      if canon_src.starts_with(&root) {
+      if kind != "doc-version" && canon_src.starts_with(&root) {
         return Ok(canon_src.to_string_lossy().into_owned());
       }
     }

@@ -1,3 +1,4 @@
+import {skipped as isSkipped} from './program-skip.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
 type Bindings = Pick<Host, 'curEvent' | 'getActiveItemId' | 'save' | 'renderItems' | 'syncAudioBar' | 'syncPlayGoBtn' | 'updateNowBar' | 'activate' | 'activeIndex' | '$'>;
@@ -206,7 +207,7 @@ export function renderBgAudioDock() {
   const countEl = h.$('bg-audio-count');
   if (!listEl) return;
   const ev = h.curEvent();
-  const audios = (ev?.items || []).filter((i) => i.type === 'audio');
+  const audios = (ev?.items || []).filter((i) => !isSkipped(i) && i.type === 'audio');
   if (countEl && countEl.textContent !== String(audios.length)) {
     countEl.textContent = String(audios.length);
   }
@@ -307,7 +308,7 @@ export function initBgAudioDock() {
   h.$('bg-audio-toggle')?.addEventListener('click', () => {
     const snap = getAudioSnapshot();
     if (!snap.path) {
-      const first = (h.curEvent()?.items || []).find((i) => i.type === 'audio');
+      const first = (h.curEvent()?.items || []).find((i) => !isSkipped(i) && i.type === 'audio');
       if (first) playBgAudioItem(first);
       else toast('当前节目单暂无音乐');
       blurDock();
@@ -468,7 +469,7 @@ export function paintBgAudioCards() {
 
 let bgRequest = 0;
 export async function playBgAudioItem(item: Item, opts?: { stepTrack?: boolean; skipGuard?: boolean }) {
-  if (!item || item.type !== 'audio') return false;
+  if (!item || isSkipped(item) || item.type !== 'audio') return false;
   const ev = h.curEvent();
   if (!opts?.skipGuard && isReplayGuardOn() && ev?.id && item.id != null && item.id !== bgAudioItemId) {
     const escaped = CSS.escape(String(item.id));
@@ -508,7 +509,7 @@ export function stepBgAudio(delta: number) {
     return ok;
   }
   const ev = h.curEvent();
-  const audios = (ev?.items || []).filter((i) => i.type === 'audio');
+  const audios = (ev?.items || []).filter((i) => !isSkipped(i) && i.type === 'audio');
   if (!audios.length) {
     // 节目单无音乐时再退回音频库，避免浮条上一曲/下一曲完全失灵
     if (snap.path) {
@@ -545,7 +546,7 @@ export function stepBgAudio(delta: number) {
 export function toggleBgAudio() {
   const snap = getAudioSnapshot();
   if (!snap.path) {
-    const first = (h.curEvent()?.items || []).find((i) => i.type === 'audio');
+    const first = (h.curEvent()?.items || []).find((i) => !isSkipped(i) && i.type === 'audio');
     if (first) {
       playBgAudioItem(first);
       toast(`♪ ${first.name || fileName(first.path)}`, 1400);
@@ -646,7 +647,7 @@ export function handleProgramAudioEnded(detail: {path?: string}) {
   const activeItemId = h.getActiveItemId();
   const bgItem = (bgAudioItemId && ev.items.find((i) => i.id === bgAudioItemId))
     || ev.items.find((i) => i.id === activeItemId && i.type === 'audio')
-    || (endedPath ? ev.items.find((i) => i.type === 'audio' && i.path === endedPath) : null);
+    || (endedPath ? ev.items.find((i) => !isSkipped(i) && i.type === 'audio' && i.path === endedPath) : null);
 
   if (pgAudioMode === 'one') {
     if (bgItem) playBgAudioItem(bgItem, { skipGuard: true });
@@ -662,7 +663,7 @@ export function handleProgramAudioEnded(detail: {path?: string}) {
   }
   if (pgAudioMode === 'next-audio') {
     const startIdx = bgItem ? ev.items.indexOf(bgItem) : h.activeIndex();
-    const nextAudio = ev.items.slice(Math.max(0, startIdx + 1)).find((i) => i.type === 'audio');
+    const nextAudio = ev.items.slice(Math.max(0, startIdx + 1)).find((i) => !isSkipped(i) && i.type === 'audio');
     if (!nextAudio) {
       h.updateNowBar();
       h.syncAudioBar(true);

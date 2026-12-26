@@ -806,6 +806,65 @@ export async function prepareShowPage(path: string, page: number, signal: AbortS
 }
 
 // 预读和核对共用同一个解析结果；用户确认后才写入文稿库。
+export async function pdfBookmarks(path:string) {
+  const cached=docs.find(d=>d.path===path)?.pdfDoc;
+  const pdf=cached||await readPdf(path);
+  const result=new Map<number,string>();
+  try {
+    const stack=(await pdf.getOutline()||[]).slice().reverse();
+    while(stack.length) {
+      const mark=stack.pop()!;
+      for(let i=mark.items.length-1;i>=0;i--) stack.push(mark.items[i]);
+      const title=mark.title?.trim();
+      if(!mark.dest || !title) continue;
+      try {
+        const dest=typeof mark.dest==='string'?await pdf.getDestination(mark.dest):mark.dest;
+        const ref=dest?.[0];
+        if(ref==null) continue;
+        const page=typeof ref==='number'?ref:await pdf.getPageIndex(ref);
+        if(Number.isInteger(page) && page>=0 && page<pdf.numPages && !result.has(page)) result.set(page,title);
+      } catch { /* 跳过损坏或指向外部文件的书签 */ }
+    }
+    return result;
+  } finally {
+    if(!cached) await pdf.destroy().catch(()=>{});
+  }
+}
+
+export async function pdfTitleCandidates(path:string) {
+  const cached=docs.find(d=>d.path===path)?.pdfDoc;
+  const pdf=cached||await readPdf(path);
+  const result=new Map<number,string>();
+  const counts=new Map<string,number>();
+  try {
+    for(let i=0;i<pdf.numPages;i++){
+      try {
+        const page=await pdf.getPage(i+1);
+        const {items}=await page.getTextContent({includeMarkedContent:false});
+        const lines:{title:string;y:number;size:number}[]=[];
+        for(const item of items){
+          const t=item.transform,text=item.str?.trim();
+          if(!t||!text)continue;
+          const size=Math.hypot(t[2],t[3]),last=lines.at(-1);
+          if(last && Math.abs(last.y-t[5])<size*.25 && Math.abs(last.size-size)<size*.2)
+            last.title+=item.str;
+          else lines.push({title:text,y:t[5],size});
+        }
+        const best=lines.filter(l=>l.title.length<=48 && /[\p{L}]/u.test(l.title))
+          .sort((a,b)=>b.size-a.size||b.y-a.y)[0];
+        if(!best)continue;
+        const title=best.title.trim();
+        counts.set(title,(counts.get(title)||0)+1);
+        result.set(i,title);
+      }catch{/* 个别页面无文字层时继续 */}
+    }
+    for(const [i,title] of result)if(counts.get(title)!>1)result.delete(i);
+    return result;
+  } finally {
+    if(!cached)await pdf.destroy().catch(()=>{});
+  }
+}
+
 export async function preparePdfReplacement(path: string) {
   await loading.get(path);
   const cached = docs.find(doc => doc.path === path)?.pdfDoc;

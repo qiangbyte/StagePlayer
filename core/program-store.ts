@@ -50,6 +50,9 @@ export interface StoredItem {
   responseGroup?: string;
   responseTitle?: string;
   note?: string;
+  chapterTitle?: string;
+  chapterColor?:string;
+  skipped?:boolean;
   body?: string;
   _bodyRef?: string;
   blankKind?: string;

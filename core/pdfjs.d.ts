@@ -9,7 +9,11 @@ declare module '*/lib/pdfjs/pdf.min.mjs' {
     getTextContent(options: {includeMarkedContent: boolean}): Promise<{items: TextItem[]}>;
     render(options: {canvasContext: CanvasRenderingContext2D; viewport: Viewport}): RenderTask;
   }
+  export interface Bookmark {title:string;dest:string|unknown[]|null;items:Bookmark[]}
   export interface PdfDocument {
+    getOutline(): Promise<Bookmark[]|null>;
+    getDestination(name:string): Promise<unknown[]|null>;
+    getPageIndex(ref:unknown): Promise<number>;
     numPages: number;
     getPage(page: number): Promise<PdfPage>;
     destroy(): Promise<void>;
