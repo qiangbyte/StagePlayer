@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { partitionPageRuns, alignPages, pageMatches, replaceDocumentPages } from '#core/program-document.js';
+import { partitionPageRuns, lockedPages, alignPages, pageMatches, replaceDocumentPages } from '#core/program-document.js';
 import type { ProgramItem } from '#core/program-store.js';
 import { programLyricBg, showFileRefs, matchShowFiles, findShowFiles, checkPageCount, resolveShowChanges } from '#core/program-relink.js';
 
@@ -33,7 +33,17 @@ for (const type of ['ppt', 'pdf'] as const) {
   assert.equal(same.items[2], a);
   assert.equal(same.items[4], b);
   assert.equal(same.shortened, false);
-  const longer = replace(6);
+  // 未确认全量同步时，换大文稿不应扩展任何一段。
+  assert.deepEqual(replace(6).items.map(it=>it.id),order.map(it=>it.id));
+  const syncAll=(items:ProgramItem[],count:number)=>{
+    const plan=new Map<ProgramItem,ReturnType<typeof alignPages>[number]>();
+    const indices=items.flatMap((it,i)=>it.path==='old'?[i]:[]);
+    for(const run of partitionPageRuns(items,indices)){
+      if(run.complete)alignPages(run.indices.length,count,new Map()).forEach((slot,i)=>plan.set(items[run.indices[i]],slot));
+    }
+    return replaceDocumentPages(items,it=>it.path==='old',{path:'new',type,pages:count,name:String},()=> 'added'+(++n),plan);
+  };
+  const longer = syncAll(order,6);
   assert.deepEqual(longer.items.map(it => it.page ?? it.id), [0,1,'A',2,'B',3,4,5,'tail']);
   assert.equal(longer.items[6].servicePart, 'sermon');
   assert.equal(longer.items[6].note, '');
@@ -41,19 +51,21 @@ for (const type of ['ppt', 'pdf'] as const) {
   assert.equal(shorter.shortened, true);
   assert.deepEqual(shorter.items.map(it => it.id), ['p0','p1','A','B','tail']);
   assert.deepEqual(shorter.groups[0].removed, pages.slice(2));
-  assert.deepEqual(replace(5,[pages[2],a,pages[0],b]).items.map(it => it.page ?? it.id), [2,'A',0,4,'B']);
-  const repeat = replace(5, [...order,...pages.map(it => ({...it,id:'copy'+it.id}))]);
+  assert.deepEqual(replace(5,[pages[2],a,pages[0],b]).items.map(it => it.page ?? it.id), [2,'A',0,'B']);
+  const twice=[...order,...pages.map(it => ({...it,id:'copy'+it.id}))];
+  assert.deepEqual(replace(5,twice).items.map(it=>it.id),twice.map(it=>it.id));
+  const repeat = syncAll(twice,5);
   assert.equal(repeat.groups.length, 2);
   assert.equal(repeat.items.filter(it => it.page === 4).length, 2);
   assert.equal(new Set(repeat.items.map(it => it.id)).size, repeat.items.length);
-  // 同组内重复页码去重，防止替换后出现重复节目
+  // 保留已经编排的返场，不自动补页或删掉已有条目
   const dup = replace(5, [pages[0], { ...pages[0], id: 'dup0' }, pages[1], pages[2], pages[3]]);
   assert.equal(dup.groups.length, 1);
-  assert.deepEqual(dup.items.map(it => it.page), [0, 1, 2, 3, 4]);
+  assert.deepEqual(dup.items.map(it => it.page), [0, 0, 1, 2, 3]);
   // 旧条目缺少 pages 字段时，重复的 page 0 不会误拆成两组并重复追加新页
   const stale = replace(5, [{ ...pages[0], pages: undefined }, { ...pages[0], id: 'dup0b', pages: undefined }, { ...pages[1], pages: undefined }]);
   assert.equal(stale.groups.length, 1);
-  assert.deepEqual(stale.items.map(it => it.page), [0, 1, 2, 3, 4]);
+  assert.deepEqual(stale.items.map(it => it.page), [0, 0, 1]);
   assert.deepEqual(order, snapshot);
   const texts = ['第一章引言','第二章标题','第三章标题','第四章标题'];
   const update = (next: string[], cuts = new Map<number, number>()) => {
@@ -62,6 +74,14 @@ for (const type of ['ppt', 'pdf'] as const) {
       {path:'new', type, pages: next.length, name:String}, () => 'added'+(++n),
       new Map(pages.map((row,i) => [row, slots[i]])));
   };
+  const locked=lockedPages(4,6,pageMatches(texts,['新增封面',...texts.slice(0,2),'新增内容',...texts.slice(2)]))!;
+  assert.deepEqual(locked.map(s=>s.source),[1,2,4,5]);
+  const lockedOrder=replaceDocumentPages(order,it=>it.path==='old',{path:'new',type,pages:6,name:String},
+    ()=>{throw Error('锁定编排时不应新建节目')},new Map(pages.map((it,i)=>[it,locked[i]]))).items;
+  assert.deepEqual(lockedOrder.map(it=>it.id),order.map(it=>it.id));
+  assert.deepEqual(lockedOrder.map(it=>it.page??it.id),[1,2,'A',4,'B',5,'tail']);
+  assert.equal(lockedPages(4,6,new Map(),new Map([[0,3]])),null);
+  assert.deepEqual(lockedPages(4,6,new Map(),new Map([[1,2]]))!.map(s=>s.source),[0,2,3,4]);
   const inserted = update(['新增封面', ...texts.slice(0,2), '新增内容', ...texts.slice(2)]);
   assert.deepEqual(inserted.items.map(it => it.page ?? it.id), [0,1,2,'A',3,4,'B',5,'tail']);
   assert.equal(inserted.items[2].id, pages[1].id);

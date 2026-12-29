@@ -1,5 +1,5 @@
 import {
-  groupPptSongs,
+  lyricsFromPresentation, groupPptSongs,
   normalizeSlideLines,
   looksLikeTitleSlide,
   titleFromSlide,
@@ -156,6 +156,7 @@ const broadcast = groupPptSongs([
 ].map(lines=>({lines})),{chroma:true});
 if (broadcast.length!==2 || broadcast[0].pages!==3 || broadcast[1].title!=='测试长歌'
     || broadcast[1].singer!=='甲' || broadcast[1].pages!==4
+    || (broadcast[1].text.match(/^测试长歌$/gm)||[]).length!==1
     || (broadcast[1].text.match(/^第二句$/gm)||[]).length!==2) throw Error('字幕版经文、页眉或副歌识别错误');
 const afterTitle = groupPptSongs([
   ['测试标题'],['一段经文。','——箴言10:22'],['完整的第一行歌词','完整的第二行歌词'],
@@ -177,6 +178,48 @@ if (sharedOpening.length !== 2 || sharedOpening[0].pages !== 3 ||
   throw Error('相邻首句、演唱字样或经文前的末段被误删');
 }
 console.log('Repeated openings and verse before scripture PASS');
+
+const {inspectLyrics,missingLyricLines}=await import('#core/service-batch.js');
+const titleOpening = [
+  ['我们欢迎君王降临', '所属歌手：赞美之泉'],
+  ['宇宙的中心耶稣', '世界的中心耶稣', '万物都本于你属于你归于你', '你是荣耀君王'],
+  ['我们欢迎君王降临', '渴望看见你的彰显', '呼求你来翻转震动这土地', '复兴我们圣洁的热情'],
+  ['我们欢迎君王降临', '同心高举你圣洁的名', '呼求天窗打开春雨不停息', '我们呼喊欢迎君王降临'],
+  ['大大张口大大充满', '恩膏如雨浇灌这地', '眼未看见耳未听见', '渴慕更多看见你的容面'],
+];
+for (const chroma of [false, true]) {
+  const songs = groupPptSongs(titleOpening.map(lines => ({ lines })), { chroma });
+  if (songs.length !== 1 || songs[0].pages !== 4 ||
+      !titleOpening.slice(1).every((lines, i) => songs[0].text.includes(`[V${i + 1}]\n${lines.join('\n')}`))) {
+    throw Error('与歌名相同的 V2、V3 首句应完整保留');
+  }
+}
+
+const input = {slides:titleOpening.map(lines=>({text_boxes:[{x:0,y:0,lines:lines.map(text=>({text}))}]}))} as unknown as import('#core/render.js').Presentation;
+const proofDeck=lyricsFromPresentation(input,'核对.ppt',{proof:true})!;
+const verify=()=>inspectLyrics('核对.ppt',proofDeck as Required<typeof proofDeck>,proofDeck.groups!);
+if(verify().some(page=>page.removed?.length))throw Error('原样保留的歌词不应误报漏句');
+proofDeck.groups![0].bodyByPage[3]=titleOpening[3].slice(1).join('\n');
+const flagged=verify();
+if(flagged[3].removed?.[0]!==titleOpening[3][0]||flagged[2].removed)throw Error('前一页或封面不应掩盖 V3 漏句');
+if(missingLyricLines(['同一句','同一句'],'同一句').length!==1)throw Error('重复行数量应逐页核对');
+console.log('Per-page lyric omission checks PASS');
+
+// 现场版的前两页都唱歌名，之后还有一张独立的同名单句页。
+const firstTwo=[titleOpening[0],titleOpening[2],titleOpening[3],[titleOpening[0][0]],titleOpening[4]];
+const firstDoc={slides:firstTwo.map(lines=>({text_boxes:[{x:0,y:0,lines:lines.map(text=>({text}))}]}))} as unknown as import('#core/render.js').Presentation;
+for(const path of ['敬拜（现场）.ppt','普通敬拜.pptx']){
+  const deck=lyricsFromPresentation(firstDoc,path,{proof:true})!;
+  const check=inspectLyrics(path,deck as Required<typeof deck>,deck.groups!);
+  if(deck.songs.length!==1||deck.songs[0].pages!==4||check.some(p=>p.removed||p.reason.includes('未收录'))||
+      !deck.songs[0].text.includes('[V3]\n'+titleOpening[0][0]+'\n'))throw Error('现场版首句或同名单句页被过滤');
+}
+const firstLive=lyricsFromPresentation(firstDoc,'敬拜（现场）.ppt',{chroma:true})!;
+if(!firstLive.songs[0].text.includes(firstTwo[1].join('\n')))throw Error('现场版转绿幕时误删首句');
+const captionDoc={...firstDoc,slides:firstDoc.slides.slice(0,4)};
+const captions=lyricsFromPresentation(captionDoc,'敬拜（字幕）.ppt')!;
+if(captions.songs[0].pages!==2||captions.songs[0].text.includes(firstTwo[1].join('\n')))throw Error('字幕版未过滤固定页眉或收尾页');
+console.log('Live opening lines, standalone title lyrics and subtitle headers PASS');
 
 // 原版 PPT 字号保留：96pt/1080pt = 8.89cqh -> fontScale 1.39；138pt = 12.78cqh -> coverScale 1.30
 const withFontSizes = [

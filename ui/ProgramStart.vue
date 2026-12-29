@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import {Import, Plus, MicVocal, Layers3} from 'lucide-vue-next'
+import {FolderOpen, Import, Plus, MicVocal, Layers3} from 'lucide-vue-next'
 import {useActions} from './actions'
 const actions = useActions()
+function chooseFolder(){document.getElementById('pg-folder-new')?.click()}
 </script>
 
 <template>
@@ -33,7 +34,8 @@ const actions = useActions()
   <h2>开始编排节目</h2>
   <p>将音频、视频、图片或文稿拖到这里</p>
   <div class="start-actions">
-    <button type="button" class="btn primary" id="pg-empty-import" @click="actions.add('mixed')"><Import :size="17"/>导入文件</button>
+    <button type="button" class="btn primary" id="pg-empty-folder" @click="chooseFolder"><FolderOpen :size="17"/>选择目录自动识别</button>
+    <button type="button" class="btn" id="pg-empty-import" @click="actions.add('mixed')"><Import :size="17"/>导入文件</button>
     <button type="button" class="btn" id="pg-empty-blank" @click="actions.add('blank')"><Plus :size="17"/>新建空白页</button>
   </div>
   <div class="start-links">

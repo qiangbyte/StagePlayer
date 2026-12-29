@@ -16,6 +16,7 @@ import { captionReadiness } from './lan-caption.js';
 import { on } from './sp-bus.js';
 import { batchRows, reviewBatch, inspectLyrics, openProof } from './service-batch.js';
 import { draftShelf } from './service-drafts.js';
+import {loadFixedDecks,fillFixedDecks} from './service-defaults.js';
 import { defaultPrayer, previewPrayer } from './service-prayer.js';
 import { openSongListBuilder } from './service-songlist.js';
 import { openServiceTemplateManager } from './service-templates-ui.js';
@@ -291,6 +292,8 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
   // 在同一筹备窗口内往返切换时，文件、日期、通知确认分别跟随各自的聚会类型。
   const drafts = new Map<string,Draft>();
   const shelf = draftShelf(edit);
+  let defaults=new Map<string,ProgramItem[]>();
+  const skippedDefaults=Array.isArray(edit?.service?.skippedDefaults)?edit.service.skippedDefaults:[];
   const prayer = defaultPrayer(h.genId());
   const history = $('svc-history') as HTMLSelectElement;
   let proofByPart = new Map<string,Proof[]>(), warningsByPart = new Map<string,string[]>(), baseId = '', touched = false;
@@ -410,6 +413,7 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
     if (!edit && Object.hasOwn(kinds,kind.value) && !items.some(i=>i.servicePart==='prayer')) {
       items = replacePart(items,'prayer',[prayer],list);
     }
+    if(Object.hasOwn(kinds,kind.value))items=fillFixedDecks(items,list,defaults,skippedDefaults);
     for (const [key,rowList] of changes) {
       if (validKeys.has(key)) items = replacePart(items,key,rowList,list);
     }
@@ -562,9 +566,11 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
       }
       const prayerRow = key==='prayer' && Object.hasOwn(kinds,kind.value);
       const builtin = prayerRow && count===1 && group[0].blankKind==='prayer';
-      const fixed = !changes.has(key) && fixedSources.get(key);
+      const defaultPages=Object.hasOwn(kinds,kind.value)&&defaults.get(key);
+      const usingDefault=defaultPages&&count&&group[0].path===defaultPages[0].path;
+      const fixed = !usingDefault&&!changes.has(key) && fixedSources.get(key);
       if (fixed) label += ' · 来自 ' + (fixed.name || fixed.service?.date || '');
-      const state = builtin ? '内置' : !count ? '已跳过' : changes.has(key) ? '已选' :
+      const state = usingDefault?'默认':builtin ? '内置' : !count ? '已跳过' : changes.has(key) ? '已选' :
         fixed ? '自动沿用' :
         key === 'notice' && source && reviewed ? '已确认' : edit ? '已添加' : '沿用';
       const combined = key==='creed' && Object.hasOwn(kinds,kind.value);
@@ -574,7 +580,7 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
           ? '<button id="svc-prayer-view" title="仅预览，不切换大屏">太6:9-13 · 查看主祷文</button>'
           : `<span class="svc-name" title="${esc(label)}">${esc(label)}</span>`}<small>${countText}</small>
         <button data-import="${esc(key)}" aria-label="${count?'替换':'添加'}${esc(title)}">${count?'替换':worship?'导入 PPT':'添加'}</button>
-        ${prayerRow && !changes.has(key)
+        ${defaultPages&&!count&&!changes.has(key)?`<button data-default="${esc(key)}">用默认</button>`:prayerRow && !changes.has(key)
           ? (builtin ? '<span></span>' : '<button id="svc-prayer-reset" title="恢复内置主祷文">默认</button>')
           : `<button data-clear="${esc(key)}" title="${changes.has(key)?'撤销本次对'+esc(title)+'的改动':key==='notice'?'本周跳过通知':'移除'+esc(title)}" ${count||changes.has(key)?'':'disabled data-empty'}>${changes.has(key)?'撤销':key==='notice'?'跳过':'移除'}</button>`}</div>`;
     }).join('');
@@ -675,6 +681,10 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
       return;
     }
     if (btn.id==='svc-smart') return mask.batch();
+    if(btn.dataset.default&&defaults.has(btn.dataset.default)){
+      changes.set(btn.dataset.default,defaults.get(btn.dataset.default)!);
+      draw();return;
+    }
     if (btn.id==='svc-prayer-view') return previewPrayer();
     if (btn.id==='svc-prayer-reset') {
       changes.set('prayer',[prayer]);
@@ -790,6 +800,7 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
         delete service.kindName;
         delete service.parts;
         service.prayerInitialized = true;
+        service.skippedDefaults=['creed','offering'].filter(k=>changes.has(k)?!changes.get(k)?.length:skippedDefaults.includes(k));
       }
       const source = noticeSource();
       if (source && items.some(i=>i.servicePart==='notice')) {
@@ -829,8 +840,15 @@ function prepare(edit?: ProgramEvent | null, focusKey?: string) {
       busy(false);
     }
   };
-  busy(false);
   draw();
+  busy(true);
+  info.textContent='正在检查聚会默认文稿…';
+  void loadFixedDecks(h.buildMediaItems).then(decks=>{
+    if(!mask.isConnected)return;
+    defaults=decks;
+    busy(false);
+    draw();
+  });
   (onlyPending ? mask.querySelector<HTMLElement>('.svc-row.todo button') : focusKey==='notice' && !notice.hidden ? $('svc-review') :
     mask.querySelector<HTMLElement>('.focus button') || (edit ? $('svc-save') : kind))!.focus();
 }

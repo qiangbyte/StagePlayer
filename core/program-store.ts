@@ -24,6 +24,11 @@ export interface StoredItem {
   songId?: string;
   text?: string;
   customText?: boolean;
+  lyricTheme?: {
+    gradient?:string; dim?:number; mode?:'line'|'line2'|'page';
+    style?:Pick<NonNullable<import('./render.js').LyricShow['style']>,
+      'scale'|'font'|'anim'|'textColor'|'letterSpacing'|'lineHeight'|'valign'|'textFx'|'showLabel'|'showTitle'>;
+  };
   bg?: SongBackground;
   fontScale?: number | null;
   coverScale?: number | null;
@@ -91,6 +96,7 @@ export interface StoredEvent {
     noticeFrom?: string;
     noticeReviewed?: boolean;
     prayerInitialized?: boolean;
+    skippedDefaults?: string[];
     [key: string]: unknown;
   };
   items?: StoredItem[];

@@ -52,6 +52,7 @@ import { uiConfirm, uiPrompt } from './ui-dialog.js';
 import { runScoreSearchToSong } from './score-search-ui.js';
 import { editSongOrder } from './song-order.js';
 import { songSheet, validOrder, mapSongLine, songPresentation, removeSongPage, insertAfterPage } from './lyrics-layout.js';
+import {themedBackground} from './lyrics-show-render.js';
 import { programLyricBg } from './program-relink.js';
 import { upsertScoreCache } from './score-cache.js';
 import { bindCardDrag } from './list-drag.js';
@@ -98,8 +99,10 @@ const $ = (id: string) => document.getElementById(id)!;
 const genId = () => 'ly' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 /** scroll 一句一句滚动 / stanza 整段显示逐句高亮 / page 一段一页，按段翻 */
-const VIEWS = ['scroll', 'stanza', 'page'];
-const isPage = (at = active) => style.view === 'page' || sheet.sections[sheet.secOf[at]]?.type === 'bible';
+const lyricMode=()=>playingLyricItem?.lyricTheme?.mode;
+const lyricStep=()=>lyricMode()?(lyricMode()==='line2'?2:1):style.step;
+const lyricView=()=>lyricMode()?(lyricMode()==='page'?'page':'scroll'):style.view;
+const isPage = (at = active) => lyricView() === 'page' || sheet.sections[sheet.secOf[at]]?.type === 'bible';
 
 // 编曲标签快捷键：V 主歌 / C 副歌 / E 尾奏；I 前奏 / N 间奏 / L 衔接；Q 桥段
 const SEC_KEYS: Record<string, string> = {
@@ -228,7 +231,7 @@ function previewIndex(at = active) {
     const ns = sheet.sections[(sheet.secOf[at] | 0) + 1];
     return ns ? ns.start : -1;
   }
-  if (style.step === 2) {
+  if (lyricStep() === 2) {
     const sec = secAt(at);
     const n = at + 2;
     if (sec && n < sec.end) return n;
@@ -361,9 +364,9 @@ function payload(at = active, previewOnly = false): import('./stage.js').Picture
     active: safeActive,
     preview,
     autoPlay: autoPlay && autoArmed,
-    step: style.step === 2 ? 2 : 1,
-    view: isPage(at) ? 'page' : VIEWS.includes(style.view) ? style.view : 'scroll',
-    bg: { ...defaultLshowBg(), ...(playbackBg() || {}) },
+    step: lyricStep() === 2 ? 2 : 1,
+    view: isPage(at) ? 'page' : lyricView() === 'stanza' ? 'stanza' : 'scroll',
+    bg: themedBackground(playbackBg()||undefined,playingLyricItem?.lyricTheme),
     style: {
       scale: readingStyle(sheet.sections[sheet.secOf[safeActive]]?.fontPercent).scale,
       coverScale: Number.isFinite(coverScale) && coverScale > 0 ? coverScale : null,
@@ -379,6 +382,7 @@ function payload(at = active, previewOnly = false): import('./stage.js').Picture
       chromaBottom: Number.isFinite(+style.chromaBottom) ? +style.chromaBottom : 4.5,
       valign: ['top', 'upper', 'center'].includes(style.valign) ? style.valign : 'center',
       textFx: ['depth', 'stroke', 'band', 'glow'].includes(style.textFx) ? style.textFx : 'depth',
+      ...playingLyricItem?.lyricTheme?.style,
     },
   };
 }
@@ -625,7 +629,7 @@ function autoTick() {
     const wrapping =
       (isPage()
         ? (sheet.secOf[active] | 0) >= sheet.sections.length - 1
-        : active + (style.step === 2 ? 2 : 1) >= sheet.lines.length);
+        : active + (lyricStep() === 2 ? 2 : 1) >= sheet.lines.length);
     next({ fromAuto: true });
     if (active === before) {
       setAutoPlay(false);
@@ -863,7 +867,7 @@ export function getLyricsLiveProgress(): {remaining: number; atEnd: boolean; mod
     const remaining = Math.max(0, total - si - 1);
     return { remaining, atEnd: remaining === 0, mode: 'page' };
   }
-  const step = style.step === 2 ? 2 : 1;
+  const step = lyricStep() === 2 ? 2 : 1;
   const remaining = Math.max(0, Math.ceil((sheet.lines.length - active - 1) / step));
   return { remaining, atEnd: remaining === 0, mode: 'line' };
 }
@@ -884,7 +888,7 @@ function next({ fromAuto = false } = {}) {
     const ns = sheet.sections[(sheet.secOf[active] | 0) + 1];
     return ns ? go(ns.start, opt) : wrapToStart();
   }
-  if (style.step === 2) {
+  if (lyricStep() === 2) {
     const sec = secAt(active);
     const n = active + 2;
     if (sec && n < sec.end) return go(n, opt);
@@ -901,9 +905,9 @@ function prev() {
   if (isPage()) {
     const ps = sheet.sections[(sheet.secOf[active] | 0) - 1];
     if (!ps) return go(secAt(active)?.start ?? 0);
-    return go(isPage(ps.start) ? ps.start : ps.start + Math.floor((ps.end - ps.start - 1) / style.step) * style.step);
+    return go(isPage(ps.start) ? ps.start : ps.start + Math.floor((ps.end - ps.start - 1) / lyricStep()) * lyricStep());
   }
-  if (style.step === 2) {
+  if (lyricStep() === 2) {
     const sec = secAt(active);
     if (sec && active - 2 >= sec.start) return go(active - 2);
     const ps = sheet.sections[(sheet.secOf[active] | 0) - 1];
@@ -1474,7 +1478,7 @@ function paintLines(instant = false) {
     if (isPage()) {
       const sec = secAt(active);
       if (sec) for (let i = sec.start; i < sec.end; i++) lit.add(i);
-    } else if (style.step === 2 && sheet.secOf[active + 1] === sheet.secOf[active] && active + 1 < sheet.lines.length) lit.add(active + 1);
+    } else if (lyricStep() === 2 && sheet.secOf[active + 1] === sheet.secOf[active] && active + 1 < sheet.lines.length) lit.add(active + 1);
   }
   const pi = previewIndex();
   const showNext = hasActive && autoPlay && autoArmed && pi >= 0 && !lit.has(pi);
@@ -3529,7 +3533,7 @@ export function initLyricsShow() {
     if (!sec) return;
     // 一段一页：回到段首；两句两句：对齐到「段首 + 偶数行」
     if (isPage()) go(sec.start, { send: isLive() });
-    else if (style.step === 2) go(sec.start + Math.floor((active - sec.start) / 2) * 2, { send: isLive() });
+    else if (lyricStep() === 2) go(sec.start + Math.floor((active - sec.start) / 2) * 2, { send: isLive() });
   });
   const onScale = (e: Event) => {
     const v = +(e.target as HTMLInputElement).value;

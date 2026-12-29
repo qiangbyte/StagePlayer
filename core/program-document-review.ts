@@ -1,5 +1,5 @@
 import {documentDiff} from './program-diff.js';
-import {alignPages, pageMatches, partitionPageRuns, type PagePlan,type PageSlot} from './program-document.js';
+import {alignPages, lockedPages, pageMatches, partitionPageRuns, type PagePlan,type PageSlot} from './program-document.js';
 import type {ProgramEvent, ProgramItem} from './program-store.js';
 import type {Progress} from './import-progress.js';
 
@@ -144,13 +144,6 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
       oldType==='pdf' ? oldPdf?.labels().catch(()=>[])??[] : labels(oldType,oldPath), request.labels?.().catch(() => []) ?? labels(newType, newPath),
     ]) : [[], []];
     const matched=after.length===newPages?pageMatches(before,after):new Map<number,number>();
-    // 无穿插、无目录时静默对齐备注、计时和定时指令。
-    for(const {show,indices,gaps} of groups){
-      if(gaps?.size!==0 || indices.some(i=>show.items[i].chapterTitle))continue;
-      const pairs=before.length===indices.length?matched:new Map<number,number>();
-      alignPages(indices.length,newPages,pairs).forEach((slot,i)=>plan.set(show.items[indices[i]],slot));
-    }
-
     return await progress.ask(() => new Promise<PagePlan | null>(resolve => {
       const dialog = document.createElement('dialog');
       dialog.className = 'doc-review';
@@ -182,18 +175,58 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
         dialog.querySelector('p')!.textContent='确认后备份原节目单和文稿，可在「演出管理 → 历史版本」恢复。';
         diff.open=true;
       }
+      const customMap=new Map(matched);
+      if(before.length && newPages>before.length){
+        // 再次更新时，先对齐整份旧文稿，再只取节目单上仍在用的页。
+        lockedPages(before.length,newPages,matched)?.forEach((slot,i)=>customMap.set(i,slot.source));
+      }
       for(const group of groups){
         const {show,indices,gaps}=group;
         if(!gaps){
-          apply.push(addCustomPages(section,group,newPages,matched,plan,compare.attach,initial));
+          apply.push(addCustomPages(section,group,newPages,matched,plan,compare.attach,initial,customMap));
           initial=false;
           continue;
         }
         const rows=indices.map(i=>show.items[i]);
         const chapters=rows.some(it=>it.chapterTitle);
-        if(!gaps.size && !chapters)continue;
+
         const pairs = before.length === rows.length ? matched : new Map<number, number>();
-        const auto = alignPages(rows.length, newPages, pairs);
+        const full = alignPages(rows.length, newPages, pairs);
+        const fixed = newPages>rows.length ? lockedPages(rows.length,newPages,pairs) : null;
+        const auto = fixed || full;
+        const mode=document.createElement('select');
+        const locked=()=>!!fixed && mode.value==='keep';
+        if(fixed){
+          const line=document.createElement('div');
+          line.className='review-growth';
+          const label=document.createElement('strong');
+          label.textContent=show.name+' · 节目 #'+(indices[0]+1)+' 起';
+          mode.setAttribute('aria-label',label.textContent+' 的新增页处理');
+          mode.add(new Option('保留编排 · '+rows.length+' 项','keep'));
+          mode.add(new Option('同步全部页 · '+newPages+' 项','all'));
+          const hint=document.createElement('small');
+          const ranges:string[]=[];
+          let firstUnused=1;
+          for(const {source} of [...fixed,{source:newPages}]){
+            if(firstUnused<=source)ranges.push(firstUnused===source?String(source):firstUnused+'–'+source);
+            firstUnused=source+2;
+          }
+          const update=()=>{
+            hint.textContent=locked()?'每项只替换一页。按初始建议，未加入新版第 '+ranges.join('、')+' 页。':
+              '将增加 '+(newPages-rows.length)+' 项，后续节目序号会顺延。';
+          };
+          mode.onchange=()=>{update();section.dispatchEvent(new Event('input'));};
+          update();
+          line.append(label,mode,hint);
+          section.append(line);
+        }
+        if(!gaps.size && !chapters){
+          apply.push(()=>{
+            (locked()?auto:full).forEach((slot,i)=>plan.set(rows[i],slot));
+            return true;
+          });
+          continue;
+        }
         const heading = document.createElement('strong');
         heading.textContent = show.name + (gaps.size?' · 穿插位置':' · 自定义目录')+' · 节目 #'+(indices[0]+1)+' 起　' + rows.length + ' → ' + newPages + ' 页';
         section.append(heading);
@@ -231,20 +264,28 @@ export async function reviewReplacement(shows: ProgramEvent[], matches: (it: Pro
           refresh();
           section.append(row);
         }
+        section.addEventListener('input',()=>controls.forEach(el=>el.setCustomValidity('')));
         const check=addChapterCheck(section,rows,newPages,pairs,auto,compare.attach,initial);
         if(chapters)initial=false;
         apply.push(() => {
           const cuts = new Map<number, number>();
-          let last = 0;
+          let last = 0,previousCut=0;
           for (const [cut, input] of controls) {
             if (input.valueAsNumber < last) {
               input.setCustomValidity('页码不能小于上一段，以免改变节目顺序');
               input.reportValidity();
               return false;
             }
+            const offset=input.valueAsNumber-cut;
+            if(locked() && (offset<last-previousCut || offset>newPages-rows.length)){
+              input.setCustomValidity('保留编排需给每项留一页，请调整页码或选择同步全部页');
+              input.reportValidity();
+              return false;
+            }
+            previousCut=cut;
             cuts.set(cut, last = input.valueAsNumber);
           }
-          const slots=check(cuts);
+          const slots=check(cuts,locked());
           if(!slots)return false;
           slots.forEach((slot, i) => plan.set(rows[i], slot));
           return true;

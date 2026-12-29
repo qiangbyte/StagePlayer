@@ -1,7 +1,8 @@
 // 计时器与聚会倒计时模块：正计时（秒表）+ 聚会大屏倒计时（顶部实时同步 + 动画主题）
 
 import { fmtTimeLong, toast, lsGet, lsSet, pickFiles, fileName } from './util.js';
-import { pushToOutput, claimOutputSeq, getCurrentOutput } from './output-main.js';
+import {openingTarget,startOpening} from './program-countdown.js';
+import { pushToOutput, claimOutputSeq, getCurrentOutput, isManualPreview } from './output-main.js';
 import {
   COUNTDOWN_THEMES,
   COUNTDOWN_DIGIT_STYLES,
@@ -30,6 +31,7 @@ const DEFAULT_CFG = {
   digitAnim: 'pulse',
   bgImage: '',
   autoPlayFirst: false,
+  firstVisual: true,
 };
 
 function loadCfg() {
@@ -143,6 +145,11 @@ export function initTimers() {
   const bgAnimSel = $('cd-bg-anim') as HTMLSelectElement;
   const digitAnimSel = $('cd-digit-anim') as HTMLSelectElement;
 
+  const autoMode=$('cd-auto-mode') as HTMLSelectElement;
+  const autoOptions=$('cd-auto-options');
+  const autoLabel=$('cd-auto-target');
+  let armed:ReturnType<typeof openingTarget>|undefined;
+  let retry=false,starting=false,projected=false,paused=false,run=0;
   let cdRunning = false;
   let cdRemain = Math.max(0, (Number(cfg.minutes) || 10) * 60);
   let cdEndAtEpoch = 0; // Date.now() 截止时间（毫秒，供输出窗口与目标时刻使用）
@@ -184,7 +191,7 @@ export function initTimers() {
       digitAnim: cfg.digitAnim || 'pulse',
       bgImage: cfg.bgImage || '',
       running: cdRunning,
-      endAt: cdRunning ? (Date.now() + liveRem * 1000) : 0,
+      endAt: cdRunning ? (cdEndAtPerf ? Date.now()+cdEndAtPerf-performance.now() : cdEndAtEpoch) : 0,
       remainSec: liveRem,
     };
   }
@@ -204,8 +211,18 @@ export function initTimers() {
     }
     const onAir = getCurrentOutput()?.kind === 'countdown';
     const topOnly = cdRunning && !onAir;
+    const projectCurrent=$('cd-project-current');
+    if(projectCurrent)projectCurrent.hidden=!topOnly;
+    if(autoOptions)autoOptions.hidden=!cfg.autoPlayFirst;
+    const now=$('cd-auto-now') as HTMLButtonElement;
+    if(now)now.hidden=!retry||starting;
+    if(cfg.autoPlayFirst&&modalOpen&&autoLabel){
+      const current=openingTarget(cfg.firstVisual);
+      const changed=armed&&current.key!==armed.key;
+      autoLabel.textContent=(changed?'首项已变化，重新开启后生效 · ':'开播目标 · ')+current.label+
+        (isManualPreview()?'（手动模式只送预监）':'');
+    }
     if (topPill) {
-      const paused = !cdRunning && remain > 0 && remain !== plannedRemainSec();
       const due = !cdRunning && remain === 0 && cdEndAtEpoch > 0;
       const showPill = cdRunning || paused || due;
       topPill.classList.toggle('hidden', !showPill);
@@ -214,15 +231,15 @@ export function initTimers() {
       topPill.textContent = cdRunning
         ? (topOnly ? `顶栏 · ${clock}${autoTag}` : `${clock}${autoTag}`)
         : due
-          ? '到点 · 点开场'
+          ? starting?'正在开播…':retry?'到点 · 重试开播':'到点 · 点开场'
           : (paused ? `已暂停 · ${clock}` : clock);
       topPill.classList.toggle('is-urgent', (cdRunning && remain <= 60) || due);
       topPill.classList.toggle('is-top-only', topOnly);
       topPill.classList.toggle('is-paused', paused);
       topPill.classList.toggle('is-due', due);
-      const autoHint = cfg.autoPlayFirst ? '（结束自动播第 1 条）' : '';
+      const autoHint = cfg.autoPlayFirst ? '（开播目标：'+(armed?.label||'未设定')+'）' : '';
       topPill.title = due
-        ? '倒计时已到 · 单击推开场页 / 播第一条 · Shift+单击打开设置'
+        ? retry?'点击重试 · '+armed?.label:'倒计时已到 · 单击推开场页 · Shift+单击打开设置'
         : paused
           ? `倒计时已暂停 · 单击继续 · Shift+单击打开设置${autoHint}`
           : topOnly
@@ -244,14 +261,14 @@ export function initTimers() {
       if (cdRunning) {
         statusEl.textContent = `${onAir ? '大屏倒计时中' : '顶部倒计时中（未投大屏）'} · 剩 ${fmtCountdownClock(remain)}`;
       } else if (remain === 0) {
-        statusEl.textContent = '已归零';
+        statusEl.textContent = starting?'正在开播…':retry?'未开播 · 点顶栏重试':'已归零';
       } else {
-        statusEl.textContent = `已就绪 · ${fmtCountdownClock(remain)}`;
+        statusEl.textContent = `${paused?'已暂停':'已就绪'} · ${fmtCountdownClock(remain)}`;
       }
       statusEl.classList.toggle('is-live', cdRunning);
     }
     if (modalPauseBtn) {
-      modalPauseBtn.disabled = !cdRunning && remain <= 0;
+      modalPauseBtn.disabled = !cdRunning && !paused;
       modalPauseBtn.textContent = cdRunning ? '暂停' : '继续';
     }
   }
@@ -276,12 +293,63 @@ export function initTimers() {
     }
   }
 
+  function clearOpening(){
+    run++;
+    armed=undefined;retry=false;projected=false;paused=false;
+    cdEndAtEpoch=0;cdEndAtPerf=0;
+  }
+
+  async function fireOpening(){
+    if(starting||!armed)return;
+    const token=run;
+    starting=true;
+    syncTopbarAndStatus();
+    const ok=await startOpening(armed);
+    starting=false;
+    if(token!==run)return;
+    retry=!ok;
+    if(ok){cdEndAtEpoch=0;armed=undefined;}
+    syncTopbarAndStatus();
+  }
+
+  function finishCountdown(){
+    if(!cdRunning)return;
+    stopTick();
+    cdRemain=0;cdRunning=false;cdEndAtPerf=0;
+    if(cfg.autoPlayFirst&&armed){
+      if(projected&&getCurrentOutput()?.kind!=='countdown'){
+        retry=true;
+        toast('画面已切换，已停止自动开播 · 点顶栏可重试',5000);
+      }else{
+        void fireOpening();
+        return;
+      }
+    }else{
+      syncPreviewAndLiveOutput(false);
+      toast('⏰ 聚会倒计时时间到！点顶栏「到点 · 点开场」可推开场页',6000);
+    }
+    syncTopbarAndStatus();
+  }
+
   function startCountdown({ pushScreen = false, fresh = false } = {}) {
+    if(starting)return false;
+    const resume=paused&&!fresh;
+    if(!resume){
+      clearOpening();
+      if(cfg.autoPlayFirst)armed=openingTarget(cfg.firstVisual);
+    }
+    paused=false;
+    projected=projected||pushScreen||getCurrentOutput()?.kind==='countdown';
     cdRunMode = cfg.mode === 'target' ? 'target' : 'duration';
     if (fresh || cdRemain <= 0 || cdRunMode === 'target') {
       if (cdRunMode === 'target') {
         const info = computeTargetMs(cfg.targetTime);
-        cdEndAtEpoch = info.ms;
+        if(!resume)cdEndAtEpoch = info.ms;
+        if(resume&&cdEndAtEpoch<=Date.now()){
+          cdRunning=true;
+          finishCountdown();
+          return false;
+        }
         cdEndAtPerf = 0;
         cdRemain = Math.max(0, Math.ceil((cdEndAtEpoch - Date.now()) / 1000));
       } else {
@@ -307,31 +375,17 @@ export function initTimers() {
     syncPreviewAndLiveOutput(pushScreen);
 
     cdTimer = setInterval(() => {
-      const rem = calcLiveRemain();
-      cdRemain = rem;
-      syncTopbarAndStatus();
-      if (rem === 0) {
-        cdRunning = false;
-        cdEndAtPerf = 0;
-        if (!cdEndAtEpoch) cdEndAtEpoch = Date.now();
-        stopTick();
-        syncTopbarAndStatus();
-        syncPreviewAndLiveOutput(false);
-        if (cfg.autoPlayFirst) {
-          cdEndAtEpoch = 0;
-          syncTopbarAndStatus();
-          document.dispatchEvent(new CustomEvent('sp:countdown-auto-play-first'));
-        } else {
-          toast('⏰ 聚会倒计时时间到！点顶栏「到点 · 点开场」可推开场页', 6000);
-        }
-      }
-    }, 200);
+      if(calcLiveRemain()===0)finishCountdown();
+      else syncTopbarAndStatus();
+    }, 100);
     return true;
   }
 
   function pauseCountdown() {
     if (!cdRunning) return;
     cdRemain = calcLiveRemain();
+    if(!cdRemain){finishCountdown();return;}
+    paused=true;
     cdRunning = false;
     cdEndAtPerf = 0;
     stopTick();
@@ -340,6 +394,7 @@ export function initTimers() {
   }
 
   function resetCountdown() {
+    clearOpening();
     cdRunning = false;
     cdEndAtPerf = 0;
     stopTick();
@@ -354,9 +409,8 @@ export function initTimers() {
     if (cdRunning) {
       pauseCountdown();
     } else {
-      if (cdRemain <= 0 && cdMin) {
-        cfg.mode = 'duration';
-        cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
+      if (cdRemain <= 0 && cdMin && cfg.mode === 'duration') {
+        cfg.minutes = Math.max(0.25, parseFloat(cdMin.value) || 5);
         saveCfg(cfg);
       }
       const ok = startCountdown({ pushScreen: false, fresh: cdRemain <= 0 });
@@ -369,7 +423,7 @@ export function initTimers() {
 
   cdReset?.addEventListener('click', () => {
     if (cdMin) {
-      cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
+      cfg.minutes = Math.max(0.25, parseFloat(cdMin.value) || 5);
       saveCfg(cfg);
     }
     resetCountdown();
@@ -377,10 +431,11 @@ export function initTimers() {
 
   cdMin?.addEventListener('change', () => {
     cfg.mode = 'duration';
-    cfg.minutes = Math.max(1, parseInt(cdMin.value || '5', 10) || 5);
+    cfg.minutes = Math.max(0.25, parseFloat(cdMin.value) || 5);
     saveCfg(cfg);
     if (!cdRunning) {
-      cdRemain = cfg.minutes * 60;
+      clearOpening();
+      cdRemain = Math.round(cfg.minutes * 60);
       syncTopbarAndStatus();
       syncPreviewAndLiveOutput(false);
     }
@@ -457,6 +512,7 @@ export function initTimers() {
     if (digitAnimSel) digitAnimSel.value = cfg.digitAnim || 'pulse';
     const autoChk = $('cd-autostart-program') as HTMLInputElement | null;
     if (autoChk) autoChk.checked = !!cfg.autoPlayFirst;
+    if(autoMode)autoMode.value=cfg.firstVisual?'visual':'first';
 
     if (clearBgBtn) clearBgBtn.classList.toggle('hidden', !cfg.bgImage);
     if (bgNameEl) bgNameEl.textContent = cfg.bgImage ? `已选图片：${fileName(cfg.bgImage)}` : '';
@@ -476,7 +532,7 @@ export function initTimers() {
     if (!modal) return;
     modalOpen = true;
     modal.classList.remove('hidden');
-    if (!cdRunning) {
+    if (!cdRunning&&!paused&&!cdEndAtEpoch) {
       cdRemain = plannedRemainSec();
     }
     paintModalFields();
@@ -489,7 +545,7 @@ export function initTimers() {
     targetHintTimer = setInterval(() => {
       if (modalOpen && cfg.mode === 'target') {
         updateTargetHint();
-        if (!cdRunning) {
+        if (!cdRunning&&!paused&&!cdEndAtEpoch) {
           cdRemain = plannedRemainSec();
           syncPreviewAndLiveOutput(false);
         }
@@ -524,7 +580,16 @@ export function initTimers() {
     }
     if (cdRunning) {
       pauseCountdown();
-      toast('倒计时已暂停 · 再点继续', 1800);
+      if(paused)toast('倒计时已暂停 · 再点继续', 1800);
+      return;
+    }
+    if(starting||(!cdEndAtEpoch&&cdRemain<=0))return;
+    if(retry&&armed){
+      const current=openingTarget(cfg.firstVisual);
+      if(current.key!==armed.key){
+        toast('开播目标已变化，请在设置中重新确认');
+        openModal();
+      }else void fireOpening();
       return;
     }
     if (cdRemain <= 0) {
@@ -559,7 +624,7 @@ export function initTimers() {
   const setMode = (mode: string) => {
     cfg.mode = mode === 'target' ? 'target' : 'duration';
     saveCfg(cfg);
-    if (!cdRunning) cdRemain = plannedRemainSec();
+    if (!cdRunning) {clearOpening();cdRemain = plannedRemainSec();}
     paintModalFields();
     syncTopbarAndStatus();
     syncPreviewAndLiveOutput(false);
@@ -573,7 +638,7 @@ export function initTimers() {
       cfg.mode = 'duration';
       cfg.minutes = Math.max(0.25, parseFloat(btn.dataset.cdMin!) || 10);
       saveCfg(cfg);
-      if (!cdRunning) cdRemain = Math.round(cfg.minutes * 60);
+      if (!cdRunning) {clearOpening();cdRemain = Math.round(cfg.minutes * 60);}
       paintModalFields();
       syncTopbarAndStatus();
       syncPreviewAndLiveOutput(false);
@@ -588,7 +653,7 @@ export function initTimers() {
     cfg.minutes = v;
     saveCfg(cfg);
     if (cdMin) cdMin.value = String(v);
-    if (!cdRunning) cdRemain = Math.round(v * 60);
+    if (!cdRunning) {clearOpening();cdRemain = Math.round(v * 60);}
     modal?.querySelectorAll<HTMLElement>('[data-cd-min]').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.cdMin) === v);
     });
@@ -601,7 +666,7 @@ export function initTimers() {
     cfg.mode = 'target';
     cfg.targetTime = targetTimeInput.value || '09:00';
     saveCfg(cfg);
-    if (!cdRunning) cdRemain = plannedRemainSec();
+    if (!cdRunning) {clearOpening();cdRemain = plannedRemainSec();}
     paintModalFields();
     syncTopbarAndStatus();
     syncPreviewAndLiveOutput(false);
@@ -612,7 +677,7 @@ export function initTimers() {
       cfg.mode = 'target';
       cfg.targetTime = btn.dataset.cdTime || '09:00';
       saveCfg(cfg);
-      if (!cdRunning) cdRemain = plannedRemainSec();
+      if (!cdRunning) {clearOpening();cdRemain = plannedRemainSec();}
       paintModalFields();
       syncTopbarAndStatus();
       syncPreviewAndLiveOutput(false);
@@ -689,14 +754,34 @@ export function initTimers() {
     const chk = $('cd-autostart-program') as HTMLInputElement | null;
     cfg.autoPlayFirst = !!chk?.checked;
     saveCfg(cfg);
-    if (cfg.autoPlayFirst) {
-      toast('已开启 · 倒计时结束将自动播放当前演出/节目单第 1 条', 2800);
-    }
+    armed=cfg.autoPlayFirst&&(cdRunning||paused)?openingTarget(cfg.firstVisual):undefined;
+    retry=false;
+    syncTopbarAndStatus();
+  });
+  autoMode?.addEventListener('change',()=>{
+    cfg.firstVisual=autoMode.value==='visual';
+    saveCfg(cfg);
+    if(cfg.autoPlayFirst&&(cdRunning||paused||retry))armed=openingTarget(cfg.firstVisual);
+    syncTopbarAndStatus();
+  });
+  $('cd-auto-now')?.addEventListener('click',()=>{
+    if(!retry||starting)return;
+    armed=openingTarget(cfg.firstVisual);
+    closeModal();
+    void fireOpening();
+  });
+
+  $('cd-project-current')?.addEventListener('click',()=>{
+    if(!cdRunning||getCurrentOutput()?.kind==='countdown')return;
+    if(calcLiveRemain()===0){finishCountdown();return;}
+    projected=true;
+    syncPreviewAndLiveOutput(true);
+    closeModal();
   });
 
   $('cd-modal-only-start')?.addEventListener('click', () => {
     if (startCountdown({ pushScreen: false, fresh: true })) {
-      toast(cfg.autoPlayFirst ? '已开启顶部倒计时（结束自动播第 1 条）' : '已开启顶部倒计时');
+      toast(cfg.autoPlayFirst ? '已开启顶部倒计时 · 到点开播' : '已开启顶部倒计时');
       closeModal();
     }
   });
@@ -705,7 +790,7 @@ export function initTimers() {
     if (startCountdown({ pushScreen: true, fresh: true })) {
       toast(
         cfg.autoPlayFirst
-          ? '已开启倒计时并投屏 · 结束将自动播放当前演出第 1 条'
+          ? '已开启倒计时并投屏 · 到点开播'
           : '已开启聚会倒计时并投屏（点击任意 PPT/歌词即可直接换页）',
         4000,
       );

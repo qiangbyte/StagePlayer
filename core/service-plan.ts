@@ -83,7 +83,11 @@ export function kindLabel(kind: string, fallbackName = '') {
 }
 
 export function normalizeSession(session?: string) {
-  return String(session || '').trim();
+  const label = String(session || '').trim();
+  // 只规范独立的堂次编号，保留「第二堂排练」等自定义名称。
+  const match = /^第?([一二三四1-4])堂$/.exec(label.normalize('NFKC').replace(/\s/g, ''));
+  if (!match) return label;
+  return '第' + ('一二三四'[Number(match[1]) - 1] || match[1]) + '堂';
 }
 
 export function formatServiceName(kind: string, date: string, session = '', fallbackName = '') {

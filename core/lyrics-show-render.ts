@@ -353,6 +353,14 @@ export const LSHOW_SWATCHES = [
   { name: '靛青', color: '#4856b5' },
 ];
 
+export function themedBackground(base:ProgramItem['bg'],theme:ProgramItem['lyricTheme']){
+  const bg={...defaultLshowBg(),...base};
+  if(!theme||bg.mode==='chroma')return bg;
+  if(theme.gradient)Object.assign(bg,{mode:'gradient',color:theme.gradient,image:'',video:''});
+  if(theme.dim!=null)bg.dim=theme.dim;
+  return bg;
+}
+
 export function defaultLshowBg(): Required<NonNullable<Frame['bg']>> {
   return { mode: 'gradient', color: '#c8902e', anim: true, speed: 24, dim: 0.45, image: '', video: '', brightness:100, blur:0 };
 }
@@ -1048,7 +1056,8 @@ export function mountLyricsPreview(el: HTMLElement, item: ProgramItem) {
 
   const title = String(item.name || item.title || '歌词').trim() || '歌词';
   const sheet = parseLyricSheet(item.text || '');
-  const bg = { ...defaultLshowBg(), ...(item.bg || {}) };
+  const bg = themedBackground(item.bg,item.lyricTheme);
+  const custom=item.lyricTheme?.style;
   const pal = paletteFromColor(bg.color || '#c8902e');
   const [c1, c2, c3] = pal.colors;
 
@@ -1085,7 +1094,7 @@ export function mountLyricsPreview(el: HTMLElement, item: ProgramItem) {
     const saved = JSON.parse(localStorage.getItem('sp.lyrics.style') || 'null');
     if (saved && Number(saved.scale) > 0) globalScale = Number(saved.scale);
   } catch { /* ignore */ }
-  const rawScale = Number(item.fontScale) > 0 ? Number(item.fontScale) : globalScale;
+  const rawScale = custom?.scale??(Number(item.fontScale) > 0 ? Number(item.fontScale) : globalScale);
   const thumbScale = Math.min(1.55, Math.max(0.75, rawScale));
   const rawCover = Number(item.coverScale) > 0 ? Number(item.coverScale) : Math.min(1.35, thumbScale);
   const thumbCoverScale = Math.min(1.55, Math.max(0.85, rawCover));
@@ -1116,6 +1125,16 @@ export function mountLyricsPreview(el: HTMLElement, item: ProgramItem) {
       ${renderBodyLines.length ? `<div class="pg-lyrics-thumb-body">${renderBodyLines.map((t) => `<div>${esc(t)}</div>`).join('')}</div>` : ''}
     </div>`;
 
+  if(custom){
+    const frame=stage.querySelector<HTMLElement>('.pg-lyrics-thumb-frame')!;
+    const body=frame.querySelector<HTMLElement>('.pg-lyrics-thumb-body');
+    if(custom.textColor)frame.style.color=custom.textColor;
+    if(custom.font)frame.style.fontFamily=LSHOW_FONTS[custom.font]||'';
+    if(custom.showLabel===false&&!isChroma)frame.querySelector('.pg-lyrics-thumb-label')?.remove();
+    if(custom.valign==='upper'||custom.valign==='top')frame.style.transform='translateY('+(custom.valign==='top'?-14:-7)+'%)';
+    if(body&&custom.lineHeight)body.style.lineHeight=String(custom.lineHeight);
+    if(body&&custom.letterSpacing!=null)body.style.letterSpacing=custom.letterSpacing+'em';
+  }
   const photo=stage.querySelector<HTMLElement>(".pg-lyrics-thumb-media");
   if(photo) Object.assign(photo.style,mediaFilter(bg));
   el.appendChild(stage);

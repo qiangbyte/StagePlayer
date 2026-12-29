@@ -214,7 +214,7 @@ async function decodeImage(src: string) {
 export async function activate(
   item: ProgramItem | null | undefined,
   restoreFrame: ((seq: number) => boolean) | null = null,
-  opts?: { skipReplayGuard?: boolean },
+  opts?: { skipReplayGuard?: boolean; autoStart?: boolean },
 ) {
   if (!item) return false;
   if(isSkipped(item) && !restoreFrame){toast('该节目已跳过，请先恢复');return false;}
@@ -224,6 +224,7 @@ export async function activate(
   if (h.getSplitAvMode() && item.type === 'audio') {
     const snap = getAudioSnapshot();
     if (snap.path === item.path && h.getBgAudioItemId() === item.id) {
+      if(opts?.autoStart && snap.playing)return true;
       toggleAudio();
       h.syncAudioFloat();
       h.paintBgAudioCards();

@@ -527,6 +527,22 @@ async function readPdf(path: string) {
   return pdfDoc;
 }
 
+// 识别素材只取前两页文字，不登记文稿、不改变当前页。
+export async function inspectPdfIntro(path:string) {
+  const doc=await readPdf(path);
+  const pages:string[][]=[];
+  try {
+    for(let i=1;i<=Math.min(doc.numPages,2);i++){
+      const page=await doc.getPage(i);
+      try {
+        const {items}=await page.getTextContent({includeMarkedContent:false});
+        pages.push([items.map(item=>item.str||'').join('').slice(0,400)]);
+      } finally { releasePage(page); }
+    }
+    return pages;
+  } finally { await doc.destroy(); }
+}
+
 // 找回素材时仅读页数，不向文稿库登记尚未确认的文件。
 export async function inspectPdfPages(path: string) {
   const doc = await readPdf(path);

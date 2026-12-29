@@ -57,6 +57,12 @@ export async function checkDocumentReview(page:Page){
   },{duplicate:repeat,custom})
   const result=()=>page.evaluate(()=>(window as Window & {review?:Promise<unknown>}).review)
   await start()
+  const growth=dialog.locator('.review-growth select')
+  assert.equal(await growth.inputValue(),'keep')
+  await dialog.locator('footer button').last().click()
+  assert.deepEqual(await result(),[0,'v1','v2',1,'song',2])
+  await start()
+  await growth.selectOption('all')
   await dialog.locator('canvas').nth(2).waitFor()
   await dialog.getByRole('button',{name:'按画面查找对应页'}).click()
   await dialog.getByRole('button',{name:'画面匹配 · 放到新版第 3 页后'}).click()
@@ -98,6 +104,22 @@ export async function checkDocumentReview(page:Page){
     ['p2',3,'灯光',75],['1',4,'',null],['v1',null,'',null],['v2',null,'',null],
     ['p0',1,'',null],['song',null,'',null],['again',1,'',null]
   ])
+  // 第一版加页后保留了选页，第二版再次加页且无文字层，不能回填或重排。
+  await page.evaluate(async()=>{
+    const {reviewReplacement}=await import('/js/program-document-review.js')
+    const {replaceDocumentPages}=await import('/js/program-document.js')
+    const oldPath='review-new.pdf',newPath='second.pdf'
+    const rows:ProgramItem[]=[0,1,4].map(page=>({type:'pdf',name:'页',path:oldPath,page,pages:5,id:'p'+page}))
+    rows.splice(1,0,{type:'video',name:'视频',path:'v',id:'v'},{type:'audio',name:'歌曲',path:'a',id:'a'})
+    const matches=(it:ProgramItem)=>it.path===oldPath
+    const review=reviewReplacement([{id:'second',name:'连续更新',items:rows}],matches,{
+      oldPath,newPath,newType:'pdf',newPages:7,labels:async()=>Array(7).fill(''),progress:{ask:fn=>fn(),file(){},stage(){}}
+    }).then(plan=>plan && replaceDocumentPages(rows,matches,{type:'pdf',path:newPath,pages:7,name:String},()=> 'extra',plan).items.map(it=>it.id))
+    Object.assign(window,{review})
+  })
+  await dialog.locator('.review-summary').waitFor()
+  await dialog.locator('footer button').last().click()
+  assert.deepEqual(await result(),['p0','v','a','p1','p4'])
   console.log('Custom pages, repeated cues, metadata and validation PASS')
 
   await page.evaluate(async()=>{
@@ -122,6 +144,7 @@ export async function checkDocumentReview(page:Page){
     }).then(plan=>[plan?.get(items[0])?.end,plan?.get(items.at(-1)!)?.source]).finally(()=>{api.invoke=invoke})
     Object.assign(window,{review})
   })
+  await growth.selectOption('all')
   await dialog.locator('.slide-raster').nth(2).waitFor()
   assert.equal(await dialog.getByRole('spinbutton').inputValue(),'2')
   assert.equal(await dialog.getByRole('textbox').inputValue(),'4')
@@ -137,6 +160,7 @@ export async function checkDocumentReview(page:Page){
     })
     return replaceDocumentPages(items,()=>true,{type:'ppt',path:newPath,pages:4,name:String},()=> 'new',plan!).items.map(it=>it.note)
   })
+  await growth.selectOption('all')
   await dialog.locator('.document-diff[open]').waitFor()
   assert.match(await dialog.locator('.document-diff summary').innerText(),/新增 1/)
   await dialog.locator('footer button').last().click()
@@ -154,7 +178,7 @@ export async function checkDocumentReview(page:Page){
   assert.equal(await dialog.locator('.chapter-check input').inputValue({timeout:3500}),'3')
   assert.match(await dialog.locator('.chapter-check').innerText(),/原第 2 页[\s\S]*文字匹配/)
   await dialog.locator('footer button').last().click()
-  assert.deepEqual(await result(),['','','敬拜',''])
+  assert.deepEqual(await result(),['','敬拜',''])
   await page.evaluate(async()=>{
     const {reviewReplacement}=await import('/js/program-document-review.js')
     const {replaceDocumentPages}=await import('/js/program-document.js')
@@ -169,6 +193,7 @@ export async function checkDocumentReview(page:Page){
       .items.map(it=>it.chapterTitle||''))
     Object.assign(window,{review})
   })
+  await growth.selectOption('all')
   const markers=dialog.locator('.chapter-check input')
   await markers.nth(1).fill('4',{timeout:3000})
   await dialog.locator('footer button').last().click()

@@ -46,6 +46,7 @@ interface Invoke {
   (command: 'songdb_set_file', args: {srcPath: string; copyLocal: boolean}): Promise<Probes['songdb_status']['result']>;
   (command: 'export_lyrics_pptx', args: {path: string; slides: import('./song-db-ui.js').Slide[]; theme: string}): Promise<string>;
   (command: 'generate_lyrics_pptx_local', args: {fileName: string; slides: import('./song-db-ui.js').Slide[]; theme: string}): Promise<string>;
+  (command: 'media_library_dir'): Promise<string>;
   (command: 'bg_assets_dir'): Promise<string>;
   (command: 'list_media_files', args: {kind: string}): Promise<import('./media-bg-picker.js').Media[]>;
   (command: 'ai_generate_bg_image', args: {prompt: string}): Promise<{path: string; prompt: string}>;
@@ -137,6 +138,8 @@ interface Invoke {
   (command: 'plugin_apply', args: {id: string; draft: string | null}): Promise<string>;
   (...args: ['stage_read', undefined] | ['stage_apply', {request: Request}]): Promise<Mixer | Receipt>;
   (command: `audio_${AudioAction}`, args: AudioArgs): Promise<unknown>;
+  (command: 'pick_program_folder', args: {recursive:boolean}): Promise<{root:string;files:string[];versions?:string[];skipped:number}|null>;
+  (command: 'refresh_program_folder', args: {root:string;recursive:boolean}): Promise<{root:string;files:string[];versions?:string[];skipped:number}>;
   (command: 'pick_files', args: {title: string; extensions: string[]}): Promise<string[]>;
   <K extends keyof StartupCommands>(command: K, args: StartupCommands[K]['args']): Promise<StartupCommands[K]['result']>;
   (command: 'store_save', args: {patch: StorePatch; backup: boolean}): Promise<number>;

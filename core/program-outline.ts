@@ -1,10 +1,11 @@
 import {buildProgramOutline, groupRange, type Group} from './program-groups.js';
+import {openLyricTheme} from './program-lyric-theme.js';
 import {openArrange} from './program-arrange.js';
 import {editChapters} from './program-chapters.js';
 import {pushUndo} from './undo.js';
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
-type Bindings = Pick<Host, 'curEvent' | 'active' | 'staged' | 'selecting' | 'reveal' | 'activate' | 'rememberBatch' | 'save' | 'remove' | 'transfer'>;
+type Bindings = Pick<Host, 'curEvent' | 'active' | 'staged' | 'selecting' | 'reveal' | 'activate' | 'rememberBatch' | 'renderItems' | 'save' | 'remove' | 'transfer'>;
 interface Controls {
 }
 import { esc, toast } from './util.js';
@@ -96,7 +97,8 @@ function menu(g: Group) {
   const options = `<div class="pg-card-options">
     ${button('locate','定位第一页')}${button('preview','预选第一页',host.selecting())}
     ${button('play','立即播放第一页',host.selecting())}
-  </div>` + (canEdit() ? `<div class="pg-card-options order">
+  </div>` + (canEdit()&&g.type==='lyrics'&&host.curEvent()!.items.slice(g.start,g.end).every(it=>it.type==='lyrics')
+    ? '<div class="pg-card-options">'+button('lyric-theme','歌词主题…')+'</div>':'') + (canEdit() ? `<div class="pg-card-options order">
     ${button('up','↑　上移整组',i === 0)}${button('down','↓　下移整组',i === last)}
     ${button('top','移到最前',i === 0)}${button('bottom','移到最后',i === last)}
   </div><div class="pg-card-options">
@@ -113,6 +115,21 @@ function menu(g: Group) {
     if (op === 'preview' || op === 'play') return first(g, op === 'play');
     if (!canEdit()) return;
     switch (op) {
+      case 'lyric-theme': {
+        const ev=host.curEvent()!;
+        const items=ev.items.slice(g.start,g.end);
+        return openLyricTheme(g.title,items,theme=>{
+          if(!valid(g)||host.curEvent()!==ev||!canEdit()||items.some((item,n)=>ev.items[g.start+n]!==item)){
+            toast('节目组已变化或现场已锁定，请重新打开');return false;
+          }
+          // 替换节目行，已推送和正在跟唱的条目仍保留原有样式。
+          const before=ev.items;
+          ev.items=before.map((item,n)=>n>=g.start&&n<g.end?{...item,lyricTheme:theme}:item);
+          if(!host.save({soft:true})){ev.items=before;host.save({soft:true});return false;}
+          host.renderItems({soft:false});
+          return true;
+        });
+      }
       case 'chapter': return editChapters(host.curEvent()!,firstItem,host.curEvent,host.save);
       case 'up': return move(g, groups[i-1], false);
       case 'down': return move(g, groups[i+1], true);

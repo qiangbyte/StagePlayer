@@ -9,10 +9,12 @@ export function renderProgramStart(box: HTMLElement) {
   box.innerHTML = `<section class="program-start">
     <h2>开始编排节目</h2><p>将音频、视频、图片或文稿拖到这里</p>
     <div class="start-actions">
-      <button type="button" class="btn primary" id="pg-empty-import">导入文件</button>
+      <button type="button" class="btn primary" id="pg-empty-folder">选择目录自动识别</button>
+      <button type="button" class="btn" id="pg-empty-import">导入文件</button>
       <button type="button" class="btn" id="pg-empty-blank">新建空白页</button>
     </div>
   </section>`;
+  box.querySelector<HTMLButtonElement>('#pg-empty-folder')!.onclick=()=>document.getElementById('pg-folder-new')?.click();
   for (const [id, kind] of [['import', 'mixed'], ['blank', 'blank']]) {
     box.querySelector<HTMLElement>('#pg-empty-' + id)!.onclick = () => document.getElementById('pg-add-' + kind)?.click();
   }

@@ -45,6 +45,46 @@ try {
   const ready = () => page.waitForFunction(() => window.__spMainReady)
   await page.goto('http://stage.test/')
   await ready()
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core
+    const original=api.invoke
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='media_library_dir')return 'D:/data/media'
+      if(cmd==='existing_files'&&'paths' in args)return args.paths
+      if(cmd==='parse_pptx'&&'path' in args&&String(args.path).includes('聚会默认文稿')){
+        return {slides:Array.from({length:String(args.path).includes('信经')?17:12},()=>({raster:'mock'}))}
+      }
+      return original(cmd,args)
+    }
+    Object.assign(window,{restoreDefaultTest:()=>api.invoke=original})
+  })
+  await page.click('#service-new')
+  const svc=page.locator('#service-modal')
+  const fixedRow=(key:string)=>svc.locator('.svc-row[data-key="'+key+'"][data-state="默认"]')
+  await fixedRow('creed').waitFor()
+  assert.match(await fixedRow('creed').innerText(),/17 页/)
+  assert.match(await fixedRow('offering').innerText(),/12 页/)
+  await svc.locator('[data-clear=creed]').click()
+  assert.equal(await fixedRow('creed').count(),0)
+  await svc.locator('[data-clear=creed]').click()
+  await fixedRow('creed').waitFor()
+  await svc.locator('[data-role=cancel]').click()
+  await svc.waitFor({state:'hidden'})
+  await page.evaluate(()=>(window as typeof window & {restoreDefaultTest:()=>void}).restoreDefaultTest())
+  console.log('Fixed service decks and undo PASS')
+  const guide=page.locator('#pg-guide')
+  const nextTip=()=>guide.locator('[data-forward]').click()
+  const originalFrame=await page.evaluate(async()=> (await import('/js/output-main.js')).getCurrentOutput())
+  await page.click('#pg-learn')
+  await page.waitForSelector('#pg-folder-new.pg-guide-focus')
+  await nextTip()
+  await guide.locator('[data-back]').click()
+  for(let n=0;n<10;n++)await nextTip()
+  await guide.waitFor({state:'hidden'})
+  assert.equal(await page.locator('.pg-guide-focus').count(),0)
+  assert.deepEqual(await page.evaluate(async()=> (await import('/js/output-main.js')).getCurrentOutput()),originalFrame)
+  console.log('Guided walkthrough and output isolation PASS')
+
   assert.ok(await page.evaluate(() => !!window.hooks['sp-audio-ended']?.length), '音频模块须成功初始化')
 
   const keys = await page.evaluate(async () => {
@@ -521,6 +561,225 @@ try {
   assert.deepEqual(pdfFrames.map(f=>f.width),[1920,3840,1280,2560])
   // Chromium 打印时纸张尺寸有小数舍入，等比渲染允许一像素误差。
   for(const frame of pdfFrames) assert.ok(frame.png && Math.abs(frame.height-frame.width*9/16)<=1)
+  await page.reload()
+  await ready()
+  await page.route("**/intro.mp3",route=>route.abort())
+  const timerTest=await page.evaluate(async()=>{
+    const pg=await import('/js/program.js')
+    const out=await import('/js/output-main.js')
+    const {openingTarget}=await import('/js/program-countdown.js')
+    const click=(id:string)=>document.getElementById(id)!.click()
+    const text=()=>document.getElementById('topbar-cd-pill')!.textContent||''
+    const delay=()=>new Promise(resolve=>setTimeout(resolve,320))
+    const makeShow=(id:string)=>pg.appendImportedProgramEvent({id,name:id,items:[
+      {id:id+'0',path:'intro.mp3',name:'暖场',type:'audio'},
+      {id:id+'1',path:'',name:'略过',type:'blank',skipped:true},
+      {id:id+'2',path:'',name:'首张',type:'blank',title:id+'首页',blankKind:'title'}
+    ]})
+    await out.setOutputBlack(false)
+    await out.setOutputFrozen(false)
+    if(out.isManualPreview()){click('stage-manual');await delay()}
+    makeShow('早场')
+    const audio=openingTarget(false).label
+    const activated:string[]=[]
+    document.addEventListener('sp:program-activated',e=>activated.push(String(e.detail.id)))
+    const saved=performance.now.bind(performance)
+    let elapsed=0
+    Object.defineProperty(performance,'now',{configurable:true,value:()=>saved()+elapsed})
+    const advance=async()=>{elapsed+=31000;await delay()}
+    const start=(project=false)=>{
+      click('btn-timers-toggle')
+      click('cd-mode-duration')
+      document.querySelector<HTMLElement>('[data-cd-min="0.5"]')!.click()
+      const box=document.getElementById('cd-autostart-program') as HTMLInputElement
+      if(!box.checked)box.click()
+      click(project?'cd-modal-go':'cd-modal-only-start')
+    }
+    try{
+      start(true)
+      await delay()
+      elapsed+=8000
+      click('topbar-cd-pill')
+      const paused=text()
+      click('btn-timers-toggle')
+      click('cd-modal-close')
+      const reopened=text()
+      click('topbar-cd-pill')
+      await advance()
+      const first=pg.programActiveItem()?.id
+      const frame=out.getCurrentOutput().title
+      start()
+      elapsed+=12000
+      await delay()
+      click('btn-timers-toggle')
+      click('cd-project-current')
+      await delay()
+      const remaining=text()
+      out.pushToOutput({kind:'blank',title:'手动切换'},out.claimOutputSeq())
+      await advance()
+      const takeover=out.getCurrentOutput().title
+      start()
+      await out.setOutputBlack(true)
+      await advance()
+      const black=text()
+      await out.setOutputBlack(false)
+      start()
+      await out.setOutputFrozen(true)
+      await advance()
+      const frozen=text()
+      await out.setOutputFrozen(false)
+      click('topbar-cd-pill');click('topbar-cd-pill')
+      await delay()
+      start()
+      makeShow('晚场')
+      await advance()
+      const changed=text()
+      const before=activated.slice()
+      click('topbar-cd-pill')
+      click('cd-auto-now')
+      await delay()
+      start()
+      click('cd-reset')
+      await advance()
+      return {remaining,takeover,black,audio,paused,reopened,first,frame,frozen,changed,before,activated}
+    }finally{Reflect.deleteProperty(performance,'now')}
+  })
+  assert.match(timerTest.remaining,/^00:1[5678]/)
+  assert.equal(timerTest.takeover,'手动切换')
+  assert.match(timerTest.black,/重试/)
+  assert.match(timerTest.audio,/暖场/)
+  assert.match(timerTest.paused,/已暂停/)
+  assert.equal(timerTest.paused,timerTest.reopened)
+  assert.equal(timerTest.first,'早场2')
+  assert.equal(timerTest.frame,'早场首页')
+  assert.match(timerTest.frozen,/重试/)
+  assert.match(timerTest.changed,/重试/)
+  assert.deepEqual(timerTest.before,['早场2','早场2'])
+  assert.deepEqual(timerTest.activated,['早场2','早场2','晚场2'])
+  console.log('Countdown first visual, pause, retry, event switch and reset PASS')
+  await page.reload()
+  await ready()
+  await page.setViewportSize({width:1920,height:1080})
+  const songFrame=await page.evaluate(async()=>{
+    const pg=await import('/js/program.js')
+    const out=await import('/js/output-main.js')
+    const items=[0,1,0].map((sectionIndex,n)=>({id:'theme'+n,type:'lyrics' as const,path:'',name:'晨光',text:'[主歌]\n晨光照进窗里\n我们迎接新的一天',songId:'demo-theme',sectionIndex}))
+    pg.appendImportedProgramEvent({id:'theme-test',name:'主题测试',items})
+    await (await import('/js/program-activate.js')).activate(items[0])
+    return out.getCurrentOutput()
+  })
+  const themePanel=page.locator('#pg-lyric-theme')
+  async function openGroupTheme(){
+    await page.click('#pg-outline [data-id="theme0"] [data-op="more"]')
+    await page.click('#pg-card-actions [data-op="lyric-theme"]')
+    await themePanel.locator('.out-lshow').waitFor()
+  }
+  await openGroupTheme()
+  await themePanel.getByText('深蓝',{exact:true}).click()
+  await page.waitForTimeout(250)
+  await page.locator('#preview').screenshot({path:'.tmp-test/theme-side.png'})
+  await themePanel.locator('[data-close]').click()
+  const themeRows=()=>page.evaluate(async()=>(await import('/js/program.js')).getCurrentProgramEvent()!.items.map(i=>i.lyricTheme?.gradient||''))
+  assert.deepEqual(await themeRows(),['','',''])
+  await page.setViewportSize({width:1280,height:720})
+  await openGroupTheme()
+  await themePanel.getByText('松绿',{exact:true}).click()
+  await themePanel.locator('[data-key=font]').selectOption('song')
+  await themePanel.locator('[data-key=mode]').selectOption('page')
+  await themePanel.screenshot({path:'.tmp-test/theme-mid.png'})
+  await themePanel.locator('[data-apply]').click()
+  assert.deepEqual(await themeRows(),['#167764','#167764',''])
+  assert.deepEqual(await page.evaluate(async()=>(await import('/js/output-main.js')).getCurrentOutput()),songFrame)
+  const themedFrame=await page.evaluate(async()=>{
+    const pg=await import('/js/program.js')
+    await (await import('/js/program-activate.js')).activate(pg.getCurrentProgramEvent()!.items[1])
+    const out=(await import('/js/output-main.js')).getCurrentOutput()
+    if(out.kind==='lyricshow')return [out.bg?.color,out.style?.font,out.view]
+    return []
+  })
+  assert.deepEqual(themedFrame,['#167764','song','page'])
+  await openGroupTheme()
+  await themePanel.locator('[data-reset]').click()
+  await themePanel.locator('[data-apply]').click()
+  assert.deepEqual(await themeRows(),['','',''])
+  console.log('Group lyrics theme preview, cancel, scoped save and restore PASS')
+  await page.reload()
+  await ready()
+  const readLive=()=>page.evaluate(async()=>(await import('/js/program.js')).getCurrentProgramEvent()!)
+  await page.evaluate(async()=>{
+    let resume=()=>{},changed=false
+    Object.assign(window,{finishCopy:(altered:boolean)=>{changed=altered;resume()}})
+    const api=window.__TAURI__.core,original=api.invoke
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='refresh_program_folder')return {root:'D:/现场',skipped:0,versions:['10-1','11-2'],files:['D:/现场/本周通知.pptx','D:/现场/证道/信息.pptx']}
+      if(cmd==='pick_program_folder')throw Error('不应重新选择目录')
+      if(cmd==='service_file_digest'&&'path' in args)return String(args.path)+(changed?'changed':'')
+      if(cmd==='import_media'&&'path' in args){
+        await new Promise<void>(resolve=>{resume=resolve;document.body.dataset.copying='yes'})
+        delete document.body.dataset.copying
+        return String(args.path)
+      }
+      if(cmd==='parse_pptx'){
+        const raster='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+        await new Promise(resolve=>setTimeout(resolve,220))
+        return {slides:[{raster},{raster}]}
+      }
+      return original(cmd,args)
+    }
+    localStorage.setItem('sp.folder.live-arrivals',JSON.stringify({root:'D:/现场',recursive:true,seen:[]}))
+    const pg=await import('/js/program.js')
+    pg.appendImportedProgramEvent({id:'other-live',name:'其他场次',items:[]})
+    pg.appendImportedProgramEvent({id:'live-arrivals',name:'现场',service:{kind:'sunday',date:'2026-12-27'},
+      items:['开场','第二页','第三页'].map(name=>({id:name,type:'blank',title:name,name,path:'',servicePart:'worship'}))})
+    globalThis.dispatchEvent(new Event('focus'))
+    const out=await import('/js/output-main.js')
+    if(out.isManualPreview())document.getElementById('stage-manual')!.click()
+    await out.setOutputBlack(false)
+    await out.setOutputFrozen(false)
+    const activate=await import('/js/program-activate.js')
+    await activate.activate(pg.getCurrentProgramEvent()!.items[0])
+  })
+  const frameNow=()=>page.evaluate(async()=>{
+    const out=await import('/js/output-main.js')
+    return [(await import('/js/program.js')).programActiveItem()?.id,out.getCurrentOutput().title,out.getProgramOutput().title]
+  })
+  assert.deepEqual(await frameNow(),['开场','开场','开场'])
+  const arrival=page.locator('#pg-folder-arrivals')
+  async function startCopy(key='notice'){
+    await arrival.locator('[data-part='+key+']').click()
+    await page.waitForSelector('body[data-copying=yes]')
+    assert.equal(await page.locator('#import-wait[open]').count(),0)
+  }
+  async function finishCopy(changed=false){
+    await page.evaluate(value=>(window as typeof window & {finishCopy:(changed:boolean)=>void}).finishCopy(value),changed)
+    await page.locator('#pg-arrival-progress').waitFor({state:'hidden'})
+  }
+  await startCopy()
+  await finishCopy(true)
+  assert.equal((await readLive()).items.length,3)
+  await page.evaluate(()=>(window as typeof window & {finishCopy:(changed:boolean)=>void}).finishCopy(false))
+  await startCopy()
+  await page.click('#btn-live-lock')
+  await finishCopy()
+  assert.equal((await readLive()).items.length,3)
+  await page.click('#btn-live-lock')
+  assert.deepEqual(await frameNow(),['开场','开场','开场'])
+  await startCopy()
+  await page.evaluate(async()=> (await import('/js/program.js')).programSelectEvent('other-live'))
+  await finishCopy()
+  assert.equal((await readLive()).items.length,0)
+  await page.evaluate(async()=> (await import('/js/program.js')).programSelectEvent('live-arrivals'))
+  assert.equal((await readLive()).items.length,3)
+  await startCopy()
+  for(let n=0;n<3;n++)await page.click('#pg-next')
+  assert.deepEqual(await frameNow(),['第三页','第三页','第三页'])
+  await finishCopy()
+  assert.deepEqual(await frameNow(),['第三页','第三页','第三页'])
+  await startCopy('sermon')
+  await finishCopy()
+  assert.deepEqual((await readLive()).items.map(it=>it.servicePart),['worship','worship','worship','sermon','sermon','notice','notice'])
+  assert.deepEqual(await frameNow(),['第三页','第三页','第三页'])
+  console.log('Live import with file change, lock, show switch, paging and program output PASS')
   // 桌面端 stage_apply 异步确认。拒绝时不得提前更新当前节目和走台计时。
   await page.addInitScript(() => {
     window.__TAURI_INTERNALS__ = {}
@@ -1236,6 +1495,291 @@ try {
   await page.click('.plan-templates [data-confirm]')
   await page.click('.plan-templates [data-create="0"]')
   assert.equal(await page.evaluate(async()=>(await import('/js/program.js')).getCurrentProgramEvent()?.name),'每周排练 · 新场次')
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core
+    const original=api.invoke
+    let failOnce=true,versionsCase=true
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='pick_program_folder'&&versionsCase){
+        versionsCase=false
+        return {root:'D:/圣诞',skipped:0,versions:['994-100','969-200','300-120','400-120'],
+          files:['2026圣诞节流程(2).pptx','2026圣诞节流程(2)最新.pptx','2026圣诞节流程(1).pptx','第二堂/2026圣诞节流程(2).pptx'].map(f=>'D:/圣诞/'+f)}
+      }
+      if(cmd==='service_file_digest' && 'path' in args)return String(args.path).endsWith('chapters.pdf')?'D:/周末/活动.pdf':String(args.path)
+      if(cmd==='parse_pptx' && 'lyricsOnly' in args && args.lyricsOnly){
+        return {slides:[['文件夹测试','所属歌手：测试'],['完整的测试第一句','完整的测试第二句','完整的测试第三句']].map(lines=>({
+          text_boxes:[{x:0,y:0,lines:lines.map(text=>({text}))}]
+        }))}
+      }
+      if(cmd==='refresh_program_folder')return {root:'D:/周末',skipped:0,versions:['v1','v1','v1','v1'],files:['2 敬拜/合唱.mp3','活动/预告.mp4','活动.pdf','文稿.ppt'].map(f=>'D:/周末/'+f)}
+      if(cmd==='pick_program_folder')return {root:'D:/周末',skipped:0,versions:['v1','v1','v1','v1'],files:['10 证道/信息.png','2 敬拜/合唱.mp3','说明.txt','11 尾声.mp4'].map(f=>'D:/周末/'+f)}
+      if(cmd==='import_media' && 'path' in args){
+        if(failOnce){failOnce=false;throw Error('模拟复制失败')}
+        if(String(args.path).endsWith('活动.pdf'))return 'http://stage.test/chapters.pdf'
+        return args.path
+      }
+      return original(cmd,args)
+    }
+    Object.assign(window,{restoreFolder:()=>api.invoke=original})
+  })
+  const folder=page.locator('.folder-create')
+  await page.click('#pg-folder-new')
+  const versions=folder.locator('.folder-list')
+  const oldVersion=versions.locator('label').filter({hasText:/^PPT2026圣诞节流程[(]2[)].pptx/i})
+  for(const kind of ['sunday','']){
+    await folder.locator('[aria-label=场次类型]').selectOption(kind)
+    await versions.getByText(/同名版本 · 推荐/).first().waitFor()
+    assert.equal(await versions.locator('input:checked').count(),3)
+    assert.equal(await oldVersion.locator('input').isChecked(),false)
+  }
+  await oldVersion.locator('input').check()
+  assert.equal(await versions.locator('input:checked').count(),4)
+  await folder.locator('[data-recommend]').click()
+  await folder.locator('[data-preview]').click()
+  assert.equal(await folder.locator('.folder-preview').count(),3)
+  assert.match(await versions.innerText(),/流程[(]2[)]最新.pptx/)
+  await folder.locator('[data-close]').click()
+  console.log('Folder version selection and manual override PASS')
+  await page.click('#pg-learn')
+  await page.click('#pg-folder-new',{timeout:3000})
+  await folder.locator('[data-confirm].pg-guide-focus').waitFor()
+  await folder.locator('[aria-label=场次类型]').selectOption('')
+  await folder.locator('.folder-list label').first().waitFor()
+  assert.equal(await folder.locator('.folder-list label').count(),3)
+  assert.match(await folder.locator('.folder-list label').first().innerText(),/合唱/)
+  await folder.locator('[data-query]').fill('敬拜 合唱')
+  assert.equal(await folder.locator('.folder-list label').count(),1)
+  await folder.locator('[data-none]').click()
+  await folder.locator('[data-clear]').click()
+  assert.equal(await folder.locator('.folder-list input:checked').count(),2)
+  await folder.locator('[data-media]').selectOption('video')
+  assert.equal(await folder.locator('.folder-list label').count(),1)
+  await folder.locator('[data-preview]').click()
+  assert.equal(await folder.locator('.folder-preview').count(),2)
+  await folder.locator('[data-preview]').click()
+  await folder.locator('[data-clear]').click()
+  await folder.locator('[data-all]').click()
+  const readFolder=()=>page.evaluate(async()=>(await import('/js/program.js')).getCurrentProgramEvent()!)
+  const initialShow=(await readFolder()).id
+  await folder.locator('[data-confirm]').click()
+  await folder.getByText(/模拟复制失败/).waitFor()
+  await folder.locator('[data-confirm].pg-guide-focus').waitFor()
+  assert.equal((await readFolder()).id,initialShow)
+  await folder.locator('[data-close]').click()
+  await page.waitForSelector('#pg-folder-new.pg-guide-focus')
+  assert.equal((await readFolder()).id,initialShow)
+  await page.click('#pg-folder-new')
+  await folder.locator('[aria-label=场次类型]').selectOption('')
+  await folder.locator('[data-confirm]').click()
+  await page.waitForSelector('#program-events .pg-guide-focus')
+  await guide.locator('[data-exit]').click()
+  await folder.waitFor({state:'hidden',timeout:3500})
+  assert.deepEqual((await readFolder()).items.map(it=>it.chapterTitle||''),['2 敬拜','10 证道',''])
+  await page.click('#pg-folder-new')
+  assert.equal(await folder.locator('[aria-label=场次类型]').inputValue(),'sunday')
+  await folder.locator('.folder-list select').last().waitFor()
+  assert.equal(await folder.locator('.folder-list select').last().inputValue(),'notice')
+  await folder.locator('.folder-list select').last().selectOption('')
+  await folder.locator('[data-query]').fill('证道')
+  await folder.locator('[data-pending]').click()
+  assert.ok(await folder.locator('.folder-list select').last().evaluate(el=>el===document.activeElement))
+  await folder.locator('.folder-list select').last().selectOption('notice')
+  await folder.locator('[data-confirm]').click()
+  await folder.waitFor({state:'hidden',timeout:3500})
+  assert.deepEqual((await readFolder()).items.map(it=>it.servicePart),['worship','sermon','notice'])
+  const serviceId=(await readFolder()).id
+  await page.click('#pg-folder-sync')
+  await folder.locator('.folder-list select').first().waitFor()
+  assert.deepEqual(await folder.locator('.folder-list select').evaluateAll(nodes=>nodes.map(el=>(el as HTMLSelectElement).value)),['worship','notice','notice'])
+  await folder.locator('[data-proof]').click()
+  await page.locator('#svc-proof .proof-left button').last().click()
+  assert.match(await page.locator('#svc-proof .proof-text pre').first().innerText(),/完整的测试第三句/)
+  await page.locator('#svc-proof header button').click()
+  await folder.locator('[data-original]').click()
+  assert.equal(await folder.locator('[data-original]').getAttribute('aria-pressed'),'true')
+  await folder.locator('[data-original]').click()
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core,original=api.invoke
+    let modified=true
+    api.invoke=async(cmd,args)=>{
+      if(modified&&cmd==='service_file_digest'&&'path' in args&&String(args.path).endsWith('文稿.ppt')){
+        modified=false
+        return 'updated-during-review'
+      }
+      return original(cmd,args)
+    }
+  })
+  await folder.locator('[data-confirm]').click()
+  await folder.getByText(/核对后文件已变动/).waitFor()
+  assert.equal((await readFolder()).items.length,3)
+  await folder.locator('[data-confirm]').click()
+  await folder.waitFor({state:'hidden'})
+  assert.equal((await readFolder()).id,serviceId)
+  const synced=(await readFolder()).items
+  assert.deepEqual(synced.map(it=>it.servicePart),['worship','worship','worship','sermon','notice','notice','notice','notice','notice'])
+  assert.deepEqual(synced.slice(1,3).map(it=>it.type),['lyrics','lyrics'])
+  assert.deepEqual(synced.filter(it=>it.type==='pdf').map(it=>it.page),[0,1,2])
+  await page.click('#pg-folder-sync')
+  await folder.getByText(/未发现新增素材/).waitFor()
+  await folder.locator('[data-close]').click()
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core
+    const original=api.invoke
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='import_media'&&'path' in args&&String(args.path).endsWith('活动.pdf'))return 'http://stage.test/chapters-new.pdf'
+      if(cmd==='service_file_digest')return 'changed-content'
+      if(cmd==='refresh_program_folder')return {root:'D:/周末',skipped:0,versions:['v2'],files:['D:/周末/活动.pdf']}
+      if(cmd==='pick_program_folder')return {root:'D:/合用',skipped:0,files:['20261227周日二堂敬拜（现场）.ppt','20261227周日二堂敬拜（字幕）.ppt'].map(f=>'D:/合用/'+f)}
+      return original(cmd,args)
+    }
+  })
+  await page.click('#pg-folder-sync')
+  await folder.getByText(/同名更新/).last().waitFor()
+  assert.equal(await folder.locator('.folder-list input').isChecked(),false)
+  const previousDoc=synced.filter(i=>i.type==='pdf')
+  await folder.locator('[data-replace]').click()
+  await page.click('.doc-review footer button:first-child')
+  assert.deepEqual((await readFolder()).items.filter(i=>i.type==='pdf'),previousDoc)
+  await folder.locator('[data-replace]').click()
+  await page.click('.doc-review footer button:last-child')
+  await folder.waitFor({state:'hidden'})
+  const revised=(await readFolder()).items
+  assert.deepEqual(revised.map(i=>i.id),synced.map(i=>i.id))
+  assert.ok(revised.filter(i=>i.type==='pdf').every(i=>i.path.endsWith('chapters-new.pdf')))
+  assert.ok((await backups()).includes(serviceId!))
+  await page.click('#pg-folder-sync')
+  await folder.getByText(/未发现新增素材/).waitFor()
+  await folder.locator('[data-close]').click()
+  await page.evaluate(async()=> (await import('/js/undo.js')).undoLast())
+  assert.deepEqual((await readFolder()).items.filter(i=>i.type==='pdf'),previousDoc)
+  await page.click('#pg-folder-sync')
+  await folder.locator('[data-replace]').waitFor()
+  await folder.locator('[data-unlink]').click()
+  await page.click('#pg-folder-new')
+  await folder.locator('.folder-list label').first().waitFor()
+  assert.equal(await folder.locator('input[type=date]').inputValue(),'2026-12-27')
+  assert.equal(await folder.locator('[data-session]').inputValue(),'第二堂')
+  assert.equal(await folder.locator('.folder-list label').filter({hasText:'字幕'}).locator('input').isChecked(),false)
+  assert.equal(await folder.locator('.folder-list label').filter({hasText:'现场'}).locator('input').isChecked(),true)
+  await folder.locator('[data-close]').click()
+  // 同一目录多堂、多日，重复副本按内容核对。PDF 用真实文字层。
+  const introPdf=await browser.newPage()
+  await introPdf.setContent('<h1>讲道大纲</h1><p>测试信息</p>')
+  const introBytes=await introPdf.pdf()
+  await introPdf.close()
+  await page.route('**/folder-intro.pdf',route=>route.fulfill({body:introBytes,contentType:'application/pdf'}))
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core
+    const original=api.invoke
+    const files=['20261227周日第一堂敬拜.ppt','20261227周日第二堂敬拜.ppt','20261227周日第二堂敬拜(2).ppt',
+      '20261220周日第二堂敬拜.ppt','一、二堂共用/通知.png','无标题.pdf','备份/过期.ppt']
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='pick_program_folder'||cmd==='refresh_program_folder')return {root:'D:/混合',skipped:0,versions:files.map(()=> 'test1'),files:files.map(f=>'D:/混合/'+f)}
+      if(cmd==='service_file_digest'&&'path' in args)return String(args.path).includes('敬拜')?'worship-document':'a-pdf'
+      if(cmd==='media_url'&&'path' in args&&String(args.path).endsWith('无标题.pdf'))return 'http://stage.test/folder-intro.pdf'
+      if(cmd==='import_media'&&'path' in args&&String(args.path).endsWith('无标题.pdf'))return 'http://stage.test/folder-intro.pdf'
+      return original(cmd,args)
+    }
+  })
+  await page.click('#pg-folder-new')
+  await folder.getByText('PDF 正文',{exact:true}).waitFor()
+  const pickMeeting=(v:string)=>folder.getByRole('button',{name:v,exact:true}).click()
+  const selectedFiles=()=>folder.locator('.folder-list label:has(input:checked)').allTextContents()
+  assert.ok(await folder.locator('[data-confirm]').isDisabled())
+  await pickMeeting('2026-12-27')
+  await pickMeeting('第二堂')
+  await folder.getByText(/内容相同/).last().waitFor()
+  assert.deepEqual((await selectedFiles()).map(t=>t.slice(0,3)),['PPT','PDF','图片一'])
+  assert.match((await selectedFiles())[0],/20261227周日第二堂敬拜\.ppt/)
+  assert.equal(await folder.locator('[data-row]').filter({hasText:'无标题'}).locator('select').inputValue(),'sermon')
+  await folder.locator('[data-row]').filter({hasText:'无标题'}).locator('select').selectOption('offering')
+  await pickMeeting('第一堂')
+  await folder.locator('[data-confirm]:enabled').waitFor()
+  assert.match((await selectedFiles())[0],/第一堂/)
+  assert.equal(await folder.locator('[data-row]').filter({hasText:'无标题'}).locator('select').inputValue(),'offering')
+  await folder.locator('[data-review]').check()
+  assert.equal(await folder.locator('.folder-list label').count(),4)
+  await folder.locator('[data-review]').uncheck()
+  await folder.locator('[data-confirm]').click()
+  await folder.waitFor({state:'hidden'})
+  assert.equal((await readFolder()).service?.session,'第一堂')
+  assert.match((await readFolder()).name,/2026-12-27 · 第一堂/)
+  assert.deepEqual((await readFolder()).items.map(i=>i.servicePart),['worship','worship','offering','notice'])
+  await page.click('#pg-folder-sync')
+  await folder.locator('.folder-list label').first().waitFor()
+  assert.equal((await selectedFiles()).length,0)
+  await folder.locator('[data-close]').click()
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core
+    const original=api.invoke
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='refresh_program_folder')return {root:'D:/混合',skipped:0,versions:['test2','test2'],files:['D:/混合/无标题.pdf','D:/混合/改过名字.ppt']}
+      if(cmd==='service_file_digest'&&'path' in args)return String(args.path).endsWith('.ppt')?'worship-document':'a-pdf'
+      return original(cmd,args)
+    }
+  })
+  await page.click('#pg-folder-sync')
+  await folder.getByText(/内容已导入/).last().waitFor()
+  assert.equal(await folder.locator('[data-row]').filter({hasText:'内容未变'}).locator('select').inputValue(),'offering')
+  assert.equal((await selectedFiles()).length,0)
+  await folder.locator('[data-close]').click()
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core,original=api.invoke
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='pick_program_folder')return {root:'D:/年会',skipped:0,files:['谢幕.mp4','相约.mp3','相约.mp4','暖场音乐.mp3','开场视频.mp4'].map(f=>'D:/年会/'+f)}
+      return original(cmd,args)
+    }
+  })
+  await page.click('[data-pg-menu=manage]')
+  await page.click('#pg-order-new')
+  await folder.locator('textarea').fill('1. 开场视频\n2. 合唱《相约》\n3. 颁奖\n4. 视频《相约》\n5. 谢幕\n6. 谢幕')
+  await folder.locator('[data-pick]').click()
+  await folder.getByText('多个候选',{exact:true}).waitFor()
+  assert.ok(await folder.locator('[data-confirm]').isDisabled())
+  await folder.getByLabel('第2项素材',{exact:true}).selectOption({label:'相约.mp3'})
+  await folder.getByLabel('第3项素材',{exact:true}).selectOption('-2')
+  await folder.getByText('重复使用',{exact:true}).waitFor()
+  await folder.locator('[data-confirm]').click()
+  await folder.waitFor({state:'hidden'})
+  const arranged=(await readFolder()).items
+  assert.deepEqual(arranged.map(i=>i.chapterTitle),['开场视频','合唱《相约》','视频《相约》','谢幕','谢幕'])
+  assert.deepEqual(arranged.map(i=>i.type),['video','audio','video','video','video'])
+  assert.equal(new Set(arranged.map(i=>i.id)).size,5)
+  console.log('Pasted show order, ambiguous matches, skipped cues and encore PASS')
+  await page.evaluate(()=>{
+    const api=window.__TAURI__.core,original=api.invoke
+    api.invoke=async(cmd,args)=>{
+      if(cmd==='pick_program_folder'||cmd==='refresh_program_folder'){
+        const n=cmd==='pick_program_folder'?83:84
+        return {root:'D:/汇演',skipped:0,versions:Array(n).fill('1'),files:Array.from({length:n},(_,i)=>'D:/汇演/'+(i+1)+' 合唱.mp3')}
+      }
+      return original(cmd,args)
+    }
+  })
+  await page.click('#pg-folder-new')
+  await page.setViewportSize({width:1024,height:720})
+  await folder.locator('[data-next]').click()
+  assert.ok(await folder.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&el.scrollHeight<=el.clientHeight+1))
+  await folder.locator('[data-preview]').click()
+  await folder.locator('[data-preview]').click()
+  assert.equal(await folder.locator('.folder-list label').count(),3)
+  await folder.locator('[data-none]').click()
+  await folder.locator('[data-refresh]').click()
+  await folder.locator('[data-preview]').click()
+  assert.match(await folder.locator('[role=status]').innerText(),/81 \/ 84/)
+  await folder.locator('[data-next]').click()
+  assert.match(await folder.locator('.folder-preview').first().innerText(),/84 合唱/)
+  await folder.locator('[data-move="-1"]').click()
+  assert.match(await folder.locator('.folder-preview').last().innerText(),/84 合唱/)
+  await folder.locator('[data-confirm]').click()
+  await folder.waitFor({state:'hidden'})
+  const large=(await readFolder()).items
+  assert.equal(large.length,81)
+  assert.match(large[79].path,/84 合唱/)
+  assert.match(large[80].path,/80 合唱/)
+  console.log('Directory filters, paging, rescan, preview and positioning PASS')
+  await page.evaluate(()=>(window as typeof window & {restoreFolder:()=>void}).restoreFolder())
+  console.log('Folder event and service creation PASS')
   console.log('Batch edit, chapter drag, title detection, standby, skip and template PASS')
   console.log('Recovery without autoplay and per-page PPT readiness PASS')
   console.log('Show desk snapshots, restore, gain and report PASS')

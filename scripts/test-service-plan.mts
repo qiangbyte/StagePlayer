@@ -1,6 +1,8 @@
 import type {StoredEvent, StoredItem} from '#core/program-store.js';
 import assert from 'node:assert/strict';
 import {normalizeEvents} from '#core/program-store.js';
+import {compareShowPaths,matchShowLine} from '#core/program-running-order.js';
+import {caution,inferMeeting} from '#core/program-folder-rules.js';
 import {classifyFile} from '#core/service-batch.js';
 import {
   serviceChecks, serviceProgress, serviceDateWarning, servicePreparation,
@@ -158,5 +160,24 @@ const s2 = { id: 'e2', service: { kind: 'sunday', date: '2026-12-20', session: '
 assert.equal(hasDuplicateService([s1, s2], 'sunday', '2026-12-20', '第二堂'), true);
 assert.equal(hasDuplicateService([s1, s2], 'sunday', '2026-12-20', '第二堂', 'e2'), false);
 assert.equal(suggestNextSession([s1, s2], 'sunday', '2026-12-20'), '第三堂');
+for(const alias of ['二堂','第2堂','2堂','第 ２ 堂']){
+  assert.ok(hasDuplicateService([s2],'sunday','2026-12-20',alias));
+  assert.equal(suggestNextSession([{...s2,service:{...s2.service,session:alias}}],'sunday','2026-12-20'),'第三堂');
+}
+assert.ok(!hasDuplicateService([s2],'sunday','2026-12-20','第二堂排练'));
+const mixedFolder=inferMeeting('主日',['备份/20261220主日一堂敬拜.ppt','20261219安息日二堂（字幕）.ppt','通知.pdf']);
+assert.deepEqual([mixedFolder.date,mixedFolder.dates,mixedFolder.sessions,mixedFolder.kinds],['',[],[],['sunday']]);
+assert.equal(inferMeeting('主日',['20261220敬拜（草稿）.ppt','20261227敬拜.ppt']).date,'2026-12-27');
+for(const common of ['一、二堂通用.pdf','共用/通知.pdf','两堂共用.mp3','通用通知.pdf']){
+  assert.equal(caution('第一堂/'+common,'sunday','2026-12-27','第二堂',true),'');
+}
+assert.equal(caution('第一堂/通知.pdf','sunday','2026-12-27','第二堂',true),'堂次不同');
+assert.equal(caution('20261220第一堂/两堂共用.pdf','sunday','2026-12-27','第二堂',true),'日期不同');
+assert.equal(caution('第一堂/共用/第二堂敬拜.ppt','sunday','2026-12-27','第一堂',true),'堂次不同');
 assert.equal(formatServiceName('sunday', '2026-12-20', '第二堂'), '主日聚会 · 2026-12-20 · 第二堂');
+assert.deepEqual(['谢幕.mp4','暖场.mp3','舞蹈.mp4','开场.mp4','散场.mp3'].sort(compareShowPaths),
+  ['暖场.mp3','开场.mp4','舞蹈.mp4','谢幕.mp4','散场.mp3']);
+assert.deepEqual(['十、合唱.mp4','03独唱.mp3','2. 舞蹈.mp4'].sort(compareShowPaths),['2. 舞蹈.mp4','03独唱.mp3','十、合唱.mp4']);
+assert.deepEqual(matchShowLine('合唱《相约》',[{relative:'备份/相约.mp4',type:'video'}]),[]);
+assert.deepEqual(matchShowLine('合唱《相约》',[{relative:'相约（草稿）.mp4',type:'video'},{relative:'02相约.mp3',type:'audio'}]),[1]);
 console.log('service plan PASS');

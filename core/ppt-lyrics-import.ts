@@ -13,7 +13,7 @@ interface ImportedSong extends SongDraft {
 }
 interface GroupOptions {
   fallbackTitle?: string; category?: string; chroma?: boolean;
-  onGroup?(song: ImportedSong, title: SourceSlide | null, slides: SourceSlide[]): void;
+  onGroup?(song: ImportedSong, title: SourceSlide | null, slides: SourceSlide[], bodies:string[]): void;
 }
 interface ReadOptions {chroma?: boolean; originalPath?: string; seen?: Set<string>; proof?: boolean}
 
@@ -433,7 +433,7 @@ function detectRunningHeaderTitle(lines: string[], allEntries: Entry[], idx: num
   let diffBodyMatches = 0;
   for (const d of [-1, 1]) {
     const nb = allEntries[idx + d]?.lines;
-    if (!nb || nb.length < 2) continue;
+    if (!nb || nb.length < 2 || isSongTitleSlide(nb)) continue;
     if (nb[0].trim() !== head) continue;
     const nbBody = nb.slice(1).join('\n').trim();
     if (nbBody && nbBody !== myBody) diffBodyMatches += 1;
@@ -552,6 +552,9 @@ export function groupPptSongs(entries: Entry[], opts: GroupOptions | (string & {
   const fallbackTitle = typeof opts === 'string' ? opts : (opts.fallbackTitle || '未命名');
   const category = (typeof opts === 'string' ? '' : opts.category) || '敬拜';
   const chroma = !!(typeof opts === 'object' && opts.chroma);
+  // 文件名指明现场版时，即使输出为绿幕也要保留原稿首句。
+  const subtitleLayout = /字幕|直播|绿幕|綠幕|提词版/.test(fallbackTitle)
+    || (chroma && !/现场|現場/.test(fallbackTitle));
   const cleaned = stripRepeatedWatermarkLines(entries || []);
   const list = cleaned.filter((e) => e?.lines?.length);
   const songs: ImportedSong[] = [];
@@ -597,7 +600,7 @@ export function groupPptSongs(entries: Entry[], opts: GroupOptions | (string & {
     };
     if (fontScale) entry.fontScale = fontScale;
     if (coverScale) entry.coverScale = coverScale;
-    if (opts.onGroup) opts.onGroup(entry, cur.titleSlide, cur.pageSlides);
+    if (opts.onGroup) opts.onGroup(entry, cur.titleSlide, cur.pageSlides, cur.pages);
     songs.push(entry);
     cur = null;
   };
@@ -675,7 +678,9 @@ export function groupPptSongs(entries: Entry[], opts: GroupOptions | (string & {
       && cur.runningHeader ? cur.title : detectRunningHeaderTitle(lines, list, i);
     // 已有独立歌名，连续两页首句相同并不足以将这句当成另一首的标题。
     const knownSong = cur?.kind === 'song' && cur.explicitTitle && !cur.runningHeader;
-    const runningTitle = knownSong && header !== cur!.title ? null : header;
+    // 相邻两页唱同一句不能证明它是页眉。只在字幕稿中从第一张歌词页识别。
+    const runningTitle = !subtitleLayout || (knownSong && (cur!.pages.length > 0 || header !== cur!.title))
+      ? null : header;
     if (runningTitle) {
       if (cur?.kind !== 'song' || cur.title !== runningTitle) {
         startSong(runningTitle, '', slide);
@@ -689,15 +694,15 @@ export function groupPptSongs(entries: Entry[], opts: GroupOptions | (string & {
       continue;
     }
 
-    // 直播 PPT 末尾常有一页「仅显示当前歌名、无歌词」的收尾页：直接忽略，不新建空歌
-    if (cur?.kind === 'song' && lines.length === 1 && lines[0].trim() === cur.title) {
-      continue;
-    }
+    // 同名的单句页可能是唱词。只跳过已确认固定页眉的字幕稿收尾页。
+    const startsWithTitle = cur?.kind === 'song' && lines[0].trim() === cur.title;
+    if (startsWithTitle && lines.length === 1 && cur?.runningHeader
+        && (!next || isSongTitleSlide(next) || looksLikeBibleSlide(next))) continue;
 
     const isRepeatedSlide = (slideFreq.get(slideSig(lines)) || 0) >= 2 && !isSongTitleSlide(lines);
     const beforeReading = lines.length === 1 && next && looksLikeBibleSlide(next)
       && looksLikeTitleSlide(lines, prev, list[i + 2]?.lines);
-    const sharedLyric = knownSong && header && header !== cur!.title;
+    const sharedLyric = startsWithTitle || (knownSong && header);
     if (!sharedLyric && !isRepeatedSlide && (beforeReading || looksLikeTitleSlide(lines, prev, next))) {
       startSong(titleFromSlide(lines), extractArtist(lines), slide);
       cur!.explicitTitle = true;
@@ -728,16 +733,23 @@ export async function readPptLyrics(path: string, opts: ReadOptions = {}) {
     const pptxPath = await invoke('ensure_pptx', { path });
     doc = await invoke('parse_pptx', { path: pptxPath, lyricsOnly: true });
   }
+  return lyricsFromPresentation(doc,path,opts);
+}
+
+// 文件夹核对复用刚刚读取的文本，不向歌词库或节目单写入。
+export function lyricsFromPresentation(doc:import('./render.js').Presentation,path:string,opts:ReadOptions={}){
   const base = fileName(opts.originalPath || path).replace(/\.[^.]+$/, '') || '导入的诗歌';
   const category = opts.chroma ? `直播 · ${categoryFromPptName(base)}` : categoryFromPptName(base);
   const entries = (doc?.slides || []).map((slide) => ({
     slide,
     lines: slideLines(slide),
   }));
-  const groups: {song: ImportedSong; titlePage: boolean; pages: number[]}[] = [];
+  const groups: {song: ImportedSong; titlePage: boolean; pages: number[]; bodyByPage:Record<number,string>}[] = [];
   const indexes = new Map(entries.map((e,i)=>[e.slide,i]));
   const songs = groupPptSongs(entries, { fallbackTitle: base, category, chroma: !!opts.chroma,
-    onGroup: opts.proof ? (song,title,slides)=>groups.push({song,titlePage:!!title,
+    onGroup: opts.proof ? (song,title,slides,bodies)=>groups.push({song,titlePage:!!title,
+      // 经文可能重新断页，不能依原稿页码逐句比较。
+      bodyByPage:song.source==='ppt-bible'?{}:Object.fromEntries(slides.map((slide,i)=>[indexes.get(slide)!,bodies[i]])),
       pages:[...new Set([title,...slides].filter(Boolean).map(s=>indexes.get(s!)!))]}) : undefined });
   if (!songs.length) throw new Error('没有识别到歌词或经文（空白页或纯图片页会被跳过）');
   if (opts.seen) {

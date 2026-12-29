@@ -102,12 +102,34 @@ export function reviewBatch(rows: Row[], kind: string, date: string, occupied: S
   });
 }
 
+// 逐页消耗相同句子的出现次数，不能用封面或别页的同一句抵消漏句。
+export function missingLyricLines(lines:string[],body:string){
+  const clean=(s:string)=>s.normalize('NFKC').replace(/[\s\p{P}]/gu,'');
+  const available=new Map<string,number>();
+  for(const text of body.split('\n')){
+    const key=clean(text);
+    available.set(key,(available.get(key)||0)+1);
+  }
+  return lines.filter(text=>{
+    const key=clean(text);
+    if(!key)return false;
+    const n=available.get(key)||0;
+    if(n)available.set(key,n-1);
+    return !n;
+  });
+}
+
 export function inspectLyrics(path: string, deck: Deck, groups: Deck['groups']) {
   const seen = new Map<string, number>();
+  const byPage=new Map<number,Deck['groups'][number]>();
+  for(const group of groups)for(const page of group.pages)byPage.set(page,group);
   return deck.lines.map((lines,i)=>{
     const key = lines.join('').replace(/\s/g,'');
     const reasons = [];
-    const group = groups.find(g=>g.pages.includes(i));
+    const group = byPage.get(i);
+    const body=group?.bodyByPage?.[i];
+    const removed=body===undefined?[]:missingLyricLines(lines,body);
+    if(removed.length)reasons.push('有 '+removed.length+' 行未进入本页歌词');
     if (!key) reasons.push('无文字，检查图片页');
     else {
       if (seen.has(key)) reasons.push('与第 '+seen.get(key)+' 页相同，可能是副歌');
@@ -117,7 +139,7 @@ export function inspectLyrics(path: string, deck: Deck, groups: Deck['groups']) 
       else if (!group.titlePage && i===group.pages[0] && group.song.source!=='ppt-bible') reasons.push('歌名由首句推断');
     }
     const first=group?.pages[0];
-    return {path,page:i,title:group?.song.title || '',text:lines.join('\n'),reason:reasons.join(' · '),
+    return {path,page:i,...(removed.length?{removed,body}:{}),title:group?.song.title || '',text:lines.join('\n'),reason:reasons.join(' · '),
       first,generated:first===i ? group!.song.text : undefined};
   });
 }
@@ -128,7 +150,7 @@ export function openProof(pages: Proof[]) {
   dialog.id='svc-proof';
   dialog.innerHTML='<header><strong>敬拜校对</strong><span></span><button class="mini-btn">完成</button></header>'+
     '<section><div class="proof-left"><label><input type="checkbox"> 只看提醒</label><div></div></div>'+
-    '<div class="proof-page"><small></small><div class="proof-slide"></div></div><div class="proof-text"><strong></strong><pre></pre>'+
+    '<div class="proof-page"><small></small><div class="proof-slide"></div></div><div class="proof-text"><strong></strong><pre></pre><pre class="proof-diff"></pre>'+
     '<details><summary>查看生成的完整分段</summary><div></div></details></div></section>';
   const find=(s: string)=>dialog.querySelector<HTMLElement>(s)!;
   const filter=find('input') as HTMLInputElement, list=find('.proof-left div');
@@ -142,6 +164,10 @@ export function openProof(pages: Proof[]) {
     find('small').textContent=fileName(page.path)+' · 原稿第 '+(page.page+1)+' 页';
     find('.proof-text strong').textContent=page.title||'未识别到分组';
     find('pre').textContent=page.text||'本页未提取到文字';
+    const diff=find('.proof-diff');
+    diff.hidden=!page.removed?.length;
+    diff.textContent=diff.hidden?'':'未进入本页歌词（可能是页眉或水印）\n'+page.removed!.join('\n')+
+      '\n\n生成的本页歌词\n'+page.body;
     const generated=pages.find(p=>p.path===page.path && p.page===page.first)?.generated;
     find('details').hidden=!generated;
     find('details div').textContent=generated||'';

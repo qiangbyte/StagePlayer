@@ -78,3 +78,17 @@ export function documentPhase(type: string | undefined) {
   return type === 'ppt' ? '正在解析 PowerPoint 幻灯片…'
     : type === 'pdf' ? '正在读取 PDF 页面…' : '正在整理素材…';
 }
+
+// 现场补入单份文稿时仍允许翻页，与批量导入共用并发保护。
+export async function runLiveImport<T>(title:string,work:(progress:Pick<Progress,'stage'>)=>Promise<T>){
+  if(active)return null;
+  const status=document.createElement('span');
+  status.id='pg-arrival-progress';
+  status.setAttribute('role','status');
+  const stage=(message:string)=>{status.textContent=title+' · '+message;};
+  stage('核对文件…');
+  document.getElementById('pg-folder-sync')?.after(status);
+  active=true;
+  try{return await work({stage});}
+  finally{active=false;status.remove();}
+}

@@ -1,6 +1,6 @@
 import type {ProgramEvent,ProgramItem} from './program-store.js';
 import type {PagePlan,PageSlot} from './program-document.js';
-import {alignPages} from './program-document.js';
+import {alignPages,lockedPages} from './program-document.js';
 
 export interface CustomGroup {show:ProgramEvent; indices:number[]}
 type Attach=(row:HTMLElement,cut:number,input:HTMLInputElement,range:()=>PageSlot|null)=>HTMLDetailsElement;
@@ -38,7 +38,38 @@ export function addChapterCheck(section:HTMLElement,rows:ProgramItem[],total:num
   });
   // 编辑别的目录或穿插位置后，原先的冲突可能已解决。
   if(controls.size)section.addEventListener('input',()=>controls.forEach(field=>field.setCustomValidity('')));
-  return (cuts:Map<number,number>)=>{
+  return (cuts:Map<number,number>,locked=false)=>{
+    if(locked){
+      const pins=new Map<number,number>();
+      for(const [cut,page] of cuts)pins.set(cut-1,page-1);
+      for(const [i,input] of controls){
+        const target=input.valueAsNumber-1;
+        if(target<0)continue;
+        if(pins.has(i)&&pins.get(i)!==target){
+          input.setCustomValidity('目录与该页后的穿插位置不一致，请核对新版页码');
+          input.reportValidity();
+          return null;
+        }
+        pins.set(i,target);
+      }
+      const slots=lockedPages(rows.length,total,pairs,pins);
+      if(!slots){
+        // 标出首个无法保留所有原节目位置的目录。
+        let shift=0;
+        for(const [i,target] of [...pins].sort((a,b)=>a[0]-b[0])){
+          if(target-i<shift || target-i>total-rows.length){
+            const field=controls.get(i) || [...controls].reverse().find(([k])=>k<i)?.[1];
+            field?.setCustomValidity('页码冲突，请为前后节目留出足够的页面，或选择同步全部页');
+            field?.reportValidity();
+            break;
+          }
+          shift=target-i;
+        }
+        return null;
+      }
+      for(const [i,input] of controls)if(input.valueAsNumber===0)slots[i].clearChapter=true;
+      return slots;
+    }
     const pinned=new Map(pairs);
     let limit=total;
     for(let i=rows.length-1;i>=0;i--){
@@ -73,7 +104,7 @@ export function pageRange(value:string,total:number,matched?:number):PageSlot|nu
 }
 
 export function addCustomPages(section:HTMLElement,group:CustomGroup,total:number,
-  pairs:Map<number,number>,plan:PagePlan,attach:Attach,expand:boolean) {
+  pairs:Map<number,number>,plan:PagePlan,attach:Attach,expand:boolean,suggestions=pairs) {
   const {show,indices}=group;
   const heading=document.createElement('strong');
   heading.textContent=show.name+' · 自定义页序 · 原节目 #'+(indices[0]+1)+' 至 #'+(indices.at(-1)!+1);
@@ -99,6 +130,15 @@ export function addCustomPages(section:HTMLElement,group:CustomGroup,total:numbe
     if(!invalid&&!count)return false;
     return !invalid;
   }
+  // 先统一映射不同的源页，再按节目顺序取用。返场保留，未匹配页不能占用已匹配页。
+  const distinct=[...new Set(indices.map(i=>show.items[i].page??0))].sort((a,b)=>a-b);
+  const fallback=new Map<number,number>();
+  const used=new Set(suggestions.values());
+  for(const page of distinct){
+    const match=suggestions.get(page);
+    if(match!=null)fallback.set(page,match);
+    else if(page<total && !used.has(page))fallback.set(page,page);
+  }
   indices.forEach((index,i)=>{
     const item=show.items[index];
     const page=item.page??0;
@@ -117,7 +157,7 @@ export function addCustomPages(section:HTMLElement,group:CustomGroup,total:numbe
     row.querySelector('span')!.textContent=label+(item.chapterTitle?' · 目录「'+item.chapterTitle+'」':'')+(item.note?' · '+item.note:'');
     const input=row.querySelector('input')!;
     input.setAttribute('aria-label',label+' 对应新版页码');
-    input.value=matched!=null?String(matched+1):page<total?String(page+1):'';
+    input.value=fallback.has(page)?String(fallback.get(page)!+1):'';
     const range=()=>pageRange(input.value,total,matched);
     fields.push({item,input,range});
     const refresh=()=>{

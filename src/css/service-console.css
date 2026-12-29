@@ -123,6 +123,7 @@
 .proof-left button[aria-current],.proof-left button:hover {background:var(--tint);color:var(--link)}
 .proof-slide {margin-top:8px;background:black;position:relative}
 .proof-text {max-height:62vh;overflow:auto}
+.proof-text pre.proof-diff {color:var(--warn,#dc963d);border-top:1px solid var(--line);padding-top:10px}
 .proof-text summary {cursor:pointer;color:var(--link)}
 .proof-text pre,.proof-text details div {
   padding:14px;background:var(--canvas);border-radius:8px;white-space:pre-wrap;

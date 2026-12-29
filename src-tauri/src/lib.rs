@@ -114,6 +114,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             dialog::pick_files,
+            dialog::pick_program_folder,
+            dialog::refresh_program_folder,
             fileio::pick_save_path,
             fileio::copy_file,
             fileio::import_media,

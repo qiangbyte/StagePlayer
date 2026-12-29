@@ -33,6 +33,43 @@ export function pageMatches(before: string[], after: string[]) {
   return new Map(pairs.reverse());
 }
 
+// 锁定编排时每个旧条目只占一个新页。页码偏移只能递增或持平，
+// 在人工锚点之间取最长非递减偏移序列，避免偶然的文字匹配挤掉其他页。
+export function lockedPages(count:number,pages:number,pairs:Map<number,number>,pins=new Map<number,number>()){
+  if(pages<count)return null;
+  const result:PageSlot[]=[];
+  let shift=0;
+  for(const [stop,target] of [...pins.entries()].sort((a,b)=>a[0]-b[0]).concat([[count,pages]])){
+    const limit=target-stop;
+    if(!Number.isInteger(stop)||stop<result.length||stop>count||!Number.isInteger(limit)||limit<shift)return null;
+    type Anchor={at:number;shift:number;prev?:Anchor};
+    const tails:Anchor[]=[];
+    for(let i=result.length;i<stop;i++){
+      const match=pairs.get(i);
+      if(match==null)continue;
+      const delta=match-i;
+      if(delta<shift||delta>limit)continue;
+      let lo=0,hi=tails.length;
+      while(lo<hi){
+        const mid=(lo+hi)>>>1;
+        if(tails[mid].shift<=delta)lo=mid+1;else hi=mid;
+      }
+      tails[lo]={at:i,shift:delta,prev:tails[lo-1]};
+    }
+    const offsets=new Map<number,number>();
+    for(let anchor=tails.at(-1);anchor;anchor=anchor.prev)offsets.set(anchor.at,anchor.shift);
+    offsets.set(stop,limit);
+    while(result.length<=stop && result.length<count){
+      const i=result.length;
+      shift=offsets.get(i)??shift;
+      const source=i+shift;
+      result.push({start:source,end:source+1,source});
+    }
+    if(stop<count && target>=pages)return null;
+  }
+  return result;
+}
+
 // 人工指定的穿插边界优先。在各段内部按唯一文字对齐，无法确认的页保持原顺序。
 export function alignPages(count: number, pages: number, pairs: Map<number, number>, cuts = new Map<number, number>()) {
   const slots: PageSlot[] = [];
@@ -117,18 +154,12 @@ export function replaceDocumentPages(
   });
 
   const next: Item[] = [];
-  const emittedInGroup = new WeakMap<Group, Set<number>>();
+
   items.forEach((item, index) => {
     const group = slots.get(index);
     if (!group) { next.push(item); return; }
-    let emitted = emittedInGroup.get(group);
-    if (!emitted) {
-      emitted = new Set();
-      emittedInGroup.set(group, emitted);
-    }
     const put = (page: number, base: Partial<Item>) => {
       const entry = {...base, type: doc.type, path: doc.path, page, pages: doc.pages, name: doc.name(page)};
-      emitted!.add(page);
       group.kept.push(entry);
       next.push(entry);
     };
@@ -142,16 +173,9 @@ export function replaceDocumentPages(
       }
       return;
     }
-    if (page < doc.pages && !emitted.has(page)) put(page, item);
+    // 缺少核对结果时只做原位更新，不能由最后一条推断要追加多少页。
+    if (page >= 0 && page < doc.pages) put(page, item);
     else group.removed.push(item);
-    if (index !== group.last) return;
-    // 不补回用户手动删过的页，也不改变手动调整过的页序。
-    const appendFrom = Math.max(group.total, Math.max(-1, ...group.seen) + 1);
-    for (let p = appendFrom; p < doc.pages; p++) {
-      if (!group.seen.has(p) && !emitted.has(p)) {
-        put(p, {id: genId(), servicePart: item.servicePart, note: ''});
-      }
-    }
   });
   return {items: next, groups, shortened: groups.some(g => g.total > doc.pages)};
 }

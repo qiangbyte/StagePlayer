@@ -39,6 +39,7 @@ import { initPreShowCheck } from './preshow-check.js';
 import { initPrefsIo } from './prefs-io.js';
 import { sermonLoading } from './program-activate.js';
 import { isSermonPart } from './service-plan.js';
+import { initProgramGuide } from './program-guide.js';
 import { initFeatures } from './features.js';
 import { uiConfirm } from './ui-dialog.js';
 import { initAiSettingsPanel } from './ai-settings.js';
@@ -1704,6 +1705,7 @@ function boot() {
   safeInit('设置', initSettings);
   safeInit('AI 设置', initAiSettingsPanel);
   safeInit('在线更新', initUpdater);
+  safeInit('节目单引导', initProgramGuide);
   safeInit('弹窗与菜单', initUiPopovers);
   safeInit('快捷键', initKeyboard);
   // 节目单先初始化，确保默认活动存在，供音频列表绑定

@@ -1,3 +1,6 @@
+import {bindCountdownHost} from './program-countdown.js';
+import {watchProgramFolder,type QuickFile} from './program-folder-watch.js';
+import {openFolderCreator} from './program-folder.js';
 import {skipped as isSkipped} from './program-skip.js';
 import {initShowDesk} from './show-desk.js';
 import {openTemplates} from './program-planning.js';
@@ -30,7 +33,6 @@ declare global {
     'sp:program-activated': CustomEvent<{id: Id; type: Item['type']}>;
     'sp:program-changed': CustomEvent<Soft & {source: string}>;
     'sp:program-audio-ended': CustomEvent<{path?: string}>;
-    'sp:countdown-auto-play-first': CustomEvent<void>;
     'sp:lyrics-songs-updated': CustomEvent<{songs: LibrarySong[]}>;
     'sp:module-change': CustomEvent<string>;
     'sp:offline-fire': CustomEvent<{label?: string}>;
@@ -113,7 +115,7 @@ import {
 import { emitBus, on as onBus } from './sp-bus.js';
 import { openSongTarget } from './program-song-target.js';
 import { editChapters } from './program-chapters.js';
-import { isOutputWindowOpen, isOutputFrozen } from './output-main.js';
+import { isOutputWindowOpen } from './output-main.js';
 import {
   bindSeekHost, bindMediaSeek, bindProgramCardSeek, syncItemSeek,
   getActiveMediaProgress, isSeekingMedia, getScrubTargetSec, fmtClock,
@@ -611,12 +613,13 @@ export function initProgram() {
   initStandby({ curEvent, activate, types: TYPE_META, reveal: revealProgramItem });
   initProgramOutline({
     curEvent, active: () => activeItemId, staged: sharedStandby, selecting: () => selectMode,
-    reveal: revealProgramItem, activate, rememberBatch, save,
+    reveal: revealProgramItem, activate, rememberBatch, save, renderItems,
     remove: removeOutlineGroup, transfer: transferOutlineGroup,
   });
   initShowPlan({ curEvent, activeIndex, save });
   bindCueHost({ activate, curEvent, renderItems, save, updateNowBar });
-  bindLobbyHost({ activate, curEvent, save });
+  bindLobbyHost({ curEvent, save });
+  bindCountdownHost({curEvent,activate,loading:()=>programTransition()?.phase==='loading'});
   if (!events.length) {
     events.push({ id: genId(), name: '本场演出', items: [] });
     currentId = events[0].id!;
@@ -733,28 +736,6 @@ export function initProgram() {
     if (!ev) return toast('暂无演出');
     pushLobbyPage(true);
     toast('已推送开场页 · 到点可 Enter 播第一条', 2800);
-  });
-
-  // 聚会倒计时结束自动播放当前演出/节目单第 1 条（精确到秒）
-  document.addEventListener('sp:countdown-auto-play-first', () => {
-    const ev = curEvent();
-    if (!ev?.items?.length) {
-      toast('⏰ 倒计时已结束，但当前演出/节目单为空', 4500);
-      return;
-    }
-    if (isOutputFrozen()) {
-      toast('⏰ 倒计时已结束，但输出画面已冻结 · 请解冻后手动播放第 1 条', 5000);
-      return;
-    }
-    const first = ev.items.find(it=>!isSkipped(it));
-    if(!first)return toast('本场节目均已跳过');
-    toast(`⏰ 倒计时结束 · 自动播放「${first.name || first.title || '第 1 条'}」`, 3200);
-    activate(first, null, { skipReplayGuard: true });
-    if (!isOutputWindowOpen()) {
-      document.dispatchEvent(new CustomEvent('sp:offline-fire', {
-        detail: { label: '倒计时已触发 · 未投屏 · 按 F' },
-      }));
-    }
   });
 
   // 歌词翻行时刷新末句 / 剩行 chip
@@ -1046,6 +1027,37 @@ export function initProgram() {
     updateNowBar();
   });
 
+  function importFolder(target?:Show,paste=false,quick?:QuickFile){
+    const blocked=()=>{
+      if(document.body.classList.contains('live-locked')||programTransition()?.phase==='loading'||importInProgress()){
+        toast('请先退出现场锁定或等待导入、加载完成');return true;
+      }
+      return false;
+    };
+    if(!blocked())openFolderCreator({target,paste,quick,events:()=>events,kind:curEvent()?.service?.kind||'',genId,blocked,
+      build:buildMediaItems,
+      replace:(ev,item,source,progress,undo)=>replaceProgramPages(ev,item,source,progress,undo),
+      create(ev){
+        if(!quick){clearProgramFilter();cancelStandby();}
+        if(ev.lobby==null)ev.lobby={...defaultLobby(ev.name),date:ev.service?.date||'',autoStart:false};
+        if(target){
+          if(curEvent()!==target)throw Error('当前场次已经切换');
+          const next=events.map(e=>e===target?ev:e);
+          if(!persistProgram(next,currentId,false))throw Error('节目单保存失败');
+          events=next;
+          // 已经整场持久化，补入文稿只需刷新音频高亮。
+          document.dispatchEvent(new CustomEvent('sp:program-changed',{detail:{source:'program',soft:!!quick}}));
+          renderEvents();renderItems();updateNowBar();syncAudioBar();
+        }else{
+          if(!persistProgram([...events,ev],ev.id,false))throw Error('节目单保存失败');
+          appendImportedProgramEvent(ev);
+        }
+      }});
+  };
+  watchProgramFolder($('pg-folder-sync'),curEvent,(show,file)=>importFolder(show,false,file));
+  $('pg-folder-sync').onclick=()=>{const show=curEvent();if(show)importFolder(show);};
+  $('pg-order-new').onclick=()=>importFolder(undefined,true);
+  $('pg-folder-menu').onclick=$('pg-folder-new').onclick=()=>importFolder();
   $('pg-new').addEventListener('click', () => {
     const ev = { id: genId(), name: `演出 ${events.length + 1}`, items: [], lobby: defaultLobby(`演出 ${events.length + 1}`) };
     events.push(ev);
@@ -2125,7 +2137,7 @@ async function replaceDocAtItem(item: Item) {
   return runImport('正在替换文稿', [files[0]], progress => replaceProgramPages(ev,item,files[0],progress));
 }
 
-async function replaceProgramPages(ev: Show, item: Item, source: string, progress: Progress) {
+async function replaceProgramPages(ev: Show, item: Item, source: string, progress: Progress, undoFolder?:()=>void) {
   const type = item.type as 'ppt' | 'pdf';
   // 和导入时一样保留独立副本，下一次选同名文件仍能比对旧版本。
   progress.stage('正在复制到素材库…');
@@ -2133,7 +2145,9 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
   try { path = await ensureLocalMedia(source, type); }
   catch (err) { toast('替换失败，原文件已保留：' + err); return; }
   const oldPath = item.path;
-  const matches = (it: Item) => it.path === oldPath && it.type === type && it.servicePart === item.servicePart;
+  if(undoFolder && path===oldPath)throw Error('新旧文稿指向同一份素材，无法安全对比');
+  const matches = (it: Item) => it.path === oldPath && it.type === type && it.servicePart === item.servicePart
+    && (!undoFolder || it.folderDocId===item.folderDocId);
   const original = ev.items.filter(matches);
   if (!original.includes(item)) return;
   progress.stage(documentPhase(type));
@@ -2155,20 +2169,30 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
       return toast('节目已变动，请重新替换');
     }
     const pending = programTransition();
+    if(undoFolder && original.some(it=>it.id===activeItemId||it.id===sharedStandby().id||pending?.phase==='loading'&&it.id===pending.id)){
+      throw Error('请先切离正在播放、预选或加载的文稿');
+    }
     if (item.servicePart && original.some(it => it.id === activeItemId || (pending?.phase === 'loading' && it.id === pending.id))) {
       return toast('请先切离正在播放或加载的环节');
     }
     if(!backupBeforeReplacement([ev],programCaption(item),{path:oldPath,copy}))return;
     candidate?.commit();
   } catch (err) {
+    if(undoFolder)throw err;
     return toast('替换失败，原节目单已保留：' + ((err as Error)?.message || err), 6000);
   } finally { candidate?.dispose(); }
   const base = fileName(source).replace(/\.[^.]+$/, '').replace(/^[0-9a-f]{12,24}_/i, '') || fileName(source).replace(/\.[^.]+$/, '');
   const result = replaceDocumentPages(ev.items, matches,
     {path, type, pages, name: p => pages > 1 ? `${base} · ${p + 1}/${pages}` : base}, genId, plan);
+  if(undoFolder){
+    for(const group of result.groups)for(const kept of group.kept)kept.folderDocId=item.folderDocId;
+    const next=events.map(e=>e===ev?{...ev,items:result.items}:e);
+    if(!persistProgram(next,currentId,false))throw Error('保存空间不足，原节目单已保留');
+  }
   const restore = applyDocumentReplacement(ev, result);
   pushUndo('替换文稿「' + base + '」', () => {
     restore();
+    undoFolder?.();
     save();
     renderEvents();
     renderItems({soft: false});
@@ -2182,6 +2206,7 @@ async function replaceProgramPages(ev: Show, item: Item, source: string, progres
   syncSelectionUi();
   const tip = result.shortened ? '，页数减少，请核对穿插位置' : '，已保留穿插顺序';
   toast(`已替换为新${TYPE_META[type]?.label || '文档'}（${pages} 页）${tip}。可在「演出管理 → 历史版本」恢复`, 5000);
+  return path;
 }
 
 /** 音视频/图片：替换文件，同步更新路径与文件名，保留条目位置、备注与倒计时 */
@@ -2866,6 +2891,7 @@ function applyRename() {
 }
 
 function renderEvents() {
+  $('pg-folder-sync')?.dispatchEvent(new Event('folder-change'));
   paintService();
   const box = $('program-events');
   if (!box) return;

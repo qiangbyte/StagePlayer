@@ -1,7 +1,8 @@
 type Lobby = ReturnType<typeof defaultLobby>;
 import type { ProgramItem as Item, ProgramEvent as Show } from './program-store.js';
 import type { Host } from './program.js';
-type Bindings = Pick<Host, 'activate' | 'curEvent' | 'save'>;
+import {openingTarget,startOpening} from './program-countdown.js';
+type Bindings = Pick<Host, 'curEvent' | 'save'>;
 interface Controls {
   'pg-lobby-date': HTMLInputElement;
   'pg-lobby-time': HTMLInputElement;
@@ -10,19 +11,18 @@ interface Controls {
 // 节目单 · 大厅页：开场前倒计时画面、表单、到点自动开演
 
 import { fileName, toast, convertFileSrc, fmtTimeLong } from './util.js';
-import { pushToOutput, claimOutputSeq, getCurrentOutput, isOutputFrozen, isOutputWindowOpen } from './output-main.js';
+import { pushToOutput, claimOutputSeq, getCurrentOutput, isOutputFrozen } from './output-main.js';
 import { todayStr } from './program-cue.js';
 
 const $ = <K extends string>(id: K) => document.getElementById(id) as
   K extends keyof Controls ? Controls[K] : HTMLElement;
 
 // 由 program.js 注入的宿主回调（避免与 program.js 循环引用）
-let activate: Bindings['activate'],
-  curEvent: Bindings['curEvent'],
+let curEvent: Bindings['curEvent'],
   save: Bindings['save'];
 
 export function bindLobbyHost(h: Bindings) {
-  ({ activate, curEvent, save } = h);
+  ({ curEvent, save } = h);
 }
 
 let lobbyAutoArmed = false;
@@ -67,17 +67,7 @@ export function tickLobbyAutoStart() {
   }
   lobbyFrozenTip = false;
   lobbyAutoArmed = false;
-  if (!ev.items?.length) {
-    toast('到点了，但节目单还是空的');
-    return;
-  }
-  toast('到点 · 自动播放第一条');
-  activate(ev.items[0], null, { skipReplayGuard: true });
-  if (!isOutputWindowOpen()) {
-    document.dispatchEvent(new CustomEvent('sp:offline-fire', {
-      detail: { label: '开场已触发 · 未投屏 · 按 F' },
-    }));
-  }
+  void startOpening(openingTarget());
 }
 
 export function defaultLobby(name: string) {
@@ -261,7 +251,7 @@ export function pushLobbyPage(openOutput = true) {
     document.dispatchEvent(new CustomEvent('sp:open-output', { detail: { fullscreen: true } }));
   }
   const tip = L.autoStart
-    ? (ev.items?.length ? '已推送开场页 · 到点将自动播第一条' : '已推送开场页 · 到点自动播需先添加节目')
+    ? (ev.items?.length ? '已推送开场页 · 到点将自动播首张画面' : '已推送开场页 · 到点自动播需先添加节目')
     : '已推送开场倒计时到扩展屏';
   toast(tip);
   return true;

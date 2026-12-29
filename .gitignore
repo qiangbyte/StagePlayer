@@ -30,6 +30,7 @@ data/score-library/
 /src/js/util.js
 /src/js/store-sync.js
 /src/js/service-plan.js
+/src/js/service-defaults.js
 /src/js/service-prayer.js
 /src/js/native-video.js
 /src/js/screens.js
@@ -108,6 +109,8 @@ data/score-library/
 /src/js/program-blank.js
 /src/js/program-cue.js
 /src/js/program-lobby.js
+/src/js/program-guide.js
+/src/js/program-countdown.js
 /src/js/program-outline.js
 /src/js/program-thumbs.js
 /src/js/program-relink.js
@@ -123,6 +126,7 @@ data/score-library/
 /src/js/lyrics-io.js
 /src/js/lyrics-layout.js
 /src/js/score-lyrics-format.js
+/src/js/program-lyric-theme.js
 /src/js/lyrics-show-render.js
 /src/js/jianpu.js
 /src/js/karaoke.js
@@ -169,3 +173,10 @@ data/score-library/
 /src/lib/pdfjs/pdf.worker.min.mjs
 /src/lib/pdfjs/cmaps/
 /src/lib/pdfjs/standard_fonts/
+
+/src/js/program-folder-watch.js
+/src/js/program-folder.js
+/src/js/program-running-order.js
+/src/js/program-folder-rules.js
+/src/js/program-folder-review.js
+/src/js/program-folder-revisions.js

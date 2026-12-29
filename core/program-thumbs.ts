@@ -117,7 +117,7 @@ export function thumbCacheKey(item: Item) {
     const bg = item.bg || {};
     return [
       'lyrics', item.id, item.songId || '', item.sectionIndex ?? '', item.name || '',
-      textStamp(item.text),
+      textStamp(item.text), JSON.stringify(item.lyricTheme),
       item.fontScale ?? `g:${lyricsStyleRev}`, item.coverScale ?? '',
       bg.mode || '', bg.color || '', bg.image || '', bg.video || '', bg.dim ?? '',
     ].join('|');
