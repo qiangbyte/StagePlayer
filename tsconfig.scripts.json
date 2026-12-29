@@ -9,5 +9,5 @@
       "/js/*": ["./.tmp-test/types/*"]
     }
   },
-  "include": ["scripts/*.mts", "scripts/*.d.ts"]
+  "include": ["scripts/*.mts", "scripts/*.d.ts", "core/pdfjs.d.ts"]
 }

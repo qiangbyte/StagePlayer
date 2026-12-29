@@ -10,7 +10,7 @@ interface Entry {
 
 import * as pdfjsLib from '../lib/pdfjs/pdf.min.mjs';
 import { pickFiles, esc, fileName, fileExt, convertFileSrc, invoke, lsGet, lsSet, toast } from './util.js';
-import { pushToOutput, clearOutput, currentOutputSeq, isOutputFrozen } from './output-main.js';
+import { getCurrentOutput, pushToOutput, clearOutput, currentOutputSeq, isOutputFrozen } from './output-main.js';
 import {
   renderDirList, filterByFolder, folderTitle,
   assignPath, assignToSelectedFolder, listFolders, getSelectedFolder, FOLDER_UNCAT,
@@ -22,7 +22,8 @@ import { showCtxMenu } from './ctx-menu.js';
 import { requestAddToProgram } from './program-bridge.js';
 import { ensureLocalMediaMany } from './media-vault.js';
 import { runImport, documentPhase } from './import-progress.js';
-import { overlayFromOverride, getOverride, mediaPageKey, applyOverlayToContainer } from './page-overrides.js';
+import {corrections,prepareCorrections} from './pdf-corrections.js';
+import { overrideStamp,normMediaPath,overlayFromOverride, getOverride, mediaPageKey, applyOverlayToContainer } from './page-overrides.js';
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
 import { liveOutputSize } from './screen-runtime.js';
@@ -78,7 +79,7 @@ function outputTarget() {
 }
 
 function pageCacheKey(path: string, pageIndex: number, target = outputTarget()) {
-  return `${path}#${pageIndex}#${target.width}x${target.height}:${target.fit}`;
+  return `${path}#${pageIndex}#${target.width}x${target.height}:${target.fit}:${overrideStamp(mediaPageKey(path,pageIndex))}`;
 }
 
 function rememberPage(key: string, dataUrl: string) {
@@ -275,7 +276,12 @@ async function renderThumbsLazy(d: Entry) {
       canvas.height = vp.height;
       let thumbUrl = '';
       try {
-        await page.render({ canvasContext: canvas.getContext('2d')!, viewport: vp }).promise;
+        const ctx=canvas.getContext('2d')!;
+        const stamp=overrideStamp(mediaPageKey(d.path,n-1));
+        const restore=await prepareCorrections(page,ctx,corrections(d.path,n-1));
+        try{await page.render({canvasContext:ctx,viewport:vp}).promise;}
+        finally{restore?.();}
+        if(stamp!==overrideStamp(mediaPageKey(d.path,n-1)))continue;
         thumbUrl = canvas.toDataURL('image/jpeg', 0.8);
       } finally {
         releasePage(page);
@@ -327,7 +333,7 @@ async function renderPageDataUrl(d: Entry, pageIndex: number) {
   const inflight = pageRendering.get(key);
   if (inflight) return inflight;
   const job = (async () => {
-    const canvas = await renderPdfCanvas(d.pdfDoc!, pageIndex, target);
+    const canvas = await renderPdfCanvas(d.pdfDoc!, pageIndex, target,undefined,d.path);
     if (!canvas) throw new Error('PDF 页面渲染失败');
     let dataUrl = '';
     try {
@@ -452,10 +458,10 @@ async function renameCurrentDoc() {
   toast('已重命名');
 }
 
-async function editCurrentPage() {
+async function editCurrentPage(index=currentPage) {
   if (currentDoc < 0) return toast('请先选择文档');
   const d = docs[currentDoc];
-  const page = currentPage >= 0 ? currentPage : 0;
+  const page = index >= 0 ? index : 0;
   if (!d?.pdfDoc || page < 0 || page >= d.numPages) return toast('请先点选一页');
   await openPageEditor({
     kind: 'pdf',
@@ -469,9 +475,6 @@ async function editCurrentPage() {
       } catch {
         return '';
       }
-    },
-    onSaved: () => {
-      showPage(page, { stay: true }).catch(() => {});
     },
   });
 }
@@ -508,7 +511,7 @@ const PDF_FONT_OPTS = {
   standardFontDataUrl: new URL('../lib/pdfjs/standard_fonts/', import.meta.url).href,
 };
 
-async function readPdf(path: string) {
+export async function readPdf(path: string) {
   let pdfDoc = null;
   const streamUrl = await invoke('media_url', { path }).catch(() => null);
   if (streamUrl) {
@@ -633,7 +636,7 @@ export function initPdf() {
     if (!cell) return;
     if (editBtn) {
       e.stopPropagation();
-      showPage(+cell.dataset.i!).then(() => editCurrentPage());
+      void editCurrentPage(+cell.dataset.i!);
       return;
     }
     showPage(+cell.dataset.i!);
@@ -642,19 +645,33 @@ export function initPdf() {
     const cell = (e.target as Element).closest<HTMLElement>('.thumb-cell');
     if (!cell) return;
     e.preventDefault();
-    showPage(+cell.dataset.i!).then(() => editCurrentPage());
+    void editCurrentPage(+cell.dataset.i!);
   });
   grid.addEventListener('contextmenu', (e) => {
     const cell = (e.target as Element).closest<HTMLElement>('.thumb-cell');
     if (!cell || currentDoc < 0) return;
     const i = +cell.dataset.i!;
     showCtxMenu(e, [
-      { label: '编辑本页文字', action: () => { showPage(i).then(() => editCurrentPage()); } },
+      { label: '编辑本页文字', action: () => { void editCurrentPage(i); } },
       { label: '播放本页', action: () => showPage(i) },
     ]);
   });
 
-  document.addEventListener('sp:page-override-changed', () => {
+  document.addEventListener('sp:page-override-changed', (event) => {
+    const key=(event as CustomEvent<{key:string}>).detail.key;
+    const index=Number(key.slice(key.lastIndexOf('#')+1));
+    const doc=docs.find(d=>normMediaPath(d.path)===key.slice(0,key.lastIndexOf('#')));
+    if(!doc||!Number.isInteger(index))return;
+    if(doc.thumbs)doc.thumbs[index]='';
+    if(doc!==docs[currentDoc])return;
+    if(getActiveModule()==='pdf'){
+      const cell=$('pdf-grid')?.querySelector<HTMLElement>(`.thumb-cell[data-i="${index}"]`);
+      if(cell)applyOverlayToContainer(cell,doc.path,index);
+      void renderThumbsLazy(doc);
+    }
+    const out=getCurrentOutput();
+    if(out.kind!=='pdf'||out.path!==doc.path||out.page!==index)return;
+    if(index!==currentPage)return;
     if (getActiveModule() !== 'pdf') return;
     if (currentDoc < 0 || currentPage < 0) return;
     showPage(currentPage, { stay: true }).catch(() => {});
@@ -940,10 +957,10 @@ export async function renderPdfThumbnail(path: string, pageIndex: number = 0, si
   if (signal?.aborted) return null;
   const d = docs[di];
   if (!d?.pdfDoc || d.path !== path || pageIndex < 0 || pageIndex >= d.numPages) return null;
-  return renderPdfCanvas(d.pdfDoc!, pageIndex, size, signal);
+  return renderPdfCanvas(d.pdfDoc!, pageIndex, size, signal,path);
 }
 
-async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, target: 'thumb' | 'card' | ReturnType<typeof outputTarget>, signal?: AbortSignal) {
+async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, target: 'thumb' | 'card' | ReturnType<typeof outputTarget>, signal?: AbortSignal,path?:string) {
   const page = await pdfDoc.getPage(pageIndex + 1);
   let task: pdfjsLib.RenderTask | undefined;
   let canvas: HTMLCanvasElement | null = null;
@@ -966,9 +983,14 @@ async function renderPdfCanvas(pdfDoc: pdfjsLib.PdfDocument, pageIndex: number, 
     canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(vp.width));
     canvas.height = Math.max(1, Math.round(vp.height));
-    task = page.render({ canvasContext: canvas.getContext('2d')!, viewport: vp });
-    signal?.addEventListener('abort', cancel, { once: true });
-    await task.promise;
+    const ctx=canvas.getContext('2d')!;
+    const restore=path?await prepareCorrections(page,ctx,corrections(path,pageIndex)):undefined;
+    try{
+      if(signal?.aborted)return null;
+      task = page.render({canvasContext:ctx,viewport:vp});
+      signal?.addEventListener('abort', cancel, { once: true });
+      await task.promise;
+    }finally{restore?.();}
     if (signal?.aborted) return null;
     returned = true;
     return canvas;

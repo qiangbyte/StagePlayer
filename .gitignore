@@ -120,6 +120,8 @@ data/score-library/
 /src/js/ppt.js
 /src/js/pdf.js
 /src/js/pdf-text.js
+/src/js/pdf-corrections.js
+/src/js/pdf-correction-editor.js
 /src/js/page-edit.js
 /src/js/blank-page.js
 /src/js/ppt-lyrics-import.js

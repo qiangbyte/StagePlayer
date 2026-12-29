@@ -1,6 +1,7 @@
 import type { PageOverlay, Slide } from './render.js';
 export type PageOverride = Partial<Omit<PageOverlay, 'text'>> & {
   pageText?: string;
+  pdfCorrections?: import('./pdf-corrections.js').Correction[];
   updatedAt?: number;
   title?: string;
   subtitle?: string;
@@ -48,7 +49,7 @@ export function overrideStamp(key: string) {
 
 export function hasPageTextOverride(key: string) {
   const o = getOverride(key);
-  return !!(o && o.pageText != null && String(o.pageText).length);
+  return !!(o?.pdfCorrections?.length || (o?.pageText != null && String(o.pageText).length));
 }
 
 /**
@@ -75,7 +76,7 @@ export function setOverride(key: string, patch: PageOverride | null) {
   if (next.pageText != null && !String(next.pageText).trim()) {
     delete next.pageText;
   }
-  const empty = next.pageText == null
+  const empty = !next.pdfCorrections?.length && next.pageText == null
     && next.title == null
     && next.subtitle == null
     && next.body == null
@@ -121,7 +122,7 @@ export function slideToPageText(slide: Slide) {
 
 /** 覆盖 → 渲染用 overlay 对象 */
 export function overlayFromOverride(override: PageOverride | null): PageOverlay | null {
-  if (!override || override.pageText == null) return null;
+  if (!override || override.pdfCorrections?.length || override.pageText == null) return null;
   const text = String(override.pageText);
   if (!text.trim()) return null;
   const bgStyle = override.bgStyle || (override.cover === false ? 'none' : 'dim');

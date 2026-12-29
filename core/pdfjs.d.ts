@@ -3,7 +3,9 @@ declare module '*/lib/pdfjs/pdf.min.mjs' {
   export interface TextItem { str?: string; hasEOL?: boolean; transform?: number[] }
   export interface RenderTask { promise: Promise<void>; cancel(): void }
   interface Viewport { width: number; height: number }
+  export const OPS:{save:number;restore:number;setFont:number;showText:number};
   export interface PdfPage {
+    getOperatorList():Promise<{fnArray:number[];argsArray:unknown[][]}>;
     cleanup(): boolean;
     getViewport(options: {scale: number}): Viewport;
     getTextContent(options: {includeMarkedContent: boolean}): Promise<{items: TextItem[]}>;

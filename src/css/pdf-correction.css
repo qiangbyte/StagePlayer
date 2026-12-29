@@ -1,0 +1,19 @@
+#pdf-correction {width:min(1120px,96vw);height:90vh;box-sizing:border-box;max-width:none;margin:auto;padding:16px;background:var(--chrome);color:var(--c-eeeeee);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+#pdf-correction[open] {display:flex;flex-direction:column;gap:10px}
+#pdf-correction::backdrop {background:#050911af}
+#pdf-correction :is(header,footer) {display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+#pdf-correction header span {flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pdf-correction :is(p,header span,[role=status]) {font-size:13px;color:var(--muted);margin:0}
+#pdf-correction [role=status] {color:var(--link)}
+#pdf-correction :is(header,footer) button,#pdf-correction input {background:var(--c-2e2e34);color:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:7px}
+#pdf-correction input {width:80px;font-size:18px}
+#pdf-correction button:disabled {opacity:.45}
+#pdf-correction button:enabled:hover {border-color:var(--link)}
+#pdf-correction button[data-save] {margin-left:auto;background:#5057cb;color:white}
+#pdf-correction .pc-scroll {flex:1;min-height:0;background:#11151d;overflow:auto;overscroll-behavior:contain}
+#pdf-correction .pc-page {position:relative;width:100%;margin:auto}
+#pdf-correction .pc-page.large {width:200%}
+#pdf-correction canvas {display:block;width:100%}
+#pdf-correction .pc-hit {position:absolute;display:block;min-width:0;min-height:0;padding:0;margin:0;background:transparent;border:none;cursor:text}
+#pdf-correction .pc-hit.modified {box-shadow:0 2px #00ab86}
+#pdf-correction .pc-hit:is(:hover,.selected) {outline:2px solid #287dff;background:#2082ff22}

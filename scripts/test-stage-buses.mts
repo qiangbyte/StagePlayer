@@ -533,6 +533,70 @@ try {
   const paper = await browser.newPage()
   await paper.setContent('<style>@page{size:960px 540px;margin:0}</style><p style="border:1px solid red">PDF 012345</p>')
   const pdfBytes = await paper.pdf({preferCSSPageSize:true})
+  await paper.setContent('<style>@page{size:960px 540px;margin:0}body{background:linear-gradient(90deg,#fff,#afdbfa);font:42px Microsoft YaHei;color:#703363;padding:60px}</style><div>本周通和</div><div style="margin-top:140px;font-size:26px">通知与安排 012345</div>')
+  const typo=await paper.pdf({preferCSSPageSize:true,printBackground:true})
+  await page.route('**/typo.pdf',route=>route.fulfill({body:typo,contentType:'application/pdf'}))
+  const openTypo=()=>page.evaluate(async()=>{
+    const {openPageEditor}=await import('/js/page-edit.js')
+    void openPageEditor({kind:'pdf',path:'http://stage.test/typo.pdf',page:0})
+  })
+  const typoFrame=()=>page.evaluate(async()=>{
+    const pdf=await import('/js/pdf.js')
+    await pdf.playPage('http://stage.test/typo.pdf',0,{stay:true})
+    const frame=(await import('/js/output-main.js')).getCurrentOutput()
+    if(frame.kind!=='pdf'||frame.overlay)throw Error('期望 PDF 原页，不带叠字')
+    return frame.dataUrl
+  })
+  const originalTypo=await typoFrame()
+  await openTypo()
+  const typoDialog=page.locator('#pdf-correction')
+  await typoDialog.locator('canvas').waitFor()
+  await typoDialog.locator('.pc-hit[title="和"]').click()
+  await typoDialog.locator('input').fill('知')
+  await typoDialog.locator('[data-try]').click()
+  await typoDialog.locator('[data-save]:enabled').waitFor()
+  assert.match(await typoDialog.locator('[role=status]').innerText(),/原页字形/)
+  assert.ok(await typoFrame()===originalTypo,'应保留原始 PDF 画面')
+  await typoDialog.screenshot({path:'.tmp-test/pdf-correction.png'})
+  await typoDialog.locator('[data-save]').click()
+  await typoDialog.waitFor({state:'hidden'})
+  const correctedTypo=await typoFrame()
+  const pixels=await page.evaluate(async urls=>{
+    const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d')!
+    const read=async(url:string)=>{
+      const img=new Image();img.src=url;await img.decode()
+      canvas.width=img.naturalWidth;canvas.height=img.naturalHeight
+      ctx.drawImage(img,0,0)
+      return new Uint32Array(ctx.getImageData(0,0,canvas.width,canvas.height).data.buffer)
+    }
+    const a=await read(urls[0]),b=await read(urls[1])
+    let changed=0,outside=0
+    for(let i=0;i<a.length;i++)if(a[i]!==b[i]){
+      changed++
+      const x=i%canvas.width/canvas.width,y=Math.floor(i/canvas.width)/canvas.height
+      if(x<.195||x>.25||y<.115||y>.23)outside++
+    }
+    return {changed,outside}
+  },[originalTypo,correctedTypo])
+  console.log('PDF pixel check',pixels)
+  assert.ok(pixels.changed>0)
+  assert.equal(pixels.outside,0)
+  await openTypo()
+  await typoDialog.locator('.modified[title="知"]').waitFor()
+  await typoDialog.locator('[data-reset]').click()
+  await typoDialog.locator('.pc-hit[title="和"]').waitFor()
+  await typoDialog.locator('[data-save]').click()
+  await typoDialog.waitFor({state:'hidden'})
+  assert.ok(await typoFrame()===originalTypo,'应保留原始 PDF 画面')
+  await openTypo()
+  await typoDialog.locator('.pc-hit[title="和"]').click()
+  await typoDialog.locator('input').fill('福')
+  await typoDialog.locator('[data-try]').click()
+  await typoDialog.locator('[data-save]:enabled').waitFor()
+  assert.match(await typoDialog.locator('[role=status]').innerText(),/系统字体/)
+  await typoDialog.locator('[data-cancel]').click()
+  assert.ok(await typoFrame()===originalTypo,'应保留原始 PDF 画面')
+  console.log('PDF single glyph replacement, fallback, cancel and restore PASS')
   await paper.close()
   await page.route('**/quality.pdf', route=>route.fulfill({body:pdfBytes,contentType:'application/pdf'}))
   const pdfFrames = await page.evaluate(async () => {

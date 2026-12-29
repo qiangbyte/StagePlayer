@@ -66,6 +66,17 @@ export async function openPageEditor(opts: EditorOptions = {}) {
   }
 
   const key = mediaPageKey(path, page);
+  if(kind==='pdf'){
+    const {editPdfLetters}=await import('./pdf-correction-editor.js');
+    const result=await editPdfLetters(path,page);
+    if(result==='saved'){
+      const saved={key,override:getOverride(key)};
+      opts.onSaved?.(saved);
+      toast('已保存本页显示修改，原 PDF 未改动');
+      return saved;
+    }
+    if(result!=='overlay')return null;
+  }
   const existing = getOverride(key);
   let initial = existing?.pageText != null ? String(existing.pageText) : '';
   if (!initial && typeof opts.loadText === 'function') {
@@ -116,7 +127,7 @@ export async function openPageEditor(opts: EditorOptions = {}) {
       }
       const bgStyle = style.bgStyle || 'dim';
       const ov = setOverride(key, {
-        pageText: trimmed,
+        pageText: trimmed, pdfCorrections:undefined,
         cover: bgStyle !== 'none',
         bgStyle,
         fontScale: Number.isFinite(+style.fontScale!) ? +style.fontScale! : 1.0,

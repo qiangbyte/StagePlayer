@@ -31,7 +31,7 @@ const PDF_THUMB_DATA_MAX = 260;
 const THUMB_CONCURRENCY = 2; // 2 路并发：兼顾速度与内存
 
 function rememberPdfThumbData(path: string, pageIndex: number, url: string) {
-  const key = `${path}#${pageIndex}`;
+  const key = `${path}#${pageIndex}#${overrideStamp(mediaPageKey(path,pageIndex))}`;
   if (pdfThumbDataCache.has(key)) pdfThumbDataCache.delete(key);
   pdfThumbDataCache.set(key, url);
   while (pdfThumbDataCache.size > PDF_THUMB_DATA_MAX) {
@@ -40,7 +40,7 @@ function rememberPdfThumbData(path: string, pageIndex: number, url: string) {
 }
 
 export function getCachedPdfThumb(path: string, pageIndex = 0): string {
-  return pdfThumbDataCache.get(`${path}#${pageIndex || 0}`) || '';
+  return pdfThumbDataCache.get(`${path}#${pageIndex || 0}#${overrideStamp(mediaPageKey(path,pageIndex))}`) || '';
 }
 
 export function clearPdfThumbCache(path: string) {
