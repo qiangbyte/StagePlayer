@@ -36,7 +36,6 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
     document.documentElement.toggleAttribute('data-low-spec', !!lsGet('sp.ui.lowSpec', false));
     applyTransitionMode(stage(), lsGet('sp.output.transition', 'fast') as Fade);
-    renderOutput(stage(), { kind: 'clear' });
     applyFitMode(stage(), lsGet('sp.output.fit', 'contain') as Fit);
   } catch (err) { reportError('初始化渲染', err); }
 
@@ -132,6 +131,9 @@ window.addEventListener('DOMContentLoaded', async () => {
       setOutputAudioDevice(e.payload.audioDeviceName).catch(() => {});
     }
   });
+  // 画面和配置监听就绪后立刻请主控重推，字幕和通知可以稍后挂上。
+  try { await emit('output:ready', {}); } catch { /* ignore */ }
+  setTimeout(() => { emit('output:ready', {}).catch(() => {}); }, 300);
   await reg('output:notice', (e) => {
     const p = e.payload || {};
     const bar = document.getElementById('output-notice');
@@ -181,10 +183,6 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('resize', () => { clearTimeout(sizeTimer); sizeTimer = setTimeout(reportSize, 180); });
   reportSize();
   setTimeout(reportSize, 400);
-
-  // 通知主控：输出窗口已就绪，请重推当前画面
-  try { await emit('output:ready', {}); } catch { /* ignore */ }
-  setTimeout(() => { emit('output:ready', {}).catch(() => {}); }, 300);
 
   // 控制按钮默认隐藏：只有鼠标进入右上角热区才出现，离开约 0.8 秒后收起；
   // 鼠标在画面其它地方移动不打扰观众。指针静止 2 秒自动隐藏

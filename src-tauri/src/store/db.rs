@@ -3,7 +3,7 @@ use super::disk::{self, BACKUP_DIR, STORE_FILE};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 pub(super) const FILE: &str = "stage.db";
 const EVENTS: &str = "sp.program.events";
@@ -258,6 +258,32 @@ pub(super) fn has_saved_data(path: &Path) -> Result<bool> {
 }
 
 // 读取 WAL 在内的一致快照，不直接复制活动数据库文件。
+// 空库还没存过数据，挪开后才能把 AppData 的库拷进来。目标已存在时 copy_online 不会覆盖。
+pub(super) fn aside_empty(dir: &Path) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+    let mut moved = Vec::new();
+    for name in [FILE, "stage.db-wal", "stage.db-shm", "stage.db-journal"] {
+        let path = dir.join(name);
+        if path.try_exists().map_err(err)? {
+            let dest = dir.join(format!("{name}.empty"));
+            if dest.try_exists().map_err(err)? {
+                fs::remove_file(&dest).map_err(err)?;
+            }
+            fs::rename(&path, &dest).map_err(err)?;
+            moved.push((path, dest));
+        }
+    }
+    Ok(moved)
+}
+
+pub(super) fn restore_aside(moved: &[(std::path::PathBuf, std::path::PathBuf)]) -> Result<()> {
+    for (path, dest) in moved.iter().rev() {
+        if dest.try_exists().map_err(err)? {
+            fs::rename(dest, path).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn copy_online(source: &Path, target: &Path) -> Result<()> {
     let db = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(err)?;
@@ -279,9 +305,39 @@ pub(super) fn copy_online(source: &Path, target: &Path) -> Result<()> {
     result
 }
 
+fn quarantine_db(dir: &Path) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err)?
+        .as_secs();
+    for name in [FILE, "stage.db-wal", "stage.db-shm", "stage.db-journal"] {
+        let path = dir.join(name);
+        if path.try_exists().map_err(err)? {
+            fs::rename(&path, dir.join(format!("{name}.bad-{stamp}"))).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn load(dir: &Path, legacy: impl FnOnce() -> Result<Option<String>>) -> Result<String> {
-    let mut db = open(dir, true)?;
-    check(&db)?;
+    let existed = dir.join(FILE).try_exists().map_err(err)?;
+    let mut db = match open(dir, true).and_then(|db| {
+        check(&db)?;
+        Ok(db)
+    }) {
+        Ok(db) => db,
+        Err(error) if existed => {
+            // 更新版本或无法识别的库必须原样留下，不能改名后当成损坏库重建。
+            if error.contains("请升级播放器") || error.contains("已停止初始化") {
+                return Err(error);
+            }
+            quarantine_db(dir)?;
+            let db = open(dir, true)?;
+            check(&db)?;
+            db
+        }
+        Err(error) => return Err(error),
+    };
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
@@ -619,7 +675,10 @@ mod tests {
             db.execute_batch("CREATE TABLE other(x)").unwrap();
             assert!(load(dir, || panic!()).is_err());
             db.execute_batch("PRAGMA user_version=9").unwrap();
+            drop(db);
             assert!(load(dir, || panic!()).is_err());
+            assert!(path.exists());
+            let db = Connection::open(&path).unwrap();
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
@@ -715,6 +774,113 @@ mod tests {
                 save(dir, patch(1, json!({"sp.keep":"retry"})), false).unwrap(),
                 2
             );
+        });
+    }
+
+    #[test]
+    fn missing_db_prefers_newer_backup_over_frozen_store_json() {
+        isolated(|dir| {
+            fs::write(
+                dir.join(STORE_FILE),
+                json!({"version":1,"savedAt":10,"data":{"sp.keep":"old"}}).to_string(),
+            )
+            .unwrap();
+            fs::create_dir(dir.join(BACKUP_DIR)).unwrap();
+            fs::write(
+                dir.join(BACKUP_DIR).join("stage-v2-1-1-1-auto.json"),
+                json!({"version":2,"revision":4,"savedAt":40,"data":{"sp.keep":"new"}}).to_string(),
+            )
+            .unwrap();
+            let snap: Snapshot =
+                serde_json::from_str(&super::super::load_from(dir, None).unwrap()).unwrap();
+            assert_eq!(snap.data["sp.keep"], "new");
+        });
+    }
+
+    #[test]
+    fn portable_db_with_saved_data_wins_over_appdata() {
+        isolated(|dir| {
+            let ad = dir.join("ad");
+            fs::create_dir(&ad).unwrap();
+            load(&ad, || Ok(None)).unwrap();
+            save(&ad, patch(0, json!({"sp.keep":"appdata"})), false).unwrap();
+            load(dir, || Ok(None)).unwrap();
+            save(dir, patch(0, json!({"sp.keep":"portable"})), false).unwrap();
+            let snap: Snapshot =
+                serde_json::from_str(&super::super::load_from(dir, Some(&ad)).unwrap()).unwrap();
+            assert_eq!(snap.data["sp.keep"], "portable");
+        });
+    }
+
+    #[test]
+    fn empty_portable_db_copies_appdata_when_portable_has_no_saved_data() {
+        isolated(|dir| {
+            let ad = dir.join("ad");
+            fs::create_dir(&ad).unwrap();
+            load(&ad, || Ok(None)).unwrap();
+            save(&ad, patch(0, json!({"sp.keep":"live"})), false).unwrap();
+            load(dir, || Ok(None)).unwrap();
+            let snap: Snapshot =
+                serde_json::from_str(&super::super::load_from(dir, Some(&ad)).unwrap()).unwrap();
+            assert_eq!(snap.data["sp.keep"], "live");
+        });
+    }
+
+    #[test]
+    fn missing_portable_db_copies_appdata_even_if_store_json_remains() {
+        isolated(|dir| {
+            let ad = dir.join("ad");
+            fs::create_dir(&ad).unwrap();
+            load(&ad, || Ok(None)).unwrap();
+            save(&ad, patch(0, json!({"sp.keep":"live"})), false).unwrap();
+            fs::write(
+                dir.join(STORE_FILE),
+                json!({"version":1,"savedAt":1,"data":{"sp.keep":"stale"}}).to_string(),
+            )
+            .unwrap();
+            let snap: Snapshot =
+                serde_json::from_str(&super::super::load_from(dir, Some(&ad)).unwrap()).unwrap();
+            assert_eq!(snap.data["sp.keep"], "live");
+        });
+    }
+
+    #[test]
+    fn corrupt_db_recovers_from_newest_backup() {
+        isolated(|dir| {
+            load(dir, || Ok(None)).unwrap();
+            save(dir, patch(0, json!({"sp.keep":"saved"})), false).unwrap();
+            save(dir, patch(1, json!({"sp.keep":"saved"})), true).unwrap();
+            fs::write(dir.join(FILE), b"not a database").unwrap();
+            let snap: Snapshot =
+                serde_json::from_str(&super::super::load_from(dir, None).unwrap()).unwrap();
+            assert_eq!(snap.data["sp.keep"], "saved");
+            assert!(dir.join(FILE).exists());
+            assert!(fs::read_dir(dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("stage.db.bad-")
+            }));
+        });
+    }
+
+    #[test]
+    fn quarantined_portable_db_does_not_import_stale_appdata() {
+        isolated(|dir| {
+            let ad = dir.join("ad");
+            fs::create_dir(&ad).unwrap();
+            load(&ad, || Ok(None)).unwrap();
+            save(&ad, patch(0, json!({"sp.keep":"appdata-old"})), false).unwrap();
+            load(dir, || Ok(None)).unwrap();
+            save(dir, patch(0, json!({"sp.keep":"portable-new"})), false).unwrap();
+            save(dir, patch(1, json!({"sp.keep":"portable-new"})), true).unwrap();
+            fs::write(dir.join(FILE), b"not a database").unwrap();
+            let snap: Snapshot = serde_json::from_str(
+                &super::super::load_from(dir, Some(&ad)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(snap.data["sp.keep"], "portable-new");
         });
     }
 }

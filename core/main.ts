@@ -1739,7 +1739,7 @@ function boot() {
   // 每日自动静默快照备份（存入 data/backups，防误删或断电丢配置）
   setTimeout(() => {
     try {
-      if (window.__spStoreAction === 'failed') return;
+      if (window.__spStoreAction === 'failed' || window.__spStoreAction === 'skip') return;
       const today = new Date().toISOString().slice(0, 10);
       if (lsGet('sp.backup.lastDay', '') === today) return;
       const snap: Record<string,string | null> = {};

@@ -38,6 +38,12 @@ function hasLocalData() {
   return false;
 }
 
+function readableProgramEvents(raw: string | null | undefined) {
+  if (!raw) return false;
+  try { return Array.isArray(JSON.parse(raw)); }
+  catch { return false; }
+}
+
 let lastSaved: Cache = {};
 let databaseRevision: number | null = null;
 let diskTime = 0;
@@ -221,6 +227,33 @@ function restoreCache(file: Snapshot, local: Cache) {
  * - 本地有旧版数据、从未同步过 → 迁移到存档（存档原有内容先备份），不删除任何旧数据
  */
 export async function hydrateFromFile(timeout = 12000) {
+  try {
+    return await hydrateLoaded(timeout);
+  } catch (err) {
+    console.warn('[store] 恢复中断', err);
+    enterStoreProtection();
+    return 'failed' as const;
+  }
+}
+
+/** 启动恢复没完成时禁止把残缺缓存写回数据库。 */
+export function enterStoreProtection() {
+  requireBackup = true;
+  blocked = databaseRevision !== null || !!window.__TAURI_INTERNALS__;
+  if (blocked && typeof document !== 'undefined' && document.body && typeof document.body.appendChild === 'function') {
+    const id = 'sp-store-blocked-banner';
+    if (!document.getElementById(id)) {
+      const bar = document.createElement('div');
+      bar.id = id;
+      bar.setAttribute('role', 'alert');
+      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#b91c1c;color:#fff;font-size:13px;padding:6px 14px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.35);';
+      bar.textContent = '⚠ 存档读取或恢复未完成，当前已进入只读保护模式（本次改动不会写入磁盘）。请检查数据目录权限或重启软件。';
+      document.body.appendChild(bar);
+    }
+  }
+}
+
+async function hydrateLoaded(timeout: number) {
   const deadline = Date.now() + timeout;
   let file: Snapshot | null = null;
   let readFailed = false;
@@ -260,8 +293,15 @@ export async function hydrateFromFile(timeout = 12000) {
     // 另一主控已经保存过，不能把上次冲突的缓存当作新的修改重放。
     action = 'restore';
     toast('存档版本有变动，将先备份本机未同步的内容，再使用数据库版本。', 8000);
+  } else if (file?.data && !readableProgramEvents(localStorage.getItem('sp.program.events')) && readableProgramEvents(String(file.data['sp.program.events'] ?? ''))) {
+    action = 'restore';
   } else if (dirty) {
     action = 'local';
+  } else if (!dirty && databaseRevision !== null && localStorage.getItem(BASE) === String(databaseRevision)) {
+    const local = snapshotData();
+    const fileKeys = Object.keys(file.data).filter(isDataKey);
+    if (Object.keys(local).length !== fileKeys.length || fileKeys.some(key => local[key] !== file.data[key]))
+      action = 'local';
   } else if (databaseRevision !== null && (fileAt >= localAt || localStorage.getItem(BASE) !== null || !hasLocalData())) {
     const local = snapshotData();
     const fileKeys = Object.keys(file.data).filter(isDataKey);
@@ -295,20 +335,8 @@ export async function hydrateFromFile(timeout = 12000) {
   }
 
   if (action === 'failed') {
-    requireBackup = true;
     // 未读到数据库版本或恢复不完整时不允许把残缺缓存覆盖到数据库。
-    blocked = databaseRevision !== null || !!window.__TAURI_INTERNALS__;
-    if (blocked && typeof document !== 'undefined' && document.body && typeof document.body.appendChild === 'function') {
-      const id = 'sp-store-blocked-banner';
-      if (!document.getElementById(id)) {
-        const bar = document.createElement('div');
-        bar.id = id;
-        bar.setAttribute('role', 'alert');
-        bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#b91c1c;color:#fff;font-size:13px;padding:6px 14px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.35);';
-        bar.textContent = '⚠ 存档读取或恢复未完成，当前已进入只读保护模式（本次改动不会写入磁盘）。请检查数据目录权限或重启软件。';
-        document.body.appendChild(bar);
-      }
-    }
+    enterStoreProtection();
   }
   if (!blocked && databaseRevision !== null) {
     try { localStorage.setItem(BASE, String(databaseRevision)); } catch { /* 缓存已满 */ }

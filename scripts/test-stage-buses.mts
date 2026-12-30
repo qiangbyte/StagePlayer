@@ -33,7 +33,12 @@ try {
       core: {invoke: async cmd => ['get_monitors','list_monitors','list_audio_devices'].includes(cmd) ? [] : null,
         convertFileSrc: path => path},
       event: {
-          listen: async (name,fn) => { (window.hooks[name]??=[]).push(fn);return ()=>{} },
+          listen: async (name,fn) => {
+            if (location.pathname.endsWith('output.html') && name === 'output:captions') {
+              await new Promise(resolve => setTimeout(resolve, 200))
+            }
+            (window.hooks[name]??=[]).push(fn);return ()=>{}
+          },
           emit: async (name,payload) => {window.sent.push([name,payload])},
         },
       window: {getCurrentWindow: () => ({onDragDropEvent: async () => {}, onCloseRequested: async () => {}})},
@@ -180,7 +185,21 @@ try {
       win.src='/output.html'
       const loaded=new Promise(resolve=>win.onload=resolve)
       document.body.appendChild(win)
+      const started=performance.now()
+      while (performance.now()-started<2000) {
+        const early=win.contentWindow as OutputWindow | null
+        if (early?.sent?.some(([name])=>name==='output:ready') && early.hooks?.['output:set'] && early.hooks?.['output:config'] && !early.hooks?.['output:captions']) break
+        await new Promise(resolve=>setTimeout(resolve,10))
+      }
+      const early=win.contentWindow as OutputWindow
+      if (!early.sent?.some(([name])=>name==='output:ready') || early.hooks?.['output:captions']) {
+        throw Error('输出窗未在字幕监听前发出 ready')
+      }
       await loaded
+      const readyAt=performance.now()
+      while (performance.now()-readyAt<2000 && !(win.contentWindow as OutputWindow).hooks?.['output:captions']) {
+        await new Promise(resolve=>setTimeout(resolve,10))
+      }
       const w=win.contentWindow as OutputWindow
       if (!w.hooks['output:set']) throw Error('missing event handler')
       return {win,read:()=>w.document.querySelector<HTMLElement>('#output-stage')!.textContent.trim(),
@@ -322,6 +341,134 @@ try {
     return frames.map(m => [m.payload.title, m.frozen, 'nextChroma' in m])
   })
   assert.deepEqual(lan,[['D',true,false],['D',true,false],['approved',false,false]])
+  const lanVideo = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const core = window.__TAURI__.core
+    const invoke = core.invoke
+    const frames: {path?: string; src?: string; startAt?: number; autoplay?: boolean}[] = []
+    core.invoke = async (cmd, args) => {
+      if (cmd === 'ensure_playable_video' && args && 'path' in args) return String(args.path).replace(/\.mkv$/i, '.mp4')
+      if (cmd === 'lan_sync_register_media' && args && 'path' in args) return 'http://stage.test/media/' + encodeURIComponent(String(args.path))
+      if (cmd === 'lan_sync_start_master') return {running:true,clients:1,ip:'localhost',port:0}
+      if (cmd === 'lan_sync_stop_master') return {running:false,clients:0}
+      if (cmd === 'lan_sync_broadcast' && (args as {isOutput: boolean}).isOutput) {
+        frames.push(JSON.parse((args as {msgJson: string}).msgJson).payload)
+      }
+      return invoke(cmd, args)
+    }
+    const role = document.querySelector<HTMLSelectElement>('#lan-role')!
+    role.value = 'master'
+    role.dispatchEvent(new Event('change'))
+    document.querySelector<HTMLElement>('#btn-lan-master-toggle')!.click()
+    await new Promise(requestAnimationFrame)
+    if (out.isManualPreview()) document.getElementById('stage-manual')!.click()
+    out.pushToOutput({kind:'video', path:'clip.mkv', src:'http://127.0.0.1/clip.mp4', autoplay:true, startAt:0})
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await out.sendVideoControl('pause')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await out.sendVideoControl('seek', 12)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    for (const fn of window.hooks['lan-sync:clients'] || []) fn({payload: 2})
+    await new Promise(resolve => setTimeout(resolve, 50))
+    document.querySelector<HTMLElement>('#btn-lan-master-toggle')!.click()
+    role.value = 'off'
+    role.dispatchEvent(new Event('change'))
+    core.invoke = invoke
+    const last = frames.at(-1) || {}
+    return {
+      registeredMp4: frames.some(f => String(f.src || '').includes('clip.mp4')),
+      paused: frames.some(f => f.autoplay === false),
+      sought: frames.some(f => Number(f.startAt) >= 11),
+      rebroadcast: frames.length >= 3,
+      lastPath: last.path || '',
+    }
+  })
+  assert.equal(lanVideo.registeredMp4, true)
+  assert.equal(lanVideo.paused, true)
+  assert.equal(lanVideo.sought, true)
+  assert.equal(lanVideo.rebroadcast, true)
+  const lanMedia = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const core = window.__TAURI__.core
+    const invoke = core.invoke
+    const frames: {kind?: string; bgImage?: string; src?: string; dataUrl?: string; startAt?: number}[] = []
+    core.invoke = async (cmd, args) => {
+      if (cmd === 'lan_sync_register_media' && args && 'path' in args) return 'http://stage.test/media/' + encodeURIComponent(String(args.path))
+      if (cmd === 'lan_sync_stage_image' && args && 'dataUrl' in args) return 'http://stage.test/media/page'
+      if (cmd === 'lan_sync_start_master') return {running:true,clients:1,ip:'localhost',port:0}
+      if (cmd === 'lan_sync_stop_master') return {running:false,clients:0}
+      if (cmd === 'lan_sync_broadcast' && (args as {isOutput: boolean}).isOutput) {
+        frames.push(JSON.parse((args as {msgJson: string}).msgJson).payload)
+      }
+      return invoke(cmd, args)
+    }
+    const role = document.querySelector<HTMLSelectElement>('#lan-role')!
+    role.value = 'master'
+    role.dispatchEvent(new Event('change'))
+    document.querySelector<HTMLElement>('#btn-lan-master-toggle')!.click()
+    await new Promise(requestAnimationFrame)
+    out.pushToOutput({kind:'blank', title:'底图', bgImage:'https://asset.localhost/E%3A/show/bg.png'})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    out.pushToOutput({kind:'pdf', path:'page.pdf', dataUrl:'data:image/png;base64,aaa', page:1, index:0, total:1})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    for (const fn of window.hooks['lan-sync:refresh'] || []) fn({payload: undefined})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    out.noteOutputWindowOpen(true)
+    out.pushToOutput({kind:'video', path:'live.mp4', src:'data:video/mp4,', autoplay:true, startAt:0})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    if (!out.isManualPreview()) document.getElementById('stage-manual')!.click()
+    const {mixer} = await import('/js/stage-bus.js')
+    for (const fn of window.hooks['output:video-time'] || []) fn({payload:{
+      path:'live.mp4', t:18, d:40, paused:false, ended:false, frame:mixer.frame
+    }})
+    for (const fn of window.hooks['lan-sync:refresh'] || []) fn({payload: undefined})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    document.querySelector<HTMLElement>('#btn-lan-master-toggle')!.click()
+    role.value = 'off'
+    role.dispatchEvent(new Event('change'))
+    out.noteOutputWindowOpen(false)
+    if (out.isManualPreview()) document.getElementById('stage-manual')!.click()
+    core.invoke = invoke
+    const blank = frames.find(f => f.kind === 'blank')
+    const pdf = frames.find(f => f.kind === 'pdf')
+    const clock = [...frames].reverse().find(f => f.kind === 'video')
+    return {
+      bg: String(blank?.bgImage || ''),
+      pdfSrc: String(pdf?.src || ''),
+      pdfData: pdf?.dataUrl || '',
+      refreshed: frames.filter(f => f.kind === 'pdf').length >= 2,
+      startAt: Number(clock?.startAt) || 0,
+    }
+  })
+  assert.match(lanMedia.bg, /media/)
+  assert.equal(lanMedia.pdfSrc, 'http://stage.test/media/page')
+  assert.equal(lanMedia.pdfData, '')
+  assert.equal(lanMedia.refreshed, true)
+  assert.ok(lanMedia.startAt >= 17)
+  const nativeClock = await page.evaluate(async () => {
+    const out = await import('/js/output-main.js')
+    const {mixer} = await import('/js/stage-bus.js')
+    const previous = window.__TAURI_INTERNALS__
+    const invoke = window.__TAURI__.core.invoke
+    window.__TAURI_INTERNALS__ = {}
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      if (cmd !== 'video_frame') return invoke(cmd, args)
+      const header = new TextEncoder().encode('{"serial":2,"revision":1,"paused":false,"ended":false,"t":21}\n')
+      return header.buffer
+    }
+    const previousManual = mixer.manual
+    const previousProgram = mixer.program
+    mixer.manual = true
+    mixer.program = {kind:'video', path:'live.mp4', nativeFrame:3, startAt:0, autoplay:true}
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const stamped = out.getProgramOutput()
+    window.__TAURI__.core.invoke = invoke
+    window.__TAURI_INTERNALS__ = previous
+    mixer.manual = previousManual
+    mixer.program = previousProgram
+    return stamped.kind === 'video' ? Number(stamped.startAt) || 0 : -1
+  })
+  assert.equal(nativeClock, 21)
   // 打开期间被销毁，迟到的 IPC 不能复活 ON AIR，重复点击只创建一个窗。
   const windowRace = await page.evaluate(async () => {
     const out = await import('/js/output-main.js')
@@ -407,6 +554,201 @@ try {
     return [retained,retried,signal.aborted,active,reports.filter(r=>r.error).length]
   })
   assert.deepEqual(media,[true,true,true,true,1])
+
+  const held = await page.evaluate(async () => {
+    const {renderOutput,stopActiveVideo} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const reports: import('#core/render.js').VideoTime[] = []
+    renderOutput(host,{kind:'video',path:'keep',src:'data:video/mp4,',autoplay:true},
+      {muted:true,send:rep=>reports.push(rep)})
+    const old = host.querySelector('video') as HTMLVideoElement
+    let paused = false
+    let plays = 0
+    old.pause = () => { paused = true }
+    old.play = async () => { paused = false; plays++ }
+    Object.defineProperty(old,'paused',{configurable:true,get:() => paused})
+    Object.defineProperty(old,'ended',{configurable:true,get:() => false})
+    Object.defineProperty(old,'error',{configurable:true,get:() => null})
+    renderOutput(host,{kind:'video',path:'missing',src:'data:video/mp4,broken',autoplay:true},
+      {muted:true,send:rep=>reports.push(rep)})
+    const next = host.querySelectorAll('video')[1] as HTMLVideoElement | undefined
+    next?.dispatchEvent(new Event('error'))
+    const kept = old.isConnected && host.querySelectorAll('video').length === 1 && !old.paused && plays > 0
+    const toasted = reports.some(rep => !!rep.error)
+    stopActiveVideo(host)
+    host.remove()
+    return [kept, toasted]
+  })
+  assert.deepEqual(held,[true,true])
+
+  const nativeHold = await page.evaluate(async () => {
+    const {renderOutput} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    renderOutput(host,{kind:'image',src:'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>')})
+    const kept = host.querySelector('img')
+    const previous = window.__TAURI_INTERNALS__
+    window.__TAURI_INTERNALS__ = {}
+    const invoke = window.__TAURI__.core.invoke
+    let release: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const jpeg = Uint8Array.from(atob('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA='), c => c.charCodeAt(0))
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      if (cmd !== 'video_frame') return invoke(cmd, args)
+      await gate
+      const header = new TextEncoder().encode('{"serial":1,"revision":1,"paused":false,"t":0}\n')
+      const bytes = new Uint8Array(header.length + jpeg.length)
+      bytes.set(header); bytes.set(jpeg, header.length)
+      return bytes.buffer
+    }
+    renderOutput(host,{kind:'video',path:'next.mp4',nativeFrame:9,autoplay:true},{present(){}})
+    const heldNow = !!kept?.isConnected && host.querySelectorAll('img').length === 2
+    release!()
+    for (let i=0;i<40 && kept?.isConnected;i++) await new Promise(requestAnimationFrame)
+    const swapped = !kept?.isConnected && host.querySelectorAll('img').length === 1
+    window.__TAURI__.core.invoke = invoke
+    window.__TAURI_INTERNALS__ = previous
+    host.remove()
+    return [heldNow, swapped]
+  })
+  assert.deepEqual(nativeHold,[true,true])
+
+  const crossHold = await page.evaluate(async () => {
+    const {renderOutput} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    renderOutput(host,{kind:'blank',title:'先留住'})
+    const kept = host.firstChild
+    const previous = HTMLImageElement.prototype.decode
+    let release: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    HTMLImageElement.prototype.decode = function(){ return gate }
+    const errors: string[] = []
+    renderOutput(host,{kind:'image',src:'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>')},{onMediaError:msg=>errors.push(msg)})
+    const heldNow = !!kept?.isConnected && host.querySelectorAll('img.out-fit').length === 1
+    release!()
+    for (let i=0;i<40 && kept?.isConnected;i++) await new Promise(requestAnimationFrame)
+    const swapped = !kept?.isConnected && host.querySelectorAll('img.out-fit').length === 1
+    HTMLImageElement.prototype.decode = () => Promise.reject(new Error('bad image'))
+    renderOutput(host,{kind:'blank',title:'失败也留住'})
+    const keptAfterFail = host.querySelector('.out-blank')
+    renderOutput(host,{kind:'image',src:'data:image/svg+xml,broken'},{onMediaError:msg=>errors.push(msg)})
+    await new Promise(resolve=>setTimeout(resolve,20))
+    const keptOnFail = !!keptAfterFail?.isConnected && host.querySelectorAll('img.out-fit').length === 0 && errors.length === 1
+    HTMLImageElement.prototype.decode = previous
+    host.remove()
+    return [heldNow, swapped, keptOnFail]
+  })
+  assert.deepEqual(crossHold,[true,true,true])
+
+  const typeHold = await page.evaluate(async () => {
+    const {renderOutput, stopActiveVideo} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    renderOutput(host,{kind:'blank',title:'先留住'})
+    const keptBlank = host.querySelector('.out-blank')
+    const previous = HTMLImageElement.prototype.decode
+    let release: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    HTMLImageElement.prototype.decode = function(){ return gate }
+    renderOutput(host,{kind:'ppt',slide:{raster:'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='}})
+    const pptHeld = !!keptBlank?.isConnected && !!host.querySelector('.slide-canvas')
+    release!()
+    for (let i=0;i<40 && keptBlank?.isConnected;i++) await new Promise(requestAnimationFrame)
+    const pptSwapped = !keptBlank?.isConnected && !!host.querySelector('img.slide-raster')
+    HTMLImageElement.prototype.decode = previous
+    renderOutput(host,{kind:'blank',title:'再留住'})
+    const keptAgain = host.querySelector('.out-blank')
+    renderOutput(host,{kind:'video',path:'next.mp4',src:'data:video/mp4,',autoplay:false})
+    const videoHeld = !!keptAgain?.isConnected && host.querySelectorAll('video').length === 1
+    const incoming = host.querySelector('video')
+    incoming?.dispatchEvent(new Event('loadeddata'))
+    const videoSwapped = !keptAgain?.isConnected && host.querySelectorAll('video').length === 1
+    stopActiveVideo(host)
+    host.remove()
+    return [pptHeld, pptSwapped, videoHeld, videoSwapped]
+  })
+  assert.deepEqual(typeHold,[true,true,true,true])
+
+  const pageTurnHold = await page.evaluate(async () => {
+    const {renderOutput} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const gif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    renderOutput(host,{kind:'blank',title:'先留住'})
+    const kept = host.querySelector('.out-blank')
+    const previous = HTMLImageElement.prototype.decode
+    let release: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    HTMLImageElement.prototype.decode = function(){ return gate }
+    renderOutput(host,{kind:'pdf',dataUrl:gif,page:1,index:0,total:1})
+    const wrap = host.querySelector('.out-page-stage')
+    const pdfHeld = !!kept?.isConnected && !!wrap && getComputedStyle(wrap).backgroundColor !== 'rgb(0, 0, 0)'
+    release!()
+    for (let i=0;i<40 && kept?.isConnected;i++) await new Promise(requestAnimationFrame)
+    const pdfSwapped = !kept?.isConnected && !!host.querySelector('.out-page-stage img.out-fit')
+    HTMLImageElement.prototype.decode = previous
+    renderOutput(host,{kind:'blank',title:'PPT前'})
+    const keptBlank = host.querySelector('.out-blank')
+    let releasePpt: (() => void) | undefined
+    const gatePpt = new Promise<void>(resolve => { releasePpt = resolve })
+    HTMLImageElement.prototype.decode = function(){ return gatePpt }
+    renderOutput(host,{kind:'ppt',slide:{raster:gif}})
+    renderOutput(host,{kind:'ppt',slide:{raster:gif}})
+    const pptHeld = !!keptBlank?.isConnected && host.querySelectorAll('.slide-canvas').length === 1
+    releasePpt!()
+    for (let i=0;i<40 && keptBlank?.isConnected;i++) await new Promise(requestAnimationFrame)
+    const pptSwapped = !keptBlank?.isConnected && host.dataset.outKind === 'ppt'
+    HTMLImageElement.prototype.decode = previous
+    renderOutput(host,{kind:'blank',title:'歌词前'})
+    renderOutput(host,{kind:'lyricshow',songId:'s',title:'',lines:['一句'],secOf:[0],sections:[{name:'',type:'verse',start:0,end:1}],active:0,view:'page',step:1,bg:{mode:'gradient',color:'#111111'}})
+    const lyricShown = host.dataset.outKind === 'lyricshow' && !!host.textContent?.includes('一句')
+    renderOutput(host,{kind:'lyricshow',songId:'歌B',title:'歌B',lines:['第二句'],secOf:[0],sections:[{name:'',type:'verse',start:0,end:1}],active:0,view:'page',step:1,bg:{mode:'gradient',color:'#222222'}})
+    const songChanged = host.dataset.outKind === 'lyricshow' && !!host.textContent?.includes('第二句')
+    renderOutput(host,{kind:'lobby',title:'欢迎',kicker:'主日',startAt:Date.now()+65000,startLabel:'19:00'})
+    const lobbyClock = !!host.querySelector('.out-lobby-clock') && host.querySelector('.out-lobby-kicker')?.textContent === '主日'
+    host.remove()
+    return [pdfHeld, pdfSwapped, pptHeld, pptSwapped, lyricShown, songChanged, lobbyClock]
+  })
+  assert.deepEqual(pageTurnHold,[true,true,true,true,true,true,true])
+
+  page.setDefaultTimeout(12000)
+  const switchTimeout = await page.evaluate(async () => {
+    const {renderOutput, stopActiveVideo} = await import('/js/output-core.js')
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const reports: import('#core/render.js').VideoTime[] = []
+    renderOutput(host,{kind:'video',path:'keep',src:'data:video/mp4,',autoplay:true},
+      {muted:true,send:rep=>reports.push(rep)})
+    const old = host.querySelector('video') as HTMLVideoElement
+    let paused = false
+    old.pause = () => { paused = true }
+    old.play = async () => { paused = false }
+    Object.defineProperty(old,'paused',{configurable:true,get:() => paused})
+    Object.defineProperty(old,'ended',{configurable:true,get:() => false})
+    Object.defineProperty(old,'error',{configurable:true,get:() => null})
+    const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')!
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+      configurable: true,
+      get() { return srcDesc.get!.call(this) },
+      set(value) { this.dataset.pendingSrc = String(value) },
+    })
+    renderOutput(host,{kind:'video',path:'hang',src:'data:video/mp4,hang',autoplay:true},
+      {muted:true,send:rep=>reports.push(rep)})
+    const waiting = old.isConnected && host.querySelectorAll('video').length === 2
+    await new Promise(resolve => setTimeout(resolve, 1000))
+    const hangFailed = () => reports.some(rep => rep.path === 'hang' && !!rep.error)
+    const stillWaiting = old.isConnected && host.querySelectorAll('video').length === 2 && !hangFailed()
+    await new Promise(resolve => setTimeout(resolve, 4200))
+    const kept = old.isConnected && host.querySelectorAll('video').length === 1 && hangFailed()
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', srcDesc)
+    stopActiveVideo(host)
+    host.remove()
+    return [waiting, stillWaiting, kept]
+  })
+  page.setDefaultTimeout(6000)
+  assert.deepEqual(switchTimeout,[true,true,true])
 
   const mirror = await page.evaluate(async () => {
     const out = await import('/js/output-main.js')
@@ -1401,6 +1743,45 @@ try {
     }finally{window.__TAURI__.core.invoke=invoke;mode.value=previous}
   })
   assert.deepEqual(pages,{unrelated:0,partial:[true],complete:[true,true],sizes:[[3840,2160],[3840,2160]]})
+  const jumped=await page.evaluate(async()=>{
+    const ppt=await import('/js/ppt.js')
+    const invoke=window.__TAURI__.core.invoke
+    let finish!:()=>void
+    let started!:()=>void
+    const start=new Promise<void>(resolve=>{started=resolve})
+    window.__TAURI__.core.invoke=async(cmd,args)=>{
+      if(cmd!=='parse_pptx') return invoke(cmd,args)
+      const full='phase' in args && args.phase==='rasters'
+      if(full) await new Promise<void>(resolve=>{finish=resolve;started()})
+      const raster='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+      return {slide_width:16,slide_height:9,slides:[0,1].map(index=>({index,raster:full?raster:undefined}))}
+    }
+    const raster='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    const send=(index:number)=>window.hooks['ppt:page-ready'].forEach(fn=>fn({payload:['wait-goto.pptx',index,raster]}))
+    try{
+      const opening=ppt.playPage('wait-goto.pptx',0)
+      await start
+      send(0)
+      await opening
+      const opened=ppt.getPptRemoteState().page
+      const accepted=ppt.pptJumpPage(1)
+      await new Promise(resolve=>setTimeout(resolve,20))
+      const before=ppt.getPptRemoteState().page
+      document.querySelector<HTMLElement>('#ppt-grid .thumb-cell[data-i="1"] .thumb-edit-btn')?.click()
+      await new Promise(resolve=>setTimeout(resolve,40))
+      const editedWhileWaiting=!!document.querySelector('.page-edit-mask')
+      send(1)
+      await new Promise(resolve=>setTimeout(resolve,30))
+      const after=ppt.getPptRemoteState().page
+      document.querySelector<HTMLElement>('#ppt-grid .thumb-cell[data-i="1"] .thumb-edit-btn')?.click()
+      await new Promise(resolve=>setTimeout(resolve,40))
+      const editedAfterReady=!!document.querySelector('.page-edit-mask')
+      document.querySelector<HTMLElement>('.page-edit-mask [data-role="cancel"]')?.click()
+      finish()
+      return {accepted,opened,before,editedWhileWaiting,after,editedAfterReady}
+    }finally{window.__TAURI__.core.invoke=invoke}
+  })
+  assert.deepEqual(jumped,{accepted:true,opened:0,before:0,editedWhileWaiting:false,after:1,editedAfterReady:true})
   await (await import('./check-document-review.mts')).checkDocumentReview(page)
   const chaptersPdf=await browser.newPage()
   await chaptersPdf.setContent('<style>@page{size:960px 540px;margin:0}body{margin:0}h1{break-before:page;margin:0;line-height:540px;text-align:center;color:white;background:linear-gradient(115deg,#223454,#35676b);font-size:82px}h1:nth-child(2){background:linear-gradient(120deg,#40263c,#805675)}</style><h1>开场欢迎</h1><h1>音乐</h1><h1>信息分享</h1>')

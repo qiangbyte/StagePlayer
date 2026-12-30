@@ -54,18 +54,10 @@ pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 // 只读旧目录。即使本地 JSON 损坏，也保留原件供人工核对。
 fn legacy(dir: &Path, fallback: Option<&Path>) -> Result<Option<String>, String> {
     let mut damaged = false;
+    let mut best: Option<(i64, String)> = None;
     for root in std::iter::once(dir).chain(fallback) {
         let primary = root.join(STORE_FILE);
         let backups = root.join(BACKUP_DIR);
-        if Some(root) == fallback
-            && root
-                .join(db::FILE)
-                .try_exists()
-                .map_err(|e| e.to_string())?
-            && db::has_saved_data(&root.join(db::FILE))?
-        {
-            return Err("发现另一份 stage.db，请核对数据目录后再恢复".into());
-        }
         let candidates = std::iter::once(primary).chain(
             list_backups(&backups)
                 .map_err(|e| e.to_string())?
@@ -79,11 +71,31 @@ fn legacy(dir: &Path, fallback: Option<&Path>) -> Result<Option<String>, String>
             let bytes =
                 std::fs::read(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
             if let Ok(raw) = String::from_utf8(bytes) {
-                if db::valid_legacy(&raw)? {
-                    return Ok(Some(raw));
+                match db::valid_legacy(&raw) {
+                    Ok(true) => {
+                        let saved_at = serde_json::from_str::<serde_json::Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.get("savedAt").and_then(|n| n.as_i64()))
+                            .unwrap_or(0);
+                        if best.as_ref().map(|(at, _)| saved_at > *at).unwrap_or(true) {
+                            best = Some((saved_at, raw));
+                        }
+                        continue;
+                    }
+                    Ok(false) | Err(_) => {}
                 }
             }
             damaged = true;
+        }
+    }
+    if let Some((_, raw)) = best {
+        return Ok(Some(raw));
+    }
+    if let Some(root) = fallback {
+        if root.join(db::FILE).try_exists().map_err(|e| e.to_string())?
+            && db::has_saved_data(&root.join(db::FILE))?
+        {
+            return Err("发现另一份 stage.db，请核对数据目录后再恢复".into());
         }
     }
     if damaged {
@@ -94,7 +106,8 @@ fn legacy(dir: &Path, fallback: Option<&Path>) -> Result<Option<String>, String>
 
 fn load_from(dir: &Path, fallback: Option<&Path>) -> Result<String, String> {
     let target = dir.join(db::FILE);
-    if !target.try_exists().map_err(|e| e.to_string())? {
+    let exists = target.try_exists().map_err(|e| e.to_string())?;
+    if !exists {
         // 新库不能接管另一份数据库遗留的日志。
         for suffix in ["-wal", "-shm", "-journal"] {
             if dir
@@ -105,15 +118,39 @@ fn load_from(dir: &Path, fallback: Option<&Path>) -> Result<String, String> {
                 return Err("主库缺失但仍有 SQLite 日志，请保留数据目录并核对原库".into());
             }
         }
+    }
+    let portable_empty = exists && db::has_saved_data(&target).map(|saved| !saved).unwrap_or(false);
+    let quarantined = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("stage.db.bad-")
+        });
+    if !exists || (portable_empty && !quarantined) {
         if let Some(ad) = fallback {
             let source = ad.join(db::FILE);
-            if source.try_exists().map_err(|e| e.to_string())?
-                && !dir
-                    .join(STORE_FILE)
-                    .try_exists()
-                    .map_err(|e| e.to_string())?
-            {
-                db::copy_online(&source, &target)?;
+            if source.try_exists().map_err(|e| e.to_string())? && db::has_saved_data(&source)? {
+                let moved = if portable_empty {
+                    Some(db::aside_empty(dir)?)
+                } else {
+                    None
+                };
+                if let Err(error) = db::copy_online(&source, &target) {
+                    if let Some(moved) = moved {
+                        let _ = db::restore_aside(&moved);
+                    }
+                    return Err(error);
+                }
+                if let Some(moved) = moved {
+                    for (_, dest) in moved {
+                        let _ = std::fs::remove_file(dest);
+                    }
+                }
             }
         }
     }

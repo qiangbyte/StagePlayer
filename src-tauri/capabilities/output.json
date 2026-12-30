@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "output",
+  "description": "输出窗只拉直播帧、全屏、自关和写日志",
+  "windows": ["output"],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "allow-output-window"
+  ]
+}

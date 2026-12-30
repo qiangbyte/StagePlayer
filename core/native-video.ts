@@ -87,8 +87,10 @@ export function mountNativeVideo(
       }
       if (state.paused && state.serial) delay = 100;
     } catch (err) {
+      // 切到新帧号后，旧画面停在最后一帧，不当成播放失败。
+      if (String(err).includes('视频已切换')) return;
       if (img.isConnected && previous !== 'error') {
-        if (!report && String(err) !== '视频已切换') onError?.(String(err));
+        if (!report) onError?.(String(err));
         report?.({path:source.path,frame,preview,error:String(err),paused:true});
         previous = 'error';
       }

@@ -49,18 +49,20 @@ export async function restoreStage() {
   if (!native) return;
   try {
     await listen('stage:state', ({payload}) => accept(payload));
+    await listen('stage:recover', () => { void recoverStage(true); });
     const state = await stageRequest('stage_read', undefined);
     if (state.revision >= mixer.revision) mixer = state;
   } catch (err) { fault(err); }
 }
 
-export async function recoverStage() {
+export async function recoverStage(quiet = false) {
   if (!native) {
     failed = false;
     paint();
     return true;
   }
   try {
+    const previous = mixer;
     const state = await stageRequest('stage_read', undefined);
     if (state.revision >= mixer.revision) mixer = state;
     confirmed = mixer.revision;
@@ -68,7 +70,9 @@ export async function recoverStage() {
     failed = false;
     receipt = connected ? '已重新同步' : '未连接';
     paint();
-    toast('已重新同步舞台状态');
+    onState?.(previous);
+    emitBus('sp:stage-recovered');
+    if (!quiet) toast('已重新同步舞台状态');
     return true;
   } catch (err) {
     fault(err);
@@ -207,7 +211,20 @@ export function audioTarget(): {bus: 'pvw' | 'pgm'; session: number} {
 
 // 同批指令只能接在上一条成功回执之后，冲突时丢弃依赖它的排队操作。
 export function applyStage(change: Change, beforeChange?: ChangeHook, {selectTrack = false, stepTrack = false, userStop = false}: ApplyOptions = {}): Promise<Mixer | null> {
-  if (failed) return Promise.resolve(null);
+  if (failed) {
+    return recoverStage().then(ok => {
+      if (!ok || failed) {
+        toast('画面同步异常，操作未执行。请点击状态栏「同步异常 · 重试」。', 6000);
+        return null;
+      }
+      // 超时后切换类指令可能已经生效，重放会把黑屏或冻结扳回去。
+      if (change.toggle || change.black != null || change.frozen != null || change.manual != null) {
+        toast('已重新同步舞台状态，请再操作一次。', 4000);
+        return mixer;
+      }
+      return applyStage(change, beforeChange, {selectTrack, stepTrack, userStop});
+    });
+  }
   const command = structuredClone(change);
   if (rehearsal) {
     const result = rehearsal.rehearse(mixer, command);

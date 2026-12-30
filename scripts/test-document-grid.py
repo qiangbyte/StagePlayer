@@ -67,9 +67,8 @@ def run(browser):
             return {slide_width:1600,slide_height:900,slides};
           }},
         };
-        for (const e of document.querySelectorAll('.panel,.tab')) {
-          e.classList.toggle('active', e.dataset.module === 'ppt');
-        }
+        const workspace = await import('/js/workspace.js');
+        workspace.switchModule('ppt');
         window.ppt = await import('/js/ppt.js');
         window.grid = document.querySelector('#ppt-grid');
         ppt.initPpt();
@@ -106,6 +105,9 @@ def run(browser):
     page.wait_for_function("sent.at(-1)?.[1] === 1")
     assert page.locator("#ppt-grid .active .thumb-num").inner_text() == "2"
     page.locator("#ppt-edit-page").click()
+    page.wait_for_selector("#pdf-correction, #page-edit-ta")
+    if page.locator("#pdf-correction").count():
+        page.locator("#pdf-correction [data-overlay]").click()
     editor = page.locator("#page-edit-ta")
     assert "Demo page 2" in editor.input_value()
     # 等待编辑器首帧初始化光标，避免它覆盖 Playwright 的全选。
@@ -117,6 +119,8 @@ def run(browser):
     # 节目单生成小图时应保留角标和叠字，且共享同一本 PDF。
     assert page.evaluate("""async () => {
         const thumbs = await import('/js/program-thumbs.js');
+        const workspace = await import('/js/workspace.js');
+        workspace.switchModule('program');
         const box = document.querySelector('#pg-items');
         box.innerHTML = '<div class="pg-item" data-id="test"><div class="pg-thumb"><span class="pg-corner-num">2</span></div></div>';
         thumbs.bindThumbsHost({
@@ -132,10 +136,12 @@ def run(browser):
         const rendered = await thumbs.mountStandbyThumb(standby, {type:'pdf', path:'demo.pdf', page:1});
         const overlay = standby.querySelector('.page-text-overlay')?.textContent;
         standby.remove();
-        return box.querySelector('img')?.src.startsWith('data:image/jpeg')
+        const ok = box.querySelector('img')?.src.startsWith('data:image/jpeg')
           && rendered && overlay === 'Updated text' && sent.length === before
           && box.querySelector('.pg-corner-num')?.textContent === '2'
           && box.querySelector('.page-text-overlay')?.textContent === 'Updated text';
+        workspace.switchModule('ppt');
+        return ok;
     }""")
     assert len(requests) == 1, "Editing reopened the PDF"
 

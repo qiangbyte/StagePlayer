@@ -242,6 +242,7 @@ pub fn run() {
             lan_sync::lan_sync_status,
             lan_sync::lan_sync_broadcast,
             lan_sync::lan_sync_register_media,
+            lan_sync::lan_sync_stage_image,
             lan_sync::lan_sync_stage_pack,
             lan_sync::lan_sync_discover,
             lan_sync::lan_sync_pull_pack,

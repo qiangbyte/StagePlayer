@@ -338,7 +338,19 @@ async function rewritePayloadForLan(payload: Frame) {
   const copy: Frame = JSON.parse(JSON.stringify(payload));
   const regPath = async (rawPath: string) => {
     if (!rawPath || typeof rawPath !== 'string') return null;
-    if (/^(https?:|data:|blob:)/i.test(rawPath)) return rawPath;
+    if (/^(https?:|asset:|data:|blob:)/i.test(rawPath)) {
+      try {
+        const url = new URL(rawPath);
+        const asset = url.hostname === 'asset.localhost' || (url.protocol === 'asset:' && url.hostname === 'localhost');
+        if (!asset) return rawPath;
+        let local = decodeURIComponent(url.pathname);
+        if (/^\/[A-Za-z]:/.test(local)) local = local.slice(1);
+        if (!local || local === rawPath) return rawPath;
+        rawPath = local;
+      } catch {
+        return rawPath;
+      }
+    }
     try {
       return await invoke('lan_sync_register_media', { path: rawPath });
     } catch {
@@ -364,12 +376,32 @@ async function rewritePayloadForLan(payload: Frame) {
       }
     }
   }
-  if ((copy.kind === 'image' || copy.kind === 'pdf') && !copy.dataUrl && copy.path) {
+  let stagedPage = false;
+  if ((copy.kind === 'image' || copy.kind === 'pdf') && copy.dataUrl) {
+    try {
+      const url = await invoke('lan_sync_stage_image', { dataUrl: copy.dataUrl });
+      if (url) {
+        copy.src = url;
+        delete (copy as {dataUrl?: string}).dataUrl;
+        stagedPage = true;
+      }
+    } catch { /* 落盘失败时仍发原 data URL */ }
+  }
+  if (!stagedPage && (copy.kind === 'image' || copy.kind === 'pdf') && !copy.dataUrl && copy.path) {
     const url = await regPath(copy.path);
     if (url) copy.src = url;
   }
+  if (copy.bgImage) {
+    const url = await regPath(String(copy.bgImage));
+    if (url) copy.bgImage = url;
+  }
   if (copy.kind === 'video' && copy.path) {
-    const url = await regPath(copy.path);
+    let file = copy.path;
+    try {
+      const playable = await invoke('ensure_playable_video', { path: copy.path });
+      if (typeof playable === 'string' && playable) file = playable;
+    } catch { /* 转码失败时仍尝试原文件 */ }
+    const url = await regPath(file);
     if (url) copy.src = url;
     // 镜像从机静音跟播，避免双机同时出声回啸
     copy.volume = 0;
@@ -1167,12 +1199,18 @@ export function initLanSync() {
   });
   // 监听后端上报的从机连接数变化
   let prevLanClients = masterStatus.clients || 0;
+  listen('lan-sync:refresh', () => {
+    if (cfg.role === 'master' && masterStatus.running) broadcastOutputFromMaster();
+  }).catch(() => {});
   listen('lan-sync:clients', (e) => {
     const n = Number(e?.payload) || 0;
     const prev = prevLanClients;
     masterStatus.clients = n;
     prevLanClients = n;
     paintUi();
+    if (cfg.role === 'master' && masterStatus.running && n > prev) {
+      broadcastOutputFromMaster();
+    }
     if (cfg.role === 'master' && masterStatus.running && prev > 0 && n < prev) {
       const pill = $('btn-lan-pill');
       pill?.classList.add('is-warn');

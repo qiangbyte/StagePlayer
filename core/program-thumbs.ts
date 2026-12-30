@@ -78,6 +78,8 @@ on('sp:ppt-rasters-ready', path => {
 /** 作废进行中的缩略图任务（列表清空/切换视图时） */
 export function cancelThumbs() {
   thumbToken++;
+  thumbObserver?.disconnect();
+  thumbObserver = null;
 }
 
 // 由 program.js 注入的宿主回调（避免与 program.js 循环引用）
@@ -216,11 +218,19 @@ function captureVideoFrame(path: string) {
   });
 }
 
-export async function fillItemThumbs() {
-  const token = ++thumbToken;
-  const box = $('pg-items');
-  if (!box || viewMode() !== 'grid') return;
-  const thumbs = [...box.querySelectorAll<HTMLElement>('.pg-thumb')];
+let thumbObserver: IntersectionObserver | null = null;
+let thumbScrollBound = false;
+
+function thumbNearView(el: HTMLElement) {
+  const row = el.closest('.pg-item');
+  if (row?.classList.contains('pg-filtered-out')) return false;
+  const rect = el.getBoundingClientRect();
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  return rect.bottom > -240 && rect.top < vh + 240 && rect.right > 0 && rect.left < vw;
+}
+
+async function mountVisibleThumbs(token: number, thumbs: HTMLElement[]) {
   const byId = new Map((curEvent()?.items || []).map((i) => [i.id, i]));
   let cursor = 0;
   const worker = async () => {
@@ -237,12 +247,38 @@ export async function fillItemThumbs() {
         if (token !== thumbToken) return;
         restoreThumbFallback(el, item);
       }
-      // 让出主线程，切换列表时不卡死
       await new Promise<void>((r) => requestAnimationFrame(() => r()));
     }
   };
   const n = Math.min(THUMB_CONCURRENCY, thumbs.length || 1);
   await Promise.all(Array.from({ length: n }, () => worker()));
+}
+
+export async function fillItemThumbs() {
+  const token = ++thumbToken;
+  const box = $('pg-items');
+  if (!box || viewMode() !== 'grid') return;
+  if (!thumbScrollBound) {
+    thumbScrollBound = true;
+    const refill = () => {
+      if (viewMode() !== 'grid') return;
+      const host = $('pg-items');
+      if (!host) return;
+      const near = [...host.querySelectorAll<HTMLElement>('.pg-thumb')].filter(thumbNearView);
+      if (near.length) void mountVisibleThumbs(thumbToken, near);
+    };
+    box.addEventListener('scroll', refill, { passive: true });
+    window.addEventListener('scroll', refill, { passive: true });
+  }
+  thumbObserver?.disconnect();
+  const thumbs = [...box.querySelectorAll<HTMLElement>('.pg-thumb')];
+  thumbObserver = new IntersectionObserver((entries) => {
+    if (token !== thumbToken || viewMode() !== 'grid') return;
+    const visible = entries.filter((entry) => entry.isIntersecting).map((entry) => entry.target as HTMLElement);
+    if (visible.length) void mountVisibleThumbs(token, visible);
+  }, { root: null, rootMargin: '240px 0px' });
+  for (const el of thumbs) thumbObserver.observe(el);
+  await mountVisibleThumbs(token, thumbs.filter(thumbNearView));
   if (token === thumbToken) {
     syncItemRemain();
     syncCueCountdowns();

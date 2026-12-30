@@ -23,7 +23,7 @@ interface Credits {title?: string; lyricist?: string; singer?: string; composer?
 // 歌词投屏：歌词解析（段落标记）+ 扩展屏渲染（主控预览与输出窗口共用）
 // 渲染两种视图：scroll（当前行居中、上下渐隐滚动）/ stanza（整段显示、当前行高亮）
 
-import { convertFileSrc } from './util.js';
+import { mediaSrc } from './util.js';
 import {
   looksLikeJianpuLine,
   stripJianpuPrefix,
@@ -412,12 +412,12 @@ function bgHtml(bg: SongBackground, opts: RenderOptions) {
   const grad = `<canvas class="lshow-canvas${flow}${lite}" style="position:absolute;inset:0;width:100%;height:100%;display:block" data-c1="${c1}" data-c2="${c2}" data-c3="${c3}" data-glow="${pal.glow}" data-spd="${speed}"></canvas>`;
   const dim = `<div class="lshow-dim" style="--dim:${Math.min(0.9, Math.max(0, +bg.dim! || 0))}"></div>`;
   if (bg.mode === 'image' && bg.image) {
-    return `${grad}<img class="lshow-media" src="${esc(convertFileSrc(bg.image))}" draggable="false" alt="">${dim}`;
+    return `${grad}<img class="lshow-media" src="${esc(mediaSrc(bg.image))}" draggable="false" alt="">${dim}`;
   }
   if (bg.mode === 'video' && bg.video) {
     // 仅在开启「低配模式」时跳过预览区视频解码；正常模式下监看预览与大屏保持 100% 所见即所得
     if (opts.videoPoster && lowSpec) return `${grad}${dim}<span class="lshow-badge">视频背景</span>`;
-    return `${grad}<video class="lshow-media" src="${esc(convertFileSrc(bg.video))}" autoplay loop muted playsinline></video>${dim}`;
+    return `${grad}<video class="lshow-media" src="${esc(mediaSrc(bg.video))}" autoplay loop muted playsinline></video>${dim}`;
   }
   return grad;
 }
@@ -1107,7 +1107,7 @@ export function mountLyricsPreview(el: HTMLElement, item: ProgramItem) {
     ? `<div class="pg-lyrics-thumb-grad" style="background:${chromaCol}"></div>`
     : `<div class="pg-lyrics-thumb-grad" style="background:linear-gradient(135deg,${c1},${c2},${c3})"></div>`;
   if (!isChroma && bg.mode === 'image' && bg.image) {
-    bgLayer += `<img class="pg-lyrics-thumb-media" src="${esc(convertFileSrc(bg.image))}" alt="" draggable="false">`;
+    bgLayer += `<img class="pg-lyrics-thumb-media" src="${esc(mediaSrc(bg.image))}" alt="" draggable="false">`;
   }
   const dim = isChroma ? 0 : Math.min(0.85, Math.max(0, Number(bg.dim ?? 0.45)));
 

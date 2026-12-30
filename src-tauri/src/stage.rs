@@ -287,6 +287,73 @@ impl Mixer {
     }
 }
 
+pub fn settle_live_decode(window: &tauri::WebviewWindow, frame: u64) -> Result<(), String> {
+    let state = window.state::<Stage>();
+    let mut dropped = None;
+    let mut restored = None;
+    {
+        let mut mixer = state.0.lock();
+        let mut players = state.1.lock();
+        if players
+            .live
+            .as_ref()
+            .is_some_and(|p| p.frame_id() == frame && p.startup_failed())
+        {
+            dropped = rollback_failed_live(&mut mixer, &mut players, frame);
+            if dropped.is_some() {
+                restored = Some(mixer.clone());
+            }
+        } else if players
+            .live
+            .as_ref()
+            .is_some_and(|p| p.frame_id() == frame && p.has_picture())
+        {
+            dropped = players.outgoing.take();
+            players.rollback = None;
+        }
+    }
+    drop(dropped);
+    let Some(mixer) = restored else {
+        return Ok(());
+    };
+    let mut message = mixer.program.clone();
+    message["__stage"] = json!({
+        "revision": mixer.revision,
+        "frame": mixer.frame,
+        "black": mixer.black,
+        "frozen": mixer.frozen,
+    });
+    if let Some(output) = window.get_webview_window("output") {
+        let _ = output.emit_to("output", "output:set", message);
+    }
+    let _ = window.emit_to("main", "stage:recover", ());
+    Err("视频解码失败，已保留当前画面".into())
+}
+
+fn rollback_failed_live(
+    mixer: &mut Mixer,
+    players: &mut crate::native_video::Players,
+    frame: u64,
+) -> Option<crate::native_video::Player> {
+    let prev = players.rollback.take()?;
+    let bad = players.live.take()?;
+    let revision = mixer.revision + 1;
+    let keep_frame = mixer.frame;
+    *mixer = prev;
+    mixer.revision = revision;
+    mixer.frame = keep_frame;
+    if let Some(mut old) = players.outgoing.take() {
+        old.retarget(frame);
+        if mixer.program["kind"] == "video" {
+            mixer.program["nativeFrame"] = json!(frame);
+            mixer.program["nativePreview"] = json!(false);
+            old.stamp(&mut mixer.program);
+        }
+        players.live = Some(old);
+    }
+    Some(bad)
+}
+
 #[tauri::command]
 pub async fn stage_read(
     window: tauri::WebviewWindow,
@@ -358,7 +425,8 @@ impl Mixer {
         } else if count != 1
             || (auto && c.preview.is_none() && !release)
             || request.id.is_empty()
-            || (c.clock.is_some() && !c.sync && !c.discard)
+            || (c.clock.is_some() && !c.sync && !c.discard && c.take.is_none()
+                && c.frozen != Some(false) && c.toggle.as_deref() != Some("frozen"))
         {
             Err("无效的画面指令".into())
         } else {
@@ -426,10 +494,19 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
     let video = request.change.video.as_ref().map(|v| v.action.clone());
-    let taking = request.change.take.is_some() && request.change.preview.is_none();
+    let taking = (request.change.take.is_some()
+        || request.change.frozen == Some(false)
+        || request.change.toggle.as_deref() == Some("frozen"))
+        && request.change.preview.is_none();
     if taking && mixer.pending {
         if let Some(player) = &state.1.lock().preview {
             player.stamp(&mut mixer.preview);
+        } else if let Some(clock) = request.change.clock.as_ref() {
+            if mixer.preview["kind"] == "video" && mixer.preview["path"] == clock.path {
+                mixer.preview["startAt"] = json!(clock.t.max(0.0));
+                mixer.preview["autoplay"] = json!(clock.playing);
+                mixer.preview["restart"] = json!(false);
+            }
         }
     }
     let (mut receipt, mut message) = mixer.dispatch(request, now);
@@ -483,20 +560,38 @@ fn apply_command(window: tauri::WebviewWindow, request: Request) -> Result<Recei
             } else {
                 None
             };
-            if let Some(old) = std::mem::replace(&mut players.live, next) {
+            // 有 FFmpeg 却打不开新文件时，不要拆掉正在播的直播画面。
+            let missing = mixer.program["kind"] == "video"
+                && next.is_none()
+                && crate::video_compat::ffmpeg_bin().is_some()
+                && mixer.program["path"]
+                    .as_str()
+                    .map(|p| !std::path::Path::new(p).is_file())
+                    .unwrap_or(true);
+            if missing {
+                drop(players);
+                *mixer = before;
+                receipt.error = Some("视频文件不存在，已保留当前画面".into());
+                receipt.state = mixer.clone();
+                return Ok(receipt);
+            }
+            if let Some(old) = players.outgoing.take() {
+                dropped_players.push(old);
+            }
+            players.rollback = None;
+            if mixer.program["kind"] == "video" && next.is_some() {
+                players.outgoing = players.live.take();
+                if let Some(old) = players.outgoing.as_ref() {
+                    old.hush();
+                }
+                players.live = next;
+                players.rollback = Some(before.clone());
+            } else if let Some(old) = std::mem::replace(&mut players.live, next) {
                 dropped_players.push(old);
             }
         } else if let (Some(action), Some(p)) = (&video, &players.live) {
             if !mixer.pending {
-                if action == "device" {
-                    p.stamp(&mut mixer.program);
-                    let next = Player::start(&mixer.program, mixer.frame, rev, true);
-                    if let Some(old) = std::mem::replace(&mut players.live, next) {
-                        dropped_players.push(old);
-                    }
-                } else {
-                    deferred_kill.push(p.control_defer(&mixer.program, action, rev));
-                }
+                deferred_kill.push(p.control_defer(&mixer.program, action, rev));
             }
         }
         if mixer.pending {
@@ -895,5 +990,80 @@ mod tests {
         assert_eq!(m.frame, 0);
         assert_eq!(m.audio_live.as_ref().unwrap().session, m.revision);
         assert!(m.audio_preview.is_none());
+    }
+
+    #[test]
+    fn take_accepts_preview_clock() {
+        let mut m = Mixer::default();
+        apply(
+            &mut m,
+            json!({"manual":true,"preview":{"kind":"video","path":"A","startAt":0}}),
+        );
+        let (ack, msg) = m.dispatch(
+            request(
+                m.revision,
+                json!({"take":"none","previewRevision":m.preview_revision,
+                    "clock":{"frame":0,"path":"A","playing":true,"t":12.5}}),
+            ),
+            10000,
+        );
+        assert!(ack.error.is_none(), "{:?}", ack.error);
+        assert_eq!(msg.unwrap()["path"], "A");
+    }
+
+    #[test]
+    fn decode_failure_before_first_frame_restores_the_previous_video() {
+        let mut mixer = Mixer::default();
+        apply(
+            &mut mixer,
+            json!({"preview":{"kind":"video","path":"A.mp4","startAt":4}}),
+        );
+        apply(&mut mixer, json!({"take":"none"}));
+        let before = mixer.clone();
+        let frame_a = mixer.frame;
+        apply(
+            &mut mixer,
+            json!({"preview":{"kind":"video","path":"B.mp4","startAt":0}}),
+        );
+        apply(&mut mixer, json!({"take":"none"}));
+        let frame_b = mixer.frame;
+        let revision_b = mixer.revision;
+        let mut players = crate::native_video::Players::default();
+        players.outgoing = Some(crate::native_video::Player::fixture(frame_a, None, 1));
+        players.live = Some(crate::native_video::Player::fixture(frame_b, Some("坏文件"), 0));
+        players.rollback = Some(before);
+        let bad = rollback_failed_live(&mut mixer, &mut players, frame_b);
+        assert!(bad.is_some());
+        assert_eq!(mixer.program["path"], "A.mp4");
+        assert_eq!(mixer.frame, frame_b);
+        assert_eq!(mixer.revision, revision_b + 1);
+        assert_eq!(players.live.as_ref().map(|p| p.startup_failed()), Some(false));
+        assert_eq!(players.live.as_ref().map(|p| p.frame_id()), Some(frame_b));
+        assert!(players.outgoing.is_none());
+    }
+
+    #[test]
+    fn decode_failure_before_first_frame_restores_the_previous_non_video() {
+        let mut mixer = Mixer::default();
+        apply(
+            &mut mixer,
+            json!({"preview":{"kind":"ppt","path":"A.pptx"},"take":"auto"}),
+        );
+        let before = mixer.clone();
+        apply(
+            &mut mixer,
+            json!({"preview":{"kind":"video","path":"B.mp4","startAt":0},"take":"auto"}),
+        );
+        let frame_b = mixer.frame;
+        let revision_b = mixer.revision;
+        let mut players = crate::native_video::Players::default();
+        players.live = Some(crate::native_video::Player::fixture(frame_b, Some("坏文件"), 0));
+        players.rollback = Some(before);
+        let bad = rollback_failed_live(&mut mixer, &mut players, frame_b);
+        assert!(bad.is_some());
+        assert_eq!(mixer.program["kind"], "ppt");
+        assert_eq!(mixer.frame, frame_b);
+        assert_eq!(mixer.revision, revision_b + 1);
+        assert!(players.live.is_none());
     }
 }

@@ -247,9 +247,24 @@ async fn serve_media(
     if !meta.is_file() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let total = meta.len();
     let mime = mime_by_ext(&path);
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    ranged_file_response(std::path::Path::new(&path), mime, range_hdr).await
+}
+
+/// 按 Range 返回文件字节。本地预览和局域网素材共用，视频拖动依赖 206。
+pub(crate) async fn ranged_file_response(
+    path: &std::path::Path,
+    mime: &str,
+    range_hdr: Option<&str>,
+) -> Response {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let total = meta.len();
 
     if total == 0 {
         if range_hdr.is_some() {
@@ -295,7 +310,7 @@ async fn serve_media(
     }
     headers_out.insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
 
-    let file = match tokio::fs::File::open(&path).await {
+    let file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("读取失败: {e}")).into_response(),
     };
@@ -381,5 +396,28 @@ mod tests {
         assert_eq!(mime_by_ext("song.flac"), "audio/flac");
         assert_eq!(mime_by_ext("slides.pdf"), "application/pdf");
         assert_eq!(mime_by_ext("unknown.xyz"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn ranged_file_returns_requested_bytes() {
+        let path = std::env::temp_dir().join(format!("sp-range-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abcdefghij").unwrap();
+        let full = ranged_file_response(&path, "application/octet-stream", None).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+        let part = ranged_file_response(&path, "application/octet-stream", Some("bytes=2-5")).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            part.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 2-5/10"
+        );
+        let bytes = axum::body::to_bytes(part.into_body(), 16).await.unwrap();
+        assert_eq!(&bytes[..], b"cdef");
+        let bad = ranged_file_response(&path, "application/octet-stream", Some("bytes=40-50")).await;
+        assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -14,7 +14,8 @@ export function rehearse(state: Mixer, change: Change): Rehearsal {
       (change.preview && typeof change.preview.kind !== 'string') ||
       (take && (!['smooth','none'].includes(take) || state.frozen || !state.pending)) ||
       (change.discard && !state.pending) ||
-      (change.clock && !change.sync && !change.discard)) return reject();
+      (change.clock && !change.sync && !change.discard && !change.take
+        && change.frozen !== false && change.toggle !== 'frozen')) return reject();
   if ((take || change.discard || video || (auto && release && state.frozen && state.pending && !state.manual))
       && change.previewRevision !== state.preview_revision) return reject();
   if (change.toggle) {
@@ -28,6 +29,10 @@ export function rehearse(state: Mixer, change: Change): Rehearsal {
     Object.assign(restored, {startAt:Math.max(0,t), autoplay:playing, restart:false});
     if (volume != null) restored.volume = volume;
     if (loop != null) restored.loop = loop;
+  }
+  if (change.clock && (take || change.frozen === false || change.toggle === 'frozen')
+      && mixer.preview.kind === 'video' && mixer.preview.path === change.clock.path) {
+    Object.assign(mixer.preview, {startAt:Math.max(0, change.clock.t), autoplay:change.clock.playing, restart:false});
   }
   for (const key of ['manual','frozen','black'] as const) if (key in change) mixer[key] = change[key]!;
   if (change.discard || change.preview) {

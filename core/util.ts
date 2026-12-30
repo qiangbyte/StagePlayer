@@ -94,6 +94,7 @@ interface Invoke {
   (command: 'remote_stop'): Promise<void>;
   (command: 'remote_register_thumb_files' | 'remote_register_thumb_data', args: {entries: [string, string][]}): Promise<void>;
   (command: 'lan_sync_register_media', args: {path: string}): Promise<string>;
+  (command: 'lan_sync_stage_image', args: {dataUrl: string}): Promise<string>;
   (command: 'lan_sync_broadcast', args: {msgJson: string; isOutput: boolean; black: boolean | null; clearSub?: boolean}): Promise<number>;
   (command: 'lan_sync_start_master', args: {pin: string | null; name: string | null}): Promise<LanStatus>;
   (command: 'lan_sync_stop_master' | 'lan_sync_status'): Promise<LanStatus>;
@@ -164,7 +165,9 @@ export interface Incoming extends OutputEvents {
   'sp-remote-status': import('./remote-main.js').PeerStatus;
   'sp:program-changed': void;
   'lan-sync:clients': number;
+  'lan-sync:refresh': void;
   'lan-sync:caption': import('./lan-caption.js').CaptionEvent;
+  'stage:recover': void;
   'karaoke-progress': number;
   'sp-stem-progress': Required<StemProgress>;
   'sp-audio-device-fallback': string;
@@ -207,6 +210,10 @@ export const emit = <K extends keyof Outgoing>(event: K, payload: Outgoing[K]) =
 /** 兼容旧调用：emit 本身已返回 Promise */
 export const emitAsync = emit;
 export const convertFileSrc = (p: string) => window.__TAURI__!.core.convertFileSrc(p);
+export function mediaSrc(s: string) {
+  if (!s || /^(https?:|data:|blob:|asset:)/i.test(s)) return s;
+  return convertFileSrc(s);
+}
 
 export async function pickFiles(extensions: (string | {name?: string; extensions: string[]})[], title = '选择文件') {
   // extensions: 字符串数组 或 [{ extensions: [...] }] 混合形式

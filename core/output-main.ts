@@ -7,8 +7,8 @@ import type { Fit, Fade, OutputConfig, VideoTime, OutputTime } from './render.js
 import {
   VIDEO_TIME_EVENT, renderOutput, applyFitMode, applyTransitionMode, paintVideoTime, setOutputAudioDevice,
 } from './output-core.js';
-import { emit, listen, lsGet, lsSet, toast } from './util.js';
-import { emitBus } from './sp-bus.js';
+import { emit, invoke, listen, lsGet, lsSet, toast } from './util.js';
+import { emitBus, on } from './sp-bus.js';
 
 import { mixer, applyStage, bindStage, setConnected } from './stage-bus.js';
 
@@ -20,19 +20,38 @@ type VideoArgs<E extends VideoEdit> = E extends {value: infer V}
 let previewEl: HTMLElement | null = null;
 let current = mixer.preview;
 let programReport: {path: string; t: number; playing: boolean} | null = null;
+let programNativeSerial = 0;
 export const isPreviewPending = () => mixer.pending;
 export const isManualPreview = () => mixer.manual;
 export function getProgramOutput(): Frame {
   if (mixer.program.kind !== 'video') return mixer.program;
   // 解码器编号和声卡名称仅在本机有效。
   const {nativeFrame, nativePreview, deviceName, ...payload} = mixer.program;
-  return payload;
+  const live = getLiveVideoProgress();
+  // 预监隔离时 current 跟的是 PVW，直播时钟改用节目回报。
+  if (mixer.pending || mixer.manual) {
+    if (!programReport || programReport.path !== payload.path) return payload;
+    return {
+      ...payload,
+      startAt: programReport.t,
+      autoplay: payload.autoplay !== false && programReport.playing,
+    };
+  }
+  if (!live || live.path !== payload.path) return payload;
+  return {
+    ...payload,
+    startAt: live.t,
+    autoplay: payload.autoplay !== false && live.playing,
+  };
 }
 
 function reflectStage(previous: Mixer) {
   const {frozen, black, frame, selection_revision} = mixer;
   const changed = previous.selection_revision !== selection_revision;
-  if (frame !== previous.frame || mixer.video_revision !== previous.video_revision) programReport = null;
+  if (frame !== previous.frame || mixer.video_revision !== previous.video_revision) {
+    programReport = null;
+    programNativeSerial = 0;
+  }
   if (mixer.pending && !previous.pending) lastVideoReport = null;
   if (previous.manual !== mixer.manual) claimOutputSeq();
   paintPreviewMask();
@@ -46,8 +65,8 @@ function reflectStage(previous: Mixer) {
     current = mixer.preview;
     if (previous.pending !== mixer.pending && mixer.pending) emitBus('sp:output-changed', current);
   }
-  if (frame !== previous.frame) {
-    if (!changed && !outputWindowOpen && current.kind === 'video') renderCurrent();
+  if (frame !== previous.frame || mixer.video_revision !== previous.video_revision) {
+    if (frame !== previous.frame && !changed && !outputWindowOpen && current.kind === 'video') renderCurrent();
     emitBus('sp:output-pushed', getProgramOutput());
   }
   if (previous.frozen !== frozen) {
@@ -76,13 +95,14 @@ export function initStageBuses() {
       applyStage({toggle:'manual'});
     },
     take(take) {
-      applyStage({take, previewRevision:mixer.preview_revision});
+      applyStage({take, previewRevision:mixer.preview_revision, clock:previewClock()});
     },
     discard() {
       claimOutputSeq();
       applyStage({discard:true, previewRevision:mixer.preview_revision, clock:programClock()});
     },
   });
+  on('sp:stage-recovered', () => { if (outputWindowOpen) resyncOutput(); });
 }
 /** 快速切条时只采纳最新一次输出 */
 let outputSeq = 0;
@@ -307,8 +327,20 @@ function receiveVideoTime(rep: OutputTime | ReceivedNative) {
 
 // 输出预览剩余倒计时：任何模块下都持续刷新（含节目单页）
 setInterval(() => {
-  if (current.kind !== 'video') return;
-  paintPreviewBadgesFromClock();
+  if (current.kind === 'video') paintPreviewBadgesFromClock();
+  const isolated = mixer.pending || mixer.manual;
+  const frame = mixer.program?.nativeFrame;
+  if (!isolated || mixer.program?.kind !== 'video' || typeof frame !== 'number' || !Number.isSafeInteger(frame) || !window.__TAURI_INTERNALS__) return;
+  invoke('video_frame', { frame, preview: false, after: programNativeSerial }).then((buf) => {
+    const bytes = new Uint8Array(buf);
+    const split = bytes.indexOf(10);
+    if (split < 0) return;
+    const state = JSON.parse(new TextDecoder().decode(bytes.subarray(0, split)));
+    if (state.serial) programNativeSerial = state.serial;
+    if (mixer.program?.path) {
+      programReport = { path: mixer.program.path, t: Number(state.t) || 0, playing: !state.paused && !state.ended };
+    }
+  }).catch(() => {});
 }, 250);
 
 // 输出窗口渲染 / 脚本异常的全局兜底（output.js 上报）：主控必须能感知大屏出了问题
@@ -438,8 +470,20 @@ export function toggleFreeze() {
   return applyStage(releaseCommand({toggle:'frozen'}));
 }
 
+function previewClock(): Change['clock'] {
+  if (mixer.preview.kind !== 'video' || !mixer.preview.path) return undefined;
+  const live = getLiveVideoProgress();
+  const matched = live?.path === mixer.preview.path;
+  return {
+    frame: mixer.frame,
+    path: mixer.preview.path,
+    t: Math.max(0, Number(matched ? live!.t : mixer.preview.startAt) || 0),
+    playing: matched ? !!live!.playing : mixer.preview.autoplay !== false,
+  };
+}
+
 function releaseCommand(change: Change): Change {
-  return mixer.manual ? change : {...change, take:'auto', previewRevision:mixer.preview_revision};
+  return mixer.manual ? change : {...change, take:'auto', previewRevision:mixer.preview_revision, clock:previewClock()};
 }
 
 /** 声明新的输出世代；旧的异步 push 会被丢弃 */

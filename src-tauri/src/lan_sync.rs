@@ -263,9 +263,13 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
     let initial_out = ctx.last_output.lock().clone();
     if alive {
         if let Some(msg) = initial_out {
-            alive = send_ws_msg(&mut socket, Message::Text(msg.into())).await;
+            let stale_video = stale_video_snapshot(&msg);
+            if !stale_video {
+                alive = send_ws_msg(&mut socket, Message::Text(msg.into())).await;
+            }
         }
     }
+    let _ = ctx.app.emit("lan-sync:refresh", ());
 
     let pack_notice = ctx.pack_slot.lock().as_ref().map(|(_, name, size, id)| {
         serde_json::json!({
@@ -307,13 +311,24 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         crate::logger::warn("lan-sync", format!("ws client lagged skipped={skipped}, resending latest"));
-                        // 滞后追帧：立刻补发最新一帧，避免从机停在旧页
                         let latest = ctx.last_output.lock().clone();
                         if let Some(msg) = latest {
-                            if !send_ws_msg(&mut socket, Message::Text(msg.into())).await {
+                            let stale_video = stale_video_snapshot(&msg);
+                            if !stale_video
+                                && !send_ws_msg(&mut socket, Message::Text(msg.into())).await
+                            {
                                 break;
                             }
                         }
+                        let black = serde_json::json!({
+                            "type": "black",
+                            "black": ctx.last_black.load(Ordering::Relaxed),
+                        })
+                        .to_string();
+                        if !send_ws_msg(&mut socket, Message::Text(black.into())).await {
+                            break;
+                        }
+                        let _ = ctx.app.emit("lan-sync:refresh", ());
                     }
                     Err(_) => break,
                 }
@@ -336,12 +351,7 @@ async fn serve_ws_client(mut socket: WebSocket, ctx: ServerCtx) {
                                 break;
                             }
                         } else if t.as_str() == "sync" {
-                            let latest = ctx.last_output.lock().clone();
-                            if let Some(msg) = latest {
-                                if !send_ws_msg(&mut socket, Message::Text(msg.into())).await {
-                                    break;
-                                }
-                            }
+                            let _ = ctx.app.emit("lan-sync:refresh", ());
                         } else if last_report.is_none_or(|at| at.elapsed() >= Duration::from_millis(20)) {
                             if let Some(report) = parse_caption_report(t.as_str()) {
                                 last_report = Some(Instant::now());
@@ -393,6 +403,7 @@ fn mime_for_path(p: &std::path::Path) -> &'static str {
 async fn handle_media(
     AxumPath(token): AxumPath<String>,
     Query(q): Query<AuthQuery>,
+    headers: HeaderMap,
     WsState(ctx): WsState<ServerCtx>,
 ) -> impl IntoResponse {
     if !check_pin(&ctx.pin, &q.pin) {
@@ -402,16 +413,8 @@ async fn handle_media(
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "素材未注册").into_response(),
     };
-    let file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(_) => return (StatusCode::NOT_FOUND, "素材文件不存在").into_response(),
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, mime_for_path(&path).parse().unwrap());
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
-    let stream = ReaderStream::new(file);
-    let body = axum::body::Body::from_stream(stream);
-    (StatusCode::OK, headers, body).into_response()
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    crate::media_server::ranged_file_response(&path, mime_for_path(&path), range).await
 }
 
 async fn handle_pack_latest(
@@ -584,7 +587,18 @@ pub fn lan_sync_status(st: State<'_, LanSyncState>) -> LanSyncStatus {
     build_status(&guard)
 }
 
-// 清字是当前页的状态。重连、主动 sync 和落后追帧都从同一份快照读取。
+fn stale_video_snapshot(msg: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(msg)
+        .ok()
+        .and_then(|v| {
+            v.get("payload")
+                .and_then(|p| p.get("kind"))
+                .and_then(|k| k.as_str())
+                .map(|k| k == "video")
+        })
+        .unwrap_or(false)
+}
+
 fn set_snapshot_clear(snapshot: &mut Option<String>, cleared: bool) {
     let Some(raw) = snapshot else { return };
     if let Ok(serde_json::Value::Object(mut msg)) = serde_json::from_str(raw) {
@@ -618,6 +632,32 @@ pub fn lan_sync_broadcast(
 }
 
 #[tauri::command]
+pub fn lan_sync_stage_image(
+    st: State<'_, LanSyncState>,
+    data_url: String,
+) -> Result<String, String> {
+    if st.inner.lock().is_none() {
+        return Err("主控局域网服务未开启".into());
+    }
+    let (meta, b64) = data_url
+        .split_once(',')
+        .ok_or_else(|| "页面图像无效".to_string())?;
+    let ext = if meta.contains("image/jpeg") { "jpg" } else { "png" };
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+        .map_err(|e| format!("页面图像解码失败：{e}"))?;
+    let dir = std::env::temp_dir().join("StagePlayer-LanSync");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let name = format!("{:x}", hasher.finalize());
+    let path = dir.join(format!("page-{}.{}", &name[..16], ext));
+    if !path.is_file() {
+        fs::write(&path, bytes).map_err(|e| format!("写入页面图像失败：{e}"))?;
+    }
+    lan_sync_register_media(st, path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 pub fn lan_sync_register_media(
     st: State<'_, LanSyncState>,
     path: String,
@@ -635,9 +675,6 @@ pub fn lan_sync_register_media(
     let token = format!("{:x}", hasher.finalize())[..16].to_string();
     {
         let mut map = srv.ctx.media_map.lock();
-        if map.len() > 256 {
-            map.clear();
-        }
         map.insert(token.clone(), p);
     }
     let q = if srv.pin.is_empty() {
@@ -859,6 +896,16 @@ mod tests {
         assert!(parse_caption_report(&msg.replace("甲", &"甲".repeat(6000))).is_none());
         assert!(parse_caption_report(&msg.replace("{", r#"{"path":"x","#)).is_none());
         assert!(parse_caption_report("sync").is_none());
+    }
+
+    #[test]
+    fn lagged_video_snapshot_is_stale() {
+        assert!(stale_video_snapshot(
+            r#"{"type":"output","payload":{"kind":"video","startAt":0}}"#
+        ));
+        assert!(!stale_video_snapshot(
+            r#"{"type":"output","payload":{"kind":"ppt"}}"#
+        ));
     }
 
     #[test]

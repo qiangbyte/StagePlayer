@@ -20,7 +20,7 @@ export async function editPdfLetters(path:string,index:number){
   const input=find<HTMLInputElement>('input'),save=find('[data-save]');
   find('header span').textContent=fileName(path)+' · 第 '+(index+1)+' 页';
   const changes=new Map<number,Correction>(corrections(path,index).map(c=>[c.at,c]));
-  let doc:PdfDocument|undefined,task:RenderTask|undefined,selected:Letter|undefined;
+  let doc:PdfDocument|undefined,owned=false,task:RenderTask|undefined,selected:Letter|undefined;
   let rendering=false,dirty=false,mismatch=false;
   function sync(){
     const valid=!!selected&&Array.from(input.value.trim()).length===1&&input.value.trim()!==selected.to;
@@ -113,13 +113,16 @@ export async function editPdfLetters(path:string,index:number){
     dialog.close('saved');
   };
   const closed=new Promise<string>(resolve=>{dialog.onclose=()=>{
-    task?.cancel();dialog.remove();void doc?.destroy().catch(()=>{});
+    task?.cancel();dialog.remove();
+    if(owned)void doc?.destroy().catch(()=>{});
     resolve(dialog.returnValue);
   };});
   document.body.append(dialog);dialog.showModal();
-  void import('./pdf.js').then(async({readPdf})=>{
-    doc=await readPdf(path);
-    if(!dialog.open){await doc.destroy();return;}
+  void import('./pdf.js').then(async({peekPdfDoc,readPdf})=>{
+    const shared=peekPdfDoc(path);
+    if(shared)doc=shared;
+    else{doc=await readPdf(path);owned=true;}
+    if(!dialog.open){if(owned)await doc.destroy();return;}
     await paint();
   }).catch(failed);
   return closed;

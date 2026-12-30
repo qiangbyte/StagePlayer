@@ -1,6 +1,7 @@
 import type { Mixer, Frame } from './stage.js';
 export interface Events {
   'sp:screen-change': void;
+  'sp:stage-recovered': void;
   'sp:caption-readiness': void;
   'sp:audio-preview-closed': Mixer['audio_live'];
   'sp:audio-list-invalidate': {soft: boolean};

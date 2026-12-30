@@ -124,9 +124,10 @@ export function bodyStore(): Record<string, unknown> {
 function hydrateBlankBody(it: ProgramItem) {
   if (!it || (it.type !== 'blank' && it.type !== 'bible')) return it;
   if (it.body) return it;
-  if (it._bodyRef) {
-    const body = bodyStore()[it._bodyRef];
-    if (typeof body === 'string') it.body = body;
+  const bodies = bodyStore();
+  const body = (it._bodyRef ? bodies[it._bodyRef] : undefined) ?? bodies[String(it.id)];
+  if (typeof body === 'string') {
+    it.body = body;
     delete it._bodyRef;
   }
   return it;

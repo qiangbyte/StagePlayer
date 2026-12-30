@@ -6,7 +6,9 @@ try {
   window.__spStoreAction = await hydrateFromFile();
 } catch (err) {
   console.warn('[boot] 数据恢复跳过，使用本地缓存', err);
-  window.__spStoreAction = 'skip';
+  window.__spStoreAction = 'failed';
+  const { enterStoreProtection } = await import('./store-sync.js');
+  enterStoreProtection();
 }
 
 const { initWorkspace } = await import('./workspace.js');

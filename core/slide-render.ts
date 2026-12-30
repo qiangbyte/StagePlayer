@@ -4,11 +4,11 @@ type SlideElement = HTMLElement & {_slideSeq?: number};
 // 优先使用 PowerPoint 导出的整页位图（样式与原稿一致）；
 // 无位图时回退到「背景 + 图片 + 文字框」合成（文字不能丢）。
 
-import { convertFileSrc } from './util.js';
+import { mediaSrc } from './util.js';
 import { buildTextOverlayEl } from './page-overrides.js';
 
 /** 后端给的是缓存文件路径（转 asset URL）；落盘失败时仍是 data url */
-const imgSrc = (s: string) => (!s || s.startsWith('data:') ? s : convertFileSrc(s));
+const imgSrc = (s: string) => mediaSrc(s);
 
 const ALIGN_MAP: Record<string, string> = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist: 'justify' };
 

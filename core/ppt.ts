@@ -42,6 +42,7 @@ let docs: Entry[] = [];          // [{ name, path, doc|null }] doc 惰性解析
 let currentDoc = -1;
 let currentSlide = -1;
 let selectDocToken = 0;
+let pendingGoto = 0;
 /** path → 正在解析的 Promise，节目单并发取缩略图时只解析一次 */
 const parsing = new Map<string, Promise<Presentation>>();
 const preparing = new WeakMap<Presentation, Promise<void>>();
@@ -408,9 +409,22 @@ function goto(i: number, opts: Playback = {}) {
   const slides = doc.slides;
   if (i < 0 || i >= slides.length) return false;
   if (preparing.has(doc) && !slides[i].raster) {
-    toast('本页原稿生成中，请先选择已就绪的页面', 3000);
-    return false;
+    const wait = waitForRaster(doc, i);
+    if (!wait) {
+      toast('本页原稿生成中，请先选择已就绪的页面', 3000);
+      return false;
+    }
+    // 翻页和点页与节目单一样：本页原稿到了再投，后一次选择覆盖前一次。
+    const token = ++pendingGoto;
+    const outputSeq = opts.outputSeq ?? claimOutputSeq();
+    toast('正在生成原稿画面，完成后播放所选页…', 4000);
+    void wait.then(() => {
+      if (token !== pendingGoto || docs[currentDoc] !== cur) return;
+      goto(i, { ...opts, outputSeq });
+    });
+    return true;
   }
+  pendingGoto += 1;
   currentSlide = i;
   if (!highlightSlide(i)) renderGrid();
   const path = docs[currentDoc]?.path || '';
@@ -713,7 +727,9 @@ export function initPpt() {
     if (!cell) return;
     if (editBtn) {
       e.stopPropagation();
-      if (goto(+cell.dataset.i!)) editCurrentPage();
+      const i = +cell.dataset.i!;
+      // goto 在原稿未到时会先返回 true，此时 currentSlide 仍是上一页。
+      if (goto(i) && currentSlide === i) editCurrentPage();
       return;
     }
     goto(+cell.dataset.i!);
@@ -722,14 +738,15 @@ export function initPpt() {
     const cell = (e.target as Element).closest<HTMLElement>('.thumb-cell');
     if (!cell) return;
     e.preventDefault();
-    if (goto(+cell.dataset.i!)) editCurrentPage();
+    const i = +cell.dataset.i!;
+    if (goto(i) && currentSlide === i) editCurrentPage();
   });
   grid.addEventListener('contextmenu', (e) => {
     const cell = (e.target as Element).closest<HTMLElement>('.thumb-cell');
     if (!cell || currentDoc < 0) return;
     const i = +cell.dataset.i!;
     showCtxMenu(e, [
-      { label: '编辑本页文字', action: () => { if (goto(i)) editCurrentPage(); } },
+      { label: '编辑本页文字', action: () => { if (goto(i) && currentSlide === i) editCurrentPage(); } },
       { label: '播放本页', action: () => goto(i) },
     ]);
   });

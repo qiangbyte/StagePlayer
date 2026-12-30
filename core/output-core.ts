@@ -239,6 +239,86 @@ function setKind(stage: Stage, kind: Frame['kind']) {
   stage.dataset.outKind = kind || 'clear';
 }
 
+function holdLayer() {
+  const layer = document.createElement('div');
+  layer.className = 'out-hold-next';
+  layer.style.opacity = '0';
+  return layer;
+}
+
+function backgroundUrls(root: HTMLElement) {
+  const urls: string[] = [];
+  for (const node of [root, ...root.querySelectorAll<HTMLElement>('*')]) {
+    const bg = node.style.backgroundImage;
+    if (!bg) continue;
+    for (const match of bg.matchAll(/url\("([^"]+)"\)/g)) urls.push(match[1]);
+  }
+  return urls;
+}
+
+function renderLobbyInto(host: HTMLElement, payload: Picture<'lobby'>, timerHost: Stage) {
+  stopLobbyTimer(timerHost);
+  const wrap = document.createElement('div');
+  wrap.className = 'out-lobby';
+  if (payload.accent) wrap.style.setProperty('--lobby-accent', payload.accent);
+  if (payload.bgImage) {
+    wrap.classList.add('has-bgimg');
+    const src = String(payload.bgImage).replace(/\\/g, '/').replace(/"/g, '%22');
+    wrap.style.backgroundImage = `linear-gradient(rgba(8,8,12,.55), rgba(8,8,12,.72)), url("${src}")`;
+    wrap.style.backgroundSize = 'cover';
+    wrap.style.backgroundPosition = 'center';
+    wrap.style.backgroundRepeat = 'no-repeat';
+  } else if (payload.bg) wrap.style.background = payload.bg;
+  wrap.innerHTML = `
+      <div class="out-lobby-kicker"></div>
+      <div class="out-lobby-title"></div>
+      <div class="out-lobby-sub"></div>
+      <div class="out-lobby-clock">
+        <div class="out-lobby-status"></div>
+        <div class="out-lobby-digits">00:00:00</div>
+      </div>
+      <div class="out-lobby-note"></div>
+      <div class="out-lobby-startat"></div>`;
+  wrap.querySelector<HTMLElement>('.out-lobby-kicker')!.textContent = payload.kicker || '';
+  wrap.querySelector<HTMLElement>('.out-lobby-title')!.textContent = payload.title || '';
+  wrap.querySelector<HTMLElement>('.out-lobby-sub')!.textContent = payload.subtitle || '';
+  wrap.querySelector<HTMLElement>('.out-lobby-note')!.textContent = payload.note || '';
+  wrap.querySelector<HTMLElement>('.out-lobby-startat')!.textContent = payload.startLabel || '';
+  const digits = wrap.querySelector<HTMLElement>('.out-lobby-digits');
+  const status = wrap.querySelector<HTMLElement>('.out-lobby-status');
+  const startAt = Number(payload.startAt) || 0;
+  wrap.dataset.startAt = String(startAt);
+  wrap.dataset.startedText = payload.startedText || '演出开始';
+  wrap.dataset.countingText = payload.countingText || '距离开始还有';
+  const tick = () => {
+    const at = Number(wrap.dataset.startAt) || 0;
+    const remain = at ? Math.max(0, Math.floor((at - Date.now()) / 1000)) : 0;
+    digits!.textContent = fmtTimeLong(remain);
+    const started = !at || remain <= 0;
+    wrap.classList.toggle('is-urgent', !started && remain <= 60);
+    wrap.classList.toggle('is-started', started);
+    status!.textContent = started
+      ? (wrap.dataset.startedText || '演出开始')
+      : (wrap.dataset.countingText || '距离开始还有');
+  };
+  tick();
+  timerHost._lobbyTimer = window.setInterval(() => {
+    if (!wrap.isConnected) {
+      stopLobbyTimer(timerHost);
+      return;
+    }
+    tick();
+  }, 250);
+  host.appendChild(wrap);
+}
+
+function revealHeld(stage: Stage, held: ChildNode[], layer: HTMLElement, seq: number) {
+  if (stage._imgSeq !== seq || !stage.isConnected) return false;
+  layer.style.opacity = '';
+  held.forEach((node) => { if (node.parentNode === stage) node.remove(); });
+  return true;
+}
+
 /** 切屏淡入转场（遵循设置：fast=200ms / smooth=420ms / none=关闭；低配模式自动直切） */
 export function triggerStageFade(stage: Stage) {
   if (!stage || stage.dataset.outTrans === 'none' || document.documentElement.hasAttribute('data-low-spec')) return;
@@ -418,8 +498,176 @@ export function renderOutput(stage: Stage | null, payload: Frame, opts: RenderOp
   if (!stage) return;
   // 缺少 kind 时与 clear 一样走末尾的空闲画面。
   const kind = payload?.kind;
+  const renderSeq = (stage._imgSeq = (stage._imgSeq || 0) + 1);
   const nativeVideo = kind === 'video' && Number.isSafeInteger(payload.nativeFrame) && window.__TAURI_INTERNALS__;
+  if (nativeVideo && stage.childNodes.length) {
+    const held = [...stage.childNodes];
+    let revealed = false;
+    const reveal = (img: HTMLImageElement) => {
+      if (revealed) return;
+      revealed = true;
+      window.clearTimeout(timer);
+      img.style.opacity = '';
+      img.style.position = '';
+      img.style.inset = '';
+      img.style.margin = '';
+      held.forEach((node) => { if (node.parentNode === stage) node.remove(); });
+      setKind(stage, 'video');
+    };
+    const timer = window.setTimeout(() => {
+      if (revealed || !stage.isConnected) return;
+      opts.onMediaError?.('新视频首帧超时，已保留上一画面');
+    }, 5000);
+    mountNativeVideo(stage, payload as NativeVideoFrame, opts.nativeReport, (img, serial, publishedMs) => {
+      reveal(img);
+      opts.present?.(img, serial, publishedMs);
+    }, opts.onMediaError);
+    const incoming = [...stage.querySelectorAll<HTMLImageElement>('img.out-fit')].find((img) => !held.includes(img));
+    if (incoming) {
+      incoming.style.opacity = '0';
+      incoming.style.position = 'absolute';
+      incoming.style.inset = '0';
+      incoming.style.margin = 'auto';
+      if (!opts.present) {
+        const ready = () => { if (incoming.naturalWidth) reveal(incoming); };
+        incoming.addEventListener('load', ready);
+        ready();
+      }
+    }
+    stage.classList.add('out-stage');
+    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank');
+    return;
+  }
   const prev = nativeVideo ? '' : stage.dataset.outKind || '';
+  const pptCanvas = stage.querySelector<HTMLElement>('.slide-canvas');
+  const pptHolding = kind === 'ppt' && !!pptCanvas && (pptCanvas.style.opacity === '0' || [...stage.childNodes].some((node) => node !== pptCanvas));
+  if (kind === 'ppt' && stage.childNodes.length && ((prev && prev !== 'ppt') || !pptCanvas || pptHolding)) {
+    const held = pptHolding
+      ? [...stage.childNodes].filter((node) => node !== pptCanvas)
+      : [...stage.childNodes];
+    stage.querySelectorAll('video').forEach((node) => {
+      try { (node as HTMLVideoElement).pause(); } catch { /* ignore */ }
+    });
+    const canvas = pptHolding && pptCanvas ? pptCanvas : makeSlideCanvas();
+    canvas.style.opacity = '0';
+    canvas.style.position = 'absolute';
+    canvas.style.inset = '0';
+    canvas.style.margin = 'auto';
+    if (!pptHolding) stage.appendChild(canvas);
+    renderSlide(canvas, payload.slide || {});
+    const seq = renderSeq;
+    let settled = false;
+    const reveal = () => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      settled = true;
+      window.clearTimeout(timer);
+      canvas.style.opacity = '';
+      held.forEach((node) => { if (node.parentNode === stage) node.remove(); });
+      setKind(stage, 'ppt');
+    };
+    const fail = () => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      settled = true;
+      window.clearTimeout(timer);
+      canvas.remove();
+      opts.onMediaError?.('PPT 画面读取失败，已保留上一画面，请检查素材');
+    };
+    const timer = window.setTimeout(fail, 5000);
+    stage.classList.add('out-stage');
+    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank', 'is-fading');
+    const img = canvas.querySelector<HTMLImageElement>('img.slide-raster');
+    if (img && typeof img.decode === 'function') {
+      img.decode().then(reveal).catch(() => { if (img.naturalWidth) reveal(); else fail(); });
+    } else if (img && !img.complete) {
+      img.onload = reveal;
+      img.onerror = fail;
+    } else {
+      reveal();
+    }
+    return;
+  }
+  if (kind === 'video' && !nativeVideo && !opts.videoPoster && stage.childNodes.length && (prev !== 'video' || !stage.querySelector('video.out-fit'))) {
+    const held = [...stage.childNodes];
+    stage.querySelectorAll('video').forEach((node) => {
+      try { (node as HTMLVideoElement).pause(); } catch { /* ignore */ }
+    });
+    const nv = buildVideoEl(payload, opts);
+    nv.style.opacity = '0';
+    stage.appendChild(nv);
+    const seq = renderSeq;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (!ok) {
+        unloadVideoEl(nv);
+        opts.onMediaError?.('新视频读取失败，已保留上一画面');
+        return;
+      }
+      nv.style.opacity = '';
+      activeVideo = nv;
+      held.forEach((node) => { if (node.parentNode === stage) node.remove(); });
+      setKind(stage, 'video');
+      if (opts.send) reportVideoTime(stage, payload.path, opts.send);
+    };
+    const timer = window.setTimeout(() => finish(false), 5000);
+    nv.addEventListener('error', () => finish(false), { once: true });
+    if (nv.readyState >= 2) finish(true);
+    else nv.addEventListener('loadeddata', () => finish(true), { once: true });
+    stage.classList.add('out-stage');
+    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank', 'is-fading');
+    return;
+  }
+  const pageHolder = stage.querySelector('.out-page-stage');
+  const pageHolding = (kind === 'pdf' || kind === 'image') && !!pageHolder && [...stage.childNodes].some((node) => node !== pageHolder);
+  if ((kind === 'pdf' || kind === 'image') && stage.childNodes.length && ((prev && prev !== 'pdf' && prev !== 'image') || !pageHolder || pageHolding)) {
+    const held = [...stage.childNodes];
+    stage.querySelectorAll('video').forEach((node) => {
+      try { (node as HTMLVideoElement).pause(); } catch { /* ignore */ }
+    });
+    const wrap = document.createElement('div');
+    wrap.className = 'out-page-stage is-holding';
+    const img = document.createElement('img');
+    img.className = 'out-fit';
+    img.draggable = false;
+    img.style.opacity = '0';
+    const next = payload.dataUrl || payload.src || '';
+    img.dataset.rawSrc = next;
+    const seq = renderSeq;
+    let settled = false;
+    const reveal = () => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      settled = true;
+      window.clearTimeout(timer);
+      wrap.classList.remove('is-holding');
+      img.style.opacity = '';
+      held.forEach((node) => { if (node.parentNode === stage) node.remove(); });
+      syncPageOverlay(wrap, payload);
+      setKind(stage, kind);
+    };
+    const failed = () => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      settled = true;
+      window.clearTimeout(timer);
+      wrap.remove();
+      opts.onMediaError?.('图片或文稿页读取失败，已保留上一画面，请检查素材');
+    };
+    const timer = window.setTimeout(failed, 5000);
+    wrap.appendChild(img);
+    stage.appendChild(wrap);
+    stage.classList.add('out-stage');
+    stage.classList.remove('is-black', 'is-idle', 'is-lobby', 'is-blank', 'is-fading');
+    if (typeof img.decode === 'function') {
+      img.src = next;
+      img.decode().then(reveal).catch(failed);
+    } else {
+      img.onload = reveal;
+      img.onerror = failed;
+      img.src = next;
+    }
+    return;
+  }
 
   // 同类型差分：减少闪烁与主线程压力（礼拜连翻关键）
   if (kind === 'blank' && prev === 'blank' && updateBlankInPlace(stage, payload)) {
@@ -589,6 +837,90 @@ export function renderOutput(stage: Stage | null, payload: Frame, opts: RenderOp
     // old 缺失或出错：落回全量重建
   }
 
+  const holdText = kind === 'lyricshow' || kind === 'blank' || kind === 'bible' || kind === 'countdown' || kind === 'lobby' || kind === 'audio';
+  const textChroma = kind === 'lyricshow' && payload?.bg?.mode === 'chroma';
+  if (holdText && prev && stage.childNodes.length && !textChroma && !payload?.emergencyBg) {
+    const held = [...stage.childNodes];
+    stage.querySelectorAll('video').forEach((node) => {
+      try { (node as HTMLVideoElement).pause(); } catch { /* ignore */ }
+    });
+    const layer = holdLayer();
+    stage.appendChild(layer);
+    const seq = renderSeq;
+    if (kind === 'lyricshow') renderLyricShowInto(layer, payload, opts);
+    else if (kind === 'blank') {
+      layer.classList.add('is-blank');
+      renderBlankInto(layer, payload);
+    } else if (kind === 'bible') {
+      layer.classList.add('is-bible');
+      renderBibleInto(layer, payload);
+    } else if (kind === 'countdown') {
+      layer.classList.add('is-countdown');
+      renderCountdownInto(layer, payload);
+    } else if (kind === 'lobby') {
+      layer.classList.add('is-lobby');
+      renderLobbyInto(layer, payload, stage);
+    } else if (payload.mode === 'lyrics' && Array.isArray(payload.lines) && payload.lines.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'out-lyrics';
+      wrap.innerHTML = `<div class="out-lyrics-song"></div><div class="out-lyrics-viewport"><div class="out-lyrics-track"></div></div>`;
+      wrap.querySelector<HTMLElement>('.out-lyrics-song')!.textContent = payload.title || '';
+      layer.appendChild(wrap);
+      requestAnimationFrame(() => applyLyricsActive(wrap, payload));
+    } else {
+      const wrap = document.createElement('div');
+      wrap.className = 'out-audio-card';
+      wrap.innerHTML = `<div class="out-audio-icon">♪</div><div class="out-audio-title"></div><div class="out-audio-sub"></div>`;
+      wrap.querySelector<HTMLElement>('.out-audio-title')!.textContent = payload.title || '';
+      wrap.querySelector<HTMLElement>('.out-audio-sub')!.textContent = payload.sub || '';
+      layer.appendChild(wrap);
+    }
+    let settled = false;
+    const reveal = () => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      if (!revealHeld(stage, held, layer, seq)) return;
+      settled = true;
+      window.clearTimeout(timer);
+      setKind(stage, kind);
+    };
+    const fail = () => {
+      if (settled || stage._imgSeq !== seq || !stage.isConnected) return;
+      settled = true;
+      window.clearTimeout(timer);
+      layer.remove();
+      opts.onMediaError?.('下一画面读取超时，已保留上一画面');
+    };
+    const pendingImgs = [...layer.querySelectorAll<HTMLImageElement>('img')].filter((img) => !img.complete);
+    const pendingVideos = [...layer.querySelectorAll<HTMLVideoElement>('video')].filter((video) => video.readyState < 2 && !video.error);
+    const pendingBgs = backgroundUrls(layer).map((src) => {
+      const img = new Image();
+      img.src = src;
+      return img;
+    }).filter((img) => !img.complete);
+    const pending = pendingImgs.length + pendingVideos.length + pendingBgs.length;
+    const timer = window.setTimeout(fail, 5000);
+    if (!pending) reveal();
+    else {
+      let left = pending;
+      const done = () => { if (--left <= 0) reveal(); };
+      pendingImgs.forEach((img) => {
+        img.addEventListener('load', done, { once: true });
+        img.addEventListener('error', done, { once: true });
+      });
+      pendingVideos.forEach((video) => {
+        video.addEventListener('loadeddata', done, { once: true });
+        video.addEventListener('error', done, { once: true });
+      });
+      pendingBgs.forEach((img) => {
+        img.addEventListener('load', done, { once: true });
+        img.addEventListener('error', done, { once: true });
+      });
+    }
+    stage.classList.add('out-stage');
+    stage.classList.remove('is-black', 'is-idle', 'is-fading');
+    return;
+  }
+
   // 全量重建
   stopActiveVideo(stage);
   // 歌词背景视频：先释放解码器再移除
@@ -648,60 +980,7 @@ export function renderOutput(stage: Stage | null, payload: Frame, opts: RenderOp
 
   if (kind === 'lobby') {
     stage.classList.add('is-lobby');
-    const wrap = document.createElement('div');
-    wrap.className = 'out-lobby';
-    if (payload.accent) wrap.style.setProperty('--lobby-accent', payload.accent);
-    if (payload.bgImage) {
-      wrap.classList.add('has-bgimg');
-      const src = String(payload.bgImage).replace(/\\/g, '/').replace(/"/g, '%22');
-      wrap.style.backgroundImage = `linear-gradient(rgba(8,8,12,.55), rgba(8,8,12,.72)), url("${src}")`;
-      wrap.style.backgroundSize = 'cover';
-      wrap.style.backgroundPosition = 'center';
-      wrap.style.backgroundRepeat = 'no-repeat';
-    } else if (payload.bg) {
-      wrap.style.background = payload.bg;
-    }
-    wrap.innerHTML = `
-      <div class="out-lobby-kicker"></div>
-      <div class="out-lobby-title"></div>
-      <div class="out-lobby-sub"></div>
-      <div class="out-lobby-clock">
-        <div class="out-lobby-status"></div>
-        <div class="out-lobby-digits">00:00:00</div>
-      </div>
-      <div class="out-lobby-note"></div>
-      <div class="out-lobby-startat"></div>`;
-    wrap.querySelector<HTMLElement>('.out-lobby-kicker')!.textContent = payload.kicker || '';
-    wrap.querySelector<HTMLElement>('.out-lobby-title')!.textContent = payload.title || '';
-    wrap.querySelector<HTMLElement>('.out-lobby-sub')!.textContent = payload.subtitle || '';
-    wrap.querySelector<HTMLElement>('.out-lobby-note')!.textContent = payload.note || '';
-    wrap.querySelector<HTMLElement>('.out-lobby-startat')!.textContent = payload.startLabel || '';
-    const digits = wrap.querySelector<HTMLElement>('.out-lobby-digits');
-    const status = wrap.querySelector<HTMLElement>('.out-lobby-status');
-    const startAt = Number(payload.startAt) || 0;
-    wrap.dataset.startAt = String(startAt);
-    wrap.dataset.startedText = payload.startedText || '演出开始';
-    wrap.dataset.countingText = payload.countingText || '距离开始还有';
-    const tick = () => {
-      const at = Number(wrap.dataset.startAt) || 0;
-      const remain = at ? Math.max(0, Math.floor((at - Date.now()) / 1000)) : 0;
-      digits!.textContent = fmtTimeLong(remain);
-      const started = !at || remain <= 0;
-      wrap.classList.toggle('is-urgent', !started && remain <= 60);
-      wrap.classList.toggle('is-started', started);
-      status!.textContent = started
-        ? (wrap.dataset.startedText || '演出开始')
-        : (wrap.dataset.countingText || '距离开始还有');
-    };
-    tick();
-    stage._lobbyTimer = setInterval(() => {
-      if (!wrap.isConnected) {
-        stopLobbyTimer(stage);
-        return;
-      }
-      tick();
-    }, 250);
-    stage.appendChild(wrap);
+    renderLobbyInto(stage, payload, stage);
     setKind(stage, 'lobby');
     return;
   }
@@ -1012,11 +1291,13 @@ function switchVideoLater(stage: Stage, payload: VideoFrame, opts: RenderOptions
   });
   // 上一条缓冲中视频的暂停/定位，不能套用到下一条。
   pendingVideoCtrl = null;
+  const resumeOld = !old.paused && !old.ended;
   old.pause(); // 定格当前帧
   const nv = buildVideoEl(payload, opts);
   nv.style.opacity = '0';
   stage.appendChild(nv);
   const swap = () => {
+    window.clearTimeout(timer);
     if (seq !== videoSwitchSeq || !stage.isConnected) {
       unloadVideoEl(nv);
       return;
@@ -1036,12 +1317,15 @@ function switchVideoLater(stage: Stage, payload: VideoFrame, opts: RenderOptions
     if (opts.send) reportVideoTime(stage, payload.path, opts.send);
   };
   const failed = () => {
+    window.clearTimeout(timer);
     nv.removeEventListener('loadeddata', swap);
     unloadVideoEl(nv);
     if (seq !== videoSwitchSeq) return;
-    // 新片打不开：撤掉隐藏的新元素并清掉缓冲期挂起指令，保留旧画面可播
+    // 新片打不开：撤掉隐藏的新元素。缓冲期间若操作员已暂停，旧片保持暂停。
+    const holdPause = pendingVideoCtrl?.action === 'pause';
     pendingVideoCtrl = null;
     activeVideo = old;
+    if (resumeOld && !holdPause) old.play().catch(() => {});
     if (opts.send) {
       opts.send({
         path: payload.path, t: 0, d: 0, paused: true, ended: false,
@@ -1050,6 +1334,7 @@ function switchVideoLater(stage: Stage, payload: VideoFrame, opts: RenderOptions
     }
   };
   nv.addEventListener('error', failed, { once: true });
+  const timer = window.setTimeout(() => failed(), 5000);
   if (nv.readyState >= 2) swap();
   else nv.addEventListener('loadeddata', swap, { once: true });
   return true;

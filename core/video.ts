@@ -138,7 +138,9 @@ function mediaUrl(path: string) {
 function warmNext(i: number) {
   const next = videos[i + 1];
   if (!next) return;
-  invoke('media_warm', { path: next }).catch(() => {});
+  const cached = playablePaths.get(next);
+  if (!cached && needsVideoConvert(next)) return;
+  invoke('media_warm', { path: cached || next }).catch(() => {});
 }
 
 function nameOf(p: string) {

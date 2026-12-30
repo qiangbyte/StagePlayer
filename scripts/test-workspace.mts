@@ -187,12 +187,14 @@ try {
       finish()
       const stale = await play
       const last = ppt.getPptSlideRaster('demo.pptx',39)?.raster === png+'#39'
+      const stolen = out.getProgramOutput().kind === 'ppt' && out.getProgramOutput().page === 0
       await ppt.getPageCount('cached.pptx')
-      return {count, pending, stale, last, phases}
+      return {count, pending, stale, last, phases, stolen}
     } finally { api.invoke = original }
   })
   assert.equal(preview.count,40)
-  assert.equal(preview.pending,false)
+  assert.equal(preview.pending,true)
+  assert.equal(preview.stolen,false)
   assert.match(preview.stale,/已被更新的节目取代/)
   assert.equal(preview.last,true)
   assert.deepEqual(preview.phases,['preview','rasters','preview'])

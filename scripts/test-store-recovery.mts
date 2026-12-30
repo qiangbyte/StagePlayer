@@ -231,3 +231,61 @@ console.log('Legacy timestamp without cached data preserves migrated events PASS
   assert.ok(!state.has('sp.__dirty'));
   console.log('Interrupted edits recovered and drained once PASS');
 }
+
+{
+  // 脏标记没写上时，同一数据库版本下的本机改动不能被存档盖掉。
+  const store: typeof import('#core/store-sync.js') = await import('../src/js/store-sync.js?dirty-miss');
+  state.clear();
+  state.set('sp.__dbRevision','5');
+  state.set('sp.__savedAt','30');
+  state.set('sp.program.events','[{"id":"未落盘"}]');
+  invoke = async (cmd) => {
+    if (cmd === 'store_load') return JSON.stringify({version:2,revision:5,savedAt:30,data:{'sp.program.events':'[]'}});
+    return 6;
+  };
+  assert.equal(await store.hydrateFromFile(),'local');
+  assert.equal(state.get('sp.program.events'),'[{"id":"未落盘"}]');
+  console.log('Missing dirty flag keeps unsynced cache PASS');
+}
+
+{
+  // 读到存档后本地缓存再抛错，不能继续把残缺数据写回数据库。
+  const store: typeof import('#core/store-sync.js') = await import('../src/js/store-sync.js?hydrate-throw');
+  state.clear();
+  saves.length = 0;
+  let loaded = false;
+  invoke = async (cmd) => {
+    if (cmd === 'store_load') {
+      loaded = true;
+      return JSON.stringify({version:2,revision:3,savedAt:20,data:{'sp.theme':'1'}});
+    }
+    saves.push({backup:false,json:''});
+    return 4;
+  };
+  const read = localStorage.getItem.bind(localStorage);
+  localStorage.getItem = (key) => {
+    if (loaded && key === 'sp.__savedAt') throw Error('ls-get-failed');
+    return read(key);
+  };
+  assert.equal(await store.hydrateFromFile(),'failed');
+  localStorage.getItem = read;
+  assert.equal(await store.flushStore(),false);
+  assert.equal(saves.length,0);
+  console.log('Hydrate throw after load blocks writes PASS');
+}
+
+{
+  const store: typeof import('#core/store-sync.js') = await import('../src/js/store-sync.js?corrupt-events');
+  state.clear();
+  state.set('sp.__dbRevision','5');
+  state.set('sp.__savedAt','30');
+  state.set('sp.program.events','{broken');
+  state.set('sp.theme','1');
+  invoke = async (cmd) => {
+    if (cmd === 'store_load') return JSON.stringify({version:2,revision:5,savedAt:30,data:{'sp.program.events':'[{"id":"完整场次"}]','sp.theme':'1'}});
+    return 6;
+  };
+  assert.equal(await store.hydrateFromFile(),'restore');
+  assert.equal(state.get('sp.program.events'),'[{"id":"完整场次"}]');
+  console.log('Corrupt program cache restores database events PASS');
+}

@@ -27,6 +27,7 @@ import { overrideStamp,normMediaPath,overlayFromOverride, getOverride, mediaPage
 import { openPageEditor } from './page-edit.js';
 import { extractPdfPageText } from './pdf-text.js';
 import { liveOutputSize } from './screen-runtime.js';
+import { observeDocumentThumbs } from './document-thumbs.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../lib/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 
@@ -35,6 +36,7 @@ const LS_KEY = 'sp.pdf.paths';
 let docs: Entry[] = [];          // [{ name, path, pdfDoc, numPages, thumbs, ratios }]
 let currentDoc = -1;
 let currentPage = -1;
+let stopPdfThumbs: (() => void) | null = null;
 let showSeq = 0;
 let selectDocToken = 0;
 /** path#page → dataUrl，节目单连翻时避免每页重渲 */
@@ -226,7 +228,7 @@ async function selectDoc(i: number) {
   const token = ++selectDocToken;
   const targetPath = docs[i].path;
   // 换文档时释放上一份的缩略图 dataURL：每页几百 KB，十几本大 PDF 点开一圈
-  // 会累积到数百 MB。缩略图可由 renderThumbsLazy 按需重渲，切回来自动补上
+  // 会累积到数百 MB。缩略图按视口重渲，切回来自动补上
   docs.forEach((d, di) => {
     if (di !== i && d?.thumbs) d.thumbs = null;
   });
@@ -248,54 +250,56 @@ async function selectDoc(i: number) {
   const d = docs[idx];
   renderDocs();
   // 先出空格子，缩略图按需渲染，避免启动/切文档卡死
-  if (!d.thumbs) {
-    d.thumbs = Array(d.numPages).fill('');
-    renderGrid(d);
-    renderThumbsLazy(d).catch(() => {});
-  } else {
-    renderGrid(d);
-  }
+  if (!d.thumbs) d.thumbs = Array(d.numPages).fill('');
+  renderGrid(d);
+  watchPdfThumbs(d);
 }
 
-/** 逐页补缩略图，可被快速切文档打断 */
-async function renderThumbsLazy(d: Entry) {
-  if (!d?.pdfDoc) return;
+async function renderPdfThumb(d: Entry, index: number, signal?: AbortSignal) {
+  if (!d?.pdfDoc || !d.thumbs || d.thumbs[index]) {
+    const cell = $('pdf-grid')?.querySelector<HTMLImageElement>(`.thumb-cell[data-i="${index}"] img`);
+    if (cell && d.thumbs?.[index]) cell.src = d.thumbs[index];
+    return;
+  }
   d.ratios = d.ratios || [];
   const tw = thumbTargetWidth();
-  for (let n = 1; n <= d.numPages; n++) {
-    if (docs[currentDoc] !== d) return;
-    if (!d.thumbs) return; // 切文档时缩略图被释放：本轮作废，切回来再渲
-    if (d.thumbs[n - 1]) continue;
+  try {
+    const page = await d.pdfDoc.getPage(index + 1);
+    if (signal?.aborted) { releasePage(page); return; }
+    const base = page.getViewport({ scale: 1 });
+    d.ratios[index] = base.width / base.height;
+    const vp = page.getViewport({ scale: tw / base.width });
+    const canvas = document.createElement('canvas');
+    canvas.width = vp.width;
+    canvas.height = vp.height;
+    let thumbUrl = '';
     try {
-      const page = await d.pdfDoc.getPage(n);
-      const base = page.getViewport({ scale: 1 });
-      d.ratios[n - 1] = base.width / base.height;
-      const vp = page.getViewport({ scale: tw / base.width });
-      const canvas = document.createElement('canvas');
-      canvas.width = vp.width;
-      canvas.height = vp.height;
-      let thumbUrl = '';
-      try {
-        const ctx=canvas.getContext('2d')!;
-        const stamp=overrideStamp(mediaPageKey(d.path,n-1));
-        const restore=await prepareCorrections(page,ctx,corrections(d.path,n-1));
-        try{await page.render({canvasContext:ctx,viewport:vp}).promise;}
-        finally{restore?.();}
-        if(stamp!==overrideStamp(mediaPageKey(d.path,n-1)))continue;
-        thumbUrl = canvas.toDataURL('image/jpeg', 0.8);
-      } finally {
-        releasePage(page);
-        canvas.width = 0;
-        canvas.height = 0;
-      }
-      d.thumbs[n - 1] = thumbUrl;
-      if (docs[currentDoc] === d && getActiveModule() === 'pdf') {
-        const cell = $('pdf-grid')?.querySelector<HTMLImageElement>(`.thumb-cell[data-i="${n - 1}"] img`);
-        if (cell) cell.src = d.thumbs[n - 1];
-      }
-    } catch { /* 单页失败不影响其余 */ }
-    await new Promise<void>((r) => requestAnimationFrame(() => r()));
-  }
+      const ctx=canvas.getContext('2d')!;
+      const stamp=overrideStamp(mediaPageKey(d.path,index));
+      const restore=await prepareCorrections(page,ctx,corrections(d.path,index));
+      try{await page.render({canvasContext:ctx,viewport:vp}).promise;}
+      finally{restore?.();}
+      if(signal?.aborted || stamp!==overrideStamp(mediaPageKey(d.path,index))) return;
+      thumbUrl = canvas.toDataURL('image/jpeg', 0.8);
+    } finally {
+      releasePage(page);
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    if (!d.thumbs || docs[currentDoc] !== d) return;
+    d.thumbs[index] = thumbUrl;
+    if (getActiveModule() === 'pdf') {
+      const cell = $('pdf-grid')?.querySelector<HTMLImageElement>(`.thumb-cell[data-i="${index}"] img`);
+      if (cell) cell.src = thumbUrl;
+    }
+  } catch { /* 单页失败不影响其余 */ }
+}
+
+function watchPdfThumbs(d: Entry) {
+  stopPdfThumbs?.();
+  const grid = $('pdf-grid');
+  if (!grid || !d?.pdfDoc) return;
+  stopPdfThumbs = observeDocumentThumbs(grid, (_cell, i, signal) => renderPdfThumb(d, i, signal));
 }
 
 function refreshPdfThumbsForZoom() {
@@ -304,7 +308,7 @@ function refreshPdfThumbsForZoom() {
   if (!d?.pdfDoc) return;
   d.thumbs = Array(d.numPages).fill('');
   renderGrid(d);
-  renderThumbsLazy(d).catch(() => {});
+  watchPdfThumbs(d);
 }
 
 function highlightPdfPage(i: number) {
@@ -511,6 +515,11 @@ const PDF_FONT_OPTS = {
   standardFontDataUrl: new URL('../lib/pdfjs/standard_fonts/', import.meta.url).href,
 };
 
+/** 已打开的 PDF 文档，给原位改字复用，避免再读一遍文件。 */
+export function peekPdfDoc(path: string) {
+  return docs.find((d) => d.path === path)?.pdfDoc || null;
+}
+
 export async function readPdf(path: string) {
   let pdfDoc = null;
   const streamUrl = await invoke('media_url', { path }).catch(() => null);
@@ -667,7 +676,7 @@ export function initPdf() {
     if(getActiveModule()==='pdf'){
       const cell=$('pdf-grid')?.querySelector<HTMLElement>(`.thumb-cell[data-i="${index}"]`);
       if(cell)applyOverlayToContainer(cell,doc.path,index);
-      void renderThumbsLazy(doc);
+      watchPdfThumbs(doc);
     }
     const out=getCurrentOutput();
     if(out.kind!=='pdf'||out.path!==doc.path||out.page!==index)return;
@@ -1034,15 +1043,17 @@ export async function playPage(path: string, pageIndex = 0, opts: Playback = {})
   if (opts.outputSeq != null && opts.outputSeq !== currentOutputSeq()) {
     throw new Error('输出已被更新的节目取代');
   }
+  const total = docs[di]?.numPages || 0;
+  if (pageIndex < 0 || pageIndex >= total) throw new Error(`页码越界：${pageIndex + 1}`);
   if (opts.stay) {
     currentDoc = di;
     const ok = await showPage(pageIndex, { stay: true, outputSeq: opts.outputSeq });
-    if (!ok) throw new Error(`页码越界：${pageIndex + 1}`);
+    if (!ok) throw new Error(`PDF 第 ${pageIndex + 1} 页投屏失败`);
     return;
   }
   await selectDoc(di);
   const ok = await showPage(pageIndex, { outputSeq: opts.outputSeq });
-  if (!ok) throw new Error(`页码越界：${pageIndex + 1}`);
+  if (!ok) throw new Error(`PDF 第 ${pageIndex + 1} 页投屏失败`);
 }
 
 /** 节目单/外部调用；opts.stay=true 时不切换 Tab */

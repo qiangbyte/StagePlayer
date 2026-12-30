@@ -55,6 +55,7 @@
 | `sp:media-index-saved` | `media-index.js` | 媒体索引落盘 |
 | `sp:media-note-changed` | `audio.js` | 音频备注变更（节目单同步） |
 | `sp:screen-change` | `stage-bus.js` | 快照更新后刷新提词屏文字及黑幕 |
+| `sp:stage-recovered` | `stage-bus.js` | 同步异常重试成功后重推当前直播画面 |
 | `sp:audio-preview-closed` | `stage-bus.js` | 音频切出或撤回后恢复直播声道状态 |
 | `sp:audio-list-invalidate` | `audio.js`（soft） | 列表 soft 高亮 / 全量重渲 |
 | `sp:output-changed` | `output-main.js` | 主控预监内容，手动模式下不直接送到大屏或从机 |

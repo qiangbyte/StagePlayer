@@ -14,6 +14,8 @@ use std::{
 pub struct Players {
     pub live: Option<Player>,
     pub preview: Option<Player>,
+    pub outgoing: Option<Player>,
+    pub rollback: Option<crate::stage::Mixer>,
 }
 pub struct Player {
     frame: u64,
@@ -34,6 +36,8 @@ struct Transport {
     serial: u64,
     published_ms: u64,
     jpeg: Vec<u8>,
+    device: Option<String>,
+    audio_gen: u64,
 }
 
 pub struct CancelledDecoders(Vec<Weak<Mutex<Child>>>);
@@ -67,6 +71,16 @@ impl Transport {
         self.revision = revision;
         self.volume = source["volume"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
         self.looping = source["loop"] == true;
+        if source.get("deviceName").is_some() || action == "device" {
+            let device = source["deviceName"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned);
+            if device != self.device {
+                self.device = device;
+                self.audio_gen += 1;
+            }
+        }
         let replay = self.ended && (action == "play" || (action == "loop" && self.looping));
         if matches!(action, "load" | "play" | "pause" | "stop" | "restart") {
             self.paused = source["autoplay"] == false;
@@ -98,10 +112,6 @@ impl Player {
         if !Path::new(&path).is_file() {
             return None;
         }
-        let device = source["deviceName"]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned);
         let mut state = Transport {
             decoders: Vec::new(),
             epoch: 0,
@@ -116,6 +126,8 @@ impl Player {
             serial: 0,
             published_ms: 0,
             jpeg: vec![],
+            device: None,
+            audio_gen: 0,
         };
         state.control(source, "load", revision);
         let inner = Arc::new(Mutex::new(state));
@@ -137,7 +149,7 @@ impl Player {
                     let offset = s.t;
                     drop(s);
                     drop(shared);
-                    let result = decode(&bin, &path, offset, epoch, &weak, audible, device.clone());
+                    let result = decode(&bin, &path, offset, epoch, &weak, audible);
                     let Some(shared) = weak.upgrade() else { break };
                     let mut s = shared.lock();
                     if s.epoch != epoch {
@@ -174,6 +186,34 @@ impl Player {
         p["startAt"] = json!(s.t);
         p["autoplay"] = json!(!s.paused);
         p["restart"] = json!(false);
+    }
+    pub fn startup_failed(&self) -> bool {
+        let s = self.inner.lock();
+        s.error.is_some() && s.serial == 0
+    }
+    pub fn has_picture(&self) -> bool {
+        self.inner.lock().serial > 0
+    }
+    pub fn retarget(&mut self, frame: u64) {
+        self.frame = frame;
+    }
+    pub fn frame_id(&self) -> u64 {
+        self.frame
+    }
+    pub fn hush(&self) {
+        let mut state = self.inner.lock();
+        state.paused = true;
+        state.audio_gen += 1;
+    }
+    #[cfg(test)]
+    pub fn fixture(frame: u64, error: Option<&str>, serial: u64) -> Self {
+        let mut state = Transport::default();
+        state.error = error.map(str::to_owned);
+        state.serial = serial;
+        Self {
+            frame,
+            inner: Arc::new(Mutex::new(state)),
+        }
     }
 }
 
@@ -296,7 +336,6 @@ fn decode(
     epoch: u64,
     weak: &Weak<Mutex<Transport>>,
     audible: bool,
-    device: Option<String>,
 ) -> Result<(), String> {
     // 预监通道限宽降帧降画质，大幅降低 4K 视频软解 CPU 占用；直播通道保持原分辨率 30fps。
     let video_args: &[&str] = if audible {
@@ -305,6 +344,7 @@ fn decode(
         &["-an", "-vf", "fps=15,scale='min(960,iw)':-2", "-q:v", "5", "-f", "mpjpeg"]
     };
     let video = spawn(bin, path, offset, video_args)?;
+    let fps = if audible { 30. } else { 15. };
     let mut reader = BufReader::new(video.0.lock().stdout.take().ok_or("视频管道不可用")?);
     // 独立管道让无音轨素材也可播放。PCM 预读有上限，暂停时由管道背压阻塞。
     let (tx, rx) = std::sync::mpsc::sync_channel(5);
@@ -332,6 +372,7 @@ fn decode(
         rx: Some(rx),
         output: None,
     };
+    let mut audio_gen = weak.upgrade().map(|s| s.lock().audio_gen).unwrap_or(0);
     {
         let Some(shared) = weak.upgrade() else {
             return Ok(());
@@ -387,20 +428,20 @@ fn decode(
                     };
                     let mut current = shared.lock();
                     if current.epoch == epoch {
-                        current.t = offset + count as f64 / 30.;
+                        current.t = offset + count as f64 / fps;
                     }
                     return Ok(());
                 }
-                s.t = offset + count as f64 / 30.;
+                s.t = offset + count as f64 / fps;
                 count += 1;
                 if count == 1 || next.elapsed() > Duration::from_millis(100) {
                     next = Instant::now();
                 }
-                next += Duration::from_secs_f64(1. / 30.);
+                next += Duration::from_secs_f64(1. / fps);
                 break;
             }
             if s.paused {
-                next = Instant::now() + Duration::from_secs_f64(1. / 30.);
+                next = Instant::now() + Duration::from_secs_f64(1. / fps);
             }
             drop(s);
             drop(shared);
@@ -432,8 +473,19 @@ fn decode(
                     return Ok(());
                 }
                 drop(shared);
+                let (gen, device) = {
+                    let Some(shared) = weak.upgrade() else {
+                        return Ok(());
+                    };
+                    let s = shared.lock();
+                    (s.audio_gen, s.device.clone())
+                };
+                if gen != audio_gen {
+                    audio_guard.output.take();
+                    audio_gen = gen;
+                }
                 if audio_guard.output.is_none() {
-                    audio_guard.output = Some(crate::audio::video_sink(device.clone())?);
+                    audio_guard.output = Some(crate::audio::video_sink(device)?);
                     next = Instant::now() + Duration::from_secs_f64(1. / 30.);
                 }
                 let (_, sink) = audio_guard.output.as_ref().ok_or("视频声卡不可用")?;
@@ -478,6 +530,9 @@ pub async fn video_frame(
 ) -> Result<tauri::ipc::Response, String> {
     if window.label() != "main" && (preview || window.label() != "output") {
         return Err("无权读取预监".into());
+    }
+    if !preview {
+        crate::stage::settle_live_decode(&window, frame)?;
     }
     let players = stage.1.lock();
     let player = if preview {
@@ -740,6 +795,130 @@ mod tests {
             wait_for(&live, |s| s.serial > before_gg + 8 && !s.paused && s.t > 0.1);
         }
 
+        drop(live);
+        thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn preview_clock_follows_fifteen_fps_media_time() {
+        let Some(bin) = crate::video_compat::ffmpeg_bin() else {
+            eprintln!("未安装 FFmpeg，跳过解码测试");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "stage-preview-clock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("preview.mp4");
+        assert!(Command::new(bin)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:size=64x48:rate=30",
+                "-t",
+                "3",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let source = json!({"path":path,"autoplay":true,"loop":false,"volume":0.0});
+        let pv = Player::start(&source, 2, 2, false).unwrap();
+        wait_for(&pv, |s| s.serial > 0);
+        let started = Instant::now();
+        thread::sleep(Duration::from_millis(1200));
+        let t = pv.inner.lock().t;
+        let wall = started.elapsed().as_secs_f64();
+        drop(pv);
+        thread::sleep(Duration::from_millis(150));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(
+            t > wall * 0.6 && t < wall * 1.4,
+            "预监时钟偏离墙钟：t={t:.3} wall={wall:.3}"
+        );
+    }
+
+    #[test]
+    fn device_change_keeps_video_decoder_running() {
+        let Some(bin) = crate::video_compat::ffmpeg_bin() else {
+            eprintln!("未安装 FFmpeg，跳过解码测试");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "stage-video-device-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("av.mp4");
+        assert!(Command::new(&bin)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:size=160x90:rate=30:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let mut source = json!({"path": path, "autoplay": true, "loop": false, "volume": 0.0, "startAt": 0});
+        let live = Player::start(&source, 1, 1, true).unwrap();
+        wait_for(&live, |s| s.serial > 6);
+        let (serial, epoch) = {
+            let s = live.inner.lock();
+            (s.serial, s.epoch)
+        };
+        source["deviceName"] = json!("stage-video-missing-device");
+        live.control(&source, "device", 2);
+        assert_eq!(live.inner.lock().audio_gen, 1);
+        // 无效声卡名会回退或失败，但解码世代不能因此重开。
+        let started = Instant::now();
+        loop {
+            let s = live.inner.lock();
+            if s.serial > serial + 4 && s.epoch == epoch {
+                break;
+            }
+            if s.error.is_some() {
+                break;
+            }
+            drop(s);
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(20));
+        }
+        {
+            let s = live.inner.lock();
+            assert_eq!(s.epoch, epoch);
+            assert!(s.error.is_none(), "{:?}", s.error);
+            assert!(s.serial > serial, "换声卡后画面停住了");
+        }
         drop(live);
         thread::sleep(Duration::from_millis(150));
         let _ = std::fs::remove_file(&path);
